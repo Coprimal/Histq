@@ -238,6 +238,8 @@ public static class SettingsSearch
         (PrefKey.PanelWidths, NoRowKind.State, "the side panels' widths, set by dragging their dividers"),
         (PrefKey.StackedSplit, NoRowKind.State, "Stacked's split, set by dragging its divider"),
         (PrefKey.PresetBeforeFocus, NoRowKind.State, "the layout Focus returns to"),
+        (PrefKey.CommitShowsAllFiles, NoRowKind.State,
+            "a commit's Files card switch (changed files only / all files), set on the card as on the Mac"),
         (PrefKey.ColumnsWidths, NoRowKind.State, "Columns' widths, set by dragging its dividers"),
         (PrefKey.ShowSidebar, NoRowKind.State, "View › Hide / Show Sidebar"),
         (PrefKey.ShowDetail, NoRowKind.State, "View › Hide / Show Detail"),
@@ -273,8 +275,6 @@ public static class SettingsSearch
         (PrefKey.SidebarSectionOrder, NoRowKind.NotBuilt, "Appearance › Sidebar's section order (M13 parity audit)"),
         (PrefKey.HiddenSidebarSections, NoRowKind.NotBuilt,
             "Appearance › Sidebar's hidden sections (M13 parity audit)"),
-        (PrefKey.CommitShowsAllFiles, NoRowKind.NotBuilt,
-            "a commit's Files card switch (changed only / all files), view state once built (M11 task 11.4)"),
 
         // Read by neither platform (at d4ecc67).
         (PrefKey.DefaultProfileID, NoRowKind.Unused,

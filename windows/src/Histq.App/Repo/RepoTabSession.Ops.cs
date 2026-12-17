@@ -1018,16 +1018,18 @@ internal sealed partial class RepoTabSession
     /// <summary>A "Merge &lt;name&gt; into &lt;into&gt;" chosen in a menu or a prompt for the checked-out branch
     /// <paramref name="into"/>: <see cref="MergeAsync"/> into it, unless the refs handed out no longer have it checked
     /// out (HEAD moved while the menu or the prompt was up) or a checkout runs (HEAD is moving): then a failure toast
-    /// with the Core's HeadMoved words, and nothing is changed. UI thread; returns there.</summary>
+    /// with the Core's HeadMoved words, and nothing is changed. <paramref name="title"/> names it otherwise (a drop's
+    /// "Fast-forward &lt;into&gt; to &lt;name&gt;", a journaled fast-forward-only merge). UI thread; returns there.</summary>
     internal Task<bool> MergeIntoCurrentAsync(
-        string revision, string name, string into, GitOperations.MergeMode? mode)
+        string revision, string name, string into, GitOperations.MergeMode? mode, string? title = null)
     {
+        title ??= $"Merge {name} into {into}";
         if (CheckingOut is null && ShownRefs?.Head is Head.Branch head
             && string.Equals(head.Name, into, StringComparison.Ordinal))
         {
             // Checked again in the write lane: a write queued ahead (an undo, a reset) can still move HEAD.
             return RunAsync(
-                new RepoOperation($"Merge {name} into {into}")
+                new RepoOperation(title)
                 {
                     ShowsSuccess = true, NeedsProfile = true, MovesSubmodules = true,
                 },
@@ -1038,9 +1040,9 @@ internal sealed partial class RepoTabSession
         {
             string moved = new GitOperationError(GitOperationErrorKind.HeadMoved).Message;
             // As the Mac's report: Ask AI too.
-            WriteFailed?.Invoke(new WriteProblem(ToastKind.Failure, $"Merge {name} into {into} failed", null, moved)
+            WriteFailed?.Invoke(new WriteProblem(ToastKind.Failure, $"{title} failed", null, moved)
             {
-                AskAI = new AIFailure($"Merge {name} into {into}", moved),
+                AskAI = new AIFailure(title, moved),
             });
         }
 
@@ -1063,6 +1065,21 @@ internal sealed partial class RepoTabSession
                 MovesSubmodules = true,
             },
             (ops, ct) => ops.RebaseAsync(upstream, autostash, ct));
+
+    /// <summary>
+    /// Checks out the local <paramref name="branch"/> (the changes carried, as the Mac's plain checkout), then rebases it
+    /// onto <paramref name="upstream"/> (a full ref), titled <paramref name="title"/> ("Rebase &lt;branch&gt; onto
+    /// &lt;name&gt;"): a branch dropped on another that is not checked out (RepoSession.Write.rebase with checkoutFirst,
+    /// RepoSession.swift 6572-6574 at d4ecc67). Shown as a checkout in the branch capsule; git refuses the rebase over
+    /// local changes (no auto-stash, as on the Mac), leaving <paramref name="branch"/> checked out. UI thread; returns
+    /// there.
+    /// </summary>
+    internal Task<bool> RebaseCheckingOutAsync(string branch, string upstream, string title) =>
+        CheckoutAsync(branch, GitOperations.AutostashMode.Carry, async (ops, ct) =>
+        {
+            await ops.CheckoutAsync(branch, GitOperations.AutostashMode.Carry, ct).ConfigureAwait(false);
+            await ops.RebaseAsync(upstream, false, ct).ConfigureAwait(false);
+        }, title);
 
     /// <summary>Cherry-picks <paramref name="commit"/> onto the checked-out branch; a merge relative to its parent
     /// <paramref name="mainline"/> (1-based; null for a commit with one parent). Titled "Cherry-pick &lt;short

@@ -198,7 +198,15 @@ internal sealed record RefBadge(
 /// faint dark shadow (OnPrimaryShadowColor).
 /// <para>
 /// Text widths are measured once per text (a text layout on a miss, then the cache), so scrolling makes no text object
-/// per row. Not ported yet: the hover stack of every badge, ghost badges, remote owner logos.
+/// per row. Not ported yet: the Mac's ghost badges (stack entries of refs hidden from the cell) and remote owner logos.
+/// </para>
+/// <para>
+/// The hover stack (hoverRefs, showStack and stackIndex in GraphView.swift at d4ecc67): a row whose badges are not all
+/// drawn whole (<see cref="IsCut"/>) shows them whole, one under the other, on a card over its refs cell while the
+/// pointer is on that cell or on the card (<see cref="DrawStack"/>, drawn after every row); the badge under the pointer
+/// is lit. Its badges are hit-tested apart (<see cref="StackBadgeAt"/>, <see cref="StackContains"/>): a press, a right
+/// click, a drag and a drop on one are for the stack's row. A dragged branch badge draws as a ghost under the pointer
+/// (<see cref="DrawGhost"/>, never hit-tested) and the badge it would drop on gets a ring (<see cref="DrawDropTarget"/>).
 /// </para>
 /// <para>
 /// A branch with an open pull request (<see cref="RefBadge.PullRequest"/>) carries its chip at the badge's right end on
@@ -282,7 +290,18 @@ internal sealed class RefBadgeRenderer : IDisposable
     /// less <c>ChipInset</c>.</summary>
     private readonly record struct BadgeHit(
         long Row, float Left, float Right, float Top, float Bottom, RefBadge Badge, PullRequestChip? Pull = null,
-        float ChipLeft = 0);
+        float ChipLeft = 0, bool Stacked = false);
+
+    /// <summary>The rows the last frame drew with a badge cut or left out ("+N"): the rows a hover stack is for.</summary>
+    private readonly List<long> _cutRows = [];
+
+    /// <summary>The hover stack's card the last frame drew (x in the canvas, y below the stack row's top); empty for
+    /// none.</summary>
+    private Windows.Foundation.Rect _stackCard = Windows.Foundation.Rect.Empty;
+
+    // The hover stack: the room between its badges and around them.
+    private const float StackGap = 3;
+    private const float StackPadding = 4;
 
     /// <summary>How much of a badge is drawn.</summary>
     private enum Level
@@ -294,7 +313,32 @@ internal sealed class RefBadgeRenderer : IDisposable
     }
 
     /// <summary>A new frame: the badges drawn before are forgotten (the list keeps its room).</summary>
-    public void BeginFrame() => _hits.Clear();
+    public void BeginFrame()
+    {
+        _hits.Clear();
+        _cutRows.Clear();
+        _stackCard = Windows.Foundation.Rect.Empty;
+    }
+
+    /// <summary>The last frame drew <paramref name="row"/> with a badge cut or left out.</summary>
+    public bool IsCut(long row) => _cutRows.Contains(row);
+
+    /// <summary>The stacked badge the last frame drew under (<paramref name="x"/>, <paramref name="y"/>): x in the
+    /// canvas, y below the stack row's top; null when none.</summary>
+    public RefBadge? StackBadgeAt(double x, double y)
+    {
+        foreach (BadgeHit hit in _hits)
+        {
+            if (hit.Stacked && x >= hit.Left && x < hit.Right && y >= hit.Top && y < hit.Bottom)
+                return hit.Badge;
+        }
+
+        return null;
+    }
+
+    /// <summary>(<paramref name="x"/>, <paramref name="y"/>) (x in the canvas, y below the stack row's top) is on the
+    /// hover stack's card the last frame drew.</summary>
+    public bool StackContains(double x, double y) => !_stackCard.IsEmpty && _stackCard.Contains(new(x, y));
 
     /// <summary>The badge drawn last frame in <paramref name="row"/> under (<paramref name="x"/>, <paramref name="y"/>):
     /// x in the canvas, y below the row's top; null when none (between badges, on "+N", on the line).</summary>
@@ -302,7 +346,7 @@ internal sealed class RefBadgeRenderer : IDisposable
     {
         foreach (BadgeHit hit in _hits)
         {
-            if (hit.Row == row && x >= hit.Left && x < hit.Right && y >= hit.Top && y < hit.Bottom)
+            if (!hit.Stacked && hit.Row == row && x >= hit.Left && x < hit.Right && y >= hit.Top && y < hit.Bottom)
                 return hit.Badge;
         }
 
@@ -316,7 +360,7 @@ internal sealed class RefBadgeRenderer : IDisposable
     {
         foreach (BadgeHit hit in _hits)
         {
-            if (hit.Row == row && hit.Pull is { } pull && x >= hit.ChipLeft && x < hit.Right - ChipInset
+            if (!hit.Stacked && hit.Row == row && hit.Pull is { } pull && x >= hit.ChipLeft && x < hit.Right - ChipInset
                 && y >= hit.Top + ChipInset && y < hit.Bottom - ChipInset)
             {
                 return pull;
@@ -401,7 +445,10 @@ internal sealed class RefBadgeRenderer : IDisposable
         float left = x + Leading;
         bool showsChip = shown < badges.Count;
         bool drawn = true;
-        if (shown > 1 || (shown == badges.Count && Size(ds, badges[0]).Full <= available))
+        bool whole = shown > 1 || (shown == badges.Count && Size(ds, badges[0]).Full <= available);
+        if (!whole || shown < badges.Count)
+            _cutRows.Add(row);
+        if (whole)
         {
             for (int i = 0; i < shown; i++)
             {
@@ -462,6 +509,81 @@ internal sealed class RefBadgeRenderer : IDisposable
             lineStart, mid, lineEnd, mid,
             GraphPalette.Faded(GraphPalette.Lane(color, metrics.Gradient), alpha * RefsLineAlpha(head)),
             boldLine ? metrics.BoldLineWidth : RefsLineWidth(head));
+    }
+
+    /// <summary>
+    /// The hover stack of <paramref name="row"/> (whose top is <paramref name="top"/>): <paramref name="badges"/> whole,
+    /// one under the other, from the refs column's left edge <paramref name="x"/> down, on a card of the graph's surface
+    /// that covers the cell (the Mac's RefBadgeCellView stack); <paramref name="hovered"/> is drawn as bright as the
+    /// checked-out branch's. Each badge is recorded for <see cref="StackBadgeAt"/>, the card for
+    /// <see cref="StackContains"/>. Drawn after every row, so it lies over the rows below.
+    /// </summary>
+    public void DrawStack(
+        CanvasDrawingSession ds, long row, IReadOnlyList<RefBadge> badges, float x, float top, int color,
+        GraphMetrics metrics, IReadOnlySet<string> lit, RefBadge? hovered)
+    {
+        if (badges.Count == 0)
+            return;
+        if (float.IsNaN(_notHeadAlpha))
+        {
+            _notHeadAlpha = (float)PaletteResources.Double("GraphNotHeadBadgeOpacity");
+            _headShadow = PaletteResources.Color("OnPrimaryShadowColor");
+        }
+
+        float height = (float)Math.Min(MaxHeight, metrics.BandHeight);
+        float inset = (float)(metrics.RowHeight - height) / 2;
+        float widest = 0;
+        foreach (RefBadge badge in badges)
+            widest = Math.Max(widest, Size(ds, badge).Full);
+        float left = x + Leading;
+        float cardHeight = badges.Count * height + (badges.Count - 1) * StackGap + 2 * StackPadding;
+        _stackCard = new Windows.Foundation.Rect(
+            left - StackPadding, inset - StackPadding, widest + 2 * StackPadding, cardHeight);
+        ds.FillRoundedRectangle(
+            left - StackPadding, top + inset - StackPadding, widest + 2 * StackPadding, cardHeight, Radius + 2,
+            Radius + 2, GraphPalette.Surface);
+        ds.DrawRoundedRectangle(
+            left - StackPadding, top + inset - StackPadding, widest + 2 * StackPadding, cardHeight, Radius + 2,
+            Radius + 2, GraphPalette.Faded(GraphPalette.SecondaryText, 0.35f), 1);
+        float y = inset;
+        foreach (RefBadge badge in badges)
+        {
+            Sized sized = Size(ds, badge);
+            bool bright = badge.IsHead || lit.Contains(badge.Name) || Equals(badge, hovered);
+            DrawBadge(ds, badge, Level.Full, left, top + y, sized.Full, height, color, metrics.Gradient, 1,
+                bright ? 1f : _notHeadAlpha);
+            BadgeHit hit = Hit(row, badge, sized, Level.Full, left, sized.Full, y, height);
+            _hits.Add(hit with { Stacked = true });
+            y += height + StackGap;
+        }
+    }
+
+    /// <summary>A dragged branch <paramref name="badge"/> drawn whole, centred on (<paramref name="cx"/>,
+    /// <paramref name="cy"/>) in the canvas and a little see-through (the Mac's drag image of the badge alone, under the
+    /// pointer); never recorded for a hit test.</summary>
+    public void DrawGhost(
+        CanvasDrawingSession ds, RefBadge badge, float cx, float cy, int color, GraphMetrics metrics)
+    {
+        if (float.IsNaN(_notHeadAlpha))
+            return;
+        float height = (float)Math.Min(MaxHeight, metrics.BandHeight);
+        float width = Size(ds, badge).Full;
+        DrawBadge(ds, badge, Level.Full, cx - width / 2, cy - height / 2, width, height, color, metrics.Gradient, 0.85f, 1f);
+    }
+
+    /// <summary>A ring round <paramref name="badge"/> where the last frame drew it in <paramref name="row"/> (whose top
+    /// is <paramref name="top"/>; <paramref name="stacked"/>: in the hover stack): the badge a drop would land on.</summary>
+    public void DrawDropTarget(CanvasDrawingSession ds, long row, RefBadge badge, float top, bool stacked)
+    {
+        foreach (BadgeHit hit in _hits)
+        {
+            if (hit.Row != row || hit.Stacked != stacked || !Equals(hit.Badge, badge))
+                continue;
+            ds.DrawRoundedRectangle(
+                hit.Left - 2, top + hit.Top - 2, hit.Right - hit.Left + 4, hit.Bottom - hit.Top + 4, Radius + 2,
+                Radius + 2, GraphPalette.BadgeText, 1.5f);
+            return;
+        }
     }
 
     /// <summary>Where <paramref name="badge"/> was drawn, at <paramref name="level"/>, from <paramref name="left"/>,

@@ -217,6 +217,7 @@ public sealed partial class GraphView : UserControl
         Rows.RowsSelected += OnRowsSelected;
         Rows.RowContextRequested += OnRowContextRequested;
         Rows.BadgeDoubleTapped += OnBadgeDoubleTapped;
+        Rows.BadgeDropped += OnBadgeDropped;
         Rows.PullRequestPressed += pull => PullRequestOpened?.Invoke(pull.Number);
         Rows.ContextRequested += OnRowsContextRequested;
         Rows.LineHovered += HoverLine;
@@ -366,6 +367,28 @@ public sealed partial class GraphView : UserControl
     {
         if (ItemAt(row) is { } item)
             BadgeActivated?.Invoke(item, badge);
+    }
+
+    /// <summary>
+    /// A branch badge dropped on another (GraphView.swift acceptDrop 2242-2254 at d4ecc67): the drop menu
+    /// (<see cref="Sidebar.RefMenus.Drop"/>: Merge, Rebase, Fast-forward, Create Pull Request, each through its
+    /// existing operation and confirm) opens where it was dropped, never an operation directly; none when it has no
+    /// entry (a ref gone since the drag began). UI thread.
+    /// </summary>
+    private void OnBadgeDropped(
+        long sourceRow, RefBadge source, long targetRow, RefBadge target, Windows.Foundation.Point at)
+    {
+        if (_released || GraphMenus.HostOf(this) is not { } host
+            || Sidebar.RefMenus.RefOf(source) is not { } from || Sidebar.RefMenus.RefOf(target) is not { } to)
+        {
+            return;
+        }
+
+        Sidebar.RefMenus.MenuRef dragged = new(from.Kind, from.Name);
+        Sidebar.RefMenus.MenuRef onto = new(to.Kind, to.Name);
+        Microsoft.UI.Xaml.Controls.MenuFlyout? menu =
+            Sidebar.RefMenus.Build(actions => Sidebar.RefMenus.Drop(dragged, onto, host, actions));
+        menu?.ShowAt(Rows, new Microsoft.UI.Xaml.Controls.Primitives.FlyoutShowOptions { Position = at });
     }
 
     /// <summary>The menu key or Shift+F10 (no pointer position): the selected row's menu (of several, the last one

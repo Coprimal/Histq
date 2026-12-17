@@ -364,6 +364,9 @@ internal sealed partial class FileListView : Grid
         Rebuild();
     }
 
+    /// <summary>The path of the file drawn as selected; null for none. UI thread.</summary>
+    internal string? SelectedPath => _selectedPath;
+
     /// <summary>Draws the file at <paramref name="path"/> as selected (null: none). UI thread.</summary>
     internal void Select(string? path)
     {

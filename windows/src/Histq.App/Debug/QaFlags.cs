@@ -174,6 +174,9 @@ namespace Histq.App
     /// <c>-HistqOpen &lt;pr-stub-repo&gt;</c>, alone; M11 gate D1): the diff table's rows across a quiet reload, another
     /// file, a comment box, and the wrapped non-ASCII measuring's frame gaps, into
     /// <c>Probes\diff-&lt;case&gt;.json</c>, then exit; see <see cref="QaDiffRun"/>.</item>
+    /// <item><c>-HistqGraphProbe drop</c> (with <c>-HistqStateDir</c> and <c>-HistqOpen &lt;fx-ops&gt;</c>, alone; M11
+    /// task 11.3): the drop menu of a branch badge dropped on another built for a fixed list of source and target refs
+    /// (nothing runs), its entries into <c>Probes\graph-drop.json</c>, then exit; see <see cref="QaGraphRun"/>.</item>
     /// </list>
     /// workspace.json reads the saved file back as the app opens one and lists each tab of each window with its stored
     /// <c>path</c> / <c>home</c> strings, the native path they resolved to and whether that folder exists (a UNC or
@@ -309,6 +312,9 @@ namespace Histq.App
         /// <summary>The diff probe (<see cref="QaDiffRun"/>); null without <c>-HistqDiffProbe</c>.</summary>
         private readonly QaDiffRun? _diffRun;
 
+        /// <summary>The graph probe (<see cref="QaGraphRun"/>); null without <c>-HistqGraphProbe</c>.</summary>
+        private readonly QaGraphRun? _graphRun;
+
         private QaFlags(
             string? openWorkspace, string? saveWorkspace, QaTabProbes? tabProbes, QaRowClickProbe? rowProbe,
             QaRepoProbes? repoProbes, QaSshProbe? sshProbe, QaNetEnvProbe? netEnvProbe,
@@ -318,8 +324,9 @@ namespace Histq.App
             QaHtmlRun? htmlRun, QaSignInRun? signInRun, QaPrRun? prRun, QaAvatarRun? avatarRun, string? openSettings,
             QaAIRun? aiRun, QaAIChatRun? aiChatRun, QaTerminalRun? terminalRun, QaTerminalCaseRun? terminalCaseRun,
             QaLayoutRun? layoutRun, QaShortcutRun? shortcutRun, QaPrefsRun? prefsRun, QaSettingsRun? settingsRun,
-            QaPaletteRun? paletteRun, QaDiffRun? diffRun)
+            QaPaletteRun? paletteRun, QaDiffRun? diffRun, QaGraphRun? graphRun)
         {
+            _graphRun = graphRun;
             _diffRun = diffRun;
             _paletteRun = paletteRun;
             _settingsRun = settingsRun;
@@ -392,7 +399,8 @@ namespace Histq.App
                 QaAvatarRun.Read(arguments), NonEmpty(flags.String(OpenSettingsFlag)), QaAIRun.Read(arguments),
                 QaAIChatRun.Read(arguments), QaTerminalRun.Read(arguments), QaTerminalCaseRun.Read(arguments),
                 QaLayoutRun.Read(arguments), QaShortcutRun.Read(arguments), QaPrefsRun.Read(arguments),
-                QaSettingsRun.Read(arguments), QaPaletteRun.Read(arguments), QaDiffRun.Read(arguments));
+                QaSettingsRun.Read(arguments), QaPaletteRun.Read(arguments), QaDiffRun.Read(arguments),
+                QaGraphRun.Read(arguments));
         }
 
         /// <summary>
@@ -427,6 +435,7 @@ namespace Histq.App
             _settingsRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
             _paletteRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
             _diffRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
+            _graphRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
             _sshProbe?.Start(paths);
             _netEnvProbe?.Start(paths);
             _credentialProbe?.Start(paths);

@@ -191,6 +191,12 @@ internal sealed partial class RepoTabSession
         FileChange file = target.File;
         if (file.IsSubmodule)
             return new FileDiffDetail(FileDiffContent.Submodule, [], 0, ignoresWhitespace);
+        if (compare is null && file.Kind == FileChangeKind.Unchanged)
+        {
+            return await ReadUnchangedAsync(runner, root, env, target.Commit, file.Path, ignoresWhitespace, token,
+                ignoresSizeLimit).ConfigureAwait(false);
+        }
+
         // An unknown size is never read (a folder named by a literal pathspec would diff every file under it).
         long? size = await LargestSizeAsync(runner, root, env, target, token).ConfigureAwait(false);
         if (size is not { } bytes)
@@ -234,6 +240,66 @@ internal sealed partial class RepoTabSession
         return sides.Count > 0
             ? new FileDiffDetail(FileDiffContent.Images, [], 0, ignoresWhitespace, sides)
             : new FileDiffDetail(FileDiffContent.NoPreview, [], 0, ignoresWhitespace);
+    }
+
+    /// <summary>
+    /// A file commit <paramref name="commit"/> did not change, listed by the Files card's "View all files"
+    /// (<see cref="ReadAllFilesAsync"/>; readLineDiff's <c>.commit</c> source of an unchanged file, RepoSession.swift
+    /// 4613-4617 at d4ecc67): its blob at that commit, every line as context on <see cref="DiffSide.File"/>, never a
+    /// diff. Its size is told first (<c>cat-file --batch-check</c>): over <see cref="FileSizeLimit"/> it is
+    /// <see cref="FileDiffContent.TooLarge"/> unless <paramref name="ignoresSizeLimit"/> (Load Anyway; an image past the
+    /// cap has no preview), an untold size is never read. A NUL in its first 8,000 bytes makes it binary; an image (by
+    /// its extension) shows decoded, as the after side of <see cref="DiffSide.File"/>.
+    /// </summary>
+    private static async Task<FileDiffDetail> ReadUnchangedAsync(
+        GitRunner runner, string root, Dictionary<string, string> env, string commit, string path,
+        bool ignoresWhitespace, CancellationToken ct, bool ignoresSizeLimit)
+    {
+        bool image = ImageSniff.IsImagePath(path);
+        IReadOnlyList<string> objects = DiffSizeCheck.Objects(commit, null, path, null);
+        if (DiffSizeCheck.Input(objects) is not { } input)
+            return new FileDiffDetail(FileDiffContent.SizeUnknown, [], 0, ignoresWhitespace);
+        long? size;
+        try
+        {
+            string output = (await runner.RunAsync(
+                ["cat-file", "--batch-check=%(objecttype) %(objectsize)"], root, env, stdin: input, ct: ct)
+                .ConfigureAwait(false)).Text;
+            size = DiffSizeCheck.Largest(objects, output);
+        }
+        catch (GitError)
+        {
+            size = null;
+        }
+
+        if (size is not { } bytes)
+            return new FileDiffDetail(FileDiffContent.SizeUnknown, [], 0, ignoresWhitespace);
+        bool pastLimit = ignoresSizeLimit && !image;
+        if (bytes > FileSizeLimit && !pastLimit)
+        {
+            return new FileDiffDetail(
+                image ? FileDiffContent.NoPreview : FileDiffContent.TooLarge, [], bytes, ignoresWhitespace);
+        }
+
+        byte[]? data = await BlobAsync(runner, root, env, commit, path, ct, pastLimit ? Array.MaxLength : FileSizeLimit)
+            .ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+        if (data is null)
+            return new FileDiffDetail(FileDiffContent.SizeUnknown, [], 0, ignoresWhitespace);
+        // git's own test: a NUL in the first 8,000 bytes makes a file binary.
+        if (Array.IndexOf(data, (byte)0, 0, Math.Min(data.Length, 8000)) < 0)
+        {
+            DiffSection section = DiffSection.Unchanged(path, data, LanguageTable.LanguageForPath(path));
+            return new FileDiffDetail(FileDiffContent.Sections, [section], 0, ignoresWhitespace);
+        }
+
+        if (!image)
+            return new FileDiffDetail(FileDiffContent.Binary, [], 0, ignoresWhitespace);
+        DecodedImage? decoded = await ImageDecode.DecodeAsync(data, (int)FileSizeLimit, ct).ConfigureAwait(false);
+        return decoded is null
+            ? new FileDiffDetail(FileDiffContent.NoPreview, [], 0, ignoresWhitespace)
+            : new FileDiffDetail(FileDiffContent.Images, [], 0, ignoresWhitespace,
+                [new ImageDiffSide(DiffSide.File, null, decoded)]);
     }
 
     /// <summary>
@@ -443,10 +509,12 @@ internal sealed partial class RepoTabSession
     /// more than <see cref="FileSizeLimit"/>: <c>cat-file --batch-check</c> names the blob and its size first (anything
     /// but a blob, a size over the cap, or a name with a line break reads as none), then <c>cat-file blob</c> reads that
     /// object id (its content cannot change in between) with stdout capped at the same size, git killed past it. Null
-    /// for no such object on that side, or when git fails.
+    /// for no such object on that side, or when git fails. <paramref name="limit"/> raises the cap (Load Anyway of an
+    /// unchanged file, <see cref="ReadUnchangedAsync"/>).
     /// </summary>
     private static async Task<byte[]?> BlobAsync(
-        GitRunner runner, string root, Dictionary<string, string> env, string revision, string path, CancellationToken ct)
+        GitRunner runner, string root, Dictionary<string, string> env, string revision, string path, CancellationToken ct,
+        long limit = FileSizeLimit)
     {
         if (DiffSizeCheck.Input([revision + ":" + path]) is not { } input)
             return null;
@@ -460,13 +528,13 @@ internal sealed partial class RepoTabSession
                 || !string.Equals(fields[1], "blob", StringComparison.Ordinal)
                 || !long.TryParse(fields[2], System.Globalization.NumberStyles.None,
                     System.Globalization.CultureInfo.InvariantCulture, out long size)
-                || size > FileSizeLimit)
+                || size > Math.Min(limit, Array.MaxLength))
             {
                 return null;
             }
 
             byte[] data = (await runner.RunAsync(
-                ["cat-file", "blob", fields[0]], root, env, maxStdoutBytes: (int)FileSizeLimit, ct: ct)
+                ["cat-file", "blob", fields[0]], root, env, maxStdoutBytes: (int)Math.Min(limit, Array.MaxLength), ct: ct)
                 .ConfigureAwait(false)).Stdout;
             return data.Length == size ? data : null;
         }
@@ -631,6 +699,67 @@ internal sealed partial class RepoTabSession
         }
 
         return new CommitFiles(list.Files, list.Omitted, list.PathChars);
+    }
+
+    /// <summary>
+    /// Every file of commit (or stash) <paramref name="hash"/>'s tree, the Files card's "View all files" (ported from
+    /// readAllFiles and readTreeFiles, RepoSession.swift 6286-6311 at d4ecc67): <c>ls-tree -r -z --full-tree</c>, path
+    /// order (ordinal); the files of <paramref name="changed"/> (the card's changed list) as they are there, a deleted one
+    /// too, every other blob <see cref="FileChangeKind.Unchanged"/>. A submodule (no blob to show) is left out unless
+    /// changed. Bounded as <see cref="RawFileList"/> is: a record read at most <see cref="RawFileList.MaxFieldBytes"/>
+    /// long (a cut one is counted, never listed), at most <see cref="RawFileList.MaxFiles"/> files and
+    /// <see cref="RawFileList.MaxPathChars"/> path characters in all; the files left out are counted in
+    /// <see cref="CommitFiles.Omitted"/> with the changed list's own. Nothing is cached. Throws as
+    /// <see cref="ReadCommitFilesAsync"/> does. Any thread; only after the first rows.
+    /// </summary>
+    internal async Task<CommitFiles> ReadAllFilesAsync(string hash, CommitFiles changed, CancellationToken ct)
+    {
+        if (!GitOperations.IsObjectID(hash))
+            throw new ArgumentException($"{hash} is not a commit.", nameof(hash));
+        GitRunner runner = _runner ?? throw new InvalidOperationException("git is not resolved yet");
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, _cancel.Token);
+        CancellationToken token = linked.Token;
+        Dictionary<string, string> env = await ReadEnvironmentAsync(_path, token).ConfigureAwait(false);
+        var byPath = new Dictionary<string, FileChange>(StringComparer.Ordinal);
+        foreach (FileChange file in changed.Files)
+            byPath.TryAdd(file.Path, file);
+        long chars = changed.PathChars;
+        int omitted = changed.Omitted;
+        bool full = false;
+        // ls-tree takes no "--": after its tree every word is a path.
+        await foreach (GitRunner.Line line in runner.StreamAsync(
+            ["ls-tree", "-r", "-z", "--full-tree", "--end-of-options", hash], _path, env, delimiter: 0,
+            maxLineBytes: RawFileList.MaxFieldBytes, ct: token).ConfigureAwait(false))
+        {
+            if (line.Source != GitRunner.LineSource.Stdout || line.Text.Length == 0)
+                continue;
+            // `<mode> SP <type> SP <object> TAB <path>`: a cut record's path is not the file's, so it is only counted.
+            int tab = line.Text.IndexOf('\t', StringComparison.Ordinal);
+            if (tab < 0 || line.Truncated)
+            {
+                omitted++;
+                continue;
+            }
+
+            string[] fields = line.Text[..tab].Split(' ');
+            string path = line.Text[(tab + 1)..];
+            if (fields.Length < 2 || !string.Equals(fields[1], "blob", StringComparison.Ordinal) || byPath.ContainsKey(path))
+                continue;
+            full |= byPath.Count >= RawFileList.MaxFiles || chars + path.Length > RawFileList.MaxPathChars;
+            if (full)
+            {
+                omitted++;
+                continue;
+            }
+
+            chars += path.Length;
+            byPath.Add(path, new FileChange(FileChangeKind.Unchanged, path));
+        }
+
+        token.ThrowIfCancellationRequested();
+        List<FileChange> files = [.. byPath.Values];
+        files.Sort((a, b) => string.CompareOrdinal(a.Path, b.Path));
+        return new CommitFiles(files, omitted, chars);
     }
 
     /// <summary>

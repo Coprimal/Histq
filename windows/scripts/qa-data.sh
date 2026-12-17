@@ -1425,6 +1425,28 @@
 #       -HistqStateDir <state> -HistqDiffProbe reload|new-file|nonascii-10k -HistqOpen <fx-diff-nonascii copy>, or
 #       -HistqStateDir <state> -HistqGitHubStub YES -HistqOpen <pr-stub-repo copy> -HistqDiffProbe comment-box. Exit 0
 #       when every step ran, 1 otherwise, 2 refused, 3 watchdog. Fetch <state>\Probes, grade it here.
+#   windows/scripts/qa-data.sh check-graph <dir> [--worktree <folder>]
+#       Grades a -HistqGraphProbe drop run (QaGraphRun in windows/src/Histq.App/Debug/QaGraphRun.cs, M11 task 11.3): the
+#       graph-drop.json in <dir> or <dir>/Probes (or a file literally named "Probes\graph-drop.json"): the drop menu a
+#       branch badge dropped on another opens (RefMenus.Drop; RepoMenus.drop, GraphMenus.swift 1230-1275 at d4ecc67),
+#       built for each source>target pair of fx-ops. PASS needs a readable JSON object, case drop, not refused, ok true
+#       with failedStep null, the checked-out branch main, and exactly the probe's eight pairs (a missing or an extra
+#       pair FAILs), each with the entries this grader holds from the Mac's rule, in order: onto a local branch "Merge
+#       <source> into <target>" (a submenu of exactly Fast-forward if possible, Fast-forward only, Always create a merge
+#       commit (no fast-forward)), from a local branch "Rebase <source> onto <target>", onto a local branch
+#       "Fast-forward <target> to <source>", then one Create Pull Request entry ("Create ... into <target>…" or "Push ...
+#       and Create ... into <target>…", enabled or not: fx-ops has no connected host) after one separator (none when it
+#       is the only entry); every merge, rebase and fast-forward entry enabled; no menu at all for the same ref
+#       (local:main>local:main), a tag (tag:pick-stops) or a ref the repo lacks (local:qa-no-such-branch). Without
+#       --worktree no entry reads "Runs in worktree"; with --worktree <folder> (a copy whose ff-target is checked out in
+#       the linked worktree <folder>: the probe lists it) the merge into and the fast-forward of ff-target carry the
+#       tooltip "Runs in worktree <folder>" and the others none. INFO: the worktrees, steps. Prints each check, then
+#       "check-graph: PASS|FAIL"; exits 1 on any FAIL or a missing or unreadable file, 2 on bad arguments. The VM run:
+#       a QA build, a fresh state folder with preferences.json {"autoFetchMinutes":0}, a fresh fx-ops copy (index
+#       refreshed), Histq launched with -HistqStateDir <state> -HistqOpen <fx-ops copy> -HistqGraphProbe drop; for the
+#       worktree run first & $g -C <copy> worktree add -q <copy>-wt ff-target, then the same launch, graded with
+#       --worktree <leaf of <copy>-wt>. Exit 0 when every pair was built, 1 otherwise, 2 refused, 3 watchdog. Fetch
+#       <state>\Probes, grade it here.
 #   windows/scripts/qa-data.sh exit-m10-plan [results-dir]
 #       Prints the M10 exit run for the Windows VM (default results-dir ~/Downloads/HistqQA-probes/m10/exit): the First
 #       line, Setup (S1 the lock, S2 the VM's status, S3 du of C:\HistqQA and C:\Build\Histq and the VM emptied of
@@ -1498,6 +1520,7 @@ usage() {
     "| check-sync <sync.json> <name> | check-toasts <toasts.json> | check-html <html-run.json> [--interactive]" \
     "| check-terminal-gate <dir> | check-terminal <dir> --case <case> | check-layout <dir> [--baseline <dir>] [--matrix]" \
     "| check-shortcuts <dir> | check-prefs-live <dir> | check-settings <dir> | check-palette <dir> | check-diff <dir>" \
+    "| check-graph <dir> [--worktree <folder>]" \
     "| check-rows <fixture> <rows.json> | check-scroll <scroll.json|diffscroll.json> | dump <n> [out]" \
     "| check <spike.json> [n] | exit-m4 <results-dir> | exit-m4-plan [results-dir]" \
     "| exit-m5 <results-dir> | exit-m5-plan [results-dir] | exit-m6 <results-dir> | exit-m6-plan [results-dir]" \
@@ -10355,6 +10378,163 @@ sys.exit(1 if failed else 0)
 PY
 }
 
+check_graph() {
+  [ $# -eq 1 ] || [ $# -eq 3 ] || usage
+  local worktree=""
+  if [ $# -eq 3 ]; then
+    [ "$2" = --worktree ] && [ -n "$3" ] || usage
+    worktree="$3"
+  fi
+  [ -d "$1" ] || die "no such folder: $1"
+  python3 -I - "$1" "$worktree" <<'PY'
+import json
+import os
+import re
+import sys
+
+folder, worktree = sys.argv[1], sys.argv[2]
+MISSING = object()
+MODES = ["Fast-forward if possible", "Fast-forward only", "Always create a merge commit (no fast-forward)"]
+# The Mac's rule (RepoMenus.drop at d4ecc67), per pair: ("merge"|"rebase"|"ff", title) in order, then the pull request
+# entry; None: no menu at all.
+EXPECTED = {
+    "local:feature>local:main": [("merge", "Merge feature into main"), ("rebase", "Rebase feature onto main"),
+                                 ("ff", "Fast-forward main to feature")],
+    "local:main>local:ff-target": [("merge", "Merge main into ff-target"), ("rebase", "Rebase main onto ff-target"),
+                                   ("ff", "Fast-forward ff-target to main")],
+    "remote:origin/feature>local:feature": [("merge", "Merge origin/feature into feature"),
+                                            ("ff", "Fast-forward feature to origin/feature")],
+    "local:feature>remote:origin/main": [("rebase", "Rebase feature onto origin/main")],
+    "remote:origin/feature>remote:origin/main": [],
+    "local:main>local:main": None,
+    "tag:pick-stops>local:main": None,
+    "local:qa-no-such-branch>local:main": None,
+}
+WORKTREE_PAIR = "local:main>local:ff-target"
+failed = False
+
+
+def v(value, limit=300):
+    """A VM value as printed (null for none): control characters blanked, at most <limit> characters."""
+    text = "null" if value is None else re.sub(r"[\x00-\x1f\x7f]", " ", str(value))
+    return text if len(text) <= limit else text[:limit] + "..."
+
+
+def show(value):
+    if value is MISSING:
+        return "missing"
+    if value is None or isinstance(value, (bool, int, float)):
+        return json.dumps(value)
+    if isinstance(value, list):
+        return "[" + ", ".join(show(x) for x in value) + "]"
+    return v(value, 80) if isinstance(value, str) else type(value).__name__
+
+
+def row(ok, text):
+    global failed
+    print(f"{'PASS' if ok else 'FAIL'}  {text}")
+    failed |= not ok
+
+
+found = []
+for p in (os.path.join(folder, "graph-drop.json"), os.path.join(folder, "Probes", "graph-drop.json"),
+          os.path.join(folder, "Probes\\graph-drop.json")):
+    if os.path.isfile(p):
+        found.append(p)
+        break
+probe = None
+if found:
+    try:
+        with open(found[0], encoding="utf-8-sig") as f:
+            probe = json.load(f)
+    except (OSError, ValueError):
+        probe = None
+if not isinstance(probe, dict):
+    print(f"FAIL  {v(folder)} holds a readable graph-drop.json object (or under Probes/)")
+    print("check-graph: FAIL")
+    sys.exit(1)
+
+row(probe.get("case") == "drop", f"case drop: probe {show(probe.get('case', MISSING))}")
+refused = probe.get("refused", MISSING)
+row(refused is False, f"not refused: {show(refused)} {v(probe.get('refusal')) if refused is True else ''}".rstrip())
+if refused is True:
+    print("check-graph: FAIL")
+    sys.exit(1)
+verdict, step = probe.get("ok", MISSING), probe.get("failedStep")
+row(verdict is True and step is None,
+    f"runner verdict ok true, failedStep null: ok {show(verdict)}, failedStep {v(step)}, error {v(probe.get('error'))}")
+row(probe.get("current") == "main", f"the checked-out branch is main: {show(probe.get('current', MISSING))}")
+trees = probe.get("worktrees", MISSING)
+print(f"INFO  other worktrees: {show(trees)}")
+if worktree:
+    row(isinstance(trees, list) and worktree in trees, f"the probe lists the worktree {v(worktree)}: {show(trees)}")
+
+drops = probe.get("drops", MISSING)
+drops = drops if isinstance(drops, list) else []
+by_pair = {}
+for drop in drops:
+    pair = drop.get("pair") if isinstance(drop, dict) else None
+    if isinstance(pair, str):
+        by_pair.setdefault(pair, []).append(drop)
+extra = sorted(set(by_pair) - set(EXPECTED))
+twice = sorted(p for p, d in by_pair.items() if len(d) > 1)
+row(not extra and not twice and len(drops) == len(by_pair),
+    f"no other or repeated pair: other {show(extra)}, repeated {show(twice)}")
+
+for pair, expected in EXPECTED.items():
+    got = by_pair.get(pair)
+    if not got:
+        row(False, f"{pair}: recorded")
+        continue
+    drop = got[0]
+    menu, entries, separators = drop.get("menu", MISSING), drop.get("entries", MISSING), drop.get("separators", MISSING)
+    entries = entries if isinstance(entries, list) else MISSING
+    if expected is None:
+        row(menu is False and entries == [] and separators == 0,
+            f"{pair}: no menu: menu {show(menu)}, entries {0 if entries == [] else show(entries)}, separators {show(separators)}")
+        continue
+    if entries is MISSING or menu is not True:
+        row(False, f"{pair}: a menu with entries: menu {show(menu)}, entries {show(entries)}")
+        continue
+    titles = [e.get("title") if isinstance(e, dict) else None for e in entries]
+    want = [t for _, t in expected]
+    row(len(entries) == len(expected) + 1 and titles[:len(expected)] == want,
+        f"{pair}: entries {show(want)} then the pull request entry: got {show(titles)}")
+    target = pair.split(">", 1)[1].split(":", 1)[1]
+    pr = entries[-1] if entries and isinstance(entries[-1], dict) else {}
+    title = pr.get("title")
+    row(isinstance(title, str) and re.match(r"^(Create |Push \S+ and Create )", title) is not None
+        and title.endswith(" into " + target + "\u2026") and isinstance(pr.get("enabled"), bool) and pr.get("items") is None,
+        f"{pair}: the last entry is Create Pull Request into {target}: {show(title)} (enabled {show(pr.get('enabled', MISSING))})")
+    row(separators == (1 if expected else 0),
+        f"{pair}: {1 if expected else 0} separator before the pull request entry: {show(separators)}")
+    in_worktree = worktree and pair == WORKTREE_PAIR
+    for kind, name in expected:
+        entry = next((e for e in entries if isinstance(e, dict) and e.get("title") == name), None)
+        if entry is None:
+            row(False, f"{pair}: {name} is an entry")
+            continue
+        tip = entry.get("itemToolTip") if kind == "merge" else entry.get("toolTip")
+        if kind == "merge":
+            items, states = entry.get("items"), entry.get("itemsEnabled")
+            row(items == MODES and states == [True] * 3 and entry.get("enabled") is True,
+                f"{pair}: {name} offers the three merge modes, enabled: {show(items)} {show(states)}")
+        else:
+            row(entry.get("enabled") is True and entry.get("items") is None,
+                f"{pair}: {name} is an enabled item: enabled {show(entry.get('enabled', MISSING))}")
+        if in_worktree and kind in ("merge", "ff"):
+            row(tip == f"Runs in worktree {worktree}", f"{pair}: {name} runs in worktree {v(worktree)}: tooltip {show(tip)}")
+        else:
+            row(not (isinstance(tip, str) and tip.startswith("Runs in worktree")),
+                f"{pair}: {name} runs here (no worktree tooltip): {show(tip)}")
+
+steps = probe.get("steps")
+print("INFO  steps: " + (", ".join(v(s, 30) for s in steps) if isinstance(steps, list) else "missing"))
+print("check-graph: FAIL" if failed else "check-graph: PASS")
+sys.exit(1 if failed else 0)
+PY
+}
+
 check_rows() {
   [ $# -eq 2 ] || usage
   local fixture="$1" rows="$2"
@@ -14809,6 +14989,7 @@ case "$command" in
   check-settings) check_settings "$@" ;;
   check-palette) check_palette "$@" ;;
   check-diff) check_diff "$@" ;;
+  check-graph) check_graph "$@" ;;
   check-rows) check_rows "$@" ;;
   check-scroll) check_scroll "$@" ;;
   dump) dump "$@" ;;

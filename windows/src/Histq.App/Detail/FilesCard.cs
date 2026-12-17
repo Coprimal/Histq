@@ -29,17 +29,42 @@ namespace Histq.App.Detail;
 /// shown. Rows the list still makes off the UI thread (a long list whose filter or mode changed meanwhile,
 /// <see cref="FileListView.IsBuilding"/>) keep the skeleton up until they come. Code only, no XAML.
 /// </para>
+/// <para>
+/// A commit's card (made with a <see cref="WindowManager"/>) has the changed-only / all-files switch (AllFilesToggle in
+/// FileListView.swift and the Files card's read in CommitDetailPanel.swift 16-63 at d4ecc67): bound to
+/// <see cref="PrefKey.CommitShowsAllFiles"/>, live, in the accent color while every file shows. While it is on, each
+/// <see cref="Fill"/> or <see cref="Load"/> shows the skeleton and lists the commit's whole tree off the UI thread
+/// (<see cref="AllFilesRead"/>, the changed files first-class); a failed read falls back to the changed files, so the
+/// card never stays a skeleton. The header's count stays the changed files' (the Mac's). A click on the switch flips it
+/// in the same frame and shows the card's last files again in the other mode.
+/// </para>
 /// </summary>
 internal sealed partial class FilesCard : Grid
 {
     private const string SearchGlyph = "";
     private const string TreeGlyph = "";
     private const string PathsGlyph = "";
+    private const string FolderGlyph = "\uE8B7";
 
     private readonly TextBlock _title;
     private readonly TextBlock _count;
     private readonly Button? _searchButton;
     private readonly Button _modeButton;
+
+    /// <summary>The changed-only / all-files switch; null on a card without it (not a commit's).</summary>
+    private readonly Button? _allFilesButton;
+
+    /// <summary>The app's windows: the switch's preference is read and written there; null without the switch.</summary>
+    private readonly WindowManager? _manager;
+    private readonly DispatcherQueue _dispatcher;
+
+    /// <summary>The switch is on: every file of the commit's tree is listed.</summary>
+    private bool _showsAll;
+
+    /// <summary>The last files asked for (a <see cref="Fill"/>'s or a <see cref="Load"/>'s), shown again in the other
+    /// mode when the switch flips; and the commit they are of. Null on a card without the switch, and once cancelled.</summary>
+    private (Func<CancellationToken, Task<CommitFiles>> Read, Func<string?> Open, Action<CommitFiles>? Loaded,
+        string? Hash)? _request;
     private readonly TextBox _searchBox;
     private readonly FileListView _list;
     private readonly StackPanel _skeleton;
@@ -61,30 +86,44 @@ internal sealed partial class FilesCard : Grid
     /// <summary>Files put in the list while its rows are still made off the UI thread (a long list whose filter or mode
     /// changed during the read): their count and how many are not listed, shown with the rows once they come; the
     /// skeleton stays meanwhile. Null otherwise.</summary>
-    private (int Count, int Omitted)? _awaitingRows;
+    private (long Count, int Omitted)? _awaitingRows;
 
     /// <param name="title">The header's title.</param>
     /// <param name="glyph">The header's icon.</param>
     /// <param name="tree">The rows show as a tree (fileListMode), else as paths.</param>
     /// <param name="root">The folder a row's Copy Full Path joins its path to (null: no Copy Full Path).</param>
     /// <param name="searchable">The header has the search button.</param>
-    public FilesCard(string title, string glyph, bool tree, Func<string>? root, bool searchable = true)
+    /// <param name="allFiles">A commit's card: the header has the all-files switch, whose preference is read and
+    /// written through it (null: no switch).</param>
+    public FilesCard(
+        string title, string glyph, bool tree, Func<string>? root, bool searchable = true, WindowManager? allFiles = null)
     {
+        _manager = allFiles;
+        _dispatcher = DispatcherQueue.GetForCurrentThread();
         RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-        Grid header = Header(glyph, title, 5);
+        Grid header = Header(glyph, title, allFiles is null ? 5 : 6);
         _title = (TextBlock)header.Children[1];
         _count = new TextBlock { FontSize = 12, Opacity = 0.6, VerticalAlignment = VerticalAlignment.Center };
         Grid.SetColumn(_count, 2);
-        _modeButton = HeaderButton(tree ? TreeGlyph : PathsGlyph, ModeName(tree), 4);
+        _modeButton = HeaderButton(tree ? TreeGlyph : PathsGlyph, ModeName(tree), allFiles is null ? 4 : 5);
         header.Children.Add(_count);
         if (searchable)
         {
             _searchButton = HeaderButton(SearchGlyph, "Search files", 3);
             header.Children.Add(_searchButton);
+        }
+
+        // Search, then the all-files switch, then the paths / tree switch (CommitFilesCard's accessory at d4ecc67).
+        if (allFiles is not null)
+        {
+            _showsAll = allFiles.Preferences.Get<bool>(PrefKey.CommitShowsAllFiles);
+            _allFilesButton = HeaderButton(FolderGlyph, AllFilesName(_showsAll), 4);
+            ShowAllFiles(_showsAll);
+            header.Children.Add(_allFilesButton);
         }
 
         header.Children.Add(_modeButton);
@@ -151,8 +190,18 @@ internal sealed partial class FilesCard : Grid
             TextScale.Changed -= OnTextScaleChanged;
             TextScale.Changed += OnTextScaleChanged;
             OnTextScaleChanged();
+            if (_manager is null)
+                return;
+            WindowManager.PreferenceChanged -= OnPreferenceChanged;
+            WindowManager.PreferenceChanged += OnPreferenceChanged;
+            // A change made while the card was not loaded: read off the UI thread (a write holds the lock as it saves).
+            OnPreferenceChanged(PrefKey.CommitShowsAllFiles, offThread: true);
         };
-        Unloaded += (_, _) => TextScale.Changed -= OnTextScaleChanged;
+        Unloaded += (_, _) =>
+        {
+            TextScale.Changed -= OnTextScaleChanged;
+            WindowManager.PreferenceChanged -= OnPreferenceChanged;
+        };
 
         _list.CopyRequested += (text, what) => CopyRequested?.Invoke(text, what);
         _list.RevealRequested += relative => RevealRequested?.Invoke(relative);
@@ -167,6 +216,8 @@ internal sealed partial class FilesCard : Grid
         if (_searchButton is not null)
             _searchButton.Click += (_, _) => SetSearching(_searchBox.Visibility != Visibility.Visible);
         _modeButton.Click += (_, _) => ToggleMode();
+        if (_allFilesButton is not null)
+            _allFilesButton.Click += (_, _) => ToggleAllFiles();
         _searchBox.TextChanged += (_, _) => _list.SetQuery(_searchBox.Text);
         _searchBox.KeyDown += (_, e) =>
         {
@@ -246,6 +297,10 @@ internal sealed partial class FilesCard : Grid
         set => _list.PatchCommit = value;
     }
 
+    /// <summary>The whole tree's read of the switch (<see cref="RepoTabSession.ReadAllFilesAsync"/>): the commit (or
+    /// stash) and its changed files; null leaves the switch without effect. Called off the UI thread.</summary>
+    internal Func<string, CommitFiles, CancellationToken, Task<CommitFiles>>? AllFilesRead { get; set; }
+
     /// <summary>The filter's query.</summary>
     internal string Query => _list.Query;
 
@@ -257,6 +312,7 @@ internal sealed partial class FilesCard : Grid
     {
         _token++;
         CancelRead();
+        _request = null;
         PlaceholderNow();
     }
 
@@ -266,6 +322,7 @@ internal sealed partial class FilesCard : Grid
     {
         _token++;
         CancelRead();
+        _request = null;
         _spinnerTimer.Stop();
         _spinner.IsActive = false;
         _spinner.Opacity = 0;
@@ -276,6 +333,19 @@ internal sealed partial class FilesCard : Grid
     /// <param name="rows">The rows made off the UI thread for this card's filter and mode; null to make them here.</param>
     internal void Fill(IReadOnlyList<FileChange> files, int omitted, string? open, List<FileListRow>? rows = null)
     {
+        if (_allFilesButton is not null)
+        {
+            // Kept for the switch (shown again with the file selected then); with it on, the tree is read as a Load
+            // reads it.
+            var changed = new CommitFiles(
+                files, omitted, files.Sum(file => (long)file.Path.Length + (file.OriginalPath?.Length ?? 0)));
+            if (Remember(_ => Task.FromResult(changed), () => _list.SelectedPath, null) is { } hash)
+            {
+                LoadCore(_ => Task.FromResult(changed), () => open, null, hash);
+                return;
+            }
+        }
+
         _token++;
         CancelRead();
         FillNow(files, omitted, open, rows);
@@ -287,6 +357,7 @@ internal sealed partial class FilesCard : Grid
     {
         _token++;
         CancelRead();
+        _request = null;
         FailNow(message);
     }
 
@@ -296,8 +367,18 @@ internal sealed partial class FilesCard : Grid
     /// the UI thread first (e.g. to keep them). A <see cref="GitError"/> or another failure shows its message. UI thread.
     /// </summary>
     internal void Load(
-        Func<CancellationToken, Task<CommitFiles>> read, Func<string?> open, Action<CommitFiles>? loaded = null)
+        Func<CancellationToken, Task<CommitFiles>> read, Func<string?> open, Action<CommitFiles>? loaded = null) =>
+        LoadCore(read, open, loaded, _allFilesButton is null ? null : Remember(read, open, loaded));
+
+    /// <summary>
+    /// <see cref="Load"/>; with <paramref name="allOf"/> (the switch on: the commit or stash) the whole tree of that
+    /// commit is read after the changed files (<see cref="AllFilesRead"/>, the changed files when it fails) and shown,
+    /// the header counting the changed files; <paramref name="loaded"/> gets the changed files either way.
+    /// </summary>
+    private void LoadCore(
+        Func<CancellationToken, Task<CommitFiles>> read, Func<string?> open, Action<CommitFiles>? loaded, string? allOf)
     {
+        Func<string, CommitFiles, CancellationToken, Task<CommitFiles>>? readAll = allOf is null ? null : AllFilesRead;
         int token = ++_token;
         CancelRead();
         PlaceholderNow();
@@ -313,12 +394,15 @@ internal sealed partial class FilesCard : Grid
         _ = Task.Run(async () =>
         {
             CommitFiles? files = null;
+            CommitFiles? changed = null;
             List<FileListRow>? rows = null;
             string? failure = null;
             try
             {
-                files = await read(ct).ConfigureAwait(false);
+                files = changed = await read(ct).ConfigureAwait(false);
                 ct.ThrowIfCancellationRequested();
+                if (readAll is not null && allOf is not null)
+                    files = await ReadAllAsync(readAll, allOf, changed, ct).ConfigureAwait(false);
                 rows = FileListView.BuildRows(files.Files, query, tree, null);
             }
             catch (OperationCanceledException)
@@ -342,11 +426,12 @@ internal sealed partial class FilesCard : Grid
                     return;
                 _read = null;
                 cancel.Dispose();
-                if (files is not null && rows is not null)
+                if (files is not null && changed is not null && rows is not null)
                 {
-                    loaded?.Invoke(files);
+                    loaded?.Invoke(changed);
                     FillNow(files.Files, files.Omitted, open(),
-                        string.Equals(query, _list.Query, StringComparison.Ordinal) && tree == _list.IsTree ? rows : null);
+                        string.Equals(query, _list.Query, StringComparison.Ordinal) && tree == _list.IsTree ? rows : null,
+                        ReferenceEquals(files, changed) ? null : changed.Files.Count + (long)changed.Omitted);
                 }
                 else
                 {
@@ -355,6 +440,102 @@ internal sealed partial class FilesCard : Grid
             });
         }, CancellationToken.None);
     }
+
+    /// <summary>The whole tree of <paramref name="hash"/> with <paramref name="changed"/> first-class; the changed files
+    /// themselves when the read fails (CommitDetailPanel.swift 52 at d4ecc67: the card never stays a skeleton).</summary>
+    private static async Task<CommitFiles> ReadAllAsync(
+        Func<string, CommitFiles, CancellationToken, Task<CommitFiles>> readAll, string hash, CommitFiles changed,
+        CancellationToken ct)
+    {
+        try
+        {
+            return await readAll(hash, changed, ct).ConfigureAwait(false);
+        }
+        catch (Exception error) when (error is not OperationCanceledException)
+        {
+            if (error is not GitError)
+                CrashLog.Recovered("FilesCard (all files not read)", error);
+            return changed;
+        }
+    }
+
+    /// <summary>Keeps the files asked for (<see cref="_request"/>) with the commit the card shows now; the commit when
+    /// the switch is on and the tree can be read, else null. UI thread.</summary>
+    private string? Remember(
+        Func<CancellationToken, Task<CommitFiles>> read, Func<string?> open, Action<CommitFiles>? loaded)
+    {
+        string? hash = CommitHash?.Invoke() ?? StashHash?.Invoke();
+        _request = (read, open, loaded, hash);
+        return _showsAll && AllFilesRead is not null && hash is not null && GitOperations.IsObjectID(hash) ? hash : null;
+    }
+
+    /// <summary>The switch's click: flips it in this frame (its look, the files shown again in the other mode), then
+    /// saves the preference on the write worker. UI thread.</summary>
+    private void ToggleAllFiles()
+    {
+        if (_manager is not { } manager)
+            return;
+        bool on = !_showsAll;
+        SetShowsAll(on);
+        _ = manager.SetPreference(PrefKey.CommitShowsAllFiles, on);
+    }
+
+    /// <summary>The switch at <paramref name="on"/> (a click, or the preference changed elsewhere): its look, then the
+    /// last files asked for shown again in that mode. Nothing when it already is. UI thread.</summary>
+    private void SetShowsAll(bool on)
+    {
+        if (on == _showsAll || _allFilesButton is null)
+            return;
+        _showsAll = on;
+        ShowAllFiles(on);
+        if (_released || _request is not { } request)
+            return;
+        bool all = on && AllFilesRead is not null && request.Hash is { } hash && GitOperations.IsObjectID(hash);
+        LoadCore(request.Read, request.Open, request.Loaded, all ? request.Hash : null);
+    }
+
+    /// <summary>
+    /// A preference was written (<see cref="WindowManager.PreferenceChanged"/>, on the write worker; or, with
+    /// <paramref name="offThread"/>, the card was loaded): the switch's new value is read there (off the UI thread) and
+    /// applied on the UI thread.
+    /// </summary>
+    private void OnPreferenceChanged(PrefKey key) => OnPreferenceChanged(key, offThread: false);
+
+    private void OnPreferenceChanged(PrefKey key, bool offThread)
+    {
+        if (key != PrefKey.CommitShowsAllFiles || _manager is not { } manager)
+            return;
+        void Read()
+        {
+            bool on = manager.Preferences.Get<bool>(PrefKey.CommitShowsAllFiles);
+            _dispatcher.TryEnqueue(() =>
+            {
+                if (!_released)
+                    SetShowsAll(on);
+            });
+        }
+
+        if (offThread)
+            _ = Task.Run(Read);
+        else
+            Read();
+    }
+
+    /// <summary>The switch's icon (accent while on), name and tooltip.</summary>
+    private void ShowAllFiles(bool on)
+    {
+        if (_allFilesButton is not { } button)
+            return;
+        if (on)
+            button.Foreground = PaletteResources.Brush("BrandAccentBrush");
+        else
+            button.ClearValue(Control.ForegroundProperty);
+        AutomationProperties.SetName(button, AllFilesName(on));
+        ToolTipService.SetToolTip(button, on ? "Show Changed Files Only" : "View All Files");
+    }
+
+    /// <summary>The switch's UI Automation name: its action (the Mac's accessibility label).</summary>
+    private static string AllFilesName(bool on) => on ? "Show changed files only" : "View all files";
 
     /// <summary>Draws the file at <paramref name="path"/> as selected (null: none). UI thread.</summary>
     internal void Select(string? path) => _list.Select(path);
@@ -372,6 +553,7 @@ internal sealed partial class FilesCard : Grid
     internal void Release()
     {
         _released = true;
+        WindowManager.PreferenceChanged -= OnPreferenceChanged;
         Cancel();
     }
 
@@ -410,27 +592,31 @@ internal sealed partial class FilesCard : Grid
         _spinner.Opacity = 1;
     }
 
-    private void FillNow(IReadOnlyList<FileChange> files, int omitted, string? open, List<FileListRow>? rows)
+    /// <param name="total">The header's count (all files listed: the changed files'); null for every file read.</param>
+    private void FillNow(
+        IReadOnlyList<FileChange> files, int omitted, string? open, List<FileListRow>? rows, long? total = null)
     {
         _list.Show(files, open, rows: rows);
+        long count = total ?? files.Count + (long)omitted;
         // A long list's rows still made off the UI thread (FileListView.IsBuilding): over the skeleton they show only
         // once made (its spinner fades in meanwhile); over rows already shown, those stay until then.
         if (_list.IsBuilding && _skeleton.Visibility == Visibility.Visible)
         {
-            _awaitingRows = (files.Count, omitted);
+            _awaitingRows = (count, omitted);
             return;
         }
 
         _awaitingRows = null;
-        ShowFilled(files.Count, omitted);
+        ShowFilled(count, omitted);
     }
 
-    /// <summary>The list, its count and the note of the files not listed, in place of the skeleton.</summary>
-    private void ShowFilled(int count, int omitted)
+    /// <summary>The list, its count (<paramref name="count"/>) and the note of the files not listed, in place of the
+    /// skeleton.</summary>
+    private void ShowFilled(long count, int omitted)
     {
         HidePlaceholder();
         var culture = System.Globalization.CultureInfo.CurrentCulture;
-        _count.Text = (count + (long)omitted).ToString(culture);
+        _count.Text = count.ToString(culture);
         _list.Visibility = Visibility.Visible;
         if (omitted > 0)
         {

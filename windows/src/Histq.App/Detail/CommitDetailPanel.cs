@@ -111,7 +111,11 @@ internal sealed partial class CommitDetailPanel : Grid
         Children.Add(_infoCard);
 
         // The Files card: its header, the search field, the rows (with their skeleton, spinner and failure text).
-        _files = new FilesCard("Files", FilesGlyph, tree, () => session.WorktreeRoot);
+        // The commit's card has the all-files switch (CommitDetailPanel.swift 199 at d4ecc67).
+        _files = new FilesCard("Files", FilesGlyph, tree, () => session.WorktreeRoot, allFiles: manager)
+        {
+            AllFilesRead = session.ReadAllFilesAsync,
+        };
         _filesCard = FilesCard.Card(_files);
         AutomationProperties.SetName(_filesCard, "Files");
         Grid.SetRow(_filesCard, 2);

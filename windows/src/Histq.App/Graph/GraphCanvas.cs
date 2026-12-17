@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Numerics;
+using System.Runtime.InteropServices;
 using Histq.App.Support;
 using Histq.Core;
 using Microsoft.Graphics.Canvas;
@@ -180,6 +181,28 @@ public sealed partial class GraphCanvas : UserControl
     /// <summary>Where a Shift press or Shift+Up/Down selects from: the last row pressed without Shift; -1 for none.</summary>
     private long _anchor = -1;
 
+    /// <summary>The row whose hover stack shows (<see cref="RefBadgeRenderer.DrawStack"/>; hoverRefs in GraphView.swift
+    /// at d4ecc67), -1 for none; and its badge under the pointer (lit).</summary>
+    private long _stackRow = -1;
+    private RefBadge? _stackHovered;
+
+    /// <summary>A left press on a branch badge (GraphView.swift 2190-2265 at d4ecc67), a drag once the pointer moved
+    /// past the system's drag threshold; null otherwise.</summary>
+    private BadgeDrag? _drag;
+
+    /// <summary>A pressed branch badge: its row, the badge, where the press was and the row's lane color (the ghost's),
+    /// then while it drags where the pointer is and the badge a drop would land on.</summary>
+    private sealed class BadgeDrag(long row, RefBadge badge, Windows.Foundation.Point start, int color)
+    {
+        public long Row { get; } = row;
+        public RefBadge Badge { get; } = badge;
+        public Windows.Foundation.Point Start { get; } = start;
+        public int Color { get; } = color;
+        public Windows.Foundation.Point At { get; set; } = start;
+        public bool Dragging { get; set; }
+        public (long Row, RefBadge Badge, bool Stacked)? Target { get; set; }
+    }
+
     public GraphCanvas()
     {
         IsTabStop = true;
@@ -225,6 +248,12 @@ public sealed partial class GraphCanvas : UserControl
     /// <summary>A left press on a pull request chip drawn on a badge (GraphView.swift openPullRequest(at:) at 76522de):
     /// its pull request opens; the press selects no row and arms or focuses no line.</summary>
     internal event Action<PullRequestChip>? PullRequestPressed;
+
+    /// <summary>A branch badge dragged onto another branch badge (in a row or a hover stack) and dropped there (the
+    /// Mac's acceptDrop, GraphView.swift 2242-2254 at d4ecc67): the dragged badge's row and badge, the target's row and
+    /// badge, and where in the canvas the drop menu opens. A drop anywhere else, Esc or a lost capture raises
+    /// nothing.</summary>
+    internal event Action<long, RefBadge, long, RefBadge, Windows.Foundation.Point>? BadgeDropped;
 
     /// <summary>The row a right press in the rows selected; -1 when the last press was another (its release opens no
     /// menu unless it is on that row).</summary>
@@ -437,6 +466,9 @@ public sealed partial class GraphCanvas : UserControl
 
         if (_anchor >= _count)
             _anchor = -1;
+        // Other rows: the stack goes (a drag goes on; its drop is checked against the refs read then).
+        _stackRow = -1;
+        _stackHovered = null;
         SetOffset(_firstRow, _pixelInRow);
         _canvas.Invalidate();
     }
@@ -790,6 +822,7 @@ public sealed partial class GraphCanvas : UserControl
             return;
         }
 
+        _drag = null;
         OverlayScrollState bar = ScrollState();
         if (OverlayScrollBar.Contains(bar, position.X, position.Y))
         {
@@ -799,15 +832,22 @@ public sealed partial class GraphCanvas : UserControl
             return;
         }
 
+        // On the hover stack's card the press is for the stack's row (its badges take presses, menus and drags);
+        // elsewhere the stack goes (beginPress in GraphView.swift at d4ecc67).
+        (long row, RefBadge? badge, bool stacked) = HitBadge(position);
+        if (!stacked)
+            HideStack();
+
         // A pull request chip opens its pull request at once; the row's selection and its detail are left alone (a row
         // select would close the pull request again), as on the Mac.
-        if (point.Properties.IsLeftButtonPressed && PressPullRequest(position))
+        if (!stacked && point.Properties.IsLeftButtonPressed && PressPullRequest(position))
         {
             e.Handled = true;
             return;
         }
 
-        if (point.Properties.IsLeftButtonPressed && LinePressed?.Invoke(LineHitAt(position.X, position.Y)) == true)
+        if (!stacked && point.Properties.IsLeftButtonPressed
+            && LinePressed?.Invoke(LineHitAt(position.X, position.Y)) == true)
         {
             // As a row press would: Esc then reaches the graph to clear the focus.
             Focus(FocusState.Pointer);
@@ -815,7 +855,6 @@ public sealed partial class GraphCanvas : UserControl
             return;
         }
 
-        long row = HitTest(position.Y);
         if (point.Properties.IsRightButtonPressed)
         {
             _rightPressRow = row;
@@ -833,6 +872,13 @@ public sealed partial class GraphCanvas : UserControl
         {
             LineHovered?.Invoke(GraphLineHit.None);
             PressRow(row, e.KeyModifiers);
+            // A branch badge drags once the pointer moves past the threshold (the row is selected already, as on the
+            // Mac); a Ctrl or Shift press only selects.
+            if (point.Properties.IsLeftButtonPressed && badge is { Kind: RefBadgeKind.Branch } branch && row >= 0
+                && (e.KeyModifiers & (VirtualKeyModifiers.Control | VirtualKeyModifiers.Shift)) == 0)
+            {
+                _drag = new BadgeDrag(row, branch, position, _source.RowAt(row).Color);
+            }
         }
 
         e.Handled = true;
@@ -852,9 +898,10 @@ public sealed partial class GraphCanvas : UserControl
         }
 
         var position = e.GetPosition(_canvas);
-        long row = position.X >= 0 && position.X < _canvas.ActualWidth && !InScrollBarZone(position.X, position.Y)
-            ? HitTest(position.Y)
-            : -1;
+        (long row, RefBadge? badge, _) = position.X >= 0 && position.X < _canvas.ActualWidth
+            && !InScrollBarZone(position.X, position.Y)
+                ? HitBadge(position)
+                : (-1, null, false);
         if (row < 0)
         {
             base.OnHolding(e);
@@ -863,7 +910,7 @@ public sealed partial class GraphCanvas : UserControl
 
         if (!IsRowSelected(row))
             SelectByUser(row);
-        RowContextRequested?.Invoke(row, position, BadgeAt(row, position));
+        RowContextRequested?.Invoke(row, position, badge);
         e.Handled = true;
     }
 
@@ -872,17 +919,18 @@ public sealed partial class GraphCanvas : UserControl
     protected override void OnDoubleTapped(DoubleTappedRoutedEventArgs e)
     {
         var position = e.GetPosition(_canvas);
-        long row = position.X >= 0 && position.X < _canvas.ActualWidth && !InScrollBarZone(position.X, position.Y)
-            ? HitTest(position.Y)
-            : -1;
+        (long row, RefBadge? hit, bool stacked) = position.X >= 0 && position.X < _canvas.ActualWidth
+            && !InScrollBarZone(position.X, position.Y)
+                ? HitBadge(position)
+                : (-1, null, false);
         // A double-click on a chip opened its pull request (its two presses): it never activates (checks out) the badge.
-        if (row >= 0 && PullRequestAt(row, position) is not null)
+        if (row >= 0 && !stacked && PullRequestAt(row, position) is not null)
         {
             e.Handled = true;
             return;
         }
 
-        if (row < 0 || BadgeAt(row, position) is not { } badge)
+        if (row < 0 || hit is not { } badge)
         {
             base.OnDoubleTapped(e);
             return;
@@ -894,15 +942,17 @@ public sealed partial class GraphCanvas : UserControl
 
     /// <summary>The badge the last frame drew in <paramref name="row"/> under <paramref name="position"/> (in the
     /// canvas), when the row still has it (a reload since may have moved the rows); null for none.</summary>
-    private RefBadge? BadgeAt(long row, Windows.Foundation.Point position)
-    {
-        if (row < 0 || row >= _count || _disposedRenderers
-            || _badges.BadgeAt(row, position.X, position.Y - TopOfRow(row)) is not { } badge
-            || _source.TextOf(row).Badges is not { } badges)
-        {
-            return null;
-        }
+    private RefBadge? BadgeAt(long row, Windows.Foundation.Point position) =>
+        row < 0 || row >= _count || _disposedRenderers
+            ? null
+            : Listed(row, _badges.BadgeAt(row, position.X, position.Y - TopOfRow(row)));
 
+    /// <summary><paramref name="badge"/> as <paramref name="row"/>'s badges list it now; null when they no longer have
+    /// it (a reload since the frame drew it) or for none.</summary>
+    private RefBadge? Listed(long row, RefBadge? badge)
+    {
+        if (badge is null || _source.TextOf(row).Badges is not { } badges)
+            return null;
         for (int i = 0; i < badges.Count; i++)
         {
             if (badges[i].Equals(badge))
@@ -911,6 +961,112 @@ public sealed partial class GraphCanvas : UserControl
 
         return null;
     }
+
+    /// <summary>What <paramref name="position"/> (in the canvas) is on: on the hover stack's card, the stack's row and
+    /// its badge there (<paramref name="position"/> off its badges: none), <c>Stacked</c> true; elsewhere the row under
+    /// it and the badge the last frame drew there (routedRow and badge(at:) in GraphView.swift at d4ecc67).</summary>
+    private (long Row, RefBadge? Badge, bool Stacked) HitBadge(Windows.Foundation.Point position)
+    {
+        if (_stackRow >= 0 && _stackRow < _count && !_disposedRenderers)
+        {
+            double y = position.Y - TopOfRow(_stackRow);
+            if (_badges.StackContains(position.X, y))
+                return (_stackRow, Listed(_stackRow, _badges.StackBadgeAt(position.X, y)), true);
+        }
+
+        long row = HitTest(position.Y);
+        return (row, BadgeAt(row, position), false);
+    }
+
+    /// <summary>
+    /// The hover stack follows the pointer at <paramref name="position"/> (hoverRefs in GraphView.swift at d4ecc67): it
+    /// stays while the pointer is on its card (the badge under it lit), shows for the row whose refs cell is under the
+    /// pointer when that cell drew a badge cut or left out, and goes otherwise. Redraws only on a change.
+    /// </summary>
+    private void FollowStack(Windows.Foundation.Point position)
+    {
+        long stack = -1;
+        RefBadge? hovered = null;
+        if (_columns is { } columns && columns[GraphColumn.Refs] is { IsShown: true } refs && !_disposedRenderers
+            && !InScrollBarZone(position.X, position.Y))
+        {
+            double y = _stackRow >= 0 && _stackRow < _count ? position.Y - TopOfRow(_stackRow) : 0;
+            if (_stackRow >= 0 && _stackRow < _count && _badges.StackContains(position.X, y))
+            {
+                stack = _stackRow;
+                hovered = Listed(_stackRow, _badges.StackBadgeAt(position.X, y));
+            }
+            else if (HitTest(position.Y) is var row and >= 0 && position.X >= refs.X && position.X < refs.Right
+                     && _badges.IsCut(row))
+            {
+                stack = row;
+            }
+        }
+
+        if (stack == _stackRow && Equals(hovered, _stackHovered))
+            return;
+        _stackRow = stack;
+        _stackHovered = hovered;
+        _canvas.Invalidate();
+    }
+
+    /// <summary>Takes the hover stack away (the pointer left, a press elsewhere, a scroll, new rows).</summary>
+    private void HideStack()
+    {
+        if (_stackRow < 0)
+            return;
+        _stackRow = -1;
+        _stackHovered = null;
+        _canvas.Invalidate();
+    }
+
+    /// <summary>The branch badge a drop of <paramref name="source"/> at <paramref name="position"/> (in the canvas)
+    /// lands on (dropTarget in GraphView.swift at d4ecc67): a branch badge of another ref, in a row or the hover stack;
+    /// null anywhere else (outside the rows, the scroll bar, between badges, a tag, the same ref).</summary>
+    private (long Row, RefBadge Badge, bool Stacked)? DropTargetAt(Windows.Foundation.Point position, RefBadge source)
+    {
+        if (position.X < 0 || position.X >= _canvas.ActualWidth || position.Y < 0 || position.Y >= ViewportHeight
+            || InScrollBarZone(position.X, position.Y))
+        {
+            return null;
+        }
+
+        (long row, RefBadge? badge, bool stacked) = HitBadge(position);
+        if (row < 0 || badge is not { Kind: RefBadgeKind.Branch } target
+            || (target.IsLocal == source.IsLocal && string.Equals(target.Name, source.Name, StringComparison.Ordinal)))
+        {
+            return null;
+        }
+
+        return (row, target, stacked);
+    }
+
+    /// <summary>The pointer moved from <paramref name="start"/> to <paramref name="now"/> (epx) past the system's drag
+    /// threshold (SM_CXDRAG / SM_CYDRAG, physical pixels on either side of the press, made epx with the display's
+    /// scale), as a drag in Explorer starts.</summary>
+    private bool PastDragThreshold(Windows.Foundation.Point start, Windows.Foundation.Point now)
+    {
+        double scale = XamlRoot?.RasterizationScale is > 0 and var raster ? raster : 1;
+        double cx = Math.Max(1, GetSystemMetrics(SmCxDrag)) / scale;
+        double cy = Math.Max(1, GetSystemMetrics(SmCyDrag)) / scale;
+        return Math.Abs(now.X - start.X) > cx || Math.Abs(now.Y - start.Y) > cy;
+    }
+
+    /// <summary>Ends a badge drag without a drop (Esc, a lost capture): the ghost goes.</summary>
+    private void CancelDrag()
+    {
+        if (_drag is not { } drag)
+            return;
+        _drag = null;
+        if (drag.Dragging)
+            _canvas.Invalidate();
+    }
+
+    private const int SmCxDrag = 68;
+    private const int SmCyDrag = 69;
+
+    [DllImport("user32.dll")]
+    private static extern int GetSystemMetrics(int index);
 
     /// <summary>A left press at <paramref name="position"/> (in the canvas) on a chip the last frame drew: raises
     /// <see cref="PullRequestPressed"/> and is true; false when no chip is there or nothing listens.</summary>
@@ -941,7 +1097,36 @@ public sealed partial class GraphCanvas : UserControl
             return;
         }
 
+        if (_drag is { } drag)
+        {
+            if (!point.Properties.IsLeftButtonPressed)
+            {
+                CancelDrag();
+            }
+            else
+            {
+                if (!drag.Dragging && PastDragThreshold(drag.Start, position) && CapturePointer(e.Pointer))
+                {
+                    drag.Dragging = true;
+                    LineHovered?.Invoke(GraphLineHit.None);
+                }
+
+                if (drag.Dragging)
+                {
+                    // The ghost follows the pointer; a stacked badge takes drops too, so the stack follows it.
+                    drag.At = position;
+                    FollowStack(position);
+                    drag.Target = DropTargetAt(position, drag.Badge);
+                    _canvas.Invalidate();
+                    e.Handled = true;
+                    return;
+                }
+            }
+        }
+
         _scrollBar.SetHover(InScrollBarZone(position.X, position.Y));
+        if (!point.IsInContact)
+            FollowStack(position);
         // A drag (a button down) arms no line.
         LineHovered?.Invoke(point.IsInContact ? GraphLineHit.None : LineHitAt(position.X, position.Y));
         base.OnPointerMoved(e);
@@ -950,6 +1135,21 @@ public sealed partial class GraphCanvas : UserControl
     protected override void OnPointerReleased(PointerRoutedEventArgs e)
     {
         var released = e.GetCurrentPoint(_canvas);
+        if (_drag is { } drag)
+        {
+            _drag = null;
+            if (drag.Dragging)
+            {
+                // The menu opens where the badge was dropped, after the drag has ended (acceptDrop); nowhere else.
+                ReleasePointerCapture(e.Pointer);
+                _canvas.Invalidate();
+                if (DropTargetAt(released.Position, drag.Badge) is { } target)
+                    BadgeDropped?.Invoke(drag.Row, drag.Badge, target.Row, target.Badge, released.Position);
+                e.Handled = true;
+                return;
+            }
+        }
+
         if (!_scrollBar.IsDragging && released.Properties.PointerUpdateKind == Microsoft.UI.Input.PointerUpdateKind.RightButtonReleased)
         {
             // Only on the row the right press selected: never another row the pointer moved to, nor after a press
@@ -958,9 +1158,9 @@ public sealed partial class GraphCanvas : UserControl
             _rightPressRow = -1;
             if (pressed >= 0 && !InScrollBarZone(released.Position.X, released.Position.Y)
                 && released.Position.X >= 0 && released.Position.X < _canvas.ActualWidth
-                && HitTest(released.Position.Y) == pressed)
+                && HitBadge(released.Position) is { } hit && hit.Row == pressed)
             {
-                RowContextRequested?.Invoke(pressed, released.Position, BadgeAt(pressed, released.Position));
+                RowContextRequested?.Invoke(pressed, released.Position, hit.Badge);
                 e.Handled = true;
                 return;
             }
@@ -981,8 +1181,9 @@ public sealed partial class GraphCanvas : UserControl
 
     protected override void OnPointerCaptureLost(PointerRoutedEventArgs e)
     {
-        // A right press released elsewhere opens no menu later.
+        // A right press released elsewhere opens no menu later; a badge drag ends without a drop.
         _rightPressRow = -1;
+        CancelDrag();
         if (_scrollBar.IsDragging)
             _scrollBar.EndDrag();
         base.OnPointerCaptureLost(e);
@@ -994,6 +1195,8 @@ public sealed partial class GraphCanvas : UserControl
         _rightPressRow = -1;
         if (!_scrollBar.IsDragging)
             _scrollBar.SetHover(false);
+        if (_drag is not { Dragging: true })
+            HideStack();
         LineHovered?.Invoke(GraphLineHit.None);
         base.OnPointerExited(e);
     }
@@ -1013,6 +1216,15 @@ public sealed partial class GraphCanvas : UserControl
 
     protected override void OnKeyDown(KeyRoutedEventArgs e)
     {
+        // Esc ends a badge drag without a drop (the Mac's drag session cancelled).
+        if (e.Key == VirtualKey.Escape && _drag is { Dragging: true })
+        {
+            CancelDrag();
+            ReleasePointerCaptures();
+            e.Handled = true;
+            return;
+        }
+
         double page = Math.Max(RowHeight, ViewportHeight - RowHeight);
         bool shift = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift)
             .HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
@@ -1127,8 +1339,11 @@ public sealed partial class GraphCanvas : UserControl
         _firstRow = first;
         _pixelInRow = pixel;
         _scrollBar.Show();
-        // Another row is under the pointer now: its line arms only after the next move's dwell.
+        // Another row is under the pointer now: its line arms only after the next move's dwell, its stack after the next
+        // move.
         LineHovered?.Invoke(GraphLineHit.None);
+        _stackRow = -1;
+        _stackHovered = null;
         _canvas.Invalidate();
     }
 
@@ -1216,9 +1431,15 @@ public sealed partial class GraphCanvas : UserControl
         if (last >= 0)
         {
             if (_columns is { } columns)
+            {
                 DrawColumns(ds, columns, first, last, width);
+                DrawStackAndDrag(ds, columns, first, last);
+            }
             else
+            {
                 DrawGraphAndSubjects(ds, first, last, width);
+            }
+
             lastFull = (last - first + 1) * rh - _pixelInRow <= height + 0.001;
         }
 
@@ -1331,6 +1552,25 @@ public sealed partial class GraphCanvas : UserControl
             if (TextRect(columns[GraphColumn.Date], out x, out w) && text.Date.Length > 0)
                 _renderer.DrawText(ds, text.Date, x, top, w, secondary, false);
         }
+    }
+
+    /// <summary>Over the rows: the hover stack (a row still drawn cut, its refs column shown), then while a badge drags the
+    /// ring of the badge it would drop on and the ghost under the pointer.</summary>
+    private void DrawStackAndDrag(CanvasDrawingSession ds, GraphColumnLayout columns, long first, long last)
+    {
+        GraphColumnSpan refs = columns[GraphColumn.Refs];
+        if (_stackRow >= first && _stackRow <= last && refs.IsShown && _badges.IsCut(_stackRow)
+            && _source.TextOf(_stackRow).Badges is { Count: > 0 } stacked)
+        {
+            _badges.DrawStack(ds, _stackRow, stacked, (float)refs.X, (float)TopOfRow(_stackRow),
+                _source.RowAt(_stackRow).Color, _renderer.Metrics, _litBranches, _stackHovered);
+        }
+
+        if (_drag is not { Dragging: true } drag)
+            return;
+        if (drag.Target is { } target && target.Row >= first && target.Row <= last)
+            _badges.DrawDropTarget(ds, target.Row, target.Badge, (float)TopOfRow(target.Row), target.Stacked);
+        _badges.DrawGhost(ds, drag.Badge, (float)drag.At.X, (float)drag.At.Y, drag.Color, _renderer.Metrics);
     }
 
     /// <summary>A text column's text area: its span less the padding on both sides; false when hidden or too narrow.</summary>

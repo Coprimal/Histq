@@ -29,8 +29,8 @@
 // when empty), a local branch's visibility (RefMenus) and a commit's file row's patch items (AIFile); hidden while Show
 // AI features is off. Catch Up (GraphMenus.swift 1636-1659 catchUpEntries at ee39bcc): "Catch Up From Here…" and, on
 // a row of a multi-selection, "Catch Up on N Commits…" end the commit row's AI submenu after a separator, and a graph
-// badge's (RefMenus.Badge; Windows: its AI submenu holds the local branch's items, never the commit's, and a remote
-// branch's or tag's badge has one for Catch Up only); each opens the Catch Up sheet. A stash row's menu, in the graph
+// badge's (RefMenus.Badge: on a commit's row its AI submenu holds a local branch's items and the commit's, a remote
+// branch's or tag's the commit's, then Catch Up; GraphMenus.swift 533-566 at d4ecc67); each opens the Catch Up sheet. A stash row's menu, in the graph
 // and the sidebar's Stashes card (RepoMenus.stash at 52c12c9): Apply Stash, Pop Stash, Drop Stash… (confirmed), Copy
 // SHA, each on that row's stash by its hash; a stash file's Apply This File (RepoMenus.stashFile at 52c12c9). A
 // reflog row's menu (RepoMenus.reflog at 52c12c9): Checkout This Commit (Detached)… (confirmed), Create Branch Here…,
@@ -423,7 +423,7 @@ internal static class GraphMenus
 
     /// <summary>The clicked commit, or the selected commits (<paramref name="selected"/>: only commits, graph order; as
     /// one reference) when it is one of several (aiCommit).</summary>
-    private static AITarget AICommit(string hash, IReadOnlyList<string> selected, RepoTabSession session)
+    internal static AITarget AICommit(string hash, IReadOnlyList<string> selected, RepoTabSession session)
     {
         AIChatReference reference = RepoTabSession.CommitReference(hash, selected);
         return new AITarget("Commit", () => session.ExplainInChat([reference]), () => session.AddToAIChat([reference]));
