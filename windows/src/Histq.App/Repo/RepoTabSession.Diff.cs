@@ -679,11 +679,14 @@ internal sealed partial class RepoTabSession
     /// <summary>
     /// <c>diff-tree</c> of <paramref name="hash"/> against <paramref name="parent"/> (against the empty tree when null),
     /// recursive, NUL-separated, renames found. The format is pinned against the repo's config (no external diff, no
-    /// textconv, root-relative paths), and the revisions go after <c>--end-of-options</c>.
+    /// textconv, root-relative paths), and the revisions go after <c>--end-of-options</c>. <c>--ignore-submodules=dirty</c>
+    /// keeps git from reading a submodule's ignore rule in <c>.gitmodules</c>, so a broken one never fails a commit that
+    /// moves a gitlink (its row and its pointer card stay readable).
     /// </summary>
     private static List<string> CommitFilesArguments(string hash, string? parent) =>
     [
         "diff-tree", "-r", "-z", "--raw", "-M", "--no-ext-diff", "--no-textconv", "--no-relative", "--no-commit-id",
+        "--ignore-submodules=dirty",
         .. parent is null ? new[] { "--root", "--end-of-options", hash } : ["--end-of-options", parent, hash],
         "--",
     ];

@@ -242,8 +242,11 @@ internal sealed partial class RepoTabSession
     /// RepoSession.swift 4678 at d4ecc67), never the one handed out, which may lag a moved checkout. A commit's, a
     /// stash's or a two-commit compare's card reads its gitlinks alone, its checkout found by the reader's own check
     /// (<see cref="SubmoduleReader.IsCheckout"/>: a real folder under the worktree, no link on the way, with its own
-    /// <c>.git</c>), so a <c>.gitmodules</c> the list can't read never fails it (as the Mac's commit case,
-    /// RepoSession.swift 4666 at d4ecc67). Any thread to call; the read runs off the UI thread.
+    /// <c>.git</c>), so a <c>.gitmodules</c> the list can't read never fails it (the Mac's commit case,
+    /// RepoSession.swift 4666 at d4ecc67, reads no list either). Its <c>diff-tree</c> passes
+    /// <c>--ignore-submodules=dirty</c> (Windows deviation: the Mac's has none), so git takes no submodule's ignore rule
+    /// from <c>.gitmodules</c>: without it git parses that file on meeting a gitlink change and fails on a broken one.
+    /// Any thread to call; the read runs off the UI thread.
     /// </summary>
     internal Task<SubmodulePointer?> ReadSubmodulePointerAsync(FileTarget target, CancellationToken ct)
     {
@@ -295,8 +298,8 @@ internal sealed partial class RepoTabSession
                 if (compare.Head is { } compared)
                 {
                     string raw = await RawAsync(
-                        ["diff-tree", "-r", "-z", "--raw", "--no-abbrev", "--no-renames", "--end-of-options", compare.Base,
-                         compared]).ConfigureAwait(false);
+                        ["diff-tree", "-r", "-z", "--raw", "--no-abbrev", "--no-renames", "--ignore-submodules=dirty",
+                         "--end-of-options", compare.Base, compared]).ConfigureAwait(false);
                     if (Gitlinks(raw) is { } link)
                         side = (DiffSide.Commit, link.From, link.To, 0);
                 }
@@ -315,7 +318,7 @@ internal sealed partial class RepoTabSession
             {
                 string raw = await RawAsync(
                     ["diff-tree", "-r", "-z", "--raw", "--no-abbrev", "--no-renames", "--root", "--diff-merges=first-parent",
-                     "--no-commit-id", "--end-of-options", target.Commit]).ConfigureAwait(false);
+                     "--no-commit-id", "--ignore-submodules=dirty", "--end-of-options", target.Commit]).ConfigureAwait(false);
                 if (Gitlinks(raw) is { } link)
                     side = (DiffSide.Commit, link.From, link.To, 0);
             }
