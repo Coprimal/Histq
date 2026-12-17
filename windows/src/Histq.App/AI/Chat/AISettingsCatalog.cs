@@ -14,7 +14,8 @@
 // - Only the rows Windows' Settings has: the General page (GeneralFetchPane; its default profile, merge tool and git
 //   executable locked), the Appearance page (AppearancePane, M11 task 5.3; Author emojis and the Sidebar rows are
 //   absent, as the page has no such rows yet), the AI page (AIPane), the Terminal page (TerminalPane; its shell
-//   locked), and the Profiles, SSH and Integrations pages.
+//   locked), and the Profiles, SSH and Integrations pages. Windows only (M11 task 7.1; the Mac's catalog has no such
+//   row): the Keyboard Shortcuts page (ShortcutsPane), locked, so the chat can point to it but never changes a key.
 // - The terminal font's choices are "" (the default) and the installed monospaced families, listed once off the UI
 //   thread (MonospaceFonts) at the first settings tool call or the first check of a font proposal, then the rows are
 //   built again; until then only "" is allowed, so a font proposal is refused rather than checked against nothing. As
@@ -109,6 +110,7 @@ internal static class AISettingsCatalog
     private static readonly Pane Profiles = new("profiles", "Profiles");
     private static readonly Pane Ssh = new("ssh", "SSH");
     private static readonly Pane Integrations = new("integrations", "Integrations");
+    private static readonly Pane Shortcuts = new("shortcuts", "Keyboard Shortcuts");
 
     /// <summary>The preferences the rows read (and the active provider, whose group the provider rows point at): a write
     /// of one reads the values again. Never changed at run time (QaAISettingCardRun counts its writes by it); a new
@@ -533,6 +535,8 @@ internal static class AISettingsCatalog
             Locked("profiles", "Profiles", Profiles, "Profiles", null),
             Locked("ssh", "SSH", Ssh, "SSH", null),
             Locked("integrations", "Integrations", Integrations, "Accounts", null),
+            // Windows only: the Mac's catalog has no Keyboard Shortcuts row. Open in Settings only, no chat edits.
+            Locked("keyboard_shortcuts", "Keyboard Shortcuts", Shortcuts, null, null),
         ];
         Debug.Assert(rows.Select(row => row.Id).Distinct(StringComparer.Ordinal).Count() == rows.Count,
             "AISettingsCatalog: an id is used twice");

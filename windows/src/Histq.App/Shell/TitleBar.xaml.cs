@@ -1,4 +1,5 @@
 using Histq.App.Repo;
+using Histq.App.Shell.Dialogs;
 using Histq.App.Shell.Tabs;
 using Histq.App.Terminal;
 using Histq.Core;
@@ -20,9 +21,9 @@ namespace Histq.App.Shell;
 /// (<see cref="Tabs.TabStrip"/>), a free drag area and the caption buttons' inset. Only the logo and the strip's items
 /// are Passthrough (<see cref="TitleBarRegions"/>); the rest is caption. The menu holds the items whose action works in
 /// this build, and greyed ones for the commands whose page comes later; Mac-only items (Hide, Hide Others, Minimize,
-/// Customize Toolbar, Merge All Windows) are left out. Its shortcuts (<see cref="Accelerators"/>, the live keys of
-/// <see cref="ShortcutStore"/>, Ctrl for Cmd) work with the menu closed, and a lone Alt press or F10 opens it. While a
-/// tab press is held (a drag) the Passthrough regions stay as they are.
+/// Merge All Windows) are left out; the Mac's Customize Toolbar… is View › Customize Command Bar…. Its shortcuts
+/// (<see cref="Accelerators"/>, the live keys of <see cref="ShortcutStore"/>, Ctrl for Cmd) work with the menu closed,
+/// and a lone Alt press or F10 opens it. While a tab press is held (a drag) the Passthrough regions stay as they are.
 /// </summary>
 public sealed partial class TitleBar : UserControl
 {
@@ -51,9 +52,9 @@ public sealed partial class TitleBar : UserControl
     /// <summary>The Repository menu's command bar commands, enabled as their buttons as the menu opens.</summary>
     private readonly List<(MenuFlyoutItem Item, ShortcutCommand Command)> _repoItems = [];
 
-    /// <summary>A clicked Clone…, Apply Patch…, Command Palette…, File History… or Find…, run one tick after the menu has
-    /// closed: closing it hands the keyboard focus back to the logo, after which a dialog, a picker, the palette's or the
-    /// file search's field or the find bar takes it.</summary>
+    /// <summary>A clicked Clone…, Apply Patch…, Command Palette…, File History…, Find…, Customize Command Bar… or About
+    /// Histq, run one tick after the menu has closed: closing it hands the keyboard focus back to the logo, after which a
+    /// dialog, a picker, the palette's or the file search's field or the find bar takes it.</summary>
     private Action? _afterMenu;
 
     /// <summary>Alt went down with no other key or click since: its release opens the app menu.</summary>
@@ -145,11 +146,12 @@ public sealed partial class TitleBar : UserControl
     /// (HistqApp.swift 1799-1800 at 52c12c9: the selected tab's operation journal, named after its next entry) and
     /// Find…. View has Show Terminal (Hide Terminal while the selected tab's started drawer shows; HistqApp.swift
     /// 1911-1915 and 2014 at ee39bcc), the layout items (Hide / Show Sidebar and Detail, Move Tabs to the Left or Top,
-    /// Classic, Stacked, Columns, Focus, Reset Layout) and Zoom In, Zoom Out and Actual Size (the code font size).
+    /// Classic, Stacked, Columns, Focus, Reset Layout), Zoom In, Zoom Out and Actual Size (the code font size) and
+    /// Customize Command Bar… (<see cref="CustomizeCommandBarDialog"/>).
     /// Repository has Fetch All, Pull, Push, Stash and Pop Stash (as the command bar's buttons), File History… (the file
     /// search, <see cref="Palette.FileSearchModal"/>; with a repo tab), Open in Terminal (greyed) and Show in Explorer; Window has Maximize / Restore (Zoom) and the open windows;
-    /// Help has Keyboard Shortcuts and About Histq (greyed until their pages come). Every item of a command shows its
-    /// live key (<see cref="ShowShortcuts"/>).
+    /// Help has Keyboard Shortcuts (Settings › Keyboard Shortcuts) and About Histq (<see cref="AboutDialog"/>). Every
+    /// item of a command shows its live key (<see cref="ShowShortcuts"/>).
     /// </summary>
     private void BuildAppMenu()
     {
@@ -234,6 +236,9 @@ public sealed partial class TitleBar : UserControl
         view.Items.Add(Keyed(ShortcutCommand.ZoomIn));
         view.Items.Add(Keyed(ShortcutCommand.ZoomOut));
         view.Items.Add(Keyed(ShortcutCommand.ActualSize));
+        view.Items.Add(new MenuFlyoutSeparator());
+        view.Items.Add(AfterMenu("Customize Command Bar…",
+            () => _ = CustomizeCommandBarDialog.OpenAsync(XamlRoot, _window.Manager)));
 
         var repository = new MenuFlyoutSubItem { Text = "Repository" };
         foreach (ShortcutCommand command in new[]
@@ -257,8 +262,8 @@ public sealed partial class TitleBar : UserControl
 
         _windowMenu = new MenuFlyoutSubItem { Text = "Window" };
         var help = new MenuFlyoutSubItem { Text = "Help" };
-        help.Items.Add(Pending(ShortcutCommand.KeyboardShortcuts));
-        help.Items.Add(new MenuFlyoutItem { Text = "About Histq", IsEnabled = false });
+        help.Items.Add(Keyed(ShortcutCommand.KeyboardShortcuts, afterMenu: true));
+        help.Items.Add(AfterMenu("About Histq", () => _ = AboutDialog.OpenAsync(XamlRoot)));
         AppMenu.Items.Add(file);
         AppMenu.Items.Add(edit);
         AppMenu.Items.Add(view);
@@ -310,6 +315,21 @@ public sealed partial class TitleBar : UserControl
                 Accelerators.Run(command, _window);
         };
         _keyed.Add((item, command));
+        return item;
+    }
+
+    /// <summary>An item without a command that runs <paramref name="action"/> once the menu has closed (a dialog takes
+    /// the keyboard focus then).</summary>
+    private MenuFlyoutItem AfterMenu(string text, Action action)
+    {
+        var item = new MenuFlyoutItem { Text = text };
+        item.Click += (_, _) =>
+        {
+            if (AppMenu.IsOpen)
+                _afterMenu = action;
+            else
+                action();
+        };
         return item;
     }
 

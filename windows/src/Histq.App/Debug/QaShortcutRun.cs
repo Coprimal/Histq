@@ -4,6 +4,7 @@
 using System.Diagnostics;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Histq.App.Settings;
 using Histq.App.Shell;
 using Histq.Core;
 using Microsoft.UI.Xaml;
@@ -20,7 +21,11 @@ namespace Histq.App
     /// key; <c>fixedKeys</c> (Undo, Redo, Exit, F10, Shift+F10 at root); <c>terminal</c> (M10's app-kept keys and a few
     /// plain Ctrl keys with a terminal page focused); <c>text</c> (Ctrl+Alt chords, Undo, Find and Save with text
     /// focused). <c>override</c>: New Tab set to Ctrl+Shift+K through the store (its key, the old keys and the File
-    /// menu's New Tab text, read from the title bar), then reset. <c>conflict</c>: the reason Ctrl+C is refused and the
+    /// menu's New Tab text, read from the title bar), then reset. <c>paneOverride</c> (M11 task 7.1): the same key given
+    /// to New Tab's first cap in Settings › Keyboard Shortcuts through the pane's own path
+    /// (<see cref="ShortcutsPane.QaRecord"/>: the cap records, then takes the key as a typed one), read back (store,
+    /// File menu, the pane's cap and its reset arrow), reset through the row's reset arrow and read again; Settings is
+    /// closed after. <c>conflict</c>: the reason Ctrl+C is refused and the
     /// command Ctrl+O collides with, for New Tab (asked, never set). <c>executed</c>: Ctrl+Tab and Ctrl+1 resolved and
     /// run (<see cref="Accelerators.Run(ShortcutCommand, MainWindow)"/>, no key event) on the front window after a
     /// second tab is opened and the first selected, then View › Stacked Layout run as its menu item does (it has no
@@ -130,6 +135,10 @@ namespace Histq.App
                 Override(store, window);
                 Step();
 
+                _step = "paneOverride";
+                await PaneOverrideAsync(windows, store, window);
+                Step();
+
                 _step = "conflict";
                 lock (_gate)
                 {
@@ -234,6 +243,42 @@ namespace Histq.App
             lock (_gate)
                 _result.Override = probe;
         }
+
+        /// <summary>Settings opened on Keyboard Shortcuts; New Tab's first key set to <see cref="OverrideKey"/> as a
+        /// recorded key, read back, reset through the row's arrow and read again; Settings closed.</summary>
+        private async Task PaneOverrideAsync(WindowManager windows, ShortcutStore store, MainWindow window)
+        {
+            ShortcutsPane? pane = null;
+            void OnCreated(ShortcutsPane created) => pane = created;
+            ShortcutsPane.QaCreated += OnCreated;
+            try
+            {
+                windows.OpenSettings("shortcuts");
+                await WaitAsync(() => pane is { IsContentShown: true },
+                    "the Keyboard Shortcuts pane did not show its rows");
+            }
+            finally
+            {
+                ShortcutsPane.QaCreated -= OnCreated;
+            }
+
+            var probe = new PaneOverrideProbe
+            {
+                Combo = OverrideKey.Display,
+                Opened = string.Equals(windows.QaSettings?.SelectedPane, "shortcuts", StringComparison.Ordinal),
+                Recorded = pane!.QaRecord(ShortcutCommand.NewTab, 0, OverrideKey),
+            };
+            probe.AfterSet = ReadPane(store, window, pane);
+            pane.QaReset(ShortcutCommand.NewTab);
+            probe.AfterReset = ReadPane(store, window, pane);
+            windows.QaSettings?.Close();
+            lock (_gate)
+                _result.PaneOverride = probe;
+        }
+
+        private static PaneRead ReadPane(ShortcutStore store, MainWindow window, ShortcutsPane pane) => new(
+            store.Display(ShortcutCommand.NewTab), window.QaTitleBar.QaShortcutText(ShortcutCommand.NewTab),
+            pane.QaCapText(ShortcutCommand.NewTab), pane.QaResetShown(ShortcutCommand.NewTab));
 
         private static NewTabRead ReadNewTab(ShortcutStore store, MainWindow window) => new(
             Accelerators.QaResolve(store.Bindings, OverrideKey, "root"),
@@ -387,6 +432,23 @@ namespace Histq.App
             public NewTabRead? AfterReset { get; set; }
         }
 
+        /// <summary>New Tab's keys as Settings › Keyboard Shortcuts left them: the store's text, the File menu's, the
+        /// pane's first cap and whether its reset arrow shows.</summary>
+        internal sealed record PaneRead(
+            [property: JsonIgnore(Condition = JsonIgnoreCondition.Never)] string? Display,
+            [property: JsonIgnore(Condition = JsonIgnoreCondition.Never)] string? MenuText,
+            [property: JsonIgnore(Condition = JsonIgnoreCondition.Never)] string? PaneText,
+            bool ResetShown);
+
+        internal sealed class PaneOverrideProbe
+        {
+            public string Combo { get; set; } = string.Empty;
+            public bool Opened { get; set; }
+            public bool Recorded { get; set; }
+            public PaneRead? AfterSet { get; set; }
+            public PaneRead? AfterReset { get; set; }
+        }
+
         /// <summary>Asked for New Tab, never set: why <c>reserved</c> is refused, and the command <c>conflict</c> has
         /// already.</summary>
         internal sealed record ConflictProbe(
@@ -418,6 +480,7 @@ namespace Histq.App
             public List<KeyRow>? Terminal { get; set; }
             public List<KeyRow>? Text { get; set; }
             public OverrideProbe? Override { get; set; }
+            public PaneOverrideProbe? PaneOverride { get; set; }
             public ConflictProbe? Conflict { get; set; }
             public List<ExecutedRow>? Executed { get; set; }
             public List<string> Steps { get; set; } = [];

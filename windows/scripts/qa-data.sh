@@ -1310,9 +1310,10 @@
 #       readable JSON object, not refused, the runner's verdict (ok true, failedStep null), overridesAtStart and
 #       overridesAtEnd 0, and every row below as expected (the expectations live here, not in the probe). commands:
 #       every default key of every shown command (the catalog's defaults in KeyBindings.cs, listed here) exactly once
-#       and no other row: Global keys resolved at the root to their own id (100 %; keyboardShortcuts, createBranch and
-#       openInTerminal also carry pending true and are graded INFO-PASS "resolved, handler pending", re-checked as
-#       executed at the M11 exit; commandPalette and fileHistory run since M11 phase 6; pending on any other row fails),
+#       and no other row: Global keys resolved at the root to their own id (100 %; createBranch and openInTerminal also
+#       carry pending true and are graded INFO-PASS "resolved, handler pending", re-checked as executed at the M11 exit;
+#       commandPalette and fileHistory run since M11 phase 6, keyboardShortcuts since phase 7; pending on any other row
+#       fails),
 #       the Commit group to its id with the WIP panel shown (wip) and to null at the root, Table and In Context keys to
 #       null at the root.
 #       fixedKeys (root): Ctrl+Z undo, Ctrl+Y and Ctrl+Shift+Z redo, Ctrl+Q exit, F10 appMenu, Shift+F10 null.
@@ -1320,7 +1321,11 @@
 #       their command, Ctrl+W, Ctrl+C, Ctrl+T, Ctrl+Z and F10 to null. text: Ctrl+Alt+F, Ctrl+Alt+J and Ctrl+Z null,
 #       Ctrl+F find, Ctrl+S save. override: New Tab set to Ctrl+Shift+K (no refusal, no conflict), then Ctrl+Shift+K
 #       newTab, Ctrl+T and Ctrl+N null, the store's and the File menu's text Ctrl+Shift+K; after the reset Ctrl+Shift+K
-#       null, Ctrl+T and Ctrl+N newTab, both texts Ctrl+T. conflict: Ctrl+C refused with a reason, Ctrl+O reported as
+#       null, Ctrl+T and Ctrl+N newTab, both texts Ctrl+T. paneOverride (M11 task 7.1): Settings opened on Keyboard
+#       Shortcuts (opened true), Ctrl+Shift+K given to New Tab's first cap through the pane's recorder path (combo
+#       Ctrl+Shift+K, recorded true), then the store's, the File menu's and the pane's first cap's text Ctrl+Shift+K
+#       with the reset arrow shown; after the row's reset arrow all three Ctrl+T, no reset arrow.
+#       conflict: Ctrl+C refused with a reason, Ctrl+O reported as
 #       open's. executed (run for real through the dispatcher, no key event): Ctrl+Tab nextTab with the shown tab
 #       0 -> 1, Ctrl+1 tab1 with 1 -> 0, layoutStacked with the preset another -> stacked. A missing or empty section
 #       fails. INFO: unbound (the commands with no default key), steps. Prints every row, then
@@ -4522,6 +4527,7 @@ CATALOG = {
     "terminal_bold_text": ("terminal", False), "open_terminal_with_each_new_tab": ("terminal", False),
     "terminal_shell": ("terminal", True),
     "profiles": ("profiles", True), "ssh": ("ssh", True), "integrations": ("integrations", True),
+    "keyboard_shortcuts": ("shortcuts", True),
 }
 # The preference each changeable row writes (Preferences.cs PrefKey names), for the apply runs' keysChanged.
 PREF_KEYS = {"fetch_automatically": "autoFetchMinutes", "prune_on_fetch": "pruneOnFetch", "operation_toasts": "toastLevel",
@@ -4543,7 +4549,7 @@ PREF_KEYS = {"fetch_automatically": "autoFetchMinutes", "prune_on_fetch": "prune
              "terminal_cursor": "terminalCursor", "terminal_scrollback": "terminalScrollback",
              "terminal_bold_text": "terminalBoldText", "open_terminal_with_each_new_tab": "terminalOpenWithNewTab"}
 # Whole pages: Settings reveals them at the page (not flashed); every other row (with a row tag) at its row, flashed.
-PAGE_ROWS = ("profiles", "ssh", "integrations")
+PAGE_ROWS = ("profiles", "ssh", "integrations", "keyboard_shortcuts")
 SETTINGS_TOOLS = ("get_settings", "propose_setting_change", "show_setting")
 SETTING_ID = re.compile(r"^[a-z][a-z_]{0,63}$")
 SETTING_VALUE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -9435,7 +9441,7 @@ import sys
 folder = sys.argv[1]
 MISSING = object()
 failed = False
-PENDING = {"keyboardShortcuts", "createBranch", "openInTerminal"}
+PENDING = {"createBranch", "openInTerminal"}
 # The default keys (KeyBindings.cs Defaults, Display form): Global commands resolve at the root.
 GLOBAL = {
     "settings": ["Ctrl+,"], "keyboardShortcuts": ["Ctrl+/"], "commandPalette": ["Ctrl+K", "Ctrl+P"],
@@ -9608,6 +9614,28 @@ else:
         for key, want in fields.items():
             got = read.get(key, MISSING)
             row(got == want and got is not MISSING, f"override {phase} {key}: {show(got)}, expected {show(want)}")
+
+# paneOverride: New Tab's first key set to Ctrl+Shift+K through Settings > Keyboard Shortcuts, then reset there.
+pane = probe.get("paneOverride", MISSING)
+if not isinstance(pane, dict):
+    row(False, f"paneOverride: an object: {show(pane)}")
+else:
+    for key, want in (("combo", "Ctrl+Shift+K"), ("opened", True), ("recorded", True)):
+        got = pane.get(key, MISSING)
+        row(got == want and got is not MISSING, f"paneOverride {key}: {show(got)}, expected {show(want)}")
+    wants = {
+        "afterSet": {"display": "Ctrl+Shift+K", "menuText": "Ctrl+Shift+K", "paneText": "Ctrl+Shift+K",
+                     "resetShown": True},
+        "afterReset": {"display": "Ctrl+T", "menuText": "Ctrl+T", "paneText": "Ctrl+T", "resetShown": False},
+    }
+    for phase, fields in wants.items():
+        read = pane.get(phase, MISSING)
+        if not isinstance(read, dict):
+            row(False, f"paneOverride {phase}: an object: {show(read)}")
+            continue
+        for key, want in fields.items():
+            got = read.get(key, MISSING)
+            row(got == want and got is not MISSING, f"paneOverride {phase} {key}: {show(got)}, expected {show(want)}")
 
 # conflict: Ctrl+C refused (reserved), Ctrl+O reported as Open's, for New Tab.
 conflict = probe.get("conflict", MISSING)

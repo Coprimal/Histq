@@ -4,7 +4,11 @@
 // group. Windows: the rows of the panes that exist today, in each Windows page's order, with the Mac's titles and
 // keywords (no GitHub CLI row: its import is not ported; no Show onboarding row: M12; no Author emojis and no
 // Sidebar rows: not on the Windows Appearance page yet); later panes add theirs. M11 task 5.2 adds General's new rows
-// and the Appearance pane.
+// and the Appearance pane; M11 task 7.1 the Keyboard Shortcuts pane (SettingsSearch.swift's shortcutItems: one row per
+// shown command, its reveal id the command's id, plus the pane's own row, which holds PrefKey.KeyboardShortcuts).
+// Windows also lists AI › Commit messages › Custom instructions, which the Mac's index leaves out (its page has the box).
+// M11 task 7.2: NotRows, every preference with no row and why (the parity matrix's source); a contract test checks
+// that each PrefKey is a row's Key or listed there.
 using System.Globalization;
 
 namespace Histq.Core;
@@ -40,7 +44,7 @@ public static class SettingsSearch
     public static IReadOnlyList<(string Id, string Title)> Panes { get; } =
     [
         ("general", "General"), ("appearance", "Appearance"), ("profiles", "Profiles"), ("ssh", "SSH"),
-        ("integrations", "Integrations"), ("ai", "AI"), ("terminal", "Terminal"),
+        ("integrations", "Integrations"), ("ai", "AI"), ("terminal", "Terminal"), ("shortcuts", "Keyboard Shortcuts"),
     ];
 
     /// <summary>The title of the pane <paramref name="id"/>; the id itself for a pane not in <see cref="Panes"/>.</summary>
@@ -64,6 +68,16 @@ public static class SettingsSearch
 
     private static readonly string[] LanguageNames =
         [.. Enum.GetValues<AIResponseLanguage>().Select(language => language.DisplayName)];
+
+    private static readonly string[] ShortcutKeywords = ["shortcut", "key", "keyboard"];
+
+    /// <summary>Keyboard Shortcuts: a row per shown command, in its group (the Mac's shortcutItems), revealed by the
+    /// command's id.</summary>
+    private static readonly SettingsSearchItem[] ShortcutItems =
+    [
+        .. ShortcutCommands.All.Where(command => !command.IsHidden).Select(command =>
+            new SettingsSearchItem("shortcuts", command.Group.Title, command.Title, ShortcutKeywords, command.Id)),
+    ];
 
     /// <summary>Every searchable row, in the order of the sidebar and of each page. A new row on a page gets its line
     /// here.</summary>
@@ -177,6 +191,8 @@ public static class SettingsSearch
             "commit_messages_language", PrefKey.AiCommitLanguage),
         new("ai", "Commit messages", "Summary only", ["summary", "subject", "description", "generate message"],
             "summary_only", PrefKey.AiCommitSummaryOnly),
+        new("ai", "Commit messages", "Custom instructions", ["prompt", "generate message", "instructions"],
+            "commit_messages_instructions", PrefKey.AiCommitInstructions),
         new("ai", "Explanations", "Custom instructions", ["prompt", "explain", "instructions"],
             "explanations_instructions", PrefKey.AiExplainInstructions),
         new("ai", "Chat", "Let the chat read the repository",
@@ -204,5 +220,82 @@ public static class SettingsSearch
             "terminal_shell", PrefKey.TerminalShell),
         new("terminal", "New tabs", "Open terminal with each new tab", ["drawer", "shell", "new tab"],
             "open_terminal_with_each_new_tab", PrefKey.TerminalOpenWithNewTab),
+
+        // Keyboard Shortcuts: the pane as a whole stores every override in one preference.
+        new("shortcuts", null, null, [.. ShortcutKeywords, "reset all", "defaults"], Key: PrefKey.KeyboardShortcuts),
+        .. ShortcutItems,
     ];
+
+    /// <summary>
+    /// Every preference with no Settings row, and why (M11 task 7.2; the parity matrix's source): window and view
+    /// state, Windows-only and Mac-only keys, keys of a later milestone, rows not built on Windows yet, and a key no
+    /// platform reads. Each <see cref="PrefKey"/> is either a row's <see cref="SettingsSearchItem.Key"/> in
+    /// <see cref="All"/> or listed here, never both (SettingsSearchTests): a new key needs one or the other.
+    /// </summary>
+    public static IReadOnlyList<(PrefKey Key, NoRowKind Kind, string Reason)> NotRows { get; } =
+    [
+        // State: kept as the user leaves a window or a view, never set in Settings.
+        (PrefKey.PanelWidths, NoRowKind.State, "the side panels' widths, set by dragging their dividers"),
+        (PrefKey.StackedSplit, NoRowKind.State, "Stacked's split, set by dragging its divider"),
+        (PrefKey.PresetBeforeFocus, NoRowKind.State, "the layout Focus returns to"),
+        (PrefKey.ColumnsWidths, NoRowKind.State, "Columns' widths, set by dragging its dividers"),
+        (PrefKey.ShowSidebar, NoRowKind.State, "View › Hide / Show Sidebar"),
+        (PrefKey.ShowDetail, NoRowKind.State, "View › Hide / Show Detail"),
+        (PrefKey.GraphColumnWidths, NoRowKind.State, "the graph's column widths, set by dragging its header"),
+        (PrefKey.RecentRepos, NoRowKind.State, "the recent repositories list"),
+        (PrefKey.RecentWorkspaces, NoRowKind.State, "File › Recent Workspaces"),
+        (PrefKey.BlameWrapLines, NoRowKind.State, "the blame view's own wrap switch"),
+        (PrefKey.AiChatBubblePosition, NoRowKind.State, "where the AI chat bubble was dragged"),
+        (PrefKey.AiChatCardWidth, NoRowKind.State, "the AI chat card's width, set by resizing it"),
+        (PrefKey.AiChatCardHeight, NoRowKind.State, "the AI chat card's height, set by resizing it"),
+        (PrefKey.AiChatBubbleHidden, NoRowKind.State, "the AI chat bubble's Hide item"),
+
+        // Windows only.
+        (PrefKey.AiCustomKeyOrigin, NoRowKind.WindowsOnly,
+            "the origin the custom server's API key was saved for, written with the key"),
+        (PrefKey.HostedActivityNewestFirst, NoRowKind.WindowsOnly,
+            "a pull request page's activity order, set on the page (the Mac keeps it outside PrefKey)"),
+        (PrefKey.CommandBarItems, NoRowKind.WindowsOnly,
+            "the command bar's items, set in View › Customize Command Bar (the Mac's toolbar keeps its own)"),
+
+        // Mac only.
+        (PrefKey.NativeTabsOnTop, NoRowKind.MacOnly, "the Mac's native window tabs"),
+        (PrefKey.HistoryPanelWidth, NoRowKind.MacOnly,
+            "the Mac's file history side panel; Windows keeps file history in panel 2"),
+        (PrefKey.HiddenRefs, NoRowKind.MacOnly,
+            "the refs an older Mac build hid, which the Mac folds into each repository's view; never written here"),
+
+        // Later milestones.
+        (PrefKey.OnboardingDone, NoRowKind.Later, "onboarding comes in M12"),
+
+        // Not built on Windows yet.
+        (PrefKey.AuthorEmojis, NoRowKind.NotBuilt, "Appearance › Avatars › Author emojis (M13 parity audit)"),
+        (PrefKey.SidebarSectionOrder, NoRowKind.NotBuilt, "Appearance › Sidebar's section order (M13 parity audit)"),
+        (PrefKey.HiddenSidebarSections, NoRowKind.NotBuilt,
+            "Appearance › Sidebar's hidden sections (M13 parity audit)"),
+        (PrefKey.CommitShowsAllFiles, NoRowKind.NotBuilt,
+            "a commit's Files card switch (changed only / all files), view state once built (M11 task 11.4)"),
+
+        // Read by neither platform (at d4ecc67).
+        (PrefKey.DefaultProfileID, NoRowKind.Unused,
+            "the default profile lives in the profile store (General › Default profile edits it there)"),
+    ];
+}
+
+/// <summary>Why a preference has no Settings row (<see cref="SettingsSearch.NotRows"/>).</summary>
+public enum NoRowKind
+{
+    /// <summary>Window or view state.</summary>
+    State,
+    WindowsOnly,
+    MacOnly,
+
+    /// <summary>A later milestone's.</summary>
+    Later,
+
+    /// <summary>A Mac row Windows has not built yet.</summary>
+    NotBuilt,
+
+    /// <summary>Kept so the stored name stays known; nothing reads it.</summary>
+    Unused,
 }

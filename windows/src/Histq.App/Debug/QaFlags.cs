@@ -120,7 +120,7 @@ namespace Histq.App
     /// avatar, the colored mode, and zero non-stub requests; see <see cref="QaAvatarRun"/>.</item>
     /// <item><c>-HistqOpenSettings &lt;pane&gt;</c>: once the launch's windows are restored, the Settings window opens at
     /// that pane (<c>general</c>, <c>appearance</c>, <c>profiles</c>, <c>ssh</c>, <c>integrations</c>, <c>ai</c>,
-    /// <c>terminal</c>; unknown: the pane shown last), as Settings… does
+    /// <c>terminal</c>, <c>shortcuts</c>; unknown: the pane shown last), as Settings… does
     /// (<see cref="WindowManager.OpenSettings"/>), for the VM checks.</item>
     /// <item><c>-HistqAutoFetchSeconds &lt;n&gt;</c>: the auto-fetch timer's period in seconds while an offered interval
     /// is set, and <c>Probes\autofetch.json</c>, see <see cref="QaAutoFetch"/> (read by the tabs, not here).</item>

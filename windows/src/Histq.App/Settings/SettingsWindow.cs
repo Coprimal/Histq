@@ -39,11 +39,11 @@ namespace Histq.App.Settings;
 internal sealed record SettingsPane(string Id, string Title, string Glyph, Func<SettingsWindow, UIElement?> Create);
 
 /// <summary>
-/// The panes, in the Mac's order (general, appearance, profiles, ssh, integrations, ai, terminal); General, Profiles,
-/// SSH and Integrations (M8), AI (M9), Terminal (M10) and Appearance (M11) for now; M11 adds the others at their
-/// places (a row in <see cref="All"/> and its hook declared here). A declared pane's file builds it by implementing its
-/// hook (one implementation per hook) in this partial class, so filling General, Profiles, SSH or Integrations never
-/// touches the shell:
+/// The panes, in the Mac's order (general, appearance, profiles, ssh, integrations, ai, terminal, shortcuts): General,
+/// Profiles, SSH and Integrations (M8), AI (M9), Terminal (M10), Appearance and Keyboard Shortcuts (M11). A new pane
+/// goes at its place (a row in <see cref="All"/> and its hook declared here). A declared pane's file builds it by
+/// implementing its hook (one implementation per hook) in this partial class, so filling General, Profiles, SSH or
+/// Integrations never touches the shell:
 /// <code>
 /// internal static partial class SettingsPanes
 /// {
@@ -104,6 +104,14 @@ internal static partial class SettingsPanes
             CreateTerminal(window, ref pane);
             return pane;
         }),
+        // M11 task 7.1: Settings › Keyboard Shortcuts (ShortcutsPane.cs), after Terminal as on the Mac; its glyph is
+        // KeyboardClassic, the Mac's keyboard.
+        new("shortcuts", "Keyboard Shortcuts", "\uE765", window =>
+        {
+            UIElement? pane = null;
+            CreateShortcuts(window, ref pane);
+            return pane;
+        }),
     ];
 
     /// <summary>The pane with <paramref name="id"/> (ordinal, ignoring case); null when there is none.</summary>
@@ -123,6 +131,8 @@ internal static partial class SettingsPanes
     static partial void CreateAI(SettingsWindow window, ref UIElement? pane);
 
     static partial void CreateTerminal(SettingsWindow window, ref UIElement? pane);
+
+    static partial void CreateShortcuts(SettingsWindow window, ref UIElement? pane);
 }
 
 /// <summary>A pane whose rows <see cref="SettingsWindow.Reveal"/> scrolls to and flashes: its rows tagged with ids (the
@@ -250,6 +260,9 @@ internal sealed class SettingsWindow : Window
         find.Invoked += (_, args) =>
         {
             args.Handled = true;
+            // A cap of Keyboard Shortcuts recording takes the key itself.
+            if (IsRecordingShortcut)
+                return;
             _search.Focus(FocusState.Keyboard);
             _search.SelectAll();
         };
@@ -278,6 +291,10 @@ internal sealed class SettingsWindow : Window
 
     /// <summary>The profiles every window shares.</summary>
     internal ProfileLibrary Profiles => Manager.ProfileLibrary;
+
+    /// <summary>A cap of Settings › Keyboard Shortcuts records a key (the Mac's isRecordingShortcut): Ctrl+F leaves the
+    /// search field alone.</summary>
+    internal bool IsRecordingShortcut { get; set; }
 
     /// <summary>The id of the pane shown.</summary>
     internal string SelectedPane { get; private set; } = SettingsPanes.All[0].Id;

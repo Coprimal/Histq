@@ -1,10 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
     The command bar at the top of the page sheet (design header-and-tab-row.md §1.3), client area: nothing here drags
-    the window. Leading: the repo dropdown, the branch dropdown and the profile chip (repo tabs only), then the workspace
-    dropdown (workspace windows only). The other trailing capsules come with the milestone that implements each action
-    (absent until then). Trailing: History (Undo, Redo), Sync (Pull ▾, Push ▾, Fetch), Stash and Pop, Row Height (the
-    graphs' row density), then Tools (AI Chat and Terminal; Search and Settings come with their milestones).
+    the window. Its items (ported from HeaderToolbar.swift at d4ecc67) sit in two rows of their own: at the leading
+    edge the workspace dropdown (workspace windows only), the repo dropdown, the branch dropdown and the profile chip
+    (repo tabs only); at the trailing edge History (Undo, Redo), Sync (Pull ▾, Push ▾, Fetch), Branch (Create Branch,
+    Stash, Pop), Row Height (the graphs' row density), AI Chat, Terminal, Command Palette and Settings. CommandBar.xaml.cs
+    puts them in the order View › Customize Command Bar… keeps (PrefKey.CommandBarItems) and leaves the hidden ones out;
+    the XAML order below is the default one.
 -->
 <UserControl
     x:Class="Histq.App.Shell.CommandBar"
@@ -39,322 +41,338 @@
     <Grid Padding="8,0,8,0" ColumnSpacing="8">
         <Grid.ColumnDefinitions>
             <ColumnDefinition Width="Auto" />
-            <ColumnDefinition Width="Auto" />
-            <ColumnDefinition Width="Auto" />
-            <ColumnDefinition Width="Auto" />
             <ColumnDefinition Width="*" />
-            <ColumnDefinition Width="Auto" />
-            <ColumnDefinition Width="Auto" />
-            <ColumnDefinition Width="Auto" />
-            <ColumnDefinition Width="Auto" />
             <ColumnDefinition Width="Auto" />
         </Grid.ColumnDefinitions>
 
-        <!-- Repo dropdown: a fixed width, so nothing after it moves between tabs; the title is cut with an ellipsis.
-             Its menu is filled when it opens. -->
-        <DropDownButton
-            x:Name="RepoButton"
-            Width="154"
-            Height="{StaticResource CommandButtonHeight}"
-            Padding="10,0,8,0"
+        <!-- The leading items; the order and the hidden ones in code. -->
+        <StackPanel
+            x:Name="LeadingItems"
             VerticalAlignment="Center"
-            HorizontalContentAlignment="Stretch"
-            AutomationProperties.Name="Repository"
-            CornerRadius="14">
-            <Grid ColumnSpacing="6">
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="*" />
-                </Grid.ColumnDefinitions>
-                <FontIcon FontSize="{StaticResource CommandIconSize}" Glyph="&#xE82D;" />
-                <TextBlock
-                    x:Name="RepoTitle"
-                    Grid.Column="1"
-                    VerticalAlignment="Center"
-                    FontSize="13"
-                    Text="Histq"
-                    TextTrimming="CharacterEllipsis" />
-            </Grid>
-            <DropDownButton.Flyout>
-                <MenuFlyout x:Name="RepoMenu" Placement="BottomEdgeAlignedLeft" />
-            </DropDownButton.Flyout>
-        </DropDownButton>
-
-        <!-- Branch dropdown (HeaderToolbar.swift's branchItem): the current branch, or the detached short hash, with a
-             fixed width (10 more than the repo's, as on the Mac) and the title cut with an ellipsis. Collapsed without a
-             repo tab. Its tooltip sits on a hit-testable wrapper, so a greyed capsule still says why; its picker (a
-             filter box over the branches) is BranchPicker's. Title, icon, state and tooltip in code. -->
-        <Border
-            x:Name="BranchTip"
-            Grid.Column="1"
-            VerticalAlignment="Center"
-            Background="Transparent"
-            Visibility="Collapsed">
+            Orientation="Horizontal"
+            Spacing="8">
+            <!-- Workspace label: a dropdown with its name, the file's path as tooltip; a warning when the file is read-only
+                 or its last write failed. Its menu (the workspace commands and the other recent workspaces) is filled when
+                 it opens. Collapsed in a window that is not a workspace's. -->
             <DropDownButton
-                x:Name="BranchButton"
-                Width="164"
+                x:Name="WorkspaceLabel"
                 Height="{StaticResource CommandButtonHeight}"
                 Padding="10,0,8,0"
-                HorizontalContentAlignment="Stretch"
-                AutomationProperties.Name="Branch"
+                VerticalAlignment="Center"
+                AutomationProperties.Name="Workspace"
                 CornerRadius="14"
-                IsEnabled="False">
+                Visibility="Collapsed">
+                <StackPanel Orientation="Horizontal" Spacing="6">
+                    <FontIcon x:Name="WorkspaceIcon" FontSize="{StaticResource CommandIconSize}" Glyph="&#xE81E;" />
+                    <TextBlock
+                        x:Name="WorkspaceText"
+                        VerticalAlignment="Center"
+                        FontSize="13" />
+                </StackPanel>
+                <DropDownButton.Flyout>
+                    <MenuFlyout x:Name="WorkspaceMenu" Placement="BottomEdgeAlignedLeft" />
+                </DropDownButton.Flyout>
+            </DropDownButton>
+
+            <!-- Repo dropdown: a fixed width, so nothing after it moves between tabs; the title is cut with an ellipsis.
+                 Its menu is filled when it opens. -->
+            <DropDownButton
+                x:Name="RepoButton"
+                Width="154"
+                Height="{StaticResource CommandButtonHeight}"
+                Padding="10,0,8,0"
+                VerticalAlignment="Center"
+                HorizontalContentAlignment="Stretch"
+                AutomationProperties.Name="Repository"
+                CornerRadius="14">
                 <Grid ColumnSpacing="6">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="Auto" />
                         <ColumnDefinition Width="*" />
                     </Grid.ColumnDefinitions>
-                    <Path
-                        x:Name="BranchIcon"
-                        Width="{StaticResource CommandIconSize}"
-                        Height="{StaticResource CommandIconSize}"
-                        VerticalAlignment="Center"
-                        Stroke="{ThemeResource ButtonForeground}"
-                        StrokeThickness="1.6" />
+                    <FontIcon FontSize="{StaticResource CommandIconSize}" Glyph="&#xE82D;" />
                     <TextBlock
-                        x:Name="BranchTitle"
+                        x:Name="RepoTitle"
                         Grid.Column="1"
                         VerticalAlignment="Center"
                         FontSize="13"
-                        Text="…"
+                        Text="Histq"
                         TextTrimming="CharacterEllipsis" />
                 </Grid>
+                <DropDownButton.Flyout>
+                    <MenuFlyout x:Name="RepoMenu" Placement="BottomEdgeAlignedLeft" />
+                </DropDownButton.Flyout>
             </DropDownButton>
-        </Border>
 
-        <!-- Profile chip (HeaderToolbar.swift's profileItem): the selected tab's profile, its color dot (a hollow ring for
-             no profile, the orange warning for a missing workspace profile) and its name, as wide as its title (cut at
-             24 characters). Collapsed without a repo tab. Its picker (ProfilePicker) is filled when it opens. Title, dot
-             and tooltip in code. -->
-        <DropDownButton
-            x:Name="ProfileButton"
+            <!-- Branch dropdown (HeaderToolbar.swift's branchItem): the current branch, or the detached short hash, with a
+                 fixed width (10 more than the repo's, as on the Mac) and the title cut with an ellipsis. Collapsed without a
+                 repo tab. Its tooltip sits on a hit-testable wrapper, so a greyed capsule still says why; its picker (a
+                 filter box over the branches) is BranchPicker's. Title, icon, state and tooltip in code. -->
+            <Border
+                x:Name="BranchTip"
+                VerticalAlignment="Center"
+                Background="Transparent"
+                Visibility="Collapsed">
+                <DropDownButton
+                    x:Name="BranchButton"
+                    Width="164"
+                    Height="{StaticResource CommandButtonHeight}"
+                    Padding="10,0,8,0"
+                    HorizontalContentAlignment="Stretch"
+                    AutomationProperties.Name="Branch"
+                    CornerRadius="14"
+                    IsEnabled="False">
+                    <Grid ColumnSpacing="6">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <Path
+                            x:Name="BranchIcon"
+                            Width="{StaticResource CommandIconSize}"
+                            Height="{StaticResource CommandIconSize}"
+                            VerticalAlignment="Center"
+                            Stroke="{ThemeResource ButtonForeground}"
+                            StrokeThickness="1.6" />
+                        <TextBlock
+                            x:Name="BranchTitle"
+                            Grid.Column="1"
+                            VerticalAlignment="Center"
+                            FontSize="13"
+                            Text="…"
+                            TextTrimming="CharacterEllipsis" />
+                    </Grid>
+                </DropDownButton>
+            </Border>
+
+            <!-- Profile chip (HeaderToolbar.swift's profileItem): the selected tab's profile, its color dot (a hollow ring for
+                 no profile, the orange warning for a missing workspace profile) and its name, as wide as its title (cut at
+                 24 characters). Collapsed without a repo tab. Its picker (ProfilePicker) is filled when it opens. Title, dot
+                 and tooltip in code. -->
+            <DropDownButton
+                x:Name="ProfileButton"
+                Height="{StaticResource CommandButtonHeight}"
+                Padding="10,0,8,0"
+                VerticalAlignment="Center"
+                AutomationProperties.Name="Profile"
+                CornerRadius="14"
+                Visibility="Collapsed">
+                <StackPanel Orientation="Horizontal" Spacing="6">
+                    <Ellipse
+                        x:Name="ProfileDot"
+                        Width="8"
+                        Height="8"
+                        VerticalAlignment="Center"
+                        StrokeThickness="1" />
+                    <FontIcon
+                        x:Name="ProfileWarning"
+                        FontSize="{StaticResource CommandIconSize}"
+                        Foreground="{StaticResource WorkspaceWarningBrush}"
+                        Glyph="&#xE7BA;"
+                        Visibility="Collapsed" />
+                    <TextBlock
+                        x:Name="ProfileTitle"
+                        VerticalAlignment="Center"
+                        FontSize="13" />
+                </StackPanel>
+                <DropDownButton.Flyout>
+                    <MenuFlyout x:Name="ProfileMenu" Placement="BottomEdgeAlignedLeft" />
+                </DropDownButton.Flyout>
+            </DropDownButton>
+
+        </StackPanel>
+
+        <!-- The trailing items; the order and the hidden ones in code. -->
+        <StackPanel
+            x:Name="TrailingItems"
             Grid.Column="2"
-            Height="{StaticResource CommandButtonHeight}"
-            Padding="10,0,8,0"
-            VerticalAlignment="Center"
-            AutomationProperties.Name="Profile"
-            CornerRadius="14"
-            Visibility="Collapsed">
-            <StackPanel Orientation="Horizontal" Spacing="6">
-                <Ellipse
-                    x:Name="ProfileDot"
-                    Width="8"
-                    Height="8"
-                    VerticalAlignment="Center"
-                    StrokeThickness="1" />
-                <FontIcon
-                    x:Name="ProfileWarning"
-                    FontSize="{StaticResource CommandIconSize}"
-                    Foreground="{StaticResource WorkspaceWarningBrush}"
-                    Glyph="&#xE7BA;"
-                    Visibility="Collapsed" />
-                <TextBlock
-                    x:Name="ProfileTitle"
-                    VerticalAlignment="Center"
-                    FontSize="13" />
-            </StackPanel>
-            <DropDownButton.Flyout>
-                <MenuFlyout x:Name="ProfileMenu" Placement="BottomEdgeAlignedLeft" />
-            </DropDownButton.Flyout>
-        </DropDownButton>
-
-        <!-- Workspace label: a dropdown with its name, the file's path as tooltip; a warning when the file is read-only
-             or its last write failed. Its menu (the workspace commands and the other recent workspaces) is filled when
-             it opens. Collapsed in a window that is not a workspace's. -->
-        <DropDownButton
-            x:Name="WorkspaceLabel"
-            Grid.Column="3"
-            Height="{StaticResource CommandButtonHeight}"
-            Padding="10,0,8,0"
-            VerticalAlignment="Center"
-            AutomationProperties.Name="Workspace"
-            CornerRadius="14"
-            Visibility="Collapsed">
-            <StackPanel Orientation="Horizontal" Spacing="6">
-                <FontIcon x:Name="WorkspaceIcon" FontSize="{StaticResource CommandIconSize}" Glyph="&#xE81E;" />
-                <TextBlock
-                    x:Name="WorkspaceText"
-                    VerticalAlignment="Center"
-                    FontSize="13" />
-            </StackPanel>
-            <DropDownButton.Flyout>
-                <MenuFlyout x:Name="WorkspaceMenu" Placement="BottomEdgeAlignedLeft" />
-            </DropDownButton.Flyout>
-        </DropDownButton>
-
-        <!-- History: Undo and Redo of the selected tab's operation journal (HeaderToolbar.swift's historyGroup), one
-             capsule of two 32×28 icon buttons. Each tooltip sits on a hit-testable wrapper, so a greyed button still
-             says why. Enabled state and tooltips in code. -->
-        <StackPanel
-            Grid.Column="5"
-            VerticalAlignment="Center"
-            Orientation="Horizontal">
-            <Border x:Name="UndoTip" Background="Transparent">
-                <Button
-                    x:Name="UndoButton"
-                    Width="32"
-                    Height="{StaticResource CommandButtonHeight}"
-                    Padding="0"
-                    AutomationProperties.Name="Undo"
-                    CornerRadius="14,0,0,14"
-                    IsEnabled="False">
-                    <FontIcon FontSize="{StaticResource CommandIconSize}" Glyph="&#xE7A7;" />
-                </Button>
-            </Border>
-            <Border x:Name="RedoTip" Background="Transparent">
-                <Button
-                    x:Name="RedoButton"
-                    Width="32"
-                    Height="{StaticResource CommandButtonHeight}"
-                    Padding="0"
-                    AutomationProperties.Name="Redo"
-                    CornerRadius="0,14,14,0"
-                    IsEnabled="False">
-                    <FontIcon FontSize="{StaticResource CommandIconSize}" Glyph="&#xE7A6;" />
-                </Button>
-            </Border>
-        </StackPanel>
-
-        <!-- Sync (HeaderToolbar.swift's syncGroup at 888c259): Pull ▾, Push ▾ and Fetch in one capsule, a Group named
-             "Sync" in UI Automation. Pull and Push are split: the button runs the default (Pull in the preferred mode,
-             Push of the current branch), the arrow beside it opens its menu (filled when it opens). Each tooltip sits on
-             a hit-testable wrapper, so a greyed button still says why. Enabled state and tooltips in code. -->
-        <shell:CommandCapsule
-            Grid.Column="6"
-            VerticalAlignment="Center"
-            AutomationProperties.Name="Sync"
-            Orientation="Horizontal">
-            <Border x:Name="PullTip" Background="Transparent">
-                <Button
-                    x:Name="PullButton"
-                    Width="32"
-                    Height="{StaticResource CommandButtonHeight}"
-                    Padding="0"
-                    AutomationProperties.Name="Pull"
-                    CornerRadius="14,0,0,14"
-                    IsEnabled="False">
-                    <FontIcon FontSize="{StaticResource CommandIconSize}" Glyph="&#xE74B;" />
-                </Button>
-            </Border>
-            <Button
-                x:Name="PullOptionsButton"
-                Width="20"
-                Height="{StaticResource CommandButtonHeight}"
-                Padding="0"
-                AutomationProperties.Name="Pull options"
-                CornerRadius="0"
-                IsEnabled="False"
-                ToolTipService.ToolTip="Pull options">
-                <FontIcon FontSize="10" Glyph="&#xE70D;" />
-                <Button.Flyout>
-                    <MenuFlyout x:Name="PullMenu" Placement="BottomEdgeAlignedLeft" />
-                </Button.Flyout>
-            </Button>
-            <Border x:Name="PushTip" Background="Transparent">
-                <Button
-                    x:Name="PushButton"
-                    Width="32"
-                    Height="{StaticResource CommandButtonHeight}"
-                    Padding="0"
-                    AutomationProperties.Name="Push"
-                    CornerRadius="0"
-                    IsEnabled="False">
-                    <FontIcon FontSize="{StaticResource CommandIconSize}" Glyph="&#xE74A;" />
-                </Button>
-            </Border>
-            <Button
-                x:Name="PushOptionsButton"
-                Width="20"
-                Height="{StaticResource CommandButtonHeight}"
-                Padding="0"
-                AutomationProperties.Name="Push options"
-                CornerRadius="0"
-                IsEnabled="False"
-                ToolTipService.ToolTip="Push options">
-                <FontIcon FontSize="10" Glyph="&#xE70D;" />
-                <Button.Flyout>
-                    <MenuFlyout x:Name="PushMenu" Placement="BottomEdgeAlignedLeft" />
-                </Button.Flyout>
-            </Button>
-            <Border x:Name="FetchTip" Background="Transparent">
-                <Button
-                    x:Name="FetchButton"
-                    Width="32"
-                    Height="{StaticResource CommandButtonHeight}"
-                    Padding="0"
-                    AutomationProperties.Name="Fetch"
-                    CornerRadius="0,14,14,0"
-                    IsEnabled="False">
-                    <FontIcon FontSize="{StaticResource CommandIconSize}" Glyph="&#xE895;" />
-                </Button>
-            </Border>
-        </shell:CommandCapsule>
-
-        <!-- Stash and Pop (HeaderToolbar.swift's branchGroup; its Create Branch button is not ported yet): Stash every
-             change, Pop the newest stash. One capsule, as History. -->
-        <StackPanel
-            Grid.Column="7"
-            VerticalAlignment="Center"
-            Orientation="Horizontal">
-            <Border x:Name="StashTip" Background="Transparent">
-                <Button
-                    x:Name="StashButton"
-                    Width="32"
-                    Height="{StaticResource CommandButtonHeight}"
-                    Padding="0"
-                    AutomationProperties.Name="Stash"
-                    CornerRadius="14,0,0,14"
-                    IsEnabled="False">
-                    <FontIcon FontSize="{StaticResource CommandIconSize}" Glyph="&#xE896;" />
-                </Button>
-            </Border>
-            <Border x:Name="PopTip" Background="Transparent">
-                <Button
-                    x:Name="PopButton"
-                    Width="32"
-                    Height="{StaticResource CommandButtonHeight}"
-                    Padding="0"
-                    AutomationProperties.Name="Pop"
-                    CornerRadius="0,14,14,0"
-                    IsEnabled="False">
-                    <FontIcon FontSize="{StaticResource CommandIconSize}" Glyph="&#xE898;" />
-                </Button>
-            </Border>
-        </StackPanel>
-
-        <!-- Row Height: pulls down the graphs' row heights (rowDensity, HeaderToolbar.swift's rowHeightItem), its own
-             capsule at the trailing end. Its menu is filled when it opens. -->
-        <DropDownButton
-            x:Name="RowHeightButton"
-            Grid.Column="8"
-            Height="{StaticResource CommandButtonHeight}"
-            Padding="10,0,8,0"
-            VerticalAlignment="Center"
-            AutomationProperties.Name="Row Height"
-            CornerRadius="14"
-            ToolTipService.ToolTip="Row Height">
-            <StackPanel Orientation="Horizontal" Spacing="6">
-                <FontIcon FontSize="{StaticResource CommandIconSize}" Glyph="&#xE8FD;" />
-                <TextBlock
-                    VerticalAlignment="Center"
-                    FontSize="13"
-                    Text="Row Height" />
-            </StackPanel>
-            <DropDownButton.Flyout>
-                <MenuFlyout x:Name="RowHeightMenu" Placement="BottomEdgeAlignedRight" />
-            </DropDownButton.Flyout>
-        </DropDownButton>
-
-        <!-- Tools (HeaderToolbar.swift's aiChatItem and terminalItem at ee39bcc, before Search and Settings, which are
-             not ported yet): AI Chat shows or hides the selected repo tab's chat card, Terminal its terminal drawer
-             (checked while it shows). AI Chat is hidden while Settings › AI "Show AI features" is off; both are greyed
-             on a Welcome tab. AI Chat's sparkles (a path) and the tooltips are set in code, each tooltip on a
-             hit-testable wrapper so a greyed button still says why. -->
-        <StackPanel
-            Grid.Column="9"
             VerticalAlignment="Center"
             Orientation="Horizontal"
             Spacing="8">
+            <!-- History: Undo and Redo of the selected tab's operation journal (HeaderToolbar.swift's historyGroup), one
+                 capsule of two 32×28 icon buttons. Each tooltip sits on a hit-testable wrapper, so a greyed button still
+                 says why. Enabled state and tooltips in code. -->
+            <StackPanel
+                x:Name="HistoryGroup"
+                VerticalAlignment="Center"
+                Orientation="Horizontal">
+                <Border x:Name="UndoTip" Background="Transparent">
+                    <Button
+                        x:Name="UndoButton"
+                        Width="32"
+                        Height="{StaticResource CommandButtonHeight}"
+                        Padding="0"
+                        AutomationProperties.Name="Undo"
+                        CornerRadius="14,0,0,14"
+                        IsEnabled="False">
+                        <FontIcon FontSize="{StaticResource CommandIconSize}" Glyph="&#xE7A7;" />
+                    </Button>
+                </Border>
+                <Border x:Name="RedoTip" Background="Transparent">
+                    <Button
+                        x:Name="RedoButton"
+                        Width="32"
+                        Height="{StaticResource CommandButtonHeight}"
+                        Padding="0"
+                        AutomationProperties.Name="Redo"
+                        CornerRadius="0,14,14,0"
+                        IsEnabled="False">
+                        <FontIcon FontSize="{StaticResource CommandIconSize}" Glyph="&#xE7A6;" />
+                    </Button>
+                </Border>
+            </StackPanel>
+
+            <!-- Sync (HeaderToolbar.swift's syncGroup at 888c259): Pull ▾, Push ▾ and Fetch in one capsule, a Group named
+                 "Sync" in UI Automation. Pull and Push are split: the button runs the default (Pull in the preferred mode,
+                 Push of the current branch), the arrow beside it opens its menu (filled when it opens). Each tooltip sits on
+                 a hit-testable wrapper, so a greyed button still says why. Enabled state and tooltips in code. -->
+            <shell:CommandCapsule
+                x:Name="SyncGroup"
+                VerticalAlignment="Center"
+                AutomationProperties.Name="Sync"
+                Orientation="Horizontal">
+                <Border x:Name="PullTip" Background="Transparent">
+                    <Button
+                        x:Name="PullButton"
+                        Width="32"
+                        Height="{StaticResource CommandButtonHeight}"
+                        Padding="0"
+                        AutomationProperties.Name="Pull"
+                        CornerRadius="14,0,0,14"
+                        IsEnabled="False">
+                        <FontIcon FontSize="{StaticResource CommandIconSize}" Glyph="&#xE74B;" />
+                    </Button>
+                </Border>
+                <Button
+                    x:Name="PullOptionsButton"
+                    Width="20"
+                    Height="{StaticResource CommandButtonHeight}"
+                    Padding="0"
+                    AutomationProperties.Name="Pull options"
+                    CornerRadius="0"
+                    IsEnabled="False"
+                    ToolTipService.ToolTip="Pull options">
+                    <FontIcon FontSize="10" Glyph="&#xE70D;" />
+                    <Button.Flyout>
+                        <MenuFlyout x:Name="PullMenu" Placement="BottomEdgeAlignedLeft" />
+                    </Button.Flyout>
+                </Button>
+                <Border x:Name="PushTip" Background="Transparent">
+                    <Button
+                        x:Name="PushButton"
+                        Width="32"
+                        Height="{StaticResource CommandButtonHeight}"
+                        Padding="0"
+                        AutomationProperties.Name="Push"
+                        CornerRadius="0"
+                        IsEnabled="False">
+                        <FontIcon FontSize="{StaticResource CommandIconSize}" Glyph="&#xE74A;" />
+                    </Button>
+                </Border>
+                <Button
+                    x:Name="PushOptionsButton"
+                    Width="20"
+                    Height="{StaticResource CommandButtonHeight}"
+                    Padding="0"
+                    AutomationProperties.Name="Push options"
+                    CornerRadius="0"
+                    IsEnabled="False"
+                    ToolTipService.ToolTip="Push options">
+                    <FontIcon FontSize="10" Glyph="&#xE70D;" />
+                    <Button.Flyout>
+                        <MenuFlyout x:Name="PushMenu" Placement="BottomEdgeAlignedLeft" />
+                    </Button.Flyout>
+                </Button>
+                <Border x:Name="FetchTip" Background="Transparent">
+                    <Button
+                        x:Name="FetchButton"
+                        Width="32"
+                        Height="{StaticResource CommandButtonHeight}"
+                        Padding="0"
+                        AutomationProperties.Name="Fetch"
+                        CornerRadius="0,14,14,0"
+                        IsEnabled="False">
+                        <FontIcon FontSize="{StaticResource CommandIconSize}" Glyph="&#xE895;" />
+                    </Button>
+                </Border>
+            </shell:CommandCapsule>
+
+            <!-- Branch (HeaderToolbar.swift's branchGroup at d4ecc67): Create Branch (the Create Branch form at HEAD), Stash
+                 every change, Pop the newest stash. One capsule, as History. Create Branch's icon (a path) in code. -->
+            <StackPanel
+                x:Name="BranchGroup"
+                VerticalAlignment="Center"
+                Orientation="Horizontal">
+                <Border x:Name="CreateBranchTip" Background="Transparent">
+                    <Button
+                        x:Name="CreateBranchButton"
+                        Width="32"
+                        Height="{StaticResource CommandButtonHeight}"
+                        Padding="0"
+                        AutomationProperties.Name="Create Branch"
+                        CornerRadius="14,0,0,14"
+                        IsEnabled="False">
+                        <Path
+                            x:Name="CreateBranchIcon"
+                            Width="{StaticResource CommandIconSize}"
+                            Height="{StaticResource CommandIconSize}"
+                            Stroke="{ThemeResource ButtonForeground}"
+                            StrokeThickness="1.6" />
+                    </Button>
+                </Border>
+                <Border x:Name="StashTip" Background="Transparent">
+                    <Button
+                        x:Name="StashButton"
+                        Width="32"
+                        Height="{StaticResource CommandButtonHeight}"
+                        Padding="0"
+                        AutomationProperties.Name="Stash"
+                        CornerRadius="0"
+                        IsEnabled="False">
+                        <FontIcon FontSize="{StaticResource CommandIconSize}" Glyph="&#xE896;" />
+                    </Button>
+                </Border>
+                <Border x:Name="PopTip" Background="Transparent">
+                    <Button
+                        x:Name="PopButton"
+                        Width="32"
+                        Height="{StaticResource CommandButtonHeight}"
+                        Padding="0"
+                        AutomationProperties.Name="Pop"
+                        CornerRadius="0,14,14,0"
+                        IsEnabled="False">
+                        <FontIcon FontSize="{StaticResource CommandIconSize}" Glyph="&#xE898;" />
+                    </Button>
+                </Border>
+            </StackPanel>
+
+            <!-- Row Height: pulls down the graphs' row heights (rowDensity, HeaderToolbar.swift's rowHeightItem), its own
+                 capsule at the trailing end. Its menu is filled when it opens. -->
+            <DropDownButton
+                x:Name="RowHeightButton"
+                Height="{StaticResource CommandButtonHeight}"
+                Padding="10,0,8,0"
+                VerticalAlignment="Center"
+                AutomationProperties.Name="Row Height"
+                CornerRadius="14"
+                ToolTipService.ToolTip="Row Height">
+                <StackPanel Orientation="Horizontal" Spacing="6">
+                    <FontIcon FontSize="{StaticResource CommandIconSize}" Glyph="&#xE8FD;" />
+                    <TextBlock
+                        VerticalAlignment="Center"
+                        FontSize="13"
+                        Text="Row Height" />
+                </StackPanel>
+                <DropDownButton.Flyout>
+                    <MenuFlyout x:Name="RowHeightMenu" Placement="BottomEdgeAlignedRight" />
+                </DropDownButton.Flyout>
+            </DropDownButton>
+
+            <!-- Tools (HeaderToolbar.swift's toolsGroup at d4ecc67), each its own capsule: AI Chat shows or hides the
+                 selected repo tab's chat card, Terminal its terminal drawer (checked while it shows). AI Chat is hidden
+                 while Settings › AI "Show AI features" is off; both are greyed on a Welcome tab. AI Chat's sparkles (a
+                 path) and the tooltips are set in code, each tooltip on a hit-testable wrapper so a greyed button still
+                 says why. -->
             <Border x:Name="AIChatTip" Background="Transparent">
                 <Button
                     x:Name="AIChatButton"
@@ -376,6 +394,30 @@
                     IsEnabled="False">
                     <FontIcon FontSize="{StaticResource CommandIconSize}" Glyph="&#xE756;" />
                 </ToggleButton>
+            </Border>
+            <!-- Command Palette and Settings (HeaderToolbar.swift's searchItem and settingsItem at d4ecc67): open the palette
+                 over the window and the Settings window. Tooltips in code. -->
+            <Border x:Name="PaletteTip" Background="Transparent">
+                <Button
+                    x:Name="PaletteButton"
+                    Width="32"
+                    Height="{StaticResource CommandButtonHeight}"
+                    Padding="0"
+                    AutomationProperties.Name="Command Palette"
+                    CornerRadius="14">
+                    <FontIcon FontSize="{StaticResource CommandIconSize}" Glyph="&#xE721;" />
+                </Button>
+            </Border>
+            <Border x:Name="SettingsTip" Background="Transparent">
+                <Button
+                    x:Name="SettingsButton"
+                    Width="32"
+                    Height="{StaticResource CommandButtonHeight}"
+                    Padding="0"
+                    AutomationProperties.Name="Settings"
+                    CornerRadius="14">
+                    <FontIcon FontSize="{StaticResource CommandIconSize}" Glyph="&#xE713;" />
+                </Button>
             </Border>
         </StackPanel>
     </Grid>
