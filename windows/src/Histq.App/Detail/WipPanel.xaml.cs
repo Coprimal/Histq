@@ -4,9 +4,11 @@ using Histq.App.Repo;
 using Histq.App.Shell;
 using Histq.App.Shell.Dialogs;
 using Histq.App.Shell.Tabs;
+using Histq.App.Support;
 using Histq.App.Terminal;
 using Histq.App.Theme;
 using Histq.Core;
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
@@ -44,6 +46,12 @@ namespace Histq.App.Detail;
 /// reword editor keep Ctrl+Enter) or with a dialog up. On a focused Unstaged or Staged row, Stage File (S) and Unstage
 /// File (U) stage or unstage it (a folder row: its files).
 /// </para>
+/// <para>
+/// Appearance (ported from WIPPanel.swift at d4ecc67, each followed live): the commit box at the bottom or, with
+/// commitBoxPosition "top", above every card; the Staged card below Unstaged or, with stagedPosition "above", above it;
+/// with showFileSizes (on by default) the Unstaged rows show each file's size on disk, read off the UI thread with each
+/// status read (none for a deleted file or a folder).
+/// </para>
 /// </summary>
 public sealed partial class WipPanel : UserControl
 {
@@ -60,6 +68,9 @@ public sealed partial class WipPanel : UserControl
     /// <summary>The conflicted card fits its rows up to this many, then they scroll (FitFilesScroll.maxRows).</summary>
     private const double ConflictedMaxRows = 6.5;
 
+    /// <summary>The most Unstaged files whose sizes are read (the first ones listed).</summary>
+    private const int SizesLimit = 2000;
+
     private readonly RepoTabSession _session;
     private readonly WipCard _conflicted;
     private readonly WipCard _unstaged;
@@ -73,6 +84,24 @@ public sealed partial class WipPanel : UserControl
     private readonly HashSet<WriteKey> _held = [];
 
     private readonly ShortcutStore _shortcuts;
+
+    private readonly Preferences _preferences;
+    private readonly DispatcherQueue _dispatcher;
+
+    /// <summary>commitBoxPosition "top": the commit box above the cards.</summary>
+    private bool _commitOnTop;
+
+    /// <summary>stagedPosition "above": the Staged card above Unstaged.</summary>
+    private bool _stagedAbove;
+
+    /// <summary>showFileSizes: the Unstaged rows show their sizes.</summary>
+    private bool _showsSizes;
+
+    /// <summary>The Unstaged files' sizes shown (by path); null for none.</summary>
+    private Dictionary<string, long>? _sizes;
+
+    /// <summary>New for each sizes read: an older read's sizes are dropped (and its read stops).</summary>
+    private int _sizesRead;
 
     /// <summary>The window's root while the panel is loaded: its keys come through there.</summary>
     private UIElement? _keyRoot;
@@ -89,10 +118,16 @@ public sealed partial class WipPanel : UserControl
     /// <param name="session">The tab's session: its status, writes, draft and open file.</param>
     /// <param name="tree">The rows show as a tree (fileListMode), else as paths.</param>
     /// <param name="shortcuts">The app's keys.</param>
-    internal WipPanel(RepoTabSession session, bool tree, ShortcutStore shortcuts)
+    /// <param name="preferences">The app's preferences: the commit box's and the Staged card's places, the sizes.</param>
+    internal WipPanel(RepoTabSession session, bool tree, ShortcutStore shortcuts, Preferences preferences)
     {
         _session = session;
         _shortcuts = shortcuts;
+        _preferences = preferences;
+        _dispatcher = DispatcherQueue.GetForCurrentThread();
+        _commitOnTop = preferences.Get<string>(PrefKey.CommitBoxPosition) == "top";
+        _stagedAbove = preferences.Get<string>(PrefKey.StagedPosition) == "above";
+        _showsSizes = preferences.Get<bool>(PrefKey.ShowFileSizes);
         InitializeComponent();
         Func<string> root = () => session.WorktreeRoot;
         _conflicted = new WipCard("Conflicted", ConflictedGlyph, "No conflicts left", tree, root);
@@ -101,7 +136,7 @@ public sealed partial class WipPanel : UserControl
         ConflictedCard.Child = _conflicted;
         UnstagedCard.Child = _unstaged;
         StagedCard.Child = _staged;
-        ConflictedCard.MaxHeight = PaletteResources.Double("CardHeaderHeight") + (FileListView.RowHeight * ConflictedMaxRows) + 8;
+        SizeConflictedCard();
         _commitBox = new CommitBox(session, shortcuts);
         CommitCard.Child = _commitBox;
 
@@ -136,6 +171,8 @@ public sealed partial class WipPanel : UserControl
         _commitBox.ToastRequested += (title, detail) => ToastRequested?.Invoke(title, detail);
         _session.WritesChanged += OnWritesChanged;
         _shortcuts.Changed += _commitBox.ShowShortcuts;
+        WindowManager.PreferenceChanged += OnPreferenceChanged;
+        TextScale.Changed += OnTextScaleChanged;
         Loaded += (_, _) =>
         {
             StopKeys();
@@ -145,6 +182,58 @@ public sealed partial class WipPanel : UserControl
             root.PreviewKeyDown += OnRootPreviewKeyDown;
         };
         Unloaded += (_, _) => StopKeys();
+    }
+
+    /// <summary>The text size changed: the cards' titles and counts take it (SectionCard.swift at d4ecc67; the rows
+    /// follow it in their lists) and the conflicted card its height. UI thread.</summary>
+    private void OnTextScaleChanged()
+    {
+        _conflicted.ApplyTextScale();
+        _unstaged.ApplyTextScale();
+        _staged.ApplyTextScale();
+        SizeConflictedCard();
+    }
+
+    /// <summary>The conflicted card fits its rows up to <see cref="ConflictedMaxRows"/> at the text size now.</summary>
+    private void SizeConflictedCard() =>
+        ConflictedCard.MaxHeight = PaletteResources.Double("CardHeaderHeight")
+            + (FileListView.ScaledRowHeight * ConflictedMaxRows) + 8;
+
+    /// <summary>
+    /// A preference was written (<see cref="WindowManager.PreferenceChanged"/>, on the write worker): a change of the
+    /// commit box's or the Staged card's place moves the cards, of the sizes reads or drops them. The value is read
+    /// here and applied on the UI thread.
+    /// </summary>
+    private void OnPreferenceChanged(PrefKey key)
+    {
+        switch (key)
+        {
+            case PrefKey.CommitBoxPosition:
+                bool top = _preferences.Get<string>(PrefKey.CommitBoxPosition) == "top";
+                _dispatcher.TryEnqueue(() => Follow(() => _commitOnTop = top));
+                break;
+            case PrefKey.StagedPosition:
+                bool above = _preferences.Get<string>(PrefKey.StagedPosition) == "above";
+                _dispatcher.TryEnqueue(() => Follow(() => _stagedAbove = above));
+                break;
+            case PrefKey.ShowFileSizes:
+                bool sizes = _preferences.Get<bool>(PrefKey.ShowFileSizes);
+                _dispatcher.TryEnqueue(() => Follow(() => _showsSizes = sizes));
+                break;
+        }
+    }
+
+    /// <summary>Takes a preference's new value (<paramref name="set"/>), then draws the cards and reads the sizes again.
+    /// UI thread.</summary>
+    private void Follow(Action set)
+    {
+        if (_released)
+            return;
+        set();
+        if (_status is null)
+            return;
+        Draw();
+        _ = ReadSizesAsync();
     }
 
     private void StopKeys()
@@ -265,6 +354,7 @@ public sealed partial class WipPanel : UserControl
         (_, List<FileChange> unstaged, List<FileChange> staged) = Lists(_status, _session.Moves);
         _commitBox.Show(staged.Count, unstaged.Count + staged.Count);
         Draw();
+        _ = ReadSizesAsync();
     }
 
     /// <summary>The status the cards list now (the last data's); null before the first.</summary>
@@ -273,10 +363,16 @@ public sealed partial class WipPanel : UserControl
     /// <summary>New data: the cards list its status when it changed (by value); true then. UI thread.</summary>
     internal bool Refresh(GraphData data)
     {
+        // Each status read reads the sizes again: a file's size can change while its status does not.
         if (Equals(data.Snapshot.Status, _status))
+        {
+            _ = ReadSizesAsync();
             return false;
+        }
+
         _status = data.Snapshot.Status;
         Draw();
+        _ = ReadSizesAsync();
         return true;
     }
 
@@ -325,6 +421,8 @@ public sealed partial class WipPanel : UserControl
         StopKeys();
         _shortcuts.Changed -= _commitBox.ShowShortcuts;
         _session.WritesChanged -= OnWritesChanged;
+        WindowManager.PreferenceChanged -= OnPreferenceChanged;
+        TextScale.Changed -= OnTextScaleChanged;
     }
 
     /// <summary>
@@ -429,16 +527,17 @@ public sealed partial class WipPanel : UserControl
         bool hasUnstaged = _unstagedFiles.Count > 0;
         bool hasStaged = _stagedFiles.Count > 0;
         bool commit = hasStaged || _commitBox.IsAmending;
-        var gap = new GridLength(RepoLayoutMetrics.Gap);
-        var none = new GridLength(0);
         var star = new GridLength(1, GridUnitType.Star);
-        SetRow(ConflictedRow, conflicts ? GridLength.Auto : none);
-        SetRow(ConflictedGap, conflicts ? gap : none);
-        SetRow(UnstagedRow, hasUnstaged || !hasStaged ? star : GridLength.Auto);
-        SetRow(StagedGap, hasStaged ? gap : none);
-        SetRow(StagedRow, hasStaged ? star : none);
-        SetRow(CommitGap, commit ? gap : none);
-        SetRow(CommitRow, commit ? GridLength.Auto : none);
+        var unstagedCard = (UnstagedCard, true, hasUnstaged || !hasStaged ? star : GridLength.Auto);
+        var stagedCard = (StagedCard, hasStaged, star);
+        (FrameworkElement, bool, GridLength)[] order =
+        [
+            (ConflictedCard, conflicts, GridLength.Auto),
+            _stagedAbove ? stagedCard : unstagedCard,
+            _stagedAbove ? unstagedCard : stagedCard,
+        ];
+        (FrameworkElement, bool, GridLength) commitCard = (CommitCard, commit, GridLength.Auto);
+        Arrange(_commitOnTop ? [commitCard, .. order] : [.. order, commitCard]);
         SetShown(ConflictedCard, conflicts);
         SetShown(StagedCard, hasStaged);
         SetShown(CommitCard, commit);
@@ -450,6 +549,104 @@ public sealed partial class WipPanel : UserControl
         bool unstaging = Busy(new WriteKey(WriteAction.UnstageAll));
         _unstageAll.Show(unstaging, hasStaged && !unstaging);
         _commitBox.SetStaged(_stagedFiles.Count, _unstagedFiles.Count + _stagedFiles.Count);
+    }
+
+    /// <summary>
+    /// Puts the four cards in <paramref name="cards"/>' order (the commit box at the top or the bottom, the Staged card
+    /// above or below Unstaged, WIPPanel.swift body at d4ecc67): card <c>i</c> in grid row <c>2i</c> at its height when
+    /// shown (else 0), and the gap row above it only between two shown cards.
+    /// </summary>
+    private void Arrange((FrameworkElement Card, bool Shown, GridLength Height)[] cards)
+    {
+        var gap = new GridLength(RepoLayoutMetrics.Gap);
+        var none = new GridLength(0);
+        bool above = false;
+        for (int index = 0; index < cards.Length; index++)
+        {
+            (FrameworkElement card, bool shown, GridLength height) = cards[index];
+            if (index > 0)
+                SetRow(CardsGrid.RowDefinitions[(2 * index) - 1], shown && above ? gap : none);
+            SetRow(CardsGrid.RowDefinitions[2 * index], shown ? height : none);
+            if (Grid.GetRow(card) != 2 * index)
+                Grid.SetRow(card, 2 * index);
+            above |= shown;
+        }
+    }
+
+    /// <summary>
+    /// The Unstaged files' sizes on disk (WIPPanel.sizes at d4ecc67), read off the UI thread and shown when this is
+    /// still the last read and the sizes are on; with the sizes off, none (nothing read). Never faults.
+    /// </summary>
+    private async Task ReadSizesAsync()
+    {
+        int token = ++_sizesRead;
+        if (!_showsSizes)
+        {
+            ShowSizes(null);
+            return;
+        }
+
+        // The first SizesLimit files, copied here: Draw replaces the list while the read runs.
+        List<FileChange> files = [.. _unstagedFiles.Take(SizesLimit)];
+        string root = _session.WorktreeRoot;
+        // A share's root is never read: a file call there connects to the host (and sends the user's credentials).
+        if (files.Count == 0 || !Path.IsPathFullyQualified(root) || PathFlavor.Host.IsUncOrDevice(root))
+            return;
+        try
+        {
+            Dictionary<string, long> sizes = await Task.Run(() => Sizes(files, root, () => Volatile.Read(ref _sizesRead) != token));
+            // Resumed on the UI thread.
+            if (!_released && token == _sizesRead && _showsSizes)
+                ShowSizes(sizes);
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("WipPanel.ReadSizesAsync (sizes not shown)", error);
+        }
+    }
+
+    /// <summary>Shows <paramref name="sizes"/> on the Unstaged rows unless the same ones show.</summary>
+    private void ShowSizes(Dictionary<string, long>? sizes)
+    {
+        bool same = sizes is null
+            ? _sizes is null
+            : _sizes is not null && _sizes.Count == sizes.Count
+                && sizes.All(entry => _sizes.TryGetValue(entry.Key, out long size) && size == entry.Value);
+        if (same)
+            return;
+        _sizes = sizes;
+        _unstaged.List.SetSizes(sizes);
+    }
+
+    /// <summary>The size on disk of each of <paramref name="files"/> under <paramref name="root"/>, by path; none for a
+    /// deleted file, a submodule, a folder, a path that is not safe, one below a linked folder or that is a link itself
+    /// (never followed: it could lead outside the worktree or to a share), or a file gone or unreadable since. Stops
+    /// when <paramref name="superseded"/> (a newer read runs). Off the UI thread.</summary>
+    private static Dictionary<string, long> Sizes(List<FileChange> files, string root, Func<bool> superseded)
+    {
+        var sizes = new Dictionary<string, long>(StringComparer.Ordinal);
+        var folders = new Dictionary<string, RepoPath.EntryKind>(PathFlavor.Host.KeyComparer);
+        foreach (FileChange file in files)
+        {
+            if (superseded())
+                break;
+            if (file.Kind == FileChangeKind.Deleted || file.IsSubmodule || !RepoPath.IsSafe(file.Path))
+                continue;
+            try
+            {
+                if (RepoPath.IsBelowLink(root, file.Path, folders, leaf: true))
+                    continue;
+                var info = new FileInfo(Path.Join(root, file.Path));
+                if (info.Exists && !info.Attributes.HasFlag(FileAttributes.ReparsePoint))
+                    sizes[file.Path] = info.Length;
+            }
+            catch (Exception)
+            {
+                // One entry that cannot be read shows no size; the others still do.
+            }
+        }
+
+        return sizes;
     }
 
     private static void SetRow(RowDefinition row, GridLength height)
@@ -779,6 +976,7 @@ public sealed partial class WipPanel : UserControl
     /// <see cref="FileListView"/> rows (FilesCard's parts; no search, as on the Mac).</summary>
     private sealed partial class WipCard : Grid
     {
+        private readonly TextBlock _title;
         private readonly TextBlock _count;
         private readonly Button _mode;
 
@@ -787,8 +985,10 @@ public sealed partial class WipPanel : UserControl
             RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
             Grid header = FilesCard.Header(glyph, title, 5);
+            _title = (TextBlock)header.Children[1];
             _count = new TextBlock { FontSize = 12, Opacity = 0.6, VerticalAlignment = VerticalAlignment.Center };
             Grid.SetColumn(_count, 2);
+            ApplyTextScale();
             Buttons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
             Grid.SetColumn(Buttons, 3);
             _mode = FilesCard.HeaderButton(tree ? TreeGlyph : PathsGlyph, ModeName(tree), 4);
@@ -825,6 +1025,13 @@ public sealed partial class WipPanel : UserControl
             if (!string.Equals(_count.Text, count, StringComparison.Ordinal))
                 _count.Text = count;
             List.Update(files, open);
+        }
+
+        /// <summary>The title and the count at the text size now. UI thread.</summary>
+        internal void ApplyTextScale()
+        {
+            TextScale.Apply(_title);
+            TextScale.Apply(_count);
         }
 
         internal void SetTree(bool tree)

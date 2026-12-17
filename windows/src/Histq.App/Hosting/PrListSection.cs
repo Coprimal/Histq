@@ -16,6 +16,8 @@
 // - "Keychain" reads "Windows Credential Manager"; Connect and Reconnect open Settings › Integrations through the
 //   caller's action (WindowManager.OpenSettings("integrations")).
 // - The selection lives here until the session keeps the open item (task 8.2): ShowSelection follows it from outside.
+// - The rows, the empty texts and the error rows follow the text size (TextScale, PRListSection.swift at d4ecc67); the
+//   avatar keeps its 16 epx and a row its 28 epx (SidebarMetrics.rowHeight: 28 at every size).
 // - Not ported: the DEBUG `-HistqToggleCard` probe, the UITiming log lines, and the reload when a list is shown again
 //   in Settings (the sections are read once at launch here).
 using System.Globalization;
@@ -24,6 +26,7 @@ using Histq.App.Repo;
 using Histq.App.Settings;
 using Histq.App.Shell.Tabs;
 using Histq.App.Sidebar;
+using Histq.App.Support;
 using Histq.App.Theme;
 using Histq.Core;
 using Microsoft.UI.Dispatching;
@@ -238,6 +241,32 @@ internal sealed class PrListSection
         }
     }
 
+    /// <summary>The cards' empty texts, error rows and rows at the text size now (the sidebar calls it when it changes
+    /// and as it loads). UI thread.</summary>
+    internal void ApplyTextScale()
+    {
+        foreach (ListCard card in _cards.Values)
+        {
+            TextScale.Apply(card.EmptyText);
+            TextScale.Apply(card.ErrorHost);
+            foreach (RowView row in card.RowViews)
+                ScaleRow(row);
+        }
+    }
+
+    /// <summary>A row's texts and icons at the text size, the Draft capsule as tall as its text needs
+    /// (PRListSection.swift 367 at d4ecc67); its avatar (the first part) keeps its size, as on the Mac
+    /// (HostedRowView.avatarSize).</summary>
+    private static void ScaleRow(RowView row)
+    {
+        foreach (UIElement part in row.Content.Children.Skip(1))
+        {
+            TextScale.Apply(part);
+            if (part is Border { Child: TextBlock } draft)
+                draft.Height = TextScale.Scaled(16);
+        }
+    }
+
     /// <summary>The list's state and its rows' checks now: its rows are made again only when either changed.</summary>
     private void UpdateList(ListCard card, HostingStore store, HostingKind kind)
     {
@@ -426,6 +455,7 @@ internal sealed class PrListSection
             TextWrapping = TextWrapping.Wrap,
             Visibility = Visibility.Collapsed,
         };
+        TextScale.Apply(empty);
         var bars = new StackPanel { IsHitTestVisible = false };
         AutomationProperties.SetAccessibilityView(bars, AccessibilityView.Raw);
         double[] fractions = list == HostingList.AllOpen ? [0.7, 0.5, 0.6] : [0.6, 0.45];
@@ -582,6 +612,7 @@ internal sealed class PrListSection
             panel.Children.Add(reconnect);
         }
 
+        TextScale.Apply(panel);
         return panel;
     }
 
@@ -680,6 +711,7 @@ internal sealed class PrListSection
         };
         // Also its look and its UI Automation name (Restyle).
         SetChecks(view, checks);
+        ScaleRow(view);
         return view;
     }
 
@@ -720,6 +752,7 @@ internal sealed class PrListSection
             Grid.SetColumn(icon, 4);
             row.Content.Children.Add(icon);
             row.ChecksIcon = icon;
+            TextScale.Apply(icon);
         }
 
         Restyle(row);

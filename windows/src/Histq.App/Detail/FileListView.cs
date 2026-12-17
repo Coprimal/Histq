@@ -4,6 +4,7 @@ using Histq.App.Shell;
 using Histq.App.Shell.Dialogs;
 using Histq.App.Shell.Tabs;
 using Histq.App.Sidebar;
+using Histq.App.Support;
 using Histq.App.Theme;
 using Histq.Core;
 using Microsoft.UI;
@@ -42,8 +43,9 @@ internal sealed partial class FileListRow
 
     public required string AutomationName { get; init; }
 
-    /// <summary>The file's size, or a folder's total (sizes shown only when the list was given them).</summary>
-    public long? Size { get; init; }
+    /// <summary>The file's size, or a folder's total (sizes shown only when the list was given them); set again in place
+    /// when only the sizes change (<see cref="FileListView.SetSizes"/>).</summary>
+    public long? Size { get; set; }
 }
 
 /// <summary>A row's action button (the WIP cards' stage, unstage, discard): its glyph, its name (its tooltip and UI
@@ -70,11 +72,19 @@ internal sealed record FileRowAction(string Glyph, string Name, bool Busy, Actio
 /// (<see cref="FileRowView"/>) and given its row as the container is reused, so a commit with thousands of files does
 /// not make thousands of elements.
 /// </para>
+/// <para>
+/// The rows follow the text size live (<see cref="TextScale"/>, FileListView.swift at d4ecc67): their texts scale and a
+/// row is <see cref="ScaledRowHeight"/> tall; the list follows it while loaded.
+/// </para>
 /// </summary>
 internal sealed partial class FileListView : Grid
 {
     /// <summary>A row's height: the Mac's 26 at the regular text size.</summary>
     internal const double RowHeight = 26;
+
+    /// <summary>A row's height at the current text size: 26 unless a line of text and 5 above and below need more
+    /// (FileListView.rowHeight at d4ecc67: 26 / 26 / 28).</summary>
+    internal static double ScaledRowHeight => TextScale.RowHeight(RowHeight);
 
     private readonly ListView _list;
     private readonly TextBlock _empty;
@@ -110,6 +120,42 @@ internal sealed partial class FileListView : Grid
         };
         Children.Add(_list);
         Children.Add(_empty);
+        Loaded += (_, _) =>
+        {
+            TextScale.Changed -= OnTextScaleChanged;
+            TextScale.Changed += OnTextScaleChanged;
+            OnTextScaleChanged();
+        };
+        Unloaded += (_, _) => TextScale.Changed -= OnTextScaleChanged;
+    }
+
+    /// <summary>The text size now: the empty text and the realized rows take it (a row shown later takes it as it is
+    /// shown). UI thread.</summary>
+    private void OnTextScaleChanged()
+    {
+        double size = TextScale.Scaled(13);
+        if (_empty.FontSize != size)
+            _empty.FontSize = size;
+        if (_list.ItemsPanelRoot is not { } panel)
+            return;
+        foreach (UIElement child in panel.Children)
+        {
+            if (child is ListViewItem { Tag: FileRowView view } container)
+                SizeContainer(container, view);
+        }
+    }
+
+    /// <summary>The container's height and its row element's texts at the current text size.</summary>
+    private static void SizeContainer(ListViewItem container, FileRowView view)
+    {
+        double height = ScaledRowHeight;
+        if (container.Height != height)
+        {
+            container.MinHeight = height;
+            container.Height = height;
+        }
+
+        view.ApplyTextSize();
     }
 
     /// <summary>A file row was clicked (or Enter / Space on it): its file.</summary>
@@ -185,7 +231,8 @@ internal sealed partial class FileListView : Grid
     /// <summary>
     /// Lists <paramref name="files"/> (raw) in place, with the file at <paramref name="selectedPath"/> selected: the
     /// same files (by value) only show their action buttons again (<see cref="RefreshActions"/>); other files are
-    /// listed at the scroll position the list had (a stage click in a long list does not jump to its top). UI thread.
+    /// listed at the scroll position the list had (a stage click in a long list does not jump to its top), with the
+    /// sizes the list has (<see cref="SetSizes"/>). UI thread.
     /// </summary>
     internal void Update(IReadOnlyList<FileChange> files, string? selectedPath)
     {
@@ -196,11 +243,38 @@ internal sealed partial class FileListView : Grid
             return;
         }
 
+        _files = files;
+        _selectedPath = selectedPath;
+        RebuildInPlace();
+    }
+
+    /// <summary>Shows <paramref name="sizes"/> by path (null: none) on the listed rows in place (the WIP's Unstaged card,
+    /// PrefKey.showFileSizes): the same rows keep their containers, scroll and focus; only the realized rows whose size
+    /// changed are drawn again. UI thread.</summary>
+    internal void SetSizes(IReadOnlyDictionary<string, long>? sizes)
+    {
+        if (ReferenceEquals(sizes, _sizes))
+            return;
+        _sizes = sizes;
+        for (int index = 0; index < _rows.Count; index++)
+        {
+            FileListRow row = _rows[index];
+            long? size = row.File is null
+                ? FolderSize(row.Path, sizes)
+                : sizes is not null && sizes.TryGetValue(row.Path, out long found) ? found : null;
+            if (size == row.Size)
+                continue;
+            row.Size = size;
+            if (_list.ContainerFromIndex(index) is ListViewItem { Tag: FileRowView view })
+                view.Show(row, this);
+        }
+    }
+
+    /// <summary>The rows made again at the scroll position the list had.</summary>
+    private void RebuildInPlace()
+    {
         ScrollViewer? scroll = FindScrollViewer(_list);
         double offset = scroll?.VerticalOffset ?? 0;
-        _files = files;
-        _sizes = null;
-        _selectedPath = selectedPath;
         Rebuild();
         if (scroll is null || offset <= 0)
             return;
@@ -391,8 +465,8 @@ internal sealed partial class FileListView : Grid
             {
                 Content = view,
                 Tag = view,
-                MinHeight = RowHeight,
-                Height = RowHeight,
+                MinHeight = ScaledRowHeight,
+                Height = ScaledRowHeight,
                 Padding = new Thickness(0),
                 HorizontalContentAlignment = HorizontalAlignment.Stretch,
                 VerticalContentAlignment = VerticalAlignment.Stretch,
@@ -415,6 +489,7 @@ internal sealed partial class FileListView : Grid
 
         if (!ReferenceEquals(container.Content, view))
             container.Content = view;
+        SizeContainer(container, view);
         view.Show(row, this);
         AutomationProperties.SetName(container, row.AutomationName);
         args.Handled = true;
@@ -595,6 +670,9 @@ internal sealed partial class FileRowView : Grid
     private FileListRow? _row;
     private FileListView? _owner;
 
+    /// <summary>The text size the texts were last set for.</summary>
+    private TextSize _textSize = TextSize.Regular;
+
     public FileRowView()
     {
         ColumnSpacing = 6;
@@ -653,6 +731,20 @@ internal sealed partial class FileRowView : Grid
     }
 
     private static Brush Secondary => s_secondary ??= PaletteResources.Brush("GraphSecondaryTextBrush");
+
+    /// <summary>The texts at the current text size (FileRow at d4ecc67: body text, the size a caption). UI
+    /// thread.</summary>
+    internal void ApplyTextSize()
+    {
+        if (_textSize == TextScale.Size)
+            return;
+        _textSize = TextScale.Size;
+        double body = TextScale.Scaled(13);
+        _glyph.FontSize = body;
+        _name.FontSize = body;
+        _folder.FontSize = body;
+        _size.FontSize = TextScale.Scaled(11);
+    }
 
     /// <summary>Shows <paramref name="row"/> of <paramref name="owner"/>. UI thread.</summary>
     internal void Show(FileListRow row, FileListView owner)

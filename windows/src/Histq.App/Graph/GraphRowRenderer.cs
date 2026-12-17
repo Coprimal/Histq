@@ -1,4 +1,5 @@
 using System.Numerics;
+using Histq.App.Support;
 using Histq.App.Theme;
 using Histq.Core;
 using Microsoft.Graphics.Canvas;
@@ -11,12 +12,14 @@ namespace Histq.App.Graph;
 
 /// <summary>
 /// Sizes of the graph from the row height (the rowDensity preference) and its lane colors (ported from GraphMetrics in
-/// App/Graph/GraphRowDrawing.swift at 6fa6d40, at the Regular text size). The band, the selection and the node share
-/// one height, centered in the row with a 3 epx gap above and below where the lane lines run between two rows. A graph
-/// column too narrow for its lanes folds them continuously (<see cref="DrawnX"/>).
+/// App/Graph/GraphRowDrawing.swift at 6fa6d40). The band, the selection and the node share one height, centered in the
+/// row with a 3 epx gap above and below where the lane lines run between two rows. A graph column too narrow for its
+/// lanes folds them continuously (<see cref="DrawnX"/>). The text size (textSize) sets the rows' fonts and makes a
+/// short row taller (<see cref="WithTextSize"/>, GraphMetrics.init at d4ecc67).
 /// </summary>
 /// <param name="Gradient">The Gradient lane colors (laneColors), one per column, with 2 epx lines; else Vivid.</param>
-internal sealed record GraphMetrics(double RowHeight, bool Gradient = false)
+/// <param name="FontSize">The rows' body text (TextSize.bodySize): 13 at Regular.</param>
+internal sealed record GraphMetrics(double RowHeight, bool Gradient = false, double FontSize = 13)
 {
     /// <summary>The default density: 30 epx rows, Vivid.</summary>
     public static GraphMetrics Regular { get; } = new(30);
@@ -42,6 +45,15 @@ internal sealed record GraphMetrics(double RowHeight, bool Gradient = false)
             _ => 30,
         },
         gradient);
+
+    /// <summary>These metrics at the current text size (<see cref="TextScale"/>): its body text, and a row at least one
+    /// line of it with 5 epx above and below (Compact 28 at Large); the same at Regular.</summary>
+    public GraphMetrics WithTextSize() =>
+        this with { RowHeight = TextScale.RowHeight(RowHeight), FontSize = TextScale.BodySize };
+
+    /// <summary>Captions and counts (a WIP row's change glyphs): 11 at Regular, scaled with
+    /// <see cref="FontSize"/>.</summary>
+    public double CaptionSize => TextScale.Scaled(11, FontSize);
 
     /// <summary>Vivid lines 1.5 epx, Gradient 2.</summary>
     public float LineWidth => Gradient ? 2f : 1.5f;
@@ -292,9 +304,9 @@ internal sealed class GraphRowRenderer : IDisposable
     // A WIP or stash node's outline: 2.5 on, 2.5 off at 1.5 epx.
     private readonly CanvasStrokeStyle _nodeDashed = new() { CustomDashStyle = [2.5f / 1.5f, 2.5f / 1.5f] };
 
-    private readonly CanvasTextFormat _textFormat = NewTextFormat(italic: false);
+    private CanvasTextFormat _textFormat;
 
-    private readonly CanvasTextFormat _italicFormat = NewTextFormat(italic: true);
+    private CanvasTextFormat _italicFormat;
 
     private readonly CanvasGeometry?[] _bends = new CanvasGeometry?[4];
 
@@ -305,18 +317,29 @@ internal sealed class GraphRowRenderer : IDisposable
     {
         Metrics = metrics;
         _dashed = NewDashed(metrics.LineWidth);
+        _textFormat = NewTextFormat(italic: false, metrics.FontSize);
+        _italicFormat = NewTextFormat(italic: true, metrics.FontSize);
     }
 
     public GraphMetrics Metrics { get; private set; }
 
-    /// <summary>Draws with <paramref name="metrics"/> from now on (a row density or lane color change). UI thread,
-    /// between two draws.</summary>
+    /// <summary>Draws with <paramref name="metrics"/> from now on (a row density, lane color or text size change). UI
+    /// thread, between two draws.</summary>
     public void SetMetrics(GraphMetrics metrics)
     {
         if (metrics == Metrics)
             return;
         bool lineChanged = metrics.LineWidth != Metrics.LineWidth;
+        bool fontChanged = metrics.FontSize != Metrics.FontSize;
         Metrics = metrics;
+        if (fontChanged)
+        {
+            _textFormat.Dispose();
+            _italicFormat.Dispose();
+            _textFormat = NewTextFormat(italic: false, metrics.FontSize);
+            _italicFormat = NewTextFormat(italic: true, metrics.FontSize);
+        }
+
         ResetDeviceResources();
         if (lineChanged)
         {
@@ -468,17 +491,17 @@ internal sealed class GraphRowRenderer : IDisposable
         {
             layout.SetFontFamily(index, 1, IconFont);
             layout.SetFontStyle(index, 1, Windows.UI.Text.FontStyle.Normal);
-            layout.SetFontSize(index, 1, 11);
+            layout.SetFontSize(index, 1, (float)Metrics.CaptionSize);
             layout.SetColor(index, 1, glyphColor);
         }
 
         ds.DrawTextLayout(layout, x, top, color);
     }
 
-    private static CanvasTextFormat NewTextFormat(bool italic) => new()
+    private static CanvasTextFormat NewTextFormat(bool italic, double fontSize) => new()
     {
         FontFamily = "Segoe UI Variable Text",
-        FontSize = 13,
+        FontSize = (float)fontSize,
         FontStyle = italic ? Windows.UI.Text.FontStyle.Italic : Windows.UI.Text.FontStyle.Normal,
         WordWrapping = CanvasWordWrapping.NoWrap,
         VerticalAlignment = CanvasVerticalAlignment.Center,

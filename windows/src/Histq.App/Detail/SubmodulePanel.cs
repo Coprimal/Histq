@@ -1,10 +1,11 @@
 // Ported from App/Detail/SubmodulePanel.swift at 888c259 (SubmoduleStatusPanel, its state, actions, commitLine and
-// commits; SubmoduleCommitRow).
+// commits; SubmoduleCommitRow); its texts and rows follow the text size as at d4ecc67 (TextScale).
 using System.Globalization;
 using Histq.App.Graph;
 using Histq.App.Repo;
 using Histq.App.Shell;
 using Histq.App.Sidebar;
+using Histq.App.Support;
 using Histq.App.Theme;
 using Histq.Core;
 using Microsoft.UI.Dispatching;
@@ -177,6 +178,21 @@ internal sealed partial class SubmodulePanel : Grid
         _spinnerTimer.Interval = PaletteResources.TimeSpan("SpinnerDelay");
         _spinnerTimer.IsRepeating = false;
         _spinnerTimer.Tick += (_, _) => ShowSpinner();
+        TextScale.Changed += OnTextScaleChanged;
+        OnTextScaleChanged();
+    }
+
+    /// <summary>The panel's texts and rows at the text size now (a row made later scales as it is made). UI
+    /// thread.</summary>
+    private void OnTextScaleChanged()
+    {
+        TextScale.Apply(this);
+        FilesCard.SizeSkeleton(_commitSkeleton);
+        foreach (UIElement row in _commitRows.Children)
+        {
+            if (row is FrameworkElement element)
+                element.Height = FileListView.ScaledRowHeight;
+        }
     }
 
     /// <summary>The shown submodule's path; null for none.</summary>
@@ -219,6 +235,7 @@ internal sealed partial class SubmodulePanel : Grid
     internal void Release()
     {
         _released = true;
+        TextScale.Changed -= OnTextScaleChanged;
         Cancel();
     }
 
@@ -572,7 +589,7 @@ internal sealed partial class SubmodulePanel : Grid
         string newHelp = "In the checkout, not in the recorded commit",
         string oldHelp = "In the recorded commit, not in the checkout")
     {
-        var row = new Grid { Height = FileListView.RowHeight, Padding = new Thickness(6, 0, 6, 0), ColumnSpacing = 8 };
+        var row = new Grid { Height = FileListView.ScaledRowHeight, Padding = new Thickness(6, 0, 6, 0), ColumnSpacing = 8 };
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -635,6 +652,7 @@ internal sealed partial class SubmodulePanel : Grid
         row.Children.Add(when);
         ToolTipService.SetToolTip(row, subject);
         AutomationProperties.SetName(row, $"{(commit.IsNew ? "Added" : "Removed")} {sha.Text} {subject}, {date}");
+        TextScale.Apply(row);
         return row;
     }
 

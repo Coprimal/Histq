@@ -1,4 +1,5 @@
 using Histq.App.Shell;
+using Histq.App.Support;
 using Histq.App.Theme;
 using Histq.Core;
 using Microsoft.UI;
@@ -189,7 +190,7 @@ public sealed partial class GraphView : UserControl
         InitializeComponent();
         AutomationProperties.SetName(Rows, name);
         GraphLook look = manager.GraphLook;
-        Rows.Metrics = look.Metrics;
+        Rows.Metrics = look.Metrics.WithTextSize();
         Rows.Avatars = new AvatarRenderer(look.AvatarMode, look.AuthorEmojis, AvatarStore.Shared);
         AvatarStore.Shared.Changed += OnAvatarsChanged;
         _dates = new GraphDateFormatter(look.DateFormat);
@@ -207,6 +208,7 @@ public sealed partial class GraphView : UserControl
             header.Grip.PointerCaptureLost += OnGripCaptureLost;
             HeaderGrid.Children.Add(header);
             _headers[column] = header;
+            TextScale.Apply(header);
         }
 
         Rows.RowSelected += OnRowSelected;
@@ -230,6 +232,7 @@ public sealed partial class GraphView : UserControl
         };
         _manager.GraphColumnsChanged += OnGraphColumnsChanged;
         _manager.GraphLookChanged += OnGraphLookChanged;
+        TextScale.Changed += OnTextScaleChanged;
         _authors = new GraphAuthorFilter(DispatcherQueue);
         Footer.Attach(_authors);
         _authors.Changed += UpdateFooter;
@@ -418,10 +421,25 @@ public sealed partial class GraphView : UserControl
         if (_released)
             return;
         GraphLook look = _manager.GraphLook;
-        Rows.Metrics = look.Metrics;
+        Rows.Metrics = look.Metrics.WithTextSize();
         AvatarRenderer? old = Rows.Avatars;
         Rows.Avatars = new AvatarRenderer(look.AvatarMode, look.AuthorEmojis, AvatarStore.Shared);
         old?.Dispose();
+        _layoutWidth = -1;
+        ApplyLayout();
+        Rows.Redraw();
+    }
+
+    /// <summary>The text size changed (<see cref="TextScale"/>, ported from GraphView.swift 1015 at d4ecc67): the rows
+    /// take its fonts and, a short row, its height (the graph column its width), the column titles their size. UI
+    /// thread.</summary>
+    private void OnTextScaleChanged()
+    {
+        if (_released)
+            return;
+        Rows.Metrics = _manager.GraphLook.Metrics.WithTextSize();
+        foreach (GraphColumnHeader header in _headers.Values)
+            TextScale.Apply(header);
         _layoutWidth = -1;
         ApplyLayout();
         Rows.Redraw();
@@ -724,6 +742,7 @@ public sealed partial class GraphView : UserControl
         _lineDwell.Tick -= OnLineDwellTick;
         _manager.GraphColumnsChanged -= OnGraphColumnsChanged;
         _manager.GraphLookChanged -= OnGraphLookChanged;
+        TextScale.Changed -= OnTextScaleChanged;
         AvatarStore.Shared.Changed -= OnAvatarsChanged;
         _authors.Release();
         StopClaims();

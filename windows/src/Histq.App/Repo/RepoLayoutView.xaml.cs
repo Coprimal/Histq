@@ -257,6 +257,9 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
     {
         _window = window;
         _path = path;
+        // The text size and the card borders (Appearance), followed from the first repo layout on.
+        TextScale.Start(_window.Manager.Preferences);
+        PaletteResources.FollowCardBorders(_window.Manager.Preferences);
         InitializeComponent();
         Grid graphHost;
         (_graph, graphHost, _graphCard) = SwapInGraphView();
@@ -1555,7 +1558,10 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
     {
         if (_wipDetail is { } made)
             return made;
-        var panel = new WipPanel(_session, _tree, _window.Manager.Shortcuts) { Visibility = Visibility.Collapsed };
+        var panel = new WipPanel(_session, _tree, _window.Manager.Shortcuts, _window.Manager.Preferences)
+        {
+            Visibility = Visibility.Collapsed,
+        };
         panel.CopyRequested += (text, what) => ((IRepoMenuHost)this).Copy(text, what);
         panel.RevealRequested += relative => ExplorerReveal.ShowInRepo(_window, _session.WorktreeRoot, relative);
         panel.TreeModeChanged += OnTreeModeChanged;

@@ -1,6 +1,7 @@
 using Histq.App.Repo;
 using Histq.App.Shell;
 using Histq.App.Shell.Tabs;
+using Histq.App.Support;
 using Histq.App.Theme;
 using Histq.Core;
 using Microsoft.UI;
@@ -137,6 +138,15 @@ internal sealed partial class FilesCard : Grid
         _spinnerTimer.Interval = PaletteResources.TimeSpan("SpinnerDelay");
         _spinnerTimer.IsRepeating = false;
         _spinnerTimer.Tick += (_, _) => ShowSpinner();
+        // The title and the count follow the text size while loaded (SectionCard.swift at d4ecc67); the rows follow
+        // it in the list.
+        Loaded += (_, _) =>
+        {
+            TextScale.Changed -= OnTextScaleChanged;
+            TextScale.Changed += OnTextScaleChanged;
+            OnTextScaleChanged();
+        };
+        Unloaded += (_, _) => TextScale.Changed -= OnTextScaleChanged;
 
         _list.CopyRequested += (text, what) => CopyRequested?.Invoke(text, what);
         _list.RevealRequested += relative => RevealRequested?.Invoke(relative);
@@ -153,6 +163,13 @@ internal sealed partial class FilesCard : Grid
                 e.Handled = true;
             }
         };
+    }
+
+    /// <summary>The header's title and count at the text size now. UI thread.</summary>
+    private void OnTextScaleChanged()
+    {
+        TextScale.Apply(_title);
+        TextScale.Apply(_count);
     }
 
     /// <summary>A file's Copy item: the raw text, and what it is.</summary>
@@ -361,6 +378,7 @@ internal sealed partial class FilesCard : Grid
         _omitted.Visibility = Visibility.Collapsed;
         _list.Visibility = Visibility.Collapsed;
         _failure.Visibility = Visibility.Collapsed;
+        SizeSkeleton(_skeleton);
         _skeleton.Visibility = Visibility.Visible;
         _spinner.IsActive = false;
         _spinner.Opacity = 0;
@@ -514,6 +532,18 @@ internal sealed partial class FilesCard : Grid
         return header;
     }
 
+    /// <summary>The placeholder rows of <see cref="SkeletonRows"/> as tall as a file row at the current text size
+    /// (SkeletonFileRows at d4ecc67). UI thread.</summary>
+    internal static void SizeSkeleton(StackPanel rows)
+    {
+        double height = FileListView.ScaledRowHeight;
+        foreach (UIElement row in rows.Children)
+        {
+            if (row is Grid grid && grid.Height != height)
+                grid.Height = height;
+        }
+    }
+
     /// <summary>A file list's placeholder rows (SkeletonFileRows): an icon circle and a name bar of the given widths.</summary>
     internal static StackPanel SkeletonRows(double[] fractions)
     {
@@ -522,7 +552,7 @@ internal sealed partial class FilesCard : Grid
         Brush fill = new SolidColorBrush(PaletteResources.Color("SkeletonFillColor"));
         foreach (double fraction in fractions)
         {
-            var row = new Grid { Height = FileListView.RowHeight, Padding = new Thickness(6, 0, 6, 0), ColumnSpacing = 8 };
+            var row = new Grid { Height = FileListView.ScaledRowHeight, Padding = new Thickness(6, 0, 6, 0), ColumnSpacing = 8 };
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(18) });
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             row.Children.Add(new Border

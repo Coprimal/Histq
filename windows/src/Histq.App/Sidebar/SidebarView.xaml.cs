@@ -400,6 +400,23 @@ public sealed partial class SidebarView : UserControl
         _prs.Refresh();
         PrsCards.Content = _prs.Root;
         LayOutTabs();
+        Loaded += (_, _) =>
+        {
+            TextScale.Changed -= OnTextScaleChanged;
+            TextScale.Changed += OnTextScaleChanged;
+            OnTextScaleChanged();
+        };
+        Unloaded += (_, _) => TextScale.Changed -= OnTextScaleChanged;
+    }
+
+    /// <summary>The text size changed (or the sidebar loaded): the cards' shown rows, group rows and empty texts and the
+    /// PRs tab's rows take it (SidebarView.swift at d4ecc67); a row shown later takes it as it is shown. The rows keep
+    /// their 28 epx (SidebarMetrics.rowHeight: 28 at every size). UI thread.</summary>
+    private void OnTextScaleChanged()
+    {
+        foreach (Card card in new[] { _local, _remote, _worktrees, _submodules, _stashes, _tags })
+            TextScale.Apply(card.Body);
+        _prs.ApplyTextScale();
     }
 
     /// <summary>A row was clicked (or invoked with the keyboard): reveal it. UI thread.</summary>
@@ -1423,12 +1440,29 @@ public sealed partial class SidebarView : UserControl
         AutomationProperties.SetName(list, title);
         if (kind == SidebarRowKind.Remote)
         {
+            var headerStyle = (Style)Resources["SidebarGroupHeaderStyle"];
             list.GroupStyle.Add(new GroupStyle
             {
                 HeaderTemplate = (DataTemplate)Resources["SidebarGroupTemplate"],
-                HeaderContainerStyle = (Style)Resources["SidebarGroupHeaderStyle"],
+                HeaderContainerStyle = headerStyle,
                 HidesIfEmpty = false,
             });
+            // A remote's row takes the text size as it is shown: a reused one at once, a new one once loaded (the
+            // list's own container at Regular, as before the setting).
+            list.ChoosingGroupHeaderContainer += (_, args) =>
+            {
+                if (args.GroupHeaderContainer is { } reused)
+                {
+                    TextScale.Apply(reused);
+                    return;
+                }
+
+                if (TextScale.Size == TextSize.Regular)
+                    return;
+                var header = new ListViewHeaderItem { Style = headerStyle };
+                header.Loaded += (_, _) => TextScale.Apply(header);
+                args.GroupHeaderContainer = header;
+            };
         }
 
         var empty = new TextBlock
@@ -2463,8 +2497,13 @@ public sealed partial class SidebarView : UserControl
 
     private void OnRowPointerExited(object sender, PointerRoutedEventArgs e) => SetHoverEye(sender, false);
 
-    /// <summary>A recycled row's template gets another row: its hover eye goes until the pointer enters again.</summary>
-    private void OnRowDataContextChanged(FrameworkElement sender, DataContextChangedEventArgs args) => SetHoverEye(sender, false);
+    /// <summary>A recycled row's template gets another row: its hover eye goes until the pointer enters again; its texts
+    /// take the text size (a row made or reused after a change).</summary>
+    private void OnRowDataContextChanged(FrameworkElement sender, DataContextChangedEventArgs args)
+    {
+        SetHoverEye(sender, false);
+        TextScale.Apply(sender);
+    }
 
     /// <summary>Shows a row template's hover eye (the button tagged <c>HideEye</c>) while the pointer is over a row whose
     /// ref it can hide, the graph's saved view known; hides it otherwise.</summary>

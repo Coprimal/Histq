@@ -1320,6 +1320,25 @@
 #       The VM run (task 3.4): a QA build; a fresh state folder with preferences.json {"autoFetchMinutes":0}; Histq
 #       launched with -HistqStateDir <state> -HistqShortcutProbe YES (no repo needed: the run opens a second, Welcome
 #       tab). Exit 0 PASS, 1 FAIL, 2 refused, 3 watchdog. Fetch <state>\Probes, grade it here.
+#   windows/scripts/qa-data.sh check-prefs-live <dir>
+#       Grades a -HistqPrefsProbe <key>=<value>[;...] run (QaPrefsRun in windows/src/Histq.App/Debug/QaFlags.cs, M11
+#       task 4.5; phases 5 and 15 reuse it): prefs-live.json in <dir> or <dir>/Probes (or a file literally named
+#       "Probes\prefs-live.json"). PASS needs a readable JSON object, not refused, ok true with failedStep null, a
+#       non-empty keysAsked, every asked key in keysApplied, and for each asked key two rows: its asked value (asked) a
+#       string other than the value observed before the change (before: else nothing changed live) and equal to the
+#       value observed after it (observed, read from the live UI; null when nothing showed it); for textSize also graphFontSize 12 / 13 / 15 and, when given, fileRowHeight 26 / 26 / 28 for small /
+#       regular / large. Then no exception and crashLogGrew false. INFO: wipShown, cardBorderAlpha, steps. Prints every
+#       row, then "check-prefs-live: PASS|FAIL"; exits 1 on any FAIL or a missing or unreadable file, 2 on bad
+#       arguments. The probe takes only the keys it can observe (textSize, cardBorders, commitBoxPosition,
+#       stagedPosition, showFileSizes; later phases add theirs), each once, and refuses any other. The VM run (task
+#       4.5): a QA build, a fresh state folder with preferences.json {"autoFetchMinutes":0} and a fresh fx-ops copy,
+#       Histq launched with -HistqStateDir <state> -HistqOpen <fx-ops> -HistqPrefsProbe textSize=large;cardBorders=false
+#       (one setting or several), each asked with a value other than the seeded one (e.g. showFileSizes=false with the
+#       default, or seed false and ask true). Exit 0 PASS, 1 FAIL, 2 refused, 3 watchdog. Fetch <state>\Probes, grade
+#       it here. The probe selects the WIP row itself before the change when the repo has one. The WIP panel's keys
+#       (commitBoxPosition, stagedPosition, showFileSizes) need a copy with an unstaged file that is not deleted (e.g.
+#       an edited tracked file) and a staged file (so the commit box and the Staged card show); with no WIP row
+#       (wipShown false) their observed values are null and their rows FAIL.
 #   windows/scripts/qa-data.sh exit-m10-plan [results-dir]
 #       Prints the M10 exit run for the Windows VM (default results-dir ~/Downloads/HistqQA-probes/m10/exit): the First
 #       line, Setup (S1 the lock, S2 the VM's status, S3 du of C:\HistqQA and C:\Build\Histq and the VM emptied of
@@ -1392,7 +1411,7 @@ usage() {
     "| pr-stub-repo" \
     "| check-sync <sync.json> <name> | check-toasts <toasts.json> | check-html <html-run.json> [--interactive]" \
     "| check-terminal-gate <dir> | check-terminal <dir> --case <case> | check-layout <dir> [--baseline <dir>] [--matrix]" \
-    "| check-shortcuts <dir>" \
+    "| check-shortcuts <dir> | check-prefs-live <dir>" \
     "| check-rows <fixture> <rows.json> | check-scroll <scroll.json|diffscroll.json> | dump <n> [out]" \
     "| check <spike.json> [n] | exit-m4 <results-dir> | exit-m4-plan [results-dir]" \
     "| exit-m5 <results-dir> | exit-m5-plan [results-dir] | exit-m6 <results-dir> | exit-m6-plan [results-dir]" \
@@ -9524,6 +9543,98 @@ sys.exit(1 if failed else 0)
 PY
 }
 
+check_prefs_live() {
+  [ $# -eq 1 ] || usage
+  [ -d "$1" ] || die "no such folder: $1"
+  python3 -I - "$1" <<'PY'
+import json
+import os
+import re
+import sys
+
+folder = sys.argv[1]
+MISSING = object()
+failed = False
+
+
+def v(value, limit=300):
+    """A VM value as printed (null for none): control characters blanked, at most <limit> characters."""
+    text = "null" if value is None else re.sub(r"[\x00-\x1f\x7f]", " ", str(value))
+    return text if len(text) <= limit else text[:limit] + "..."
+
+
+def show(value):
+    if value is MISSING:
+        return "missing"
+    if value is None or isinstance(value, (bool, int, float)):
+        return json.dumps(value)
+    return v(value, 80) if isinstance(value, str) else type(value).__name__
+
+
+def row(ok, text):
+    global failed
+    print(f"{'PASS' if ok else 'FAIL'}  {text}")
+    failed |= not ok
+
+
+name = "prefs-live.json"
+path = next((p for p in (os.path.join(folder, name), os.path.join(folder, "Probes", name),
+                         os.path.join(folder, "Probes\\" + name)) if os.path.isfile(p)), None)
+probe = None
+if path is not None:
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            probe = json.load(f)
+    except (OSError, ValueError):
+        probe = None
+if not isinstance(probe, dict):
+    print(f"FAIL  {v(folder)} holds a readable {name} object (or Probes/{name})")
+    print("check-prefs-live: FAIL")
+    sys.exit(1)
+
+refused = probe.get("refused", MISSING)
+row(refused is False, f"not refused: {show(refused)} {v(probe.get('refusal')) if refused is True else ''}".rstrip())
+if refused is True:
+    print("check-prefs-live: FAIL")
+    sys.exit(1)
+verdict, step = probe.get("ok", MISSING), probe.get("failedStep")
+row(verdict is True and step is None,
+    f"runner verdict ok true, failedStep null: ok {show(verdict)}, failedStep {v(step)}, error {v(probe.get('error'))}")
+asked, applied = probe.get("keysAsked", MISSING), probe.get("keysApplied", MISSING)
+asked_ok = isinstance(asked, list) and len(asked) > 0 and all(isinstance(k, str) for k in asked)
+row(asked_ok, f"keysAsked non-empty: {', '.join(v(k, 40) for k in asked) if isinstance(asked, list) else show(asked)}")
+applied_ok = asked_ok and isinstance(applied, list) and all(k in applied for k in asked)
+row(applied_ok,
+    f"every asked key applied: {', '.join(v(k, 40) for k in applied) if isinstance(applied, list) else show(applied)}")
+asked_values, before, observed = probe.get("asked", MISSING), probe.get("before", MISSING), probe.get("observed", MISSING)
+row(isinstance(asked_values, dict) and isinstance(before, dict) and isinstance(observed, dict),
+    f"asked, before and observed recorded: asked {show(asked_values)}, before {show(before)}, observed {show(observed)}")
+asked_values, before, observed = (d if isinstance(d, dict) else {} for d in (asked_values, before, observed))
+for key in asked if asked_ok else []:
+    want, was, got = asked_values.get(key, MISSING), before.get(key, MISSING), observed.get(key, MISSING)
+    row(isinstance(want, str) and isinstance(was, str) and was != want,
+        f"{v(key, 40)} changed live: before {show(was)}, asked {show(want)}")
+    row(isinstance(want, str) and isinstance(got, str) and got == want,
+        f"{v(key, 40)} observed as asked: asked {show(want)}, observed {show(got)}")
+    if key == "textSize" and isinstance(want, str):
+        fonts, heights = {"small": 12, "regular": 13, "large": 15}, {"small": 26, "regular": 26, "large": 28}
+        font, height = probe.get("graphFontSize", MISSING), probe.get("fileRowHeight")
+        number = lambda x: isinstance(x, (int, float)) and not isinstance(x, bool)
+        row(number(font) and font == fonts.get(want), f"textSize graph font {fonts.get(want)}: {show(font)}")
+        if height is not None:
+            row(number(height) and height == heights.get(want), f"textSize file row height {heights.get(want)}: {show(height)}")
+exception = probe.get("exception", MISSING)
+row(exception is None or exception is MISSING, f"no exception: {show(exception)}")
+grew = probe.get("crashLogGrew", MISSING)
+row(grew is False, f"crashLogGrew false: {show(grew)}")
+print(f"INFO  wipShown: {show(probe.get('wipShown', MISSING))}, cardBorderAlpha: {show(probe.get('cardBorderAlpha', MISSING))}")
+steps = probe.get("steps")
+print("INFO  steps: " + (", ".join(v(s, 30) for s in steps) if isinstance(steps, list) else "missing"))
+print("check-prefs-live: FAIL" if failed else "check-prefs-live: PASS")
+sys.exit(1 if failed else 0)
+PY
+}
+
 check_rows() {
   [ $# -eq 2 ] || usage
   local fixture="$1" rows="$2"
@@ -13974,6 +14085,7 @@ case "$command" in
   check-terminal) check_terminal "$@" ;;
   check-layout) check_layout "$@" ;;
   check-shortcuts) check_shortcuts "$@" ;;
+  check-prefs-live) check_prefs_live "$@" ;;
   check-rows) check_rows "$@" ;;
   check-scroll) check_scroll "$@" ;;
   dump) dump "$@" ;;
