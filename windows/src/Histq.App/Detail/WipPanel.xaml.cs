@@ -1,13 +1,16 @@
 using System.Globalization;
 using Histq.App.Graph;
 using Histq.App.Repo;
+using Histq.App.Shell;
 using Histq.App.Shell.Dialogs;
 using Histq.App.Shell.Tabs;
+using Histq.App.Terminal;
 using Histq.App.Theme;
 using Histq.Core;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Windows.UI;
 
@@ -31,6 +34,15 @@ namespace Histq.App.Detail;
 /// WIPPanel.swift patch at 888c259, 342-349; <see cref="Patch"/>). A row's click opens its diff on its card's side
 /// (<see cref="FileTarget.Wip"/>); a conflicted row's click opens the conflict editor (<see cref="FileTarget.IsConflict"/>).
 /// File history and blame come with later milestones.
+/// </para>
+/// <para>
+/// Keys (the live bindings, <see cref="ShortcutStore"/>; ported from WIPPanel.swift 188, 236, 785 and hiddenKeys at
+/// d4ecc67): while the panel shows (in the selected tab, its detail not hidden) the Commit group runs from the window,
+/// as the Mac's buttons' shortcuts do: Commit (Ctrl+Enter), Stage All & Commit (Ctrl+Shift+Enter), Stage All
+/// (Ctrl+Shift+S), Unstage All (Ctrl+Shift+U, asked first) and Focus Commit Message (Ctrl+Shift+M), each only when its
+/// button could run. Never from a terminal page, a text control outside the panel (a pull request's comment box, the
+/// reword editor keep Ctrl+Enter) or with a dialog up. On a focused Unstaged or Staged row, Stage File (S) and Unstage
+/// File (U) stage or unstage it (a folder row: its files).
 /// </para>
 /// </summary>
 public sealed partial class WipPanel : UserControl
@@ -60,6 +72,11 @@ public sealed partial class WipPanel : UserControl
     /// <summary>Controls held busy across a sequence of writes (a discard of tracked, then untracked files).</summary>
     private readonly HashSet<WriteKey> _held = [];
 
+    private readonly ShortcutStore _shortcuts;
+
+    /// <summary>The window's root while the panel is loaded: its keys come through there.</summary>
+    private UIElement? _keyRoot;
+
     /// <summary>The status the cards list (the last data's); null before the first.</summary>
     private WorkingStatus? _status;
 
@@ -71,9 +88,11 @@ public sealed partial class WipPanel : UserControl
 
     /// <param name="session">The tab's session: its status, writes, draft and open file.</param>
     /// <param name="tree">The rows show as a tree (fileListMode), else as paths.</param>
-    internal WipPanel(RepoTabSession session, bool tree)
+    /// <param name="shortcuts">The app's keys.</param>
+    internal WipPanel(RepoTabSession session, bool tree, ShortcutStore shortcuts)
     {
         _session = session;
+        _shortcuts = shortcuts;
         InitializeComponent();
         Func<string> root = () => session.WorktreeRoot;
         _conflicted = new WipCard("Conflicted", ConflictedGlyph, "No conflicts left", tree, root);
@@ -83,7 +102,7 @@ public sealed partial class WipPanel : UserControl
         UnstagedCard.Child = _unstaged;
         StagedCard.Child = _staged;
         ConflictedCard.MaxHeight = PaletteResources.Double("CardHeaderHeight") + (FileListView.RowHeight * ConflictedMaxRows) + 8;
-        _commitBox = new CommitBox(session);
+        _commitBox = new CommitBox(session, shortcuts);
         CommitCard.Child = _commitBox;
 
         _discardAll = new HeaderAction("Discard All", DiscardGlyph, PaletteResources.Color("DestructiveFillColor"));
@@ -111,8 +130,117 @@ public sealed partial class WipPanel : UserControl
             card.TreeModeChanged += mode => TreeModeChanged?.Invoke(mode);
         }
 
+        _unstaged.List.RowKey = (row, combo) => RowKey(row, combo, staged: false);
+        _staged.List.RowKey = (row, combo) => RowKey(row, combo, staged: true);
+
         _commitBox.ToastRequested += (title, detail) => ToastRequested?.Invoke(title, detail);
         _session.WritesChanged += OnWritesChanged;
+        _shortcuts.Changed += _commitBox.ShowShortcuts;
+        Loaded += (_, _) =>
+        {
+            StopKeys();
+            if (_released || XamlRoot?.Content is not UIElement root)
+                return;
+            _keyRoot = root;
+            root.PreviewKeyDown += OnRootPreviewKeyDown;
+        };
+        Unloaded += (_, _) => StopKeys();
+    }
+
+    private void StopKeys()
+    {
+        if (_keyRoot is { } root)
+            root.PreviewKeyDown -= OnRootPreviewKeyDown;
+        _keyRoot = null;
+    }
+
+    /// <summary>
+    /// A key in the window while the panel is loaded: a Commit group command bound to it runs here while the panel shows
+    /// (see the class), before the focused control sees the key (so Ctrl+Enter in the description never adds a line).
+    /// A held key repeats nothing.
+    /// </summary>
+    private void OnRootPreviewKeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (_released || e.Handled || !Accelerators.MayBeShortcut(e.Key) || XamlRoot is not { } root || !IsShown()
+            || TerminalWebView.HasFocus(root) || Accelerators.ComboOf(e.Key) is not { } combo)
+            return;
+        bool text = Accelerators.HasTextFocus(root);
+        if ((text && !HasFocusInside(root))
+            || Accelerators.Resolve(_shortcuts.Bindings, combo, text ? KeyFocus.Text : KeyFocus.Root, wip: true)
+                is not { } command)
+            return;
+        e.Handled = true;
+        if (e.KeyStatus.WasKeyDown || Accelerators.DialogUp(root))
+            return;
+        switch (command)
+        {
+            case ShortcutCommand.Commit:
+                _ = _commitBox.CommitAsync();
+                break;
+            case ShortcutCommand.StageAllAndCommit:
+                // Stage All & Commit (WIPPanel.swift stageAllAndCommit): a message, something to commit, then both.
+                if (_commitBox.CanSend && (_unstagedFiles.Count + _stagedFiles.Count > 0 || _commitBox.IsAmending))
+                    _ = StageAllAndCommitAsync();
+                break;
+            case ShortcutCommand.StageAll when _stageAll.Button.IsEnabled:
+                _ = _session.StageAllAsync(_unstagedFiles);
+                break;
+            case ShortcutCommand.UnstageAll when _unstageAll.Button.IsEnabled:
+                _ = ConfirmUnstageAllAsync();
+                break;
+            case ShortcutCommand.FocusCommitMessage when CommitCard.Visibility == Visibility.Visible:
+                _commitBox.FocusSummary();
+                break;
+        }
+    }
+
+    /// <summary>Stages every unstaged file (none: nothing to stage), then commits or amends the box's message.</summary>
+    private async Task StageAllAndCommitAsync()
+    {
+        if (_unstagedFiles.Count == 0 || await _session.StageAllAsync(_unstagedFiles))
+            await _commitBox.CommitAsync();
+    }
+
+    /// <summary>The panel and every parent up to the window's root are visible: it is the selected tab's detail, and
+    /// the detail shows (a kept tab's layout, another selection's detail and a hidden detail are Collapsed).</summary>
+    private bool IsShown()
+    {
+        for (DependencyObject? node = this; node is not null; node = VisualTreeHelper.GetParent(node))
+        {
+            if (node is UIElement { Visibility: not Visibility.Visible })
+                return false;
+        }
+
+        return IsLoaded;
+    }
+
+    /// <summary>The keyboard focus is in this panel.</summary>
+    private bool HasFocusInside(XamlRoot root)
+    {
+        for (var node = FocusManager.GetFocusedElement(root) as DependencyObject; node is not null;
+             node = VisualTreeHelper.GetParent(node))
+        {
+            if (ReferenceEquals(node, this))
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>Stage File on an Unstaged row, Unstage File on a Staged row (a folder row: its files; the Mac acts on the
+    /// open WIP file from the graph and diff tables): true when the key is one of them.</summary>
+    private bool RowKey(FileListRow row, KeyCombo combo, bool staged)
+    {
+        ShortcutCommand command = staged ? ShortcutCommand.UnstageFile : ShortcutCommand.StageFile;
+        if (!_shortcuts.Bindings.Combos(command).Contains(combo))
+            return false;
+        List<FileChange> listed = staged ? _stagedFiles : _unstagedFiles;
+        List<FileChange> files = row.File is { } file ? [file] : Under(listed, row.Path);
+        if (staged && !AnyBusy(WriteAction.Unstage, files))
+            Unstage(files);
+        else if (!staged && !AnyBusy(WriteAction.Stage, files))
+            _ = Stage(files);
+        return true;
     }
 
     /// <summary>A file's Copy item: the raw text, and what it is.</summary>
@@ -194,6 +322,8 @@ public sealed partial class WipPanel : UserControl
     internal void Release()
     {
         _released = true;
+        StopKeys();
+        _shortcuts.Changed -= _commitBox.ShowShortcuts;
         _session.WritesChanged -= OnWritesChanged;
     }
 

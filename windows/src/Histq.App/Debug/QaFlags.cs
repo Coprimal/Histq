@@ -149,6 +149,10 @@ namespace Histq.App
     /// the layout's area rects in the graph, files, diff, terminal, hosted PR and conflict states, a tab switch and
     /// back (tabSwitch), Focus memory in a Focus run, and the preset read at launch (presetAtStart) into
     /// <c>Probes\layout-&lt;case&gt;.json</c>, then exit; see <see cref="QaLayoutRun"/>.</item>
+    /// <item><c>-HistqShortcutProbe YES</c> (with <c>-HistqStateDir</c> on a fresh state folder, alone; M11 gate K1):
+    /// every default key resolved through the dispatcher's QA seam without running (root, WIP, terminal and text
+    /// focus), New Tab rebound and reset, a reserved key and a conflict asked, then Ctrl+Tab, Ctrl+1 and View ›
+    /// Stacked Layout run for real, into <c>Probes\shortcuts.json</c>, then exit; see <see cref="QaShortcutRun"/>.</item>
     /// </list>
     /// workspace.json reads the saved file back as the app opens one and lists each tab of each window with its stored
     /// <c>path</c> / <c>home</c> strings, the native path they resolved to and whether that folder exists (a UNC or
@@ -267,6 +271,9 @@ namespace Histq.App
         /// <summary>The layout probe (<see cref="QaLayoutRun"/>); null without <c>-HistqLayoutProbe</c>.</summary>
         private readonly QaLayoutRun? _layoutRun;
 
+        /// <summary>The shortcut probe (<see cref="QaShortcutRun"/>); null without <c>-HistqShortcutProbe</c>.</summary>
+        private readonly QaShortcutRun? _shortcutRun;
+
         private QaFlags(
             string? openWorkspace, string? saveWorkspace, QaTabProbes? tabProbes, QaRowClickProbe? rowProbe,
             QaRepoProbes? repoProbes, QaSshProbe? sshProbe, QaNetEnvProbe? netEnvProbe,
@@ -275,9 +282,10 @@ namespace Histq.App
             QaSubmoduleProbe? submoduleProbe, QaCloneDialogProbe? cloneDialogProbe, QaPatchProbe? patchProbe,
             QaHtmlRun? htmlRun, QaSignInRun? signInRun, QaPrRun? prRun, QaAvatarRun? avatarRun, string? openSettings,
             QaAIRun? aiRun, QaAIChatRun? aiChatRun, QaTerminalRun? terminalRun, QaTerminalCaseRun? terminalCaseRun,
-            QaLayoutRun? layoutRun)
+            QaLayoutRun? layoutRun, QaShortcutRun? shortcutRun)
         {
             _layoutRun = layoutRun;
+            _shortcutRun = shortcutRun;
             _aiRun = aiRun;
             _aiChatRun = aiChatRun;
             _terminalRun = terminalRun;
@@ -343,7 +351,7 @@ namespace Histq.App
                 QaHtmlRun.Read(arguments), QaSignInRun.Read(arguments), QaPrRun.Read(arguments),
                 QaAvatarRun.Read(arguments), NonEmpty(flags.String(OpenSettingsFlag)), QaAIRun.Read(arguments),
                 QaAIChatRun.Read(arguments), QaTerminalRun.Read(arguments), QaTerminalCaseRun.Read(arguments),
-                QaLayoutRun.Read(arguments));
+                QaLayoutRun.Read(arguments), QaShortcutRun.Read(arguments));
         }
 
         /// <summary>
@@ -373,6 +381,7 @@ namespace Histq.App
             _terminalRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
             _terminalCaseRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
             _layoutRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
+            _shortcutRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
             _sshProbe?.Start(paths);
             _netEnvProbe?.Start(paths);
             _credentialProbe?.Start(paths);

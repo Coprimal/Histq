@@ -1,7 +1,12 @@
 using System.Runtime.InteropServices;
 using Histq.App.Conflict;
 using Histq.App.Editor;
+using Histq.App.Repo;
+using Histq.App.Shell.Dialogs;
+using Histq.App.Shell.Tabs;
+using Histq.App.Support;
 using Histq.App.Terminal;
+using Histq.Core;
 using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -12,15 +17,11 @@ using Windows.UI.Core;
 
 namespace Histq.App.Shell;
 
-/// <summary>A command of the app menu's File and Edit menus (HistqApp.swift makeMainMenu), with its shortcut.</summary>
+/// <summary>The fixed keys outside <see cref="ShortcutBindings"/> (reserved, no Mac command id): Undo Ctrl+Z, Redo
+/// Ctrl+Y or Ctrl+Shift+Z, Exit Ctrl+Q (the app menu's Quit). Toggle Terminal is
+/// <see cref="ShortcutCommand.ToggleTerminal"/>, kept here for its QA callers.</summary>
 internal enum AppCommand
 {
-    NewWindow,
-    NewTab,
-    Open,
-    CloseTab,
-    ReopenClosedTab,
-    CloseWindow,
     Exit,
 
     /// <summary>The selected tab's Undo / Redo through its operation journal (Edit menu, Ctrl+Z / Ctrl+Shift+Z and
@@ -28,112 +29,108 @@ internal enum AppCommand
     Undo,
     Redo,
 
-    /// <summary>Settings… (Ctrl+,, the Mac's Cmd+,): the app's one Settings window (<see cref="WindowManager.OpenSettings"/>).</summary>
-    Settings,
-
-    /// <summary>View › Show / Hide Terminal and the command bar's Terminal button (Ctrl+`, the Mac's ⌃`;
-    /// KeyBindings.swift 219, 269, 303 at ee39bcc): the selected repo tab's drawer
-    /// (<see cref="WindowTerminals.Toggle"/>).</summary>
+    /// <summary><see cref="ShortcutCommand.ToggleTerminal"/>.</summary>
     ToggleTerminal,
 }
 
+/// <summary>Where the keyboard focus is when a key is resolved (<see cref="Accelerators.Resolve"/>).</summary>
+internal enum KeyFocus
+{
+    /// <summary>Anywhere but text or a terminal page.</summary>
+    Root,
+
+    /// <summary>A text control with its own undo (<see cref="Accelerators.HasTextFocus"/>).</summary>
+    Text,
+
+    /// <summary>A terminal page (<see cref="TerminalWebView.HasFocus"/>).</summary>
+    Terminal,
+}
+
 /// <summary>
-/// The window's keyboard shortcuts, all in one place (the File menu of App/HistqApp.swift at 6fa6d40, Ctrl for Cmd, and
-/// design header-and-tab-row.md §3.12): New Window Ctrl+Shift+N (in the window's workspace), New Tab Ctrl+T (Ctrl+N too, unlisted, as on the Mac),
-/// Open… Ctrl+O, Close Tab Ctrl+W (the window closes with its last tab), Reopen Closed Tab Ctrl+Shift+T, Close Window
-/// Ctrl+Shift+W, Exit Ctrl+Q; Ctrl+Tab / Ctrl+Shift+Tab cycle the shown tabs, Ctrl+1…8 select the nth shown tab and
-/// Ctrl+9 the last (Windows additions); F10 opens the app menu; Ctrl+S saves the selected tab's file editor while its
-/// Edit tab shows (Cmd-S at 52c12c9; the editor's text control takes it too); Undo Ctrl+Z and Redo Ctrl+Shift+Z or
-/// Ctrl+Y step the selected tab's operation journal (GraphView.swift 388-400 at 52c12c9), only while the focus is not in
-/// a text field, the editor or a dialog's text field (those keep their own text undo). Registered once on the window's root, so they work
-/// wherever the focus is and each fires once; the menu items only show their text. Ctrl+F is the shown repo tab's own
-/// (RepoLayoutView: the open diff's find in file while a diff shows, else the graph's search), so a kept tab's layout
-/// leaves it to the tab on screen. Ctrl+, opens Settings (<see cref="WindowManager.OpenSettings"/>) wherever the focus
-/// is, a text field too, as the Mac's Cmd+,. Ctrl+` toggles the selected repo tab's terminal drawer wherever the focus
-/// is, the file editor too.
+/// The window's keyboard shortcuts, all in one place, read from the live bindings (<see cref="ShortcutStore"/>; the
+/// Mac's menu key equivalents, HistqApp.swift makeMainMenu and applyShortcuts at d4ecc67, Ctrl for Cmd). One
+/// <c>PreviewKeyDown</c> on the window's root maps the key to a <see cref="KeyCombo"/> (<see cref="ComboOf"/>) and runs
+/// the global command it is bound to now (<see cref="Resolve"/>), before the focused control sees it, so each fires once
+/// wherever the focus is and a rebound command never fires from its old key; the menu items only show their text. The
+/// fixed keys stay outside the bindings: Undo / Redo (only with the focus outside text, which keeps its own undo), Exit
+/// and F10 (the app menu; only without modifiers, so Shift+F10 reaches the focused control). Windows: Ctrl+9 selects the
+/// last tab (Windows' convention; the Mac's Cmd+9 the ninth). The Commit group (Commit, Stage All & Commit, Stage All,
+/// Unstage All, Focus Commit Message) is never run here: the WIP panel runs it while it shows
+/// (<see cref="Detail.WipPanel"/>). The commands whose action comes in a later phase (Command Palette, Keyboard
+/// Shortcuts, File History) and those with no Windows action yet (Create Branch, Open in Terminal) resolve but leave the
+/// key to the focused control.
+/// <para>
+/// Ctrl+Alt chords are left alone while a text control has the focus (AltGr is Ctrl+Alt: typing wins). A dialog up in
+/// the window takes the key and nothing runs (the tabs behind an unsaved-edit prompt never switch). A held key repeats
+/// only the tab and zoom commands.
+/// </para>
 /// <para>
 /// While a terminal page has the focus (<see cref="TerminalWebView.HasFocus"/>) none of these run, whether or not the
 /// WebView2 control forwards the key: every key goes to the shell (Ctrl+W, Ctrl+T, Ctrl+Q, Ctrl+Z, Ctrl+S, F10, …), and
 /// the app keys (Ctrl+`, Ctrl+Tab / Ctrl+Shift+Tab, Ctrl+Shift+N/T/W, Ctrl+, and Ctrl+1…9) come only as the page's
-/// <c>shortcut</c> messages (<see cref="RunTerminalShortcut"/>), so each runs once.
+/// <c>shortcut</c> messages (<see cref="RunTerminalShortcut"/>), so each runs once, and only for the command bound to
+/// that key now.
 /// </para>
 /// </summary>
 internal static class Accelerators
 {
-    private const VirtualKeyModifiers Ctrl = VirtualKeyModifiers.Control;
-    private const VirtualKeyModifiers CtrlShift = VirtualKeyModifiers.Control | VirtualKeyModifiers.Shift;
-
-    /// <summary>The comma key (VK_OEM_COMMA): VirtualKey has no member for it.</summary>
-    private const VirtualKey Comma = (VirtualKey)188;
-
     /// <summary>The backtick key of a US layout (VK_OEM_3): VirtualKey has no member for it.</summary>
     private const VirtualKey Backtick = (VirtualKey)192;
 
-    /// <summary>MAPVK_VK_TO_CHAR: the key's unshifted character on the thread's layout, a dead key with the top bit
-    /// set; 0 for none.</summary>
-    private const uint MapVkToChar = 2;
+    /// <summary>MAPVK_VK_TO_VSC: the key's scan code.</summary>
+    private const uint MapVkToScan = 0;
 
-    private static readonly (AppCommand Command, VirtualKey Key, VirtualKeyModifiers Modifiers)[] Shortcuts =
+    /// <summary>ToUnicodeEx's flag that leaves the keyboard state alone (a pending dead key stays pending).</summary>
+    private const uint NoStateChange = 4;
+
+    /// <summary>The fixed keys (reserved, so no binding takes them): their id, combo, and whether they run with the
+    /// focus in text.</summary>
+    private static readonly (string Id, KeyCombo Combo, bool InText)[] FixedKeys =
     [
-        (AppCommand.NewWindow, VirtualKey.N, CtrlShift),
-        (AppCommand.NewTab, VirtualKey.T, Ctrl),
-        (AppCommand.NewTab, VirtualKey.N, Ctrl),
-        (AppCommand.Open, VirtualKey.O, Ctrl),
-        (AppCommand.CloseTab, VirtualKey.W, Ctrl),
-        (AppCommand.ReopenClosedTab, VirtualKey.T, CtrlShift),
-        (AppCommand.CloseWindow, VirtualKey.W, CtrlShift),
-        (AppCommand.Exit, VirtualKey.Q, Ctrl),
-        (AppCommand.ToggleTerminal, Backtick, Ctrl),
+        ("undo", Combo("@z"), false),
+        ("redo", Combo("@y"), false),
+        ("redo", Combo("$@z"), false),
+        ("exit", Combo("@q"), true),
+        ("appMenu", Combo("f10"), true),
     ];
 
-    /// <summary>The shortcut a menu item shows: the command's first one ("Ctrl+Shift+T"); Redo shows Windows' own
-    /// Ctrl+Y (Ctrl+Shift+Z works too); Settings shows Ctrl+,; Toggle Terminal Ctrl+`.</summary>
-    public static string ShortcutText(AppCommand command)
+    /// <summary>The terminal page's <c>shortcut</c> names (terminal.js appKey) and their default keys: M10's app-kept
+    /// set, the only keys that leave a focused terminal.</summary>
+    private static readonly Dictionary<string, KeyCombo> TerminalNames = new(StringComparer.Ordinal)
     {
-        if (command == AppCommand.Settings)
-            return "Ctrl+,";
-        if (command == AppCommand.ToggleTerminal)
-            return "Ctrl+`";
-        if (command is AppCommand.Undo or AppCommand.Redo)
-            return command == AppCommand.Undo ? "Ctrl+Z" : "Ctrl+Y";
-        var (_, key, modifiers) = Array.Find(Shortcuts, shortcut => shortcut.Command == command);
-        return (modifiers.HasFlag(VirtualKeyModifiers.Control) ? "Ctrl+" : string.Empty)
-            + (modifiers.HasFlag(VirtualKeyModifiers.Shift) ? "Shift+" : string.Empty)
-            + key;
-    }
+        ["toggle-terminal"] = Combo("@`"),
+        ["next-tab"] = Combo("@tab"),
+        ["prev-tab"] = Combo("$@tab"),
+        ["new-window"] = Combo("$@n"),
+        ["reopen-tab"] = Combo("$@t"),
+        ["close-window"] = Combo("$@w"),
+        ["settings"] = Combo("@,"),
+        ["tab-1"] = Combo("@1"),
+        ["tab-2"] = Combo("@2"),
+        ["tab-3"] = Combo("@3"),
+        ["tab-4"] = Combo("@4"),
+        ["tab-5"] = Combo("@5"),
+        ["tab-6"] = Combo("@6"),
+        ["tab-7"] = Combo("@7"),
+        ["tab-8"] = Combo("@8"),
+        ["tab-9"] = Combo("@9"),
+    };
 
-    /// <summary>Runs <paramref name="command"/> in <paramref name="window"/> (a menu click or its shortcut).</summary>
+    /// <summary>The shortcut a fixed menu item shows: Undo Ctrl+Z, Redo Windows' own Ctrl+Y (Ctrl+Shift+Z works too),
+    /// Exit Ctrl+Q (Toggle Terminal's is its live key, <see cref="ShortcutStore.Display"/>).</summary>
+    public static string ShortcutText(AppCommand command) => command switch
+    {
+        AppCommand.Undo => "Ctrl+Z",
+        AppCommand.Redo => "Ctrl+Y",
+        AppCommand.Exit => "Ctrl+Q",
+        _ => "",
+    };
+
+    /// <summary>Runs <paramref name="command"/> in <paramref name="window"/> (a menu click or its key).</summary>
     public static void Run(AppCommand command, MainWindow window)
     {
         switch (command)
         {
-            case AppCommand.NewWindow:
-                window.Manager.NewWindow(window);
-                break;
-            case AppCommand.NewTab:
-                window.Apply(model => model.OpenTab(null));
-                break;
-            case AppCommand.Open:
-                window.Manager.ChooseFolder(window);
-                break;
-            case AppCommand.CloseTab:
-                // Asks first about the tab's unsaved editor text; the window closes with its last tab. By id: another tab
-                // may be selected while a Save runs.
-                if (window.Tabs.SelectedTabId is { } selected)
-                    _ = window.Manager.CloseTabsAsync(window, [selected], model => model.CloseTab(selected));
-                else
-                    _ = window.Manager.CloseTabsAsync(window, [], model => model.CloseSelectedTab());
-                break;
-            case AppCommand.ReopenClosedTab:
-                // At once: the reopened tab's folder is checked off the UI thread (WindowTabs.FolderChecksNeeded). An
-                // archive entry popping out asks first about the popped-out tab's unsaved editor text.
-                _ = window.Manager.TryOpenArchivedAsync(window, model => model.ReopensArchived,
-                    model => model.ReopenClosedTab());
-                break;
-            case AppCommand.CloseWindow:
-                // Asks first about its tabs' unsaved editor text.
-                _ = window.Manager.TryCloseWindowAsync(window);
-                break;
             case AppCommand.Exit:
                 window.Manager.QuitAll();
                 break;
@@ -144,157 +141,362 @@ internal static class Accelerators
                 if (window.SelectedSession is { } session && window.Content?.XamlRoot is { } root)
                     _ = command == AppCommand.Undo ? session.UndoAsync(root) : session.RedoAsync(root);
                 break;
-            case AppCommand.Settings:
-                window.Manager.OpenSettings();
-                break;
             case AppCommand.ToggleTerminal:
-                // Nothing on a Welcome tab (no mounted repo layout): WindowTerminals checks.
-                if (window.Tabs.SelectedTabId is { } tab)
-                    window.Terminals.Toggle(tab);
+                Run(ShortcutCommand.ToggleTerminal, window);
                 break;
         }
     }
 
     /// <summary>
-    /// An app key pressed in a focused terminal page (terminal.js onKey's <c>shortcut</c> message; the XAML handlers
-    /// leave keys alone then): toggle-terminal, next-tab, prev-tab, new-window, reopen-tab, close-window, settings and
-    /// tab-1…tab-9 run their command in <paramref name="window"/>; any other name does nothing.
+    /// Runs the global <paramref name="command"/> in <paramref name="window"/> (a menu click or its key), each behind
+    /// the same check as its menu item or button: Apply Patch with a repo tab whose rows are in and no operation
+    /// running, the side panels' toggles as View's items (<see cref="CanToggleSidebar"/>), the Repository commands as the
+    /// command bar's buttons (<see cref="CommandBar.RunRepoCommand"/>). A pending command (<see cref="IsPending"/>)
+    /// and the Commit group do nothing here.
     /// </summary>
-    internal static void RunTerminalShortcut(MainWindow window, string name)
+    public static void Run(ShortcutCommand command, MainWindow window)
     {
-        switch (name)
+        WindowManager manager = window.Manager;
+        RepoTabSession? session = window.SelectedSession;
+        switch (command)
         {
-            case "toggle-terminal":
-                Run(AppCommand.ToggleTerminal, window);
+            case ShortcutCommand.Settings:
+                manager.OpenSettings();
                 break;
-            case "next-tab":
+            case ShortcutCommand.NewWindow:
+                manager.NewWindow(window);
+                break;
+            case ShortcutCommand.NewTab:
+                window.Apply(model => model.OpenTab(null));
+                break;
+            case ShortcutCommand.Open:
+                manager.ChooseFolder(window);
+                break;
+            case ShortcutCommand.Clone:
+                _ = manager.CloneAsync(window);
+                break;
+            case ShortcutCommand.ApplyPatch when CanApplyPatch(session):
+                _ = ApplyPatchDialog.FromFileAsync(window, session!);
+                break;
+            case ShortcutCommand.ApplyClipboardPatch when CanApplyPatch(session):
+                _ = ApplyPatchDialog.FromClipboardAsync(window, session!);
+                break;
+            case ShortcutCommand.NewWorkspace:
+                manager.NewWorkspace(window);
+                break;
+            case ShortcutCommand.OpenWorkspace:
+                manager.ChooseWorkspace(window);
+                break;
+            case ShortcutCommand.SaveWorkspaceAs:
+                manager.SaveWorkspaceAs(window);
+                break;
+            case ShortcutCommand.CloseWorkspace when window.Workspace is { IsClosing: false }:
+                manager.CloseWorkspace(window);
+                break;
+            case ShortcutCommand.Save:
+                session?.SaveShownEditor();
+                break;
+            case ShortcutCommand.CloseTab:
+                // Asks first about the tab's unsaved editor text; the window closes with its last tab. By id: another tab
+                // may be selected while a Save runs.
+                if (window.Tabs.SelectedTabId is { } selected)
+                    _ = manager.CloseTabsAsync(window, [selected], model => model.CloseTab(selected));
+                else
+                    _ = manager.CloseTabsAsync(window, [], model => model.CloseSelectedTab());
+                break;
+            case ShortcutCommand.ReopenClosedTab:
+                // At once: the reopened tab's folder is checked off the UI thread (WindowTabs.FolderChecksNeeded). An
+                // archive entry popping out asks first about the popped-out tab's unsaved editor text.
+                _ = manager.TryOpenArchivedAsync(window, model => model.ReopensArchived,
+                    model => model.ReopenClosedTab());
+                break;
+            case ShortcutCommand.CloseWindow:
+                // Asks first about its tabs' unsaved editor text.
+                _ = manager.TryCloseWindowAsync(window);
+                break;
+            case ShortcutCommand.Find:
+                // The shown repo tab's: the open diff's find in file (the editor's while it shows), else the graph's.
+                (window.SelectedMenuHost as RepoLayoutView)?.Find();
+                break;
+            case ShortcutCommand.ToggleTerminal:
+                // Nothing on a Welcome tab (no mounted repo layout): WindowTerminals checks.
+                if (window.Tabs.SelectedTabId is { } tab)
+                    window.Terminals.Toggle(tab);
+                break;
+            case ShortcutCommand.ToggleSidebar when CanToggleSidebar(window):
+                manager.ToggleSidebar();
+                break;
+            case ShortcutCommand.ToggleDetail when CanToggleDetail(window):
+                manager.ToggleDetail();
+                break;
+            case ShortcutCommand.ToggleTabPosition:
+                manager.SetTabPosition(window.TabPosition == TabPosition.Left ? TabPosition.Top : TabPosition.Left);
+                break;
+            case ShortcutCommand.LayoutClassic:
+                manager.SetLayoutPreset(LayoutPreset.Classic);
+                break;
+            case ShortcutCommand.LayoutStacked:
+                manager.SetLayoutPreset(LayoutPreset.Stacked);
+                break;
+            case ShortcutCommand.LayoutColumns:
+                manager.SetLayoutPreset(LayoutPreset.Columns);
+                break;
+            case ShortcutCommand.LayoutFocus:
+                manager.SetLayoutPreset(LayoutPreset.Focus);
+                break;
+            case ShortcutCommand.ResetLayout:
+                manager.ResetLayout();
+                break;
+            case ShortcutCommand.ZoomIn:
+                _ = manager.ZoomCodeFont(1);
+                break;
+            case ShortcutCommand.ZoomOut:
+                _ = manager.ZoomCodeFont(-1);
+                break;
+            case ShortcutCommand.ActualSize:
+                _ = manager.ZoomCodeFont(0);
+                break;
+            case ShortcutCommand.NextTab:
                 Cycle(window, 1);
                 break;
-            case "prev-tab":
+            case ShortcutCommand.PreviousTab:
                 Cycle(window, -1);
                 break;
-            case "new-window":
-                Run(AppCommand.NewWindow, window);
+            case >= ShortcutCommand.Tab1 and <= ShortcutCommand.Tab9:
+                SelectNth(window, command - ShortcutCommand.Tab1);
                 break;
-            case "reopen-tab":
-                Run(AppCommand.ReopenClosedTab, window);
+            case ShortcutCommand.FetchAll or ShortcutCommand.Pull or ShortcutCommand.Push or ShortcutCommand.Stash
+                or ShortcutCommand.PopStash:
+                window.CommandBar.RunRepoCommand(command);
                 break;
-            case "close-window":
-                Run(AppCommand.CloseWindow, window);
-                break;
-            case "settings":
-                Run(AppCommand.Settings, window);
-                break;
-            case ['t', 'a', 'b', '-', >= '1' and <= '9' and var digit]:
-                SelectNth(window, digit - '1');
+            case ShortcutCommand.ShowInFinder when session is not null && window.Tabs.SelectedIndex is { } index
+                && window.Tabs.Tabs[index].Path is { } path:
+                ExplorerReveal.Show(window, "Show in Explorer", path, "The repository's folder is gone.");
                 break;
         }
     }
 
-    /// <summary>Registers every shortcut on <paramref name="scope"/> (the window's root) for
-    /// <paramref name="window"/>; F10 runs <paramref name="openAppMenu"/>.</summary>
-    public static void Register(UIElement scope, MainWindow window, Action openAppMenu)
-    {
-        foreach (var (command, key, modifiers) in Shortcuts)
-            Add(scope, key, modifiers, () => Run(command, window));
+    /// <summary>The commands that resolve but have no Windows action in this build: their key goes on to the focused
+    /// control and their menu item, if any, is greyed.</summary>
+    internal static bool IsPending(ShortcutCommand command) => command is ShortcutCommand.CommandPalette
+        or ShortcutCommand.KeyboardShortcuts or ShortcutCommand.FileHistory or ShortcutCommand.CreateBranch
+        or ShortcutCommand.OpenInTerminal;
 
-        for (int n = 0; n < 9; n++)
+    /// <summary>Apply Patch…'s check (RepoMenus.repository at 888c259): a repo tab with its rows and no operation
+    /// running.</summary>
+    internal static bool CanApplyPatch(RepoTabSession? session) =>
+        session is { HasRows: true, ApplyPatchMenuReason: null };
+
+    /// <summary>View › Hide / Show Sidebar's check (HistqApp.swift canTogglePanel at d4ecc67): a repo tab, not in
+    /// Focus.</summary>
+    internal static bool CanToggleSidebar(MainWindow window) =>
+        window.SelectedSession is not null && window.Manager.CurrentLayoutPreset != LayoutPreset.Focus;
+
+    /// <summary>View › Hide / Show Detail's check: as the sidebar's, and no pull request open outside Stacked.</summary>
+    internal static bool CanToggleDetail(MainWindow window)
+    {
+        LayoutPreset preset = window.Manager.CurrentLayoutPreset;
+        return window.SelectedSession is { } session && preset != LayoutPreset.Focus
+            && !(session.OpenHosted is HostedItem.PullRequest && preset != LayoutPreset.Stacked);
+    }
+
+    /// <summary>
+    /// The global command <paramref name="combo"/> runs with the focus at <paramref name="focus"/>, or null: from a
+    /// terminal page only an app-kept key (M10's set, <see cref="TerminalNames"/>), from text no Ctrl+Alt chord (AltGr).
+    /// <paramref name="wip"/>: only the Commit group (the WIP panel's keys), else everything but it. Hidden commands
+    /// never resolve. Pure: nothing runs (the QA probe asks it too).
+    /// </summary>
+    internal static ShortcutCommand? Resolve(ShortcutBindings bindings, KeyCombo combo, KeyFocus focus, bool wip = false)
+    {
+        if (focus == KeyFocus.Terminal && !TerminalNames.ContainsValue(combo))
+            return null;
+        if (focus == KeyFocus.Text && combo.HasControl && combo.Modifiers.HasFlag(KeyModifiers.Alt))
+            return null;
+        foreach (ShortcutCommand command in ShortcutCommands.All)
         {
-            int nth = n;
-            Add(scope, VirtualKey.Number1 + n, Ctrl, () => SelectNth(window, nth));
+            if (command.Scope == ShortcutScope.Global && !command.IsHidden
+                && (command.Group == ShortcutGroup.Commit) == wip && bindings.Combos(command).Contains(combo))
+                return command;
         }
 
-        Add(scope, VirtualKey.F10, VirtualKeyModifiers.None, openAppMenu);
-        Add(scope, VirtualKey.S, Ctrl, () => window.SelectedSession?.SaveShownEditor());
+        return null;
+    }
 
-        // Ctrl+Tab on the way down, before the focused control can take Tab for focus moves (an accelerator on Tab is
-        // the fallback should this not see it in the VM).
-        // Ctrl+Q and Ctrl+1…9 too: the file editor's text control takes them (format keys of its own: line spacing for
-        // Ctrl+1, 2 and 5), so their accelerators never fire while the editor has the focus (VM-checked).
-        // Ctrl+Z, Ctrl+Shift+Z and Ctrl+Y here as well, and only with the focus outside text: this runs before the
-        // focused control sees the key, so a text field, the editor (its own PreviewKeyDown steps its text undo) and a
-        // dialog's text field get it untouched, and the journal never steps then.
-        // Ctrl+, here too (no accelerator: VirtualKey has no comma), and with the focus in text as well: it is app-level.
-        // Ctrl+` too, so the file editor's text control never takes it, and matched by its character on a layout whose
-        // backtick is on another key.
-        // A focused terminal page keeps every key (its app keys come as shortcut messages).
+    /// <summary>The fixed key <paramref name="combo"/> is with the focus at <paramref name="focus"/> ("undo", "redo",
+    /// "exit", "appMenu"), or null: none from a terminal page, no Undo / Redo from text.</summary>
+    private static string? Fixed(KeyCombo combo, KeyFocus focus)
+    {
+        if (focus == KeyFocus.Terminal)
+            return null;
+        foreach ((string id, KeyCombo key, bool inText) in FixedKeys)
+        {
+            if (key == combo && (inText || focus != KeyFocus.Text))
+                return id;
+        }
+
+        return null;
+    }
+
+#if HISTQ_QA
+    /// <summary>
+    /// QA (the shortcut probe): the id of what <paramref name="combo"/> would run, nothing run. <paramref name="context"/>
+    /// is "root", "text", "terminal" or "wip" (the WIP panel shown: its Commit group first, then the root's). A fixed
+    /// key answers "undo", "redo", "exit" or "appMenu"; a global command its Mac id (a pending one too); else null.
+    /// </summary>
+    internal static string? QaResolve(ShortcutBindings bindings, KeyCombo combo, string context)
+    {
+        if (string.Equals(context, "wip", StringComparison.Ordinal)
+            && Resolve(bindings, combo, KeyFocus.Root, wip: true) is { } commit)
+            return commit.Id;
+        KeyFocus focus = context switch
+        {
+            "text" => KeyFocus.Text,
+            "terminal" => KeyFocus.Terminal,
+            _ => KeyFocus.Root,
+        };
+        return Fixed(combo, focus) ?? Resolve(bindings, combo, focus)?.Id;
+    }
+#endif
+
+    /// <summary>
+    /// An app key pressed in a focused terminal page (terminal.js onKey's <c>shortcut</c> message; the XAML handlers
+    /// leave keys alone then): the name's default key (toggle-terminal Ctrl+`, next-tab Ctrl+Tab, prev-tab
+    /// Ctrl+Shift+Tab, new-window Ctrl+Shift+N, reopen-tab Ctrl+Shift+T, close-window Ctrl+Shift+W, settings Ctrl+,,
+    /// tab-1…tab-9 Ctrl+1…9) runs the command bound to that key now, if any, in <paramref name="window"/>; any other
+    /// name does nothing.
+    /// </summary>
+    internal static void RunTerminalShortcut(MainWindow window, string name)
+    {
+        if (TerminalNames.TryGetValue(name, out KeyCombo combo)
+            && Resolve(window.Manager.Shortcuts.Bindings, combo, KeyFocus.Terminal) is { } command
+            && !IsPending(command))
+            Run(command, window);
+    }
+
+    /// <summary>Takes every shortcut on <paramref name="scope"/> (the window's root) for <paramref name="window"/>;
+    /// F10 runs <paramref name="openAppMenu"/>.</summary>
+    public static void Register(UIElement scope, MainWindow window, Action openAppMenu)
+    {
+        // On the way down, before the focused control: Ctrl+Tab before a control takes Tab for focus moves, Ctrl+1…9,
+        // Ctrl+Q and the others before the file editor's text control takes them as format keys of its own.
         scope.PreviewKeyDown += (_, e) =>
         {
-            if (!IsDown(VirtualKey.Control) || IsDown(VirtualKey.Menu) || IsDown(VirtualKey.LeftWindows)
-                || IsDown(VirtualKey.RightWindows) || TerminalWebView.HasFocus(scope.XamlRoot))
+            if (!MayBeShortcut(e.Key) || scope.XamlRoot is not { } root || TerminalWebView.HasFocus(root) || ComboOf(e.Key) is not { } combo)
                 return;
-            bool shift = IsDown(VirtualKey.Shift);
-            bool history = e.Key == VirtualKey.Z || (e.Key == VirtualKey.Y && !shift);
-            if (history && (scope.XamlRoot is not { } focusRoot || HasTextFocus(focusRoot)))
+            KeyFocus focus = HasTextFocus(root) ? KeyFocus.Text : KeyFocus.Root;
+            string? fixedKey = Fixed(combo, focus);
+            ShortcutCommand? command = fixedKey is null ? Resolve(window.Manager.Shortcuts.Bindings, combo, focus) : null;
+            if (fixedKey is null && (command is not { } found || IsPending(found)))
                 return;
-            bool settings = e.Key == Comma && !shift;
-            bool terminal = !shift && IsBacktick(e.Key);
-            bool ours = history || settings || terminal || e.Key == VirtualKey.Tab
-                || (!shift && (e.Key == VirtualKey.Q || e.Key is >= VirtualKey.Number1 and <= VirtualKey.Number9));
+            e.Handled = true;
             // A dialog up in this window (an unsaved-edit prompt) keeps them: the tabs behind it never switch.
-            if (ours && scope.XamlRoot is { } root
-                && VisualTreeHelper.GetOpenPopupsForXamlRoot(root).Any(popup => popup.Child is ContentDialog))
-            {
-                e.Handled = true;
+            if (DialogUp(root))
                 return;
-            }
-
-            if (e.Key == VirtualKey.Tab)
+            bool repeat = e.KeyStatus.WasKeyDown;
+            if (command is { } bound)
             {
-                e.Handled = true;
-                Cycle(window, shift ? -1 : 1);
+                if (!repeat || bound is ShortcutCommand.NextTab or ShortcutCommand.PreviousTab
+                        or ShortcutCommand.ZoomIn or ShortcutCommand.ZoomOut
+                        or (>= ShortcutCommand.Tab1 and <= ShortcutCommand.Tab9))
+                    Run(bound, window);
             }
-            else if (e.Key == VirtualKey.Q && !shift)
+            else if (!repeat)
             {
-                e.Handled = true;
-                Run(AppCommand.Exit, window);
-            }
-            else if (e.Key is >= VirtualKey.Number1 and <= VirtualKey.Number9 && !shift)
-            {
-                e.Handled = true;
-                SelectNth(window, e.Key - VirtualKey.Number1);
-            }
-            else if (history)
-            {
-                e.Handled = true;
                 // A held key repeats nothing: one press, one step.
-                if (!e.KeyStatus.WasKeyDown)
-                    Run(e.Key == VirtualKey.Z && !shift ? AppCommand.Undo : AppCommand.Redo, window);
-            }
-            else if (settings)
-            {
-                e.Handled = true;
-                if (!e.KeyStatus.WasKeyDown)
-                    Run(AppCommand.Settings, window);
-            }
-            else if (terminal)
-            {
-                e.Handled = true;
-                if (!e.KeyStatus.WasKeyDown)
-                    Run(AppCommand.ToggleTerminal, window);
+                switch (fixedKey)
+                {
+                    case "undo":
+                        Run(AppCommand.Undo, window);
+                        break;
+                    case "redo":
+                        Run(AppCommand.Redo, window);
+                        break;
+                    case "exit":
+                        Run(AppCommand.Exit, window);
+                        break;
+                    default:
+                        openAppMenu();
+                        break;
+                }
             }
         };
     }
 
-    /// <summary>Ctrl+`'s key: VK_OEM_3, or the key whose character (unshifted, not a dead key) is a backtick on the
-    /// current keyboard layout (terminal.js matches the same way).</summary>
-    private static bool IsBacktick(VirtualKey key)
+    /// <summary>A global key has Ctrl or is an F-key (<see cref="ShortcutBindings.Refusal"/>): anything else is typing,
+    /// left alone at once, before any mapping.</summary>
+    internal static bool MayBeShortcut(VirtualKey key) =>
+        IsDown(VirtualKey.Control) || key is >= VirtualKey.F1 and <= VirtualKey.F24;
+
+    /// <summary>
+    /// The combo of a key pressed now (Ctrl, Alt and Shift as held; null with a Windows key held or for a key with no
+    /// token). A letter is its key's letter (Windows' letter keys follow the layout), a top-row or keypad digit its digit
+    /// (Ctrl+1 on any layout, as terminal.js), VK_OEM_3 the backtick (as terminal.js); another key is the character the
+    /// layout types for it with Shift as held ("+" for Shift+= on a US layout; a dead key none), read without touching
+    /// the keyboard state.
+    /// </summary>
+    internal static KeyCombo? ComboOf(VirtualKey key)
     {
-        if (key == Backtick)
-            return true;
-        if (key is < VirtualKey.Space or >= VirtualKey.Number0 and <= VirtualKey.Z)
-            return false;
-        // A dead key's value has its top bit set, so it never equals the character.
-        return MapVirtualKeyW((uint)key, MapVkToChar) == '`';
+        if (IsDown(VirtualKey.LeftWindows) || IsDown(VirtualKey.RightWindows))
+            return null;
+        bool shift = IsDown(VirtualKey.Shift);
+        KeyModifiers modifiers = (IsDown(VirtualKey.Control) ? KeyModifiers.Control : KeyModifiers.None)
+            | (IsDown(VirtualKey.Menu) ? KeyModifiers.Alt : KeyModifiers.None)
+            | (shift ? KeyModifiers.Shift : KeyModifiers.None);
+        string? token = key switch
+        {
+            >= VirtualKey.A and <= VirtualKey.Z => ((char)('a' + (key - VirtualKey.A))).ToString(),
+            >= VirtualKey.Number0 and <= VirtualKey.Number9 when !shift => ((char)('0' + (key - VirtualKey.Number0))).ToString(),
+            >= VirtualKey.NumberPad0 and <= VirtualKey.NumberPad9 => ((char)('0' + (key - VirtualKey.NumberPad0))).ToString(),
+            VirtualKey.Add => "+",
+            VirtualKey.Subtract => "-",
+            VirtualKey.Enter => "return",
+            VirtualKey.Tab => "tab",
+            VirtualKey.Back => "delete",
+            VirtualKey.Escape => "escape",
+            VirtualKey.Space => "space",
+            VirtualKey.Up => "up",
+            VirtualKey.Down => "down",
+            VirtualKey.Left => "left",
+            VirtualKey.Right => "right",
+            >= VirtualKey.F1 and <= VirtualKey.F19 => "f" + (key - VirtualKey.F1 + 1).ToString(System.Globalization.CultureInfo.InvariantCulture),
+            Backtick when !shift => "`",
+            _ => LayoutCharacter(key, shift),
+        };
+        return KeyCombo.Make(token, modifiers);
+    }
+
+    /// <summary>The character <paramref name="key"/> types on the thread's keyboard layout with only Shift as given,
+    /// lowercased (a cased letter keeps Shift as a modifier); null for none or a dead key. ToUnicodeEx's no-state-change
+    /// flag keeps a pending dead key for the text that follows.</summary>
+    private static string? LayoutCharacter(VirtualKey key, bool shift)
+    {
+        if (key is < VirtualKey.Space or (>= VirtualKey.LeftWindows and <= VirtualKey.Sleep)
+            or (>= VirtualKey.F1 and <= VirtualKey.F24) or (>= VirtualKey.Shift and <= VirtualKey.Menu)
+            or (>= VirtualKey.LeftShift and <= VirtualKey.RightMenu))
+            return null;
+        var state = new byte[256];
+        if (shift)
+            state[(int)VirtualKey.Shift] = 0x80;
+        var buffer = new char[4];
+        int count = ToUnicodeEx((uint)key, MapVirtualKeyW((uint)key, MapVkToScan), state, buffer, buffer.Length,
+            NoStateChange, GetKeyboardLayout(0));
+        return count is 1 or 2 ? new string(buffer, 0, count).ToLowerInvariant() : null;
     }
 
     [DllImport("user32.dll")]
     private static extern uint MapVirtualKeyW(uint code, uint mapType);
 
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int ToUnicodeEx(uint key, uint scanCode, byte[] keyState, [Out] char[] buffer, int bufferSize,
+        uint flags, IntPtr layout);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetKeyboardLayout(uint thread);
+
     /// <summary>The keyboard focus is in a text control that has its own undo (a TextBox, also inside an AutoSuggestBox
     /// or a NumberBox, a RichEditBox, a PasswordBox), in the file editor or in the conflict Output (its own undo of
     /// ticks and region edits): walked up the visual tree.</summary>
-    private static bool HasTextFocus(XamlRoot root)
+    internal static bool HasTextFocus(XamlRoot root)
     {
         for (var node = FocusManager.GetFocusedElement(root) as DependencyObject; node is not null;
              node = VisualTreeHelper.GetParent(node))
@@ -306,22 +508,16 @@ internal static class Accelerators
         return false;
     }
 
-    private static void Add(UIElement scope, VirtualKey key, VirtualKeyModifiers modifiers, Action action)
-    {
-        var accelerator = new KeyboardAccelerator { Key = key, Modifiers = modifiers };
-        accelerator.Invoked += (_, args) =>
-        {
-            // A focused terminal page keeps the key (the shell's Ctrl+W, F10, …).
-            if (TerminalWebView.HasFocus(scope.XamlRoot))
-                return;
-            args.Handled = true;
-            action();
-        };
-        scope.KeyboardAccelerators.Add(accelerator);
-    }
+    /// <summary>A ContentDialog is up in <paramref name="root"/>'s window.</summary>
+    internal static bool DialogUp(XamlRoot root) =>
+        VisualTreeHelper.GetOpenPopupsForXamlRoot(root).Any(popup => popup.Child is ContentDialog);
 
     private static bool IsDown(VirtualKey key) =>
         InputKeyboardSource.GetKeyStateForCurrentThread(key).HasFlag(CoreVirtualKeyStates.Down);
+
+    /// <summary>A literal of this file; a typo throws at once.</summary>
+    private static KeyCombo Combo(string stored) =>
+        KeyCombo.Parse(stored) ?? throw new InvalidOperationException($"Bad shortcut literal {stored}");
 
     /// <summary>Ctrl+Tab / Ctrl+Shift+Tab: the next (previous) shown tab, round the end.</summary>
     private static void Cycle(MainWindow window, int step)

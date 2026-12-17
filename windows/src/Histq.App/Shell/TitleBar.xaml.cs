@@ -15,13 +15,14 @@ namespace Histq.App.Shell;
 
 /// <summary>
 /// The window's title bar (design header-and-tab-row.md §1, ported from the logo of App/Window/HeaderToolbar.swift and
-/// the main menu of App/HistqApp.swift at 6fa6d40): the logo, which opens the app menu (File with the workspace items,
-/// Edit, View, Window, Help; Windows has no menu bar), the tab strip (<see cref="Tabs.TabStrip"/>), a free drag area and the caption buttons'
-/// inset. Only the logo and the strip's items are Passthrough (<see cref="TitleBarRegions"/>); the rest is caption.
-/// The menu holds only the items whose action works in this build; Mac-only items (Hide, Hide Others, Minimize,
-/// Customize Toolbar, Merge All Windows) are left out. Its shortcuts and the tab shortcuts (<see cref="Accelerators"/>,
-/// Ctrl for Cmd) work with the menu closed, and a lone Alt press or F10 opens it. While a tab press is held (a drag) the
-/// Passthrough regions stay as they are.
+/// the main menu of App/HistqApp.swift at 6fa6d40 and d4ecc67): the logo, which opens the app menu (File with the
+/// workspace items, Edit, View, Repository, Window, Help; Windows has no menu bar), the tab strip
+/// (<see cref="Tabs.TabStrip"/>), a free drag area and the caption buttons' inset. Only the logo and the strip's items
+/// are Passthrough (<see cref="TitleBarRegions"/>); the rest is caption. The menu holds the items whose action works in
+/// this build, and greyed ones for the commands whose page comes later; Mac-only items (Hide, Hide Others, Minimize,
+/// Customize Toolbar, Merge All Windows) are left out. Its shortcuts (<see cref="Accelerators"/>, the live keys of
+/// <see cref="ShortcutStore"/>, Ctrl for Cmd) work with the menu closed, and a lone Alt press or F10 opens it. While a
+/// tab press is held (a drag) the Passthrough regions stay as they are.
 /// </summary>
 public sealed partial class TitleBar : UserControl
 {
@@ -38,6 +39,20 @@ public sealed partial class TitleBar : UserControl
     private bool _terminalAfterMenu;
     private MenuFlyoutItem _undoItem = null!;
     private MenuFlyoutItem _redoItem = null!;
+    private MenuFlyoutItem _applyPatchItem = null!;
+    private MenuFlyoutItem _applyClipboardItem = null!;
+    private MenuFlyoutItem _showInExplorerItem = null!;
+
+    /// <summary>The app menu's items for a command, whose shortcut text follows the live keys
+    /// (<see cref="ShowShortcuts"/>).</summary>
+    private readonly List<(MenuFlyoutItem Item, ShortcutCommand Command)> _keyed = [];
+
+    /// <summary>The Repository menu's command bar commands, enabled as their buttons as the menu opens.</summary>
+    private readonly List<(MenuFlyoutItem Item, ShortcutCommand Command)> _repoItems = [];
+
+    /// <summary>A clicked Clone…, Apply Patch… or Find…, run one tick after the menu has closed: closing it hands the
+    /// keyboard focus back to the logo, after which a dialog, a picker or the find bar takes it.</summary>
+    private Action? _afterMenu;
 
     /// <summary>Alt went down with no other key or click since: its release opens the app menu.</summary>
     private bool _altAlone;
@@ -78,6 +93,9 @@ public sealed partial class TitleBar : UserControl
         Strip.FlyoutClosed += (_, _) => Regions.RefreshAll();
 
         BuildAppMenu();
+        // The app's one store outlives the window.
+        window.Manager.Shortcuts.Changed += ShowShortcuts;
+        window.Closed += (_, _) => window.Manager.Shortcuts.Changed -= ShowShortcuts;
         Accelerators.Register(keyScope, window, OpenAppMenu);
         keyScope.KeyboardAcceleratorPlacementMode = KeyboardAcceleratorPlacementMode.Hidden;
         keyScope.PreviewKeyDown += OnPreviewKeyDown;
@@ -116,36 +134,63 @@ public sealed partial class TitleBar : UserControl
     }
 
     /// <summary>
-    /// The app menu (HistqApp.swift makeMainMenu): File has New Window, New Tab, Open…, the workspace items (New
-    /// Workspace, Open Workspace…, Recent Workspaces ›, Save Workspace As…, Close Workspace; WorkspaceCommands.cs), Close
-    /// Tab, Reopen Closed Tab, Close Window and Exit (the app menu's Quit); View has Show Terminal (Hide Terminal while
-    /// the selected tab's started drawer shows; HistqApp.swift 1911-1915 and 2014 at ee39bcc) and Move Tabs to the Left
-    /// (Move Tabs to the Top while they are there; HistqApp.swift:1674-1700), and the layout items (HistqApp.swift
-    /// 2013-2033 at d4ecc67: Hide / Show Sidebar and Detail, Classic, Stacked, Columns, Focus, Reset Layout; no
-    /// shortcut text until their commands have shortcuts); Window has Maximize / Restore (Zoom) and
-    /// the open windows. Edit has Undo and Redo (HistqApp.swift 1799-1800 at 52c12c9): the selected tab's operation
-    /// journal, named after its next entry. Help keeps its place but stays disabled until the phase that brings its
-    /// items (the onboarding).
+    /// The app menu (HistqApp.swift makeMainMenu at d4ecc67; Hide and Hide Others dropped): File has New Window, New Tab,
+    /// Open…, Clone…, Apply Patch… and Apply Patch from Clipboard (a repo tab whose rows are in, no operation running),
+    /// Command Palette… (greyed until the palette comes), the workspace items (New Workspace, Open Workspace…, Recent
+    /// Workspaces ›, Save Workspace As…, Close Workspace; WorkspaceCommands.cs), Save (the editor's, while its Edit tab
+    /// shows), Close Tab, Reopen Closed Tab, Select Next / Previous Tab and Select Tab › 1–9 (the Mac hides those nine
+    /// rows; their keys work either way), Close Window and Exit (the app menu's Quit). Edit has Undo and Redo
+    /// (HistqApp.swift 1799-1800 at 52c12c9: the selected tab's operation journal, named after its next entry) and
+    /// Find…. View has Show Terminal (Hide Terminal while the selected tab's started drawer shows; HistqApp.swift
+    /// 1911-1915 and 2014 at ee39bcc), the layout items (Hide / Show Sidebar and Detail, Move Tabs to the Left or Top,
+    /// Classic, Stacked, Columns, Focus, Reset Layout) and Zoom In, Zoom Out and Actual Size (the code font size).
+    /// Repository has Fetch All, Pull, Push, Stash and Pop Stash (as the command bar's buttons), File History… (greyed
+    /// until the file search comes) and Show in Explorer; Window has Maximize / Restore (Zoom) and the open windows;
+    /// Help has Keyboard Shortcuts and About Histq (greyed until their pages come). Every item of a command shows its
+    /// live key (<see cref="ShowShortcuts"/>).
     /// </summary>
     private void BuildAppMenu()
     {
+        AppMenu.Closed += (_, _) =>
+        {
+            if (_afterMenu is not { } action)
+                return;
+            _afterMenu = null;
+            DispatcherQueue.TryEnqueue(() => action());
+        };
         var file = new MenuFlyoutSubItem { Text = "File" };
-        file.Items.Add(Item("New Window", AppCommand.NewWindow));
-        file.Items.Add(Item("New Tab", AppCommand.NewTab));
-        file.Items.Add(Item("Open…", AppCommand.Open));
+        file.Items.Add(Keyed(ShortcutCommand.NewWindow));
+        file.Items.Add(Keyed(ShortcutCommand.NewTab));
+        file.Items.Add(Keyed(ShortcutCommand.Open));
+        file.Items.Add(Keyed(ShortcutCommand.Clone, afterMenu: true));
+        _applyPatchItem = Keyed(ShortcutCommand.ApplyPatch, afterMenu: true);
+        file.Items.Add(_applyPatchItem);
+        _applyClipboardItem = Keyed(ShortcutCommand.ApplyClipboardPatch, afterMenu: true);
+        file.Items.Add(_applyClipboardItem);
+        file.Items.Add(Pending(ShortcutCommand.CommandPalette));
         file.Items.Add(new MenuFlyoutSeparator());
-        file.Items.Add(Plain("New Workspace", () => _window.Manager.NewWorkspace(_window)));
-        file.Items.Add(Plain("Open Workspace…", () => _window.Manager.ChooseWorkspace(_window)));
+        file.Items.Add(Keyed(ShortcutCommand.NewWorkspace));
+        file.Items.Add(Keyed(ShortcutCommand.OpenWorkspace));
         _recentWorkspacesMenu = new MenuFlyoutSubItem { Text = "Recent Workspaces" };
         file.Items.Add(_recentWorkspacesMenu);
-        file.Items.Add(Plain("Save Workspace As…", () => _window.Manager.SaveWorkspaceAs(_window)));
-        _closeWorkspaceItem = Plain("Close Workspace", () => _window.Manager.CloseWorkspace(_window));
+        file.Items.Add(Keyed(ShortcutCommand.SaveWorkspaceAs));
+        _closeWorkspaceItem = Keyed(ShortcutCommand.CloseWorkspace);
         file.Items.Add(_closeWorkspaceItem);
         file.Items.Add(new MenuFlyoutSeparator());
-        file.Items.Add(Item("Close Tab", AppCommand.CloseTab));
-        _reopenItem = Item("Reopen Closed Tab", AppCommand.ReopenClosedTab);
+        file.Items.Add(Keyed(ShortcutCommand.Save));
+        file.Items.Add(new MenuFlyoutSeparator());
+        file.Items.Add(Keyed(ShortcutCommand.CloseTab));
+        _reopenItem = Keyed(ShortcutCommand.ReopenClosedTab);
         file.Items.Add(_reopenItem);
-        file.Items.Add(Item("Close Window", AppCommand.CloseWindow));
+        file.Items.Add(new MenuFlyoutSeparator());
+        file.Items.Add(Keyed(ShortcutCommand.NextTab));
+        file.Items.Add(Keyed(ShortcutCommand.PreviousTab));
+        var numbered = new MenuFlyoutSubItem { Text = "Select Tab" };
+        for (ShortcutCommand command = ShortcutCommand.Tab1; command <= ShortcutCommand.Tab9; command++)
+            numbered.Items.Add(Keyed(command, text: command == ShortcutCommand.Tab9 ? "Last Tab" : command.Id[3..]));
+        file.Items.Add(numbered);
+        file.Items.Add(new MenuFlyoutSeparator());
+        file.Items.Add(Keyed(ShortcutCommand.CloseWindow));
         file.Items.Add(new MenuFlyoutSeparator());
         file.Items.Add(Item("Exit", AppCommand.Exit));
 
@@ -154,45 +199,123 @@ public sealed partial class TitleBar : UserControl
         _redoItem = Item("Redo", AppCommand.Redo);
         edit.Items.Add(_undoItem);
         edit.Items.Add(_redoItem);
+        edit.Items.Add(new MenuFlyoutSeparator());
+        edit.Items.Add(Keyed(ShortcutCommand.Find, afterMenu: true));
 
         var view = new MenuFlyoutSubItem { Text = "View" };
-        _terminalItem = Item("Show Terminal", AppCommand.ToggleTerminal, ToggleTerminalAfterMenu);
+        _terminalItem = Keyed(ShortcutCommand.ToggleTerminal, "Show Terminal", ToggleTerminalAfterMenu);
         view.Items.Add(_terminalItem);
-        _sidebarItem = Plain("Hide Sidebar", () => _window.Manager.ToggleSidebar());
+        _sidebarItem = Keyed(ShortcutCommand.ToggleSidebar, "Hide Sidebar");
         view.Items.Add(_sidebarItem);
-        _detailItem = Plain("Hide Detail", () => _window.Manager.ToggleDetail());
+        _detailItem = Keyed(ShortcutCommand.ToggleDetail, "Hide Detail");
         view.Items.Add(_detailItem);
-        _tabPositionItem = Plain(TabPositionTitle(), ToggleTabPosition);
+        _tabPositionItem = Keyed(ShortcutCommand.ToggleTabPosition, TabPositionTitle());
         view.Items.Add(_tabPositionItem);
         view.Items.Add(new MenuFlyoutSeparator());
-        foreach (LayoutPreset preset in new[]
-                 { LayoutPreset.Classic, LayoutPreset.Stacked, LayoutPreset.Columns, LayoutPreset.Focus })
+        foreach ((LayoutPreset preset, ShortcutCommand command) in new[]
+                 {
+                     (LayoutPreset.Classic, ShortcutCommand.LayoutClassic),
+                     (LayoutPreset.Stacked, ShortcutCommand.LayoutStacked),
+                     (LayoutPreset.Columns, ShortcutCommand.LayoutColumns),
+                     (LayoutPreset.Focus, ShortcutCommand.LayoutFocus),
+                 })
         {
             var item = new RadioMenuFlyoutItem { Text = preset.ToString(), GroupName = "LayoutPreset" };
             item.Click += (_, _) => _window.Manager.SetLayoutPreset(preset);
             _presetItems.Add((item, preset));
+            _keyed.Add((item, command));
             view.Items.Add(item);
         }
 
-        view.Items.Add(Plain("Reset Layout", () => _window.Manager.ResetLayout()));
+        view.Items.Add(Keyed(ShortcutCommand.ResetLayout));
+        view.Items.Add(new MenuFlyoutSeparator());
+        view.Items.Add(Keyed(ShortcutCommand.ZoomIn));
+        view.Items.Add(Keyed(ShortcutCommand.ZoomOut));
+        view.Items.Add(Keyed(ShortcutCommand.ActualSize));
+
+        var repository = new MenuFlyoutSubItem { Text = "Repository" };
+        foreach (ShortcutCommand command in new[]
+                 {
+                     ShortcutCommand.FetchAll, ShortcutCommand.Pull, ShortcutCommand.Push, ShortcutCommand.Stash,
+                     ShortcutCommand.PopStash,
+                 })
+        {
+            MenuFlyoutItem item = Keyed(command);
+            _repoItems.Add((item, command));
+            repository.Items.Add(item);
+        }
+
+        repository.Items.Add(new MenuFlyoutSeparator());
+        repository.Items.Add(Pending(ShortcutCommand.FileHistory));
+        repository.Items.Add(Pending(ShortcutCommand.OpenInTerminal));
+        repository.Items.Add(new MenuFlyoutSeparator());
+        _showInExplorerItem = Keyed(ShortcutCommand.ShowInFinder);
+        repository.Items.Add(_showInExplorerItem);
 
         _windowMenu = new MenuFlyoutSubItem { Text = "Window" };
+        var help = new MenuFlyoutSubItem { Text = "Help" };
+        help.Items.Add(Pending(ShortcutCommand.KeyboardShortcuts));
+        help.Items.Add(new MenuFlyoutItem { Text = "About Histq", IsEnabled = false });
         AppMenu.Items.Add(file);
         AppMenu.Items.Add(edit);
         AppMenu.Items.Add(view);
+        AppMenu.Items.Add(repository);
         AppMenu.Items.Add(_windowMenu);
-        AppMenu.Items.Add(new MenuFlyoutSubItem { Text = "Help", IsEnabled = false });
+        AppMenu.Items.Add(help);
+        ShowShortcuts();
         AppMenu.Opening += (_, _) =>
         {
             _reopenItem.IsEnabled = _window.Tabs.CanReopenClosedTab;
             _closeWorkspaceItem.IsEnabled = _window.Workspace is { IsClosing: false };
             _tabPositionItem.Text = TabPositionTitle();
+            bool canApply = Accelerators.CanApplyPatch(_window.SelectedSession);
+            _applyPatchItem.IsEnabled = _applyClipboardItem.IsEnabled = canApply;
+            _showInExplorerItem.IsEnabled = _window.SelectedSession is not null;
+            foreach ((MenuFlyoutItem item, ShortcutCommand command) in _repoItems)
+                item.IsEnabled = _window.CommandBar.CanRunRepoCommand(command);
             UpdateTerminalItem();
             UpdateLayoutItems();
             UpdateHistoryItems();
             FillRecentWorkspaces();
             FillWindowMenu();
         };
+    }
+
+    /// <summary>Every command item's shortcut text from the live keys (none when the command has none): at build and
+    /// on <see cref="ShortcutStore.Changed"/>. UI thread.</summary>
+    private void ShowShortcuts()
+    {
+        ShortcutStore shortcuts = _window.Manager.Shortcuts;
+        foreach ((MenuFlyoutItem item, ShortcutCommand command) in _keyed)
+            item.KeyboardAcceleratorTextOverride = shortcuts.Display(command) ?? "";
+    }
+
+    /// <summary>A menu item of <paramref name="command"/> titled <paramref name="text"/> (else the command's title),
+    /// running <paramref name="click"/> (else the command, <see cref="Accelerators.Run(ShortcutCommand, MainWindow)"/>;
+    /// with <paramref name="afterMenu"/> once the menu has closed); its shortcut text follows the live keys, which
+    /// <see cref="Accelerators"/> takes once on the window's root (so it never runs twice).</summary>
+    private MenuFlyoutItem Keyed(ShortcutCommand command, string? text = null, Action? click = null, bool afterMenu = false)
+    {
+        var item = new MenuFlyoutItem { Text = text ?? command.Title };
+        item.Click += (_, _) =>
+        {
+            if (click is not null)
+                click();
+            else if (afterMenu && AppMenu.IsOpen)
+                _afterMenu = () => Accelerators.Run(command, _window);
+            else
+                Accelerators.Run(command, _window);
+        };
+        _keyed.Add((item, command));
+        return item;
+    }
+
+    /// <summary>A greyed item of a command whose action comes in a later phase; its key shows already.</summary>
+    private MenuFlyoutItem Pending(ShortcutCommand command)
+    {
+        var item = new MenuFlyoutItem { Text = command.Title, IsEnabled = false };
+        _keyed.Add((item, command));
+        return item;
     }
 
     /// <summary>
@@ -237,29 +360,15 @@ public sealed partial class TitleBar : UserControl
         LayoutPreset current = manager.CurrentLayoutPreset;
         foreach ((RadioMenuFlyoutItem item, LayoutPreset preset) in _presetItems)
             item.IsChecked = preset == current;
-        RepoTabSession? session = _window.SelectedSession;
         _sidebarItem.Text = manager.ShowSidebar ? "Hide Sidebar" : "Show Sidebar";
-        _sidebarItem.IsEnabled = session is not null && current != LayoutPreset.Focus;
+        _sidebarItem.IsEnabled = Accelerators.CanToggleSidebar(_window);
         _detailItem.Text = manager.ShowDetail ? "Hide Detail" : "Show Detail";
-        _detailItem.IsEnabled = session is not null && current != LayoutPreset.Focus
-            && !(session.OpenHosted is HostedItem.PullRequest && current != LayoutPreset.Stacked);
+        _detailItem.IsEnabled = Accelerators.CanToggleDetail(_window);
     }
 
     /// <summary>The View menu's tab position item: where the tabs would go.</summary>
     private string TabPositionTitle() =>
         _window.TabPosition == TabPosition.Left ? "Move Tabs to the Top" : "Move Tabs to the Left";
-
-    /// <summary>Moves every window's tabs to the other side (<see cref="WindowManager.SetTabPosition"/>).</summary>
-    private void ToggleTabPosition() => _window.Manager.SetTabPosition(
-        _window.TabPosition == TabPosition.Left ? TabPosition.Top : TabPosition.Left);
-
-    /// <summary>A menu item with no shortcut that runs <paramref name="action"/>.</summary>
-    private static MenuFlyoutItem Plain(string text, Action action)
-    {
-        var item = new MenuFlyoutItem { Text = text };
-        item.Click += (_, _) => action();
-        return item;
-    }
 
     /// <summary>Recent Workspaces: the files opened lately, most recent first (a pick opens it; its path is the
     /// tooltip), then Clear Menu. Built from the list in memory each time the menu opens, never checking the disk.</summary>
@@ -289,19 +398,16 @@ public sealed partial class TitleBar : UserControl
         _recentWorkspacesMenu.Items.Add(clear);
     }
 
-    /// <summary>A menu item that runs <paramref name="command"/> (or <paramref name="click"/> when given); it only
-    /// shows the command's shortcut, which <see cref="Accelerators"/> registers once on the window's root (so it never
-    /// runs twice).</summary>
-    private MenuFlyoutItem Item(string text, AppCommand command, Action? click = null)
+    /// <summary>A menu item of a fixed key (Undo, Redo, Exit) that runs <paramref name="command"/>; it only shows the
+    /// key, which <see cref="Accelerators"/> takes once on the window's root (so it never runs twice).</summary>
+    private MenuFlyoutItem Item(string text, AppCommand command)
     {
-        var item = new MenuFlyoutItem { Text = text, KeyboardAcceleratorTextOverride = Accelerators.ShortcutText(command) };
-        item.Click += (_, _) =>
+        var item = new MenuFlyoutItem
         {
-            if (click is not null)
-                click();
-            else
-                Accelerators.Run(command, _window);
+            Text = text,
+            KeyboardAcceleratorTextOverride = Accelerators.ShortcutText(command),
         };
+        item.Click += (_, _) => Accelerators.Run(command, _window);
         return item;
     }
 
@@ -315,7 +421,7 @@ public sealed partial class TitleBar : UserControl
     {
         if (!AppMenu.IsOpen)
         {
-            Accelerators.Run(AppCommand.ToggleTerminal, _window);
+            Accelerators.Run(ShortcutCommand.ToggleTerminal, _window);
             return;
         }
 
@@ -330,7 +436,7 @@ public sealed partial class TitleBar : UserControl
             DispatcherQueue.TryEnqueue(() =>
             {
                 _terminalAfterMenu = false;
-                Accelerators.Run(AppCommand.ToggleTerminal, _window);
+                Accelerators.Run(ShortcutCommand.ToggleTerminal, _window);
             });
         }
     }

@@ -100,6 +100,7 @@ internal sealed partial class FileListView : Grid
         _list.ItemClick += OnItemClick;
         _list.SelectionChanged += OnSelectionChanged;
         _list.ContextRequested += OnContextRequested;
+        _list.PreviewKeyDown += OnListPreviewKeyDown;
         _empty = new TextBlock
         {
             FontSize = 13,
@@ -126,6 +127,11 @@ internal sealed partial class FileListView : Grid
     /// <summary>A row's action buttons (file and folder rows), asked each time the row is shown or
     /// <see cref="RefreshActions"/> runs; null for none.</summary>
     internal Func<FileListRow, IReadOnlyList<FileRowAction>>? RowActions { get; set; }
+
+    /// <summary>A key pressed on a focused row, as its combo (<see cref="Accelerators.ComboOf"/>): true when it was
+    /// used (a WIP card's Stage File / Unstage File, S / U by default), before the list's own keys; null for
+    /// none.</summary>
+    internal Func<FileListRow, KeyCombo, bool>? RowKey { get; set; }
 
     /// <summary>A row's menu entries before the Copy and Reveal ones (a separator between); null for none.</summary>
     internal Func<FileListRow, TabContextMenu.MenuActions, IEnumerable<MenuFlyoutItemBase>>? RowMenu { get; set; }
@@ -412,6 +418,15 @@ internal sealed partial class FileListView : Grid
         view.Show(row, this);
         AutomationProperties.SetName(container, row.AutomationName);
         args.Handled = true;
+    }
+
+    /// <summary>A key on a focused row goes to <see cref="RowKey"/> first.</summary>
+    private void OnListPreviewKeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (RowKey is { } rowKey && e.OriginalSource is ListViewItem container
+            && _list.ItemFromContainer(container) is FileListRow row && Accelerators.ComboOf(e.Key) is { } combo
+            && rowKey(row, combo))
+            e.Handled = true;
     }
 
     /// <summary>The menu of a row: from its container (the keyboard) or from its element (the pointer).</summary>

@@ -36,7 +36,7 @@ namespace Histq.App.Shell;
 /// shows or hides the selected repo tab's chat card (<see cref="RepoTabSession.ToggleAIChat"/>, the Mac's
 /// WindowModel.toggleAIChat) in the click's call, is greyed on a Welcome or missing repo tab and hidden while Settings ›
 /// AI "Show AI features" is off (<see cref="AISetup.Changed"/>). Terminal after it (HeaderToolbar.swift 173 and 852-854
-/// at ee39bcc) shows or hides the selected repo tab's terminal drawer (<see cref="AppCommand.ToggleTerminal"/>) in the
+/// at ee39bcc) shows or hides the selected repo tab's terminal drawer (<see cref="ShortcutCommand.ToggleTerminal"/>) in the
 /// click's call, checked while the drawer shows, greyed on a Welcome or missing repo tab. Windows: the Mac's Search and
 /// Settings after them are not ported yet.
 /// </para>
@@ -98,16 +98,11 @@ public sealed partial class CommandBar : UserControl
         PushMenu.Opening += (_, _) => FillPushMenu();
         UndoButton.Click += (_, _) => Accelerators.Run(AppCommand.Undo, _window);
         RedoButton.Click += (_, _) => Accelerators.Run(AppCommand.Redo, _window);
-        StashButton.Click += (_, _) => _ = _session?.StashAllAsync();
-        PopButton.Click += (_, _) => _ = _session?.PopNewestStashAsync();
-        // The preferred mode (null: the session reads PrefKey.PullMode), as ToolbarAction.perform at 888c259.
-        PullButton.Click += (_, _) => _ = _session?.PullAsync();
-        PushButton.Click += (_, _) =>
-        {
-            if (_session is { } session && CurrentBranch(session) is { } branch)
-                _ = session.PushAsync(branch);
-        };
-        FetchButton.Click += (_, _) => _ = _session?.FetchAllAsync();
+        StashButton.Click += (_, _) => Stash();
+        PopButton.Click += (_, _) => Pop();
+        PullButton.Click += (_, _) => Pull();
+        PushButton.Click += (_, _) => Push();
+        FetchButton.Click += (_, _) => Fetch();
         _aiChatIcon = AIChatBubble.Sparkles(14, new SolidColorBrush(Colors.White));
         AIChatButton.Content = _aiChatIcon;
         // The card shows or hides in this call (the bubble's Changed handler), so in the click's frame.
@@ -116,7 +111,7 @@ public sealed partial class CommandBar : UserControl
         // nothing toggled.
         TerminalButton.Click += (_, _) =>
         {
-            Accelerators.Run(AppCommand.ToggleTerminal, _window);
+            Accelerators.Run(ShortcutCommand.ToggleTerminal, _window);
             UpdateTerminal(_session);
         };
         Loaded += (_, _) =>
@@ -150,6 +145,8 @@ public sealed partial class CommandBar : UserControl
     internal void Attach(MainWindow window)
     {
         _window = window;
+        // The tooltips show the live keys; the app's one store outlives the window.
+        window.Manager.Shortcuts.Changed += UpdateActions;
         _branch.BranchPicked += OnBranchPicked;
         window.SelectedSessionChanged += Follow;
         // The library outlives the window: a closed window's bar is let go.
@@ -162,6 +159,7 @@ public sealed partial class CommandBar : UserControl
         window.Closed += (_, _) =>
         {
             StopDialogs();
+            window.Manager.Shortcuts.Changed -= UpdateActions;
             window.Manager.ProfileLibrary.Changed -= OnProfilesChanged;
             AISetup.Shared.Changed -= OnAISetupChanged;
         };
@@ -204,8 +202,8 @@ public sealed partial class CommandBar : UserControl
             : default;
         TerminalButton.IsEnabled = session is not null;
         TerminalButton.IsChecked = state.Shown;
-        SetTip(TerminalButton, TerminalTip,
-            state.Shown && !state.IsPending ? "Hide Terminal (Ctrl+`)" : "Show Terminal (Ctrl+`)");
+        SetTip(TerminalButton, TerminalTip, _window.Manager.Shortcuts.Help(
+            state.Shown && !state.IsPending ? "Hide Terminal" : "Show Terminal", ShortcutCommand.ToggleTerminal));
     }
 
     /// <summary>
@@ -339,8 +337,10 @@ public sealed partial class CommandBar : UserControl
         bool stale = session?.StashesStale == true;
         bool stashing = stale || session?.IsBusy(new WriteKey(WriteAction.Stash)) == true;
         StashButton.IsEnabled = !stashing && session?.ShownStatus is { Entries.Count: > 0 };
+        ShortcutStore shortcuts = _window.Manager.Shortcuts;
         SetTip(StashButton, StashTip,
-            session is null ? "Stash" : stashing ? "Stash: running…" : "Stash every change");
+            session is null ? "Stash" : stashing ? "Stash: running…"
+            : shortcuts.Help("Stash every change", ShortcutCommand.Stash));
 
         bool popping = stale || session?.IsBusy(new WriteKey(WriteAction.Pop)) == true;
         Stash? newest = session?.NewestStash;
@@ -349,7 +349,7 @@ public sealed partial class CommandBar : UserControl
             session is null ? "Pop"
             : popping ? "Pop: running…"
             : newest is null ? "No stash to pop"
-            : $"Pop {newest.Selector}: {DisplayText.Sanitize(newest.Message)}");
+            : shortcuts.Help($"Pop {newest.Selector}: {DisplayText.Sanitize(newest.Message)}", ShortcutCommand.PopStash));
     }
 
     /// <summary>
@@ -366,18 +366,73 @@ public sealed partial class CommandBar : UserControl
 
         bool pulling = session?.IsBusy(new WriteKey(WriteAction.Pull)) == true;
         PullButton.IsEnabled = PullOptionsButton.IsEnabled = !pulling && branch is not null;
-        SetTip(PullButton, PullTip, pulling ? "Pull: running…" : "Pull the current branch");
+        ShortcutStore shortcuts = _window.Manager.Shortcuts;
+        SetTip(PullButton, PullTip,
+            pulling ? "Pull: running…" : shortcuts.Help("Pull the current branch", ShortcutCommand.Pull));
 
         bool pushing = session?.IsBusy(new WriteKey(WriteAction.Push)) == true;
         bool target = branch is not null && session!.PushTargetOf(branch) is not null;
         PushButton.IsEnabled = PushOptionsButton.IsEnabled = !pushing && target;
         SetTip(PushButton, PushTip,
-            pushing ? "Push: running…" : branch is not null && !target ? "Add a remote to push" : "Push the current branch");
+            pushing ? "Push: running…" : branch is not null && !target ? "Add a remote to push"
+            : shortcuts.Help("Push the current branch", ShortcutCommand.Push));
 
         bool fetching = session?.IsBusy(new WriteKey(WriteAction.Fetch)) == true;
         FetchButton.IsEnabled = !fetching && session?.HasRows == true;
-        SetTip(FetchButton, FetchTip, fetching ? "Fetch: running…" : "Fetch all remotes");
+        SetTip(FetchButton, FetchTip,
+            fetching ? "Fetch: running…" : shortcuts.Help("Fetch all remotes", ShortcutCommand.FetchAll));
     }
+
+    /// <summary>
+    /// A Repository command's key or menu item (Fetch All, Pull, Push, Stash, Pop Stash; HistqApp.swift
+    /// performRepoAction at d4ecc67): runs as a click on its button would, only while that button is enabled (its
+    /// state follows the session's writes, data and dialogs in the same frame). UI thread.
+    /// </summary>
+    internal void RunRepoCommand(ShortcutCommand command)
+    {
+        if (RepoCommandButton(command) is { IsEnabled: true } button)
+        {
+            if (button == FetchButton)
+                Fetch();
+            else if (button == PullButton)
+                Pull();
+            else if (button == PushButton)
+                Push();
+            else if (button == StashButton)
+                Stash();
+            else
+                Pop();
+        }
+    }
+
+    /// <summary>Whether <see cref="RunRepoCommand"/> runs <paramref name="command"/> now (the Repository menu's items
+    /// as it opens).</summary>
+    internal bool CanRunRepoCommand(ShortcutCommand command) => RepoCommandButton(command) is { IsEnabled: true };
+
+    private ButtonBase? RepoCommandButton(ShortcutCommand command) => command switch
+    {
+        ShortcutCommand.FetchAll => FetchButton,
+        ShortcutCommand.Pull => PullButton,
+        ShortcutCommand.Push => PushButton,
+        ShortcutCommand.Stash => StashButton,
+        ShortcutCommand.PopStash => PopButton,
+        _ => null,
+    };
+
+    private void Fetch() => _ = _session?.FetchAllAsync();
+
+    // The preferred mode (null: the session reads PrefKey.PullMode), as ToolbarAction.perform at 888c259.
+    private void Pull() => _ = _session?.PullAsync();
+
+    private void Push()
+    {
+        if (_session is { } session && CurrentBranch(session) is { } branch)
+            _ = session.PushAsync(branch);
+    }
+
+    private void Stash() => _ = _session?.StashAllAsync();
+
+    private void Pop() => _ = _session?.PopNewestStashAsync();
 
     /// <summary>The checked-out branch of <paramref name="session"/>'s refs as handed out (RepoSession.currentBranch at
     /// 888c259: an unborn branch too), raw; null when detached or before the refs are read. UI thread.</summary>
@@ -560,16 +615,23 @@ public sealed partial class CommandBar : UserControl
         }
 
         AddSeparator();
-        var openItem = new MenuFlyoutItem { Text = "Open…", KeyboardAcceleratorTextOverride = "Ctrl+O" };
+        ShortcutStore shortcuts = _window.Manager.Shortcuts;
+        var openItem = new MenuFlyoutItem
+        {
+            Text = "Open…",
+            KeyboardAcceleratorTextOverride = shortcuts.Display(ShortcutCommand.Open) ?? "",
+        };
         openItem.Click += (_, _) => _window.Manager.ChooseFolder(_window);
         RepoMenu.Items.Add(openItem);
         MainWindow window = _window;
-        RepoMenu.Items.Add(_repoActions.Item("Clone…", () => _ = window.Manager.CloneAsync(window)));
+        MenuFlyoutItem clone = _repoActions.Item("Clone…", () => _ = window.Manager.CloneAsync(window));
+        clone.KeyboardAcceleratorTextOverride = shortcuts.Display(ShortcutCommand.Clone) ?? "";
+        RepoMenu.Items.Add(clone);
         // On every tab, a Welcome one too (the repository's actions below are for a repo tab only).
         var settings = new MenuFlyoutItem
         {
             Text = "Settings…",
-            KeyboardAcceleratorTextOverride = Accelerators.ShortcutText(AppCommand.Settings),
+            KeyboardAcceleratorTextOverride = shortcuts.Display(ShortcutCommand.Settings) ?? "",
         };
         settings.Click += (_, _) => _window.Manager.OpenSettings();
         RepoMenu.Items.Add(settings);
@@ -586,10 +648,14 @@ public sealed partial class CommandBar : UserControl
         AddSeparator();
         string? applyReason = session.ApplyPatchMenuReason;
         bool canApply = session.HasRows && applyReason is null;
-        RepoMenu.Items.Add(_repoActions.Item("Apply Patch…", () => _ = ApplyPatchDialog.FromFileAsync(window, session),
-            enabled: canApply, toolTip: applyReason));
-        RepoMenu.Items.Add(_repoActions.Item("Apply Patch from Clipboard",
-            () => _ = ApplyPatchDialog.FromClipboardAsync(window, session), enabled: canApply, toolTip: applyReason));
+        MenuFlyoutItem applyPatch = _repoActions.Item("Apply Patch…",
+            () => _ = ApplyPatchDialog.FromFileAsync(window, session), enabled: canApply, toolTip: applyReason);
+        applyPatch.KeyboardAcceleratorTextOverride = shortcuts.Display(ShortcutCommand.ApplyPatch) ?? "";
+        RepoMenu.Items.Add(applyPatch);
+        MenuFlyoutItem applyClipboard = _repoActions.Item("Apply Patch from Clipboard",
+            () => _ = ApplyPatchDialog.FromClipboardAsync(window, session), enabled: canApply, toolTip: applyReason);
+        applyClipboard.KeyboardAcceleratorTextOverride = shortcuts.Display(ShortcutCommand.ApplyClipboardPatch) ?? "";
+        RepoMenu.Items.Add(applyClipboard);
         if (_window.SelectedMenuHost is not { } host || !ReferenceEquals(host.Session, session))
             return;
         AddSeparator();

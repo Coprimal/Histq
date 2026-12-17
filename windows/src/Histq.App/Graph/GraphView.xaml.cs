@@ -218,6 +218,7 @@ public sealed partial class GraphView : UserControl
         Rows.LineHovered += HoverLine;
         Rows.LinePressed = ToggleLineFocus;
         Rows.ShiftPressed = HeadRange;
+        Rows.PreviewKeyDown += OnRowsPreviewKeyDown;
         _lineDwell = DispatcherQueue.CreateTimer();
         _lineDwell.Interval = TimeSpan.FromMilliseconds(150);
         _lineDwell.IsRepeating = false;
@@ -374,6 +375,39 @@ public sealed partial class GraphView : UserControl
             return;
         Rows.ScrollIntoView(RowOf(item));
         RowMenuRequested?.Invoke(item, null, null);
+    }
+
+    /// <summary>
+    /// The graph's table keys from the live bindings (ported from GraphView.swift handleShortcut at d4ecc67): Next /
+    /// Previous Commit (j / k by default) move the selection one row, clamped (the top row with none selected), First /
+    /// Last Commit (Ctrl+Up / Ctrl+Down) select the first / last row; each scrolls it into view through the usual
+    /// selection report. Before the rows' own keys (Up and Down there take no modifier), so a bare letter is used here;
+    /// a move key is taken even at the end of the rows. Stage File / Unstage File are the WIP lists' keys on Windows.
+    /// </summary>
+    private void OnRowsPreviewKeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (Accelerators.ComboOf(e.Key) is not { } combo)
+            return;
+        ShortcutBindings bindings = _manager.Shortcuts.Bindings;
+        long selected = Rows.SelectedRow;
+        long last = Rows.RowCount - 1;
+        long row;
+        if (bindings.Combos(ShortcutCommand.NextCommit).Contains(combo))
+            row = selected < 0 ? 0 : selected + 1;
+        else if (bindings.Combos(ShortcutCommand.PreviousCommit).Contains(combo))
+            row = selected < 0 ? 0 : selected - 1;
+        else if (bindings.Combos(ShortcutCommand.FirstCommit).Contains(combo))
+            row = 0;
+        else if (bindings.Combos(ShortcutCommand.LastCommit).Contains(combo))
+            row = last;
+        else
+            return;
+        e.Handled = true;
+        if (last < 0)
+            return;
+        long target = Math.Clamp(row, 0, last);
+        Rows.SelectByUser(target);
+        Rows.ScrollIntoView(target);
     }
 
     /// <summary>The row density, the avatar mode or an author's emoji changed (<see cref="WindowManager.GraphLook"/>):

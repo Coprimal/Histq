@@ -1,23 +1,22 @@
 using System.Globalization;
 using Histq.App.AI;
 using Histq.App.Repo;
+using Histq.App.Shell;
 using Histq.App.Theme;
 using Histq.Core;
-using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
-using CoreVirtualKeyStates = Windows.UI.Core.CoreVirtualKeyStates;
-using VirtualKey = Windows.System.VirtualKey;
 
 namespace Histq.App.Detail;
 
 /// <summary>
 /// The WIP panel's commit box (ported from CommitBox in App/Detail/WIPPanel.swift at fa39b0c; the AI buttons from
 /// ee39bcc): "Commit", the summary and the description (each one line tall, growing to 3 and 8 lines, then it scrolls), the
-/// Amend switch, the characters left of the summary's 72 (below 0 in the warning colour) and the Commit button ("Commit N Files", "Amend Commit"; Ctrl+Enter anywhere in the box). The text is the
+/// Amend switch, the characters left of the summary's 72 (below 0 in the warning colour) and the Commit button ("Commit
+/// N Files", "Amend Commit"; its key, Ctrl+Enter by default, through the WIP panel). The text is the
 /// session's draft (<see cref="RepoTabSession.Draft"/>), kept while another row is selected; both fields go through
 /// <see cref="RepoTabSession.NormalizeMessage"/> (a multi-line box stores <c>\r</c>) before the message is built and
 /// before it is compared.
@@ -63,6 +62,7 @@ internal sealed partial class CommitBox : Grid
     private const string CommitGlyph = "";
 
     private readonly RepoTabSession _session;
+    private readonly ShortcutStore _shortcuts;
     private readonly AIHookButton _explain;
     private readonly AIHookButton _generate;
     private readonly TextBox _summary;
@@ -83,8 +83,9 @@ internal sealed partial class CommitBox : Grid
     private bool _loadingMessage;
     private int _load;
 
-    public CommitBox(RepoTabSession session)
+    public CommitBox(RepoTabSession session, ShortcutStore shortcuts)
     {
+        _shortcuts = shortcuts;
         _session = session;
         RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
@@ -160,7 +161,7 @@ internal sealed partial class CommitBox : Grid
             Background = PaletteResources.Brush("BrandAccentBrush"),
             Foreground = new SolidColorBrush(PaletteResources.Color("OnAccentColor")),
         };
-        ToolTipService.SetToolTip(_commit, "Commit (Ctrl+Enter)");
+        ShowShortcuts();
         Grid.SetColumn(_counter, 3);
         Grid.SetColumn(_commit, 4);
         actions.Children.Add(_amend);
@@ -185,9 +186,19 @@ internal sealed partial class CommitBox : Grid
         // Set from the draft, the switch already reads as the draft: SetAmend does nothing then.
         _amend.Toggled += (_, _) => SetAmend(_amend.IsOn);
         _commit.Click += (_, _) => _ = CommitAsync();
-        // Ctrl+Enter commits from either field (before the description takes Enter as a line break).
-        PreviewKeyDown += OnPreviewKeyDown;
     }
+
+    /// <summary>The Commit button's tooltip with its live key ("Commit (Ctrl+Enter)"); the WIP panel runs the key
+    /// (<see cref="WipPanel"/>). UI thread.</summary>
+    internal void ShowShortcuts() =>
+        ToolTipService.SetToolTip(_commit, _shortcuts.Help("Commit", ShortcutCommand.Commit));
+
+    /// <summary>Focus Commit Message: the summary takes the keyboard focus.</summary>
+    internal void FocusSummary() => _summary.Focus(FocusState.Keyboard);
+
+    /// <summary>Stage All &amp; Commit may run: a summary, and no commit running or HEAD's message loading.</summary>
+    internal bool CanSend =>
+        RepoTabSession.NormalizeMessage(_summary.Text).Trim().Length > 0 && !CommitBusy && !_loadingMessage;
 
     /// <summary>A toast to show (the commit's lost message): its title and text.</summary>
     internal event Action<string, string>? ToastRequested;
@@ -409,23 +420,11 @@ internal sealed partial class CommitBox : Grid
         ShowState();
     }
 
-    private void OnPreviewKeyDown(object sender, KeyRoutedEventArgs e)
-    {
-        if (e.Key != VirtualKey.Enter
-            || !InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control).HasFlag(CoreVirtualKeyStates.Down))
-        {
-            return;
-        }
-
-        e.Handled = true;
-        _ = CommitAsync();
-    }
-
     /// <summary>Commit or Amend: the box cleared at once, then the write; true when it went through. On failure the draft
     /// comes back into an empty box, else the lost message goes into a toast and, decided at the failure before its toast
     /// shows (<see cref="RepoOperation.AskAI"/>), into what the failure toast's Ask AI sends (the Mac's
     /// <c>askAIAboutFailure(commitMessage:)</c>); an Ask AI on a failure put back sends git's output only.</summary>
-    private async Task<bool> CommitAsync()
+    internal async Task<bool> CommitAsync()
     {
         if (!CanCommit)
             return false;

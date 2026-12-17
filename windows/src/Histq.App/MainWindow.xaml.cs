@@ -59,6 +59,10 @@ public sealed partial class MainWindow : Window
     /// <summary>This window's tabs' terminals (their shells and drawers); its close ends them.</summary>
     internal WindowTerminals Terminals { get; }
 
+    /// <summary>The command bar: the Repository commands' keys run through its buttons
+    /// (<see cref="Shell.CommandBar.RunRepoCommand"/>).</summary>
+    internal Shell.CommandBar CommandBar => AppCommandBar;
+
     /// <summary>The window in the Window menu: its selected tab's title.</summary>
     internal string MenuTitle => Tabs.SelectedIndex is { } index ? DisplayText.Sanitize(Tabs.Tabs[index].Title) : "Histq";
 

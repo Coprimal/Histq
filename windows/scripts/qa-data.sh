@@ -1297,6 +1297,29 @@
 #       run left (else memory and Focus's classic fallback look the same); persist-1 -HistqLayoutPreset stacked on a
 #       fresh state folder, then persist-2 -HistqLayoutPreset stacked relaunched on that same folder and the same
 #       fixture copies (its session restores them). One --baseline folder holds both classic sizes' files.
+#   windows/scripts/qa-data.sh check-shortcuts <dir>
+#       Grades a -HistqShortcutProbe YES run (QaShortcutRun in windows/src/Histq.App/Debug/QaShortcutRun.cs, M11 gate
+#       K1): shortcuts.json in <dir> or <dir>/Probes (or a file literally named "Probes\shortcuts.json"). PASS needs a
+#       readable JSON object, not refused, the runner's verdict (ok true, failedStep null), overridesAtStart and
+#       overridesAtEnd 0, and every row below as expected (the expectations live here, not in the probe). commands:
+#       every default key of every shown command (the catalog's defaults in KeyBindings.cs, listed here) exactly once
+#       and no other row: Global keys resolved at the root to their own id (100 %; commandPalette, keyboardShortcuts,
+#       fileHistory, createBranch and openInTerminal also carry pending true and are graded INFO-PASS "resolved,
+#       handler pending", re-checked as executed at the M11 exit; pending on any other row fails), the Commit group to
+#       its id with the WIP panel shown (wip) and to null at the root, Table and In Context keys to null at the root.
+#       fixedKeys (root): Ctrl+Z undo, Ctrl+Y and Ctrl+Shift+Z redo, Ctrl+Q exit, F10 appMenu, Shift+F10 null.
+#       terminal: M10's app-kept keys (Ctrl+`, Ctrl+Tab, Ctrl+Shift+Tab, Ctrl+Shift+N/T/W, Ctrl+, and Ctrl+1..9) to
+#       their command, Ctrl+W, Ctrl+C, Ctrl+T, Ctrl+Z and F10 to null. text: Ctrl+Alt+F, Ctrl+Alt+J and Ctrl+Z null,
+#       Ctrl+F find, Ctrl+S save. override: New Tab set to Ctrl+Shift+K (no refusal, no conflict), then Ctrl+Shift+K
+#       newTab, Ctrl+T and Ctrl+N null, the store's and the File menu's text Ctrl+Shift+K; after the reset Ctrl+Shift+K
+#       null, Ctrl+T and Ctrl+N newTab, both texts Ctrl+T. conflict: Ctrl+C refused with a reason, Ctrl+O reported as
+#       open's. executed (run for real through the dispatcher, no key event): Ctrl+Tab nextTab with the shown tab
+#       0 -> 1, Ctrl+1 tab1 with 1 -> 0, layoutStacked with the preset another -> stacked. A missing or empty section
+#       fails. INFO: unbound (the commands with no default key), steps. Prints every row, then
+#       "check-shortcuts: PASS|FAIL"; exits 1 on any FAIL or a missing or unreadable file, 2 on bad arguments.
+#       The VM run (task 3.4): a QA build; a fresh state folder with preferences.json {"autoFetchMinutes":0}; Histq
+#       launched with -HistqStateDir <state> -HistqShortcutProbe YES (no repo needed: the run opens a second, Welcome
+#       tab). Exit 0 PASS, 1 FAIL, 2 refused, 3 watchdog. Fetch <state>\Probes, grade it here.
 #   windows/scripts/qa-data.sh exit-m10-plan [results-dir]
 #       Prints the M10 exit run for the Windows VM (default results-dir ~/Downloads/HistqQA-probes/m10/exit): the First
 #       line, Setup (S1 the lock, S2 the VM's status, S3 du of C:\HistqQA and C:\Build\Histq and the VM emptied of
@@ -1369,6 +1392,7 @@ usage() {
     "| pr-stub-repo" \
     "| check-sync <sync.json> <name> | check-toasts <toasts.json> | check-html <html-run.json> [--interactive]" \
     "| check-terminal-gate <dir> | check-terminal <dir> --case <case> | check-layout <dir> [--baseline <dir>] [--matrix]" \
+    "| check-shortcuts <dir>" \
     "| check-rows <fixture> <rows.json> | check-scroll <scroll.json|diffscroll.json> | dump <n> [out]" \
     "| check <spike.json> [n] | exit-m4 <results-dir> | exit-m4-plan [results-dir]" \
     "| exit-m5 <results-dir> | exit-m5-plan [results-dir] | exit-m6 <results-dir> | exit-m6-plan [results-dir]" \
@@ -9275,6 +9299,231 @@ sys.exit(1 if failed else 0)
 PY
 }
 
+check_shortcuts() {
+  [ $# -eq 1 ] || usage
+  [ -d "$1" ] || die "no such folder: $1"
+  python3 -I - "$1" <<'PY'
+import json
+import os
+import re
+import sys
+
+folder = sys.argv[1]
+MISSING = object()
+failed = False
+PENDING = {"commandPalette", "keyboardShortcuts", "fileHistory", "createBranch", "openInTerminal"}
+# The default keys (KeyBindings.cs Defaults, Display form): Global commands resolve at the root.
+GLOBAL = {
+    "settings": ["Ctrl+,"], "keyboardShortcuts": ["Ctrl+/"], "commandPalette": ["Ctrl+K", "Ctrl+P"],
+    "newWindow": ["Ctrl+Shift+N"], "newTab": ["Ctrl+T", "Ctrl+N"], "open": ["Ctrl+O"], "save": ["Ctrl+S"],
+    "closeTab": ["Ctrl+W"], "reopenClosedTab": ["Ctrl+Shift+T"], "closeWindow": ["Ctrl+Shift+W"], "find": ["Ctrl+F"],
+    "toggleTerminal": ["Ctrl+`"], "toggleSidebar": ["Ctrl+J"], "toggleDetail": ["Ctrl+Alt+J"],
+    "layoutFocus": ["Ctrl+Alt+F"], "zoomIn": ["Ctrl+=", "Ctrl++"], "zoomOut": ["Ctrl+-"], "actualSize": ["Ctrl+0"],
+    "nextTab": ["Ctrl+Tab"], "previousTab": ["Ctrl+Shift+Tab"],
+    **{f"tab{n}": [f"Ctrl+{n}"] for n in range(1, 10)},
+    "fetchAll": ["Ctrl+L"], "createBranch": ["Ctrl+B"], "fileHistory": ["Ctrl+Shift+H"],
+    "openInTerminal": ["Ctrl+Alt+T"], "showInFinder": ["Ctrl+Alt+O"],
+}
+# The Commit group: only with the WIP panel shown (wip), never at the root.
+COMMIT = {
+    "commit": ["Ctrl+Enter"], "stageAllAndCommit": ["Ctrl+Shift+Enter"], "stageAll": ["Ctrl+Shift+S"],
+    "unstageAll": ["Ctrl+Shift+U"], "focusCommitMessage": ["Ctrl+Shift+M"],
+}
+# Table and In Context keys: their own views', never the root's.
+NOT_ROOT = {
+    "nextCommit": ["J"], "previousCommit": ["K"], "firstCommit": ["Ctrl+Up"], "lastCommit": ["Ctrl+Down"],
+    "stageFile": ["S"], "unstageFile": ["U"], "contextEscape": ["Esc"], "contextCommentSubmit": ["Ctrl+Enter"],
+    "contextAmendMessage": ["Ctrl+Enter"], "contextPreviousMatch": ["Shift+Enter"],
+}
+FIXED = {"Ctrl+Z": "undo", "Ctrl+Y": "redo", "Ctrl+Shift+Z": "redo", "Ctrl+Q": "exit", "F10": "appMenu",
+         "Shift+F10": None}
+TERMINAL = {"Ctrl+`": "toggleTerminal", "Ctrl+Tab": "nextTab", "Ctrl+Shift+Tab": "previousTab",
+            "Ctrl+Shift+N": "newWindow", "Ctrl+Shift+T": "reopenClosedTab", "Ctrl+Shift+W": "closeWindow",
+            "Ctrl+,": "settings", **{f"Ctrl+{n}": f"tab{n}" for n in range(1, 10)},
+            "Ctrl+W": None, "Ctrl+C": None, "Ctrl+T": None, "Ctrl+Z": None, "F10": None}
+TEXT = {"Ctrl+Alt+F": None, "Ctrl+Alt+J": None, "Ctrl+Z": None, "Ctrl+F": "find", "Ctrl+S": "save"}
+
+
+def v(value, limit=300):
+    """A VM value as printed (null for none): control characters blanked, at most <limit> characters."""
+    text = "null" if value is None else re.sub(r"[\x00-\x1f\x7f]", " ", str(value))
+    return text if len(text) <= limit else text[:limit] + "..."
+
+
+def show(value):
+    if value is MISSING:
+        return "missing"
+    if value is None or isinstance(value, (bool, int, float)):
+        return json.dumps(value)
+    return v(value, 80) if isinstance(value, str) else type(value).__name__
+
+
+def row(ok, text, info=False):
+    global failed
+    print(f"{'INFO-PASS' if ok and info else 'PASS' if ok else 'FAIL'}  {text}")
+    failed |= not ok
+
+
+name = "shortcuts.json"
+path = next((p for p in (os.path.join(folder, name), os.path.join(folder, "Probes", name),
+                         os.path.join(folder, "Probes\\" + name)) if os.path.isfile(p)), None)
+probe = None
+if path is not None:
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            probe = json.load(f)
+    except (OSError, ValueError):
+        probe = None
+if not isinstance(probe, dict):
+    print(f"FAIL  {v(folder)} holds a readable {name} object (or Probes/{name})")
+    print("check-shortcuts: FAIL")
+    sys.exit(1)
+
+refused = probe.get("refused", MISSING)
+row(refused is False, f"not refused: {show(refused)} {v(probe.get('refusal')) if refused is True else ''}".rstrip())
+if refused is True:
+    print("check-shortcuts: FAIL")
+    sys.exit(1)
+verdict, step = probe.get("ok", MISSING), probe.get("failedStep")
+row(verdict is True and step is None,
+    f"runner verdict ok true, failedStep null: ok {show(verdict)}, failedStep {v(step)}, error {v(probe.get('error'))}")
+for key in ("overridesAtStart", "overridesAtEnd"):
+    value = probe.get(key, MISSING)
+    row(value == 0 and value is not False, f"{key} 0: {show(value)}")
+
+
+def section(key):
+    """The probe's list of row objects under <key>; FAIL (and []) when missing or empty."""
+    rows = probe.get(key, MISSING)
+    if not isinstance(rows, list) or not rows or not all(isinstance(r, dict) for r in rows):
+        row(False, f"{key}: a non-empty list of rows: {show(rows)}")
+        return []
+    return rows
+
+
+# commands: every expected (id, combo, context) exactly once, nothing else.
+expected = {}
+for table, scope in ((GLOBAL, "global"), (COMMIT, "commit"), (NOT_ROOT, None)):
+    for cid, combos in table.items():
+        for combo in combos:
+            if scope == "global":
+                expected[(cid, combo, "root")] = cid
+            elif scope == "commit":
+                expected[(cid, combo, "wip")] = cid
+                expected[(cid, combo, "root")] = None
+            else:
+                expected[(cid, combo, "root")] = None
+seen = set()
+graded = resolved_ok = 0
+for r in section("commands"):
+    key = (r.get("id"), r.get("combo"), r.get("context"))
+    label = f"{v(key[0], 40)} {v(key[1], 30)} [{v(key[2], 10)}] -> {show(r.get('resolved', MISSING))}"
+    if key not in expected or key in seen:
+        row(False, f"{label}: {'a repeated' if key in seen else 'an unexpected'} row")
+        continue
+    seen.add(key)
+    want, got = expected[key], r.get("resolved", MISSING)
+    pending = r.get("pending", False) is True
+    want_pending = want is not None and want in PENDING
+    ok = got == want and got is not MISSING and pending == want_pending
+    graded += 1
+    resolved_ok += ok
+    note = "resolved, handler pending" if want_pending else f"expected {show(want)}"
+    if pending != want_pending:
+        note += f", pending {show(r.get('pending', MISSING))}"
+    row(ok, f"{label}: {note}", info=want_pending)
+for key in sorted(set(expected) - seen, key=str):
+    row(False, f"{key[0]} {key[1]} [{key[2]}]: no row")
+total = len(expected)
+row(graded == total and resolved_ok == total,
+    f"commands: {resolved_ok} of {total} rows resolved as expected ({100 * resolved_ok // max(total, 1)} %)")
+unbound = probe.get("unbound", MISSING)
+listed = ", ".join(v(u, 40) for u in unbound) if isinstance(unbound, list) else show(unbound)
+print(f"INFO  unbound (no default key): {listed}")
+
+
+def keyed(key, table, context):
+    """A section whose rows are keyed by combo: every combo in <table> once, resolved as it says."""
+    rows = {}
+    for r in section(key):
+        combo = r.get("combo")
+        if combo in rows or combo not in table or r.get("context") != context:
+            row(False, f"{key} {v(combo, 30)} [{v(r.get('context'), 10)}]: an unexpected or repeated row")
+            continue
+        rows[combo] = r
+    for combo, want in table.items():
+        r = rows.get(combo)
+        got = MISSING if r is None else r.get("resolved", MISSING)
+        row(got == want and got is not MISSING, f"{key} {combo} [{context}] -> {show(got)}: expected {show(want)}")
+
+
+keyed("fixedKeys", FIXED, "root")
+keyed("terminal", TERMINAL, "terminal")
+keyed("text", TEXT, "text")
+
+# override: New Tab set to Ctrl+Shift+K (live, menu text too), then reset.
+over = probe.get("override", MISSING)
+if not isinstance(over, dict):
+    row(False, f"override: an object: {show(over)}")
+else:
+    row(over.get("combo") == "Ctrl+Shift+K", f"override combo Ctrl+Shift+K: {show(over.get('combo', MISSING))}")
+    for key in ("refusal", "conflictWith"):
+        got = over.get(key, MISSING)
+        row(got is None, f"override {key} null: {show(got)}")
+    wants = {
+        "afterSet": {"overrideResolves": "newTab", "ctrlTResolves": None, "ctrlNResolves": None,
+                     "display": "Ctrl+Shift+K", "menuText": "Ctrl+Shift+K"},
+        "afterReset": {"overrideResolves": None, "ctrlTResolves": "newTab", "ctrlNResolves": "newTab",
+                       "display": "Ctrl+T", "menuText": "Ctrl+T"},
+    }
+    for phase, fields in wants.items():
+        read = over.get(phase, MISSING)
+        if not isinstance(read, dict):
+            row(False, f"override {phase}: an object: {show(read)}")
+            continue
+        for key, want in fields.items():
+            got = read.get(key, MISSING)
+            row(got == want and got is not MISSING, f"override {phase} {key}: {show(got)}, expected {show(want)}")
+
+# conflict: Ctrl+C refused (reserved), Ctrl+O reported as Open's, for New Tab.
+conflict = probe.get("conflict", MISSING)
+if not isinstance(conflict, dict):
+    row(False, f"conflict: an object: {show(conflict)}")
+else:
+    refusal = conflict.get("reservedRefusal", MISSING)
+    row(conflict.get("reserved") == "Ctrl+C" and isinstance(refusal, str) and refusal.strip() != "",
+        f"conflict {show(conflict.get('reserved', MISSING))} refused: {show(refusal)}")
+    got = conflict.get("conflictWith", MISSING)
+    row(conflict.get("conflict") == "Ctrl+O" and got == "open",
+        f"conflict {show(conflict.get('conflict', MISSING))} collides with {show(got)}, expected \"open\"")
+
+# executed: Ctrl+Tab (tab 0 -> 1), Ctrl+1 (tab 1 -> 0), View > Stacked Layout (preset -> stacked).
+runs = {}
+for r in section("executed"):
+    if isinstance(r.get("name"), str) and r["name"] not in runs:
+        runs[r["name"]] = r
+    else:
+        row(False, f"executed {show(r.get('name', MISSING))}: an unexpected or repeated row")
+for name_, resolved, before, after in (("Ctrl+Tab", "nextTab", "0", "1"), ("Ctrl+1", "tab1", "1", "0")):
+    r = runs.pop(name_, None) or {}
+    got = (r.get("resolved", MISSING), r.get("before", MISSING), r.get("after", MISSING))
+    row(got == (resolved, before, after),
+        f"executed {name_}: resolved {show(got[0])}, tab {show(got[1])} -> {show(got[2])}; expected {resolved}, "
+        f"{before} -> {after}")
+r = runs.pop("layoutStacked", None) or {}
+before, after = r.get("before", MISSING), r.get("after", MISSING)
+row(after == "stacked" and isinstance(before, str) and before != "stacked",
+    f"executed layoutStacked: preset {show(before)} -> {show(after)}; expected another -> stacked")
+for extra in runs:
+    row(False, f"executed {v(extra, 40)}: an unexpected row")
+
+steps = probe.get("steps")
+print("INFO  steps: " + (", ".join(v(s, 30) for s in steps) if isinstance(steps, list) else "missing"))
+print("check-shortcuts: FAIL" if failed else "check-shortcuts: PASS")
+sys.exit(1 if failed else 0)
+PY
+}
+
 check_rows() {
   [ $# -eq 2 ] || usage
   local fixture="$1" rows="$2"
@@ -13724,6 +13973,7 @@ case "$command" in
   check-terminal-gate) check_terminal_gate "$@" ;;
   check-terminal) check_terminal "$@" ;;
   check-layout) check_layout "$@" ;;
+  check-shortcuts) check_shortcuts "$@" ;;
   check-rows) check_rows "$@" ;;
   check-scroll) check_scroll "$@" ;;
   dump) dump "$@" ;;

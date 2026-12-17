@@ -141,6 +141,8 @@ internal sealed partial class WindowManager
 #endif
         GraphLook = look with { AuthorEmojis = AuthorEmojiDialog.Capped(look.AuthorEmojis) };
         SidebarSections = SidebarSections.Read(preferences);
+        // Its stored keys are read off the UI thread; the defaults until then.
+        Shortcuts = new ShortcutStore(this, DispatcherQueue.GetForCurrentThread());
         // Read now, off the UI thread, so the first tabs find their profile without waiting long.
         ProfileLibrary = new ProfileLibrary(
             ProfileStore.FileFor(((App)Application.Current).StatePaths.Root), DispatcherQueue.GetForCurrentThread(),
@@ -181,6 +183,9 @@ internal sealed partial class WindowManager
     /// <summary>The sidebars' card order and hidden cards (sidebarSectionOrder, hiddenSidebarSections), as read at
     /// launch.</summary>
     internal SidebarSections SidebarSections { get; }
+
+    /// <summary>The app's keyboard shortcuts, one set for every window (the Mac's ShortcutStore.shared).</summary>
+    internal ShortcutStore Shortcuts { get; }
 
     /// <summary>A divider drag ended and changed <see cref="PanelWidths"/>: every repo layout takes the new widths.</summary>
     public event EventHandler? PanelWidthsChanged;
@@ -676,6 +681,30 @@ internal sealed partial class WindowManager
         foreach (PrefKey key in LayoutPreset.ResetKeys)
             _ = SetPreference(key, key.Default);
     }
+
+    /// <summary>Appearance › Code font size's sizes (AppearanceSettings.codeFontSizes at d4ecc67).</summary>
+    private static readonly double[] CodeFontSizes = [11, 12, 13, 14, 16];
+
+    /// <summary>
+    /// View › Zoom In / Zoom Out / Actual Size (<paramref name="step"/> 1, -1, 0; ported from HistqApp.swift
+    /// zoomCodeFont and zoomedCodeFontSize at d4ecc67): the code font size becomes the next listed size up or down, or
+    /// 12; nothing at either end of the list or at 12 already. Read and written on the write worker, after the writes
+    /// queued before it, so a key never waits on the preferences' lock.
+    /// </summary>
+    internal Task ZoomCodeFont(int step) => Persist(() =>
+    {
+        double current = Preferences.Get<double>(PrefKey.CodeFontSize);
+        double? size = step switch
+        {
+            > 0 => CodeFontSizes.Where(listed => listed > current).Select(listed => (double?)listed).FirstOrDefault(),
+            < 0 => CodeFontSizes.Where(listed => listed < current).Select(listed => (double?)listed).LastOrDefault(),
+            _ => current == 12 ? null : 12,
+        };
+        if (size is not { } next)
+            return;
+        Preferences.Set(PrefKey.CodeFontSize, next);
+        RaisePreferenceChanged(PrefKey.CodeFontSize);
+    }, PrefKey.CodeFontSize.Name);
 
     /// <summary>Stacked: the split divider's drag ended on <paramref name="split"/> (the graph's share of panel 2):
     /// kept for every repo layout at once, then written (stackedSplit).</summary>

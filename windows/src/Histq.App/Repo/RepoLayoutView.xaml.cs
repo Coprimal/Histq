@@ -23,7 +23,6 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using VirtualKey = Windows.System.VirtualKey;
-using VirtualKeyModifiers = Windows.System.VirtualKeyModifiers;
 
 namespace Histq.App.Repo;
 
@@ -280,11 +279,7 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         _graph.PullRequestOpened += number => OnHostedInvoked(new HostedItem.PullRequest(number));
         _graph.ShowAllRequested += () => ((IRepoMenuHost)this).ShowAll();
 
-        // Ctrl+F: the graph search of the shown tab (a kept tab's layout is Collapsed and leaves it to the others).
-        var find = new KeyboardAccelerator { Key = VirtualKey.F, Modifiers = VirtualKeyModifiers.Control };
-        find.Invoked += OnFindInvoked;
-        KeyboardAccelerators.Add(find);
-        KeyboardAcceleratorPlacementMode = KeyboardAcceleratorPlacementMode.Hidden;
+        // Find (Ctrl+F by default) comes from the window's shortcuts (Accelerators), to the selected tab's layout.
         KeyDown += OnLayoutKeyDown;
 
         GraphSpinner.OpacityTransition = new ScalarTransition
@@ -503,17 +498,17 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
 
     // Search and detail
 
-    /// <summary>Ctrl+F: the open diff's find in file while a diff shows (the graph's search stays closed behind it),
-    /// else the graph's search.</summary>
-    private void OnFindInvoked(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
+    /// <summary>Edit › Find… (<see cref="ShortcutCommand.Find"/>, Ctrl+F by default; the selected tab's layout): the open
+    /// diff's find in file while a diff shows (the graph's search stays closed behind it), else the graph's search.
+    /// UI thread.</summary>
+    internal void Find()
     {
-        // A focused terminal page keeps Ctrl+F (the shell's).
-        if (_closed || !_isShown || TerminalWebView.HasFocus(XamlRoot))
+        // A focused terminal page keeps its keys (the shell's): Accelerators never runs Find from it.
+        if (_closed || !_isShown)
             return;
         if (IsDiffOpen)
         {
             _diff!.OpenFind();
-            args.Handled = true;
             return;
         }
 
@@ -521,7 +516,6 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         if (GraphFailure.Visibility == Visibility.Visible || IsToolOpen || IsConflictOpen || IsHostedOpen)
             return;
         _search.Open();
-        args.Handled = true;
     }
 
     /// <summary>Esc in the layout: closes the open diff's find bar, else the open diff (the tool or the graph shows
@@ -1561,7 +1555,7 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
     {
         if (_wipDetail is { } made)
             return made;
-        var panel = new WipPanel(_session, _tree) { Visibility = Visibility.Collapsed };
+        var panel = new WipPanel(_session, _tree, _window.Manager.Shortcuts) { Visibility = Visibility.Collapsed };
         panel.CopyRequested += (text, what) => ((IRepoMenuHost)this).Copy(text, what);
         panel.RevealRequested += relative => ExplorerReveal.ShowInRepo(_window, _session.WorktreeRoot, relative);
         panel.TreeModeChanged += OnTreeModeChanged;
