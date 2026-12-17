@@ -351,6 +351,13 @@ internal static class Accelerators
 
 #if HISTQ_QA
     /// <summary>
+    /// QA (the AI chat probe's Ctrl+W stamp): a key reached <see cref="Register"/>'s root handler, told before it is
+    /// mapped or run. A shortcut's command runs in that handler (Ctrl+W closes the tab and stops its chat turn in the same
+    /// call), so a probe handler added later on the same root would only see the key after the command ran.
+    /// </summary>
+    internal static event Action<MainWindow, VirtualKey>? QaKeyDown;
+
+    /// <summary>
     /// QA (the shortcut probe): the id of what <paramref name="combo"/> would run, nothing run. <paramref name="context"/>
     /// is "root", "text", "terminal" or "wip" (the WIP panel shown: its Commit group first, then the root's). A fixed
     /// key answers "undo", "redo", "exit" or "appMenu"; a global command its Mac id (a pending one too); else null.
@@ -393,6 +400,9 @@ internal static class Accelerators
         // Ctrl+Q and the others before the file editor's text control takes them as format keys of its own.
         scope.PreviewKeyDown += (_, e) =>
         {
+#if HISTQ_QA
+            QaKeyDown?.Invoke(window, e.Key);
+#endif
             if (!MayBeShortcut(e.Key) || scope.XamlRoot is not { } root || TerminalWebView.HasFocus(root) || ComboOf(e.Key) is not { } combo)
                 return;
             KeyFocus focus = HasTextFocus(root) ? KeyFocus.Text : KeyFocus.Root;

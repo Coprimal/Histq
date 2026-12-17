@@ -944,7 +944,7 @@ namespace Histq.App
     /// </para>
     /// <para>
     /// A turn stopped (<c>stop</c>): Stop (a real click, or <c>-HistqAIChatStop &lt;n&gt;</c>: the run clicks Stop after
-    /// the answer's nth text update), the tab closed (Ctrl+W / Ctrl+F4 stamped from the window's PreviewKeyDown) or the window closed (AppWindow.Closing): <c>trigger</c> (<c>stop-button</c>,
+    /// the answer's nth text update), the tab closed (Ctrl+W / Ctrl+F4 stamped from the root's shortcut handler, before it runs) or the window closed (AppWindow.Closing): <c>trigger</c> (<c>stop-button</c>,
     /// <c>scripted</c>, <c>tab</c>, <c>window</c>; with no request stamped, <c>tab-released</c> when the bubble was
     /// released, else <c>other</c>), <c>requestStamped</c> (true only when a Stop click, a close request or Ctrl+W /
     /// Ctrl+F4 set the request's time; else it is the stop's own), the request's and the stop's time, then the last stub
@@ -1236,13 +1236,19 @@ namespace Histq.App
         private void Watch(MainWindow window)
         {
             window.AppWindow.Closing += (_, _) => Interlocked.Exchange(ref _closingAt, Stopwatch.GetTimestamp());
-            window.Content?.AddHandler(UIElement.PreviewKeyDownEvent, new KeyEventHandler(OnPreviewKeyDown), handledEventsToo: true);
+            // From the shortcut handler itself, before it runs Close Tab: a handler of this run's own on the window's root
+            // comes after it (added later on the same element), so the turn had already stopped by then (M11 phase 3).
+            Accelerators.QaKeyDown += (from, key) =>
+            {
+                if (ReferenceEquals(from, window))
+                    OnKeyDown(key);
+            };
             window.Closed += (_, _) => OnWindowClosed();
         }
 
-        private void OnPreviewKeyDown(object sender, KeyRoutedEventArgs e)
+        private void OnKeyDown(VirtualKey key)
         {
-            if (e.Key is VirtualKey.W or VirtualKey.F4
+            if (key is VirtualKey.W or VirtualKey.F4
                 && InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control).HasFlag(CoreVirtualKeyStates.Down))
             {
                 Interlocked.Exchange(ref _tabCloseKeyAt, Stopwatch.GetTimestamp());
