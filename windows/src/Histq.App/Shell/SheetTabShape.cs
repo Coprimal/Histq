@@ -80,6 +80,19 @@ internal static class SheetTabShape
         return geometry;
     }
 
+    /// <summary>The selected tab as <see cref="Create"/> joins it to <paramref name="sheet"/>'s top edge, its bottom on
+    /// that edge; null when it is left out there (none, or it and its flares do not fit on the edge's straight
+    /// part).</summary>
+    public static Rect? JoinedTab(Rect sheet, Rect? tab)
+    {
+        if (sheet.Width <= 0 || sheet.Height <= 0 || tab is not { } t)
+            return null;
+        double radius = Math.Min(SheetRadius, Math.Min(sheet.Width, sheet.Height) / 2);
+        return Fits(t, sheet.X + radius, sheet.X + sheet.Width - radius, sheet.Y, TabRadius, Flare)
+            ? new Rect(t.X, t.Y, t.Width, sheet.Y - t.Y)
+            : null;
+    }
+
     /// <summary>
     /// The selected vertical row's outline without its trailing edge (the vertical <see cref="Outline"/>): from the end
     /// of the lower flare on the sheet's edge, round the leading side, to the end of the upper flare, inset half of
@@ -282,8 +295,9 @@ internal static class SheetTabShape
         return CanvasGeometry.CreatePath(builder);
     }
 
-    /// <summary>The selected tab's closed shape, flares included, as a Win2D geometry (the hole cut out of a box).</summary>
-    private static CanvasGeometry TabShape(CanvasDevice device, Rect tab)
+    /// <summary>The selected tab's closed shape, flares included, as a Win2D geometry (the hole cut out of a box; the
+    /// window's selected-tab shadow).</summary>
+    internal static CanvasGeometry TabShape(ICanvasResourceCreator device, Rect tab)
     {
         float tabRadius = (float)TabRadius;
         float flare = (float)Flare;

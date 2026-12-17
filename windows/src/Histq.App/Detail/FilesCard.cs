@@ -26,7 +26,8 @@ namespace Histq.App.Detail;
 /// <see cref="Load"/> shows the skeleton in the call's frame and reads the files off the UI thread (the rows are made
 /// there too, with the filter and mode of the call's time); the next <see cref="Load"/>, <see cref="Fill"/>,
 /// <see cref="ShowPlaceholder"/>, <see cref="Cancel"/> or <see cref="Release"/> cancels the read (its git is killed) and its files are never
-/// shown. Code only, no XAML.
+/// shown. Rows the list still makes off the UI thread (a long list whose filter or mode changed meanwhile,
+/// <see cref="FileListView.IsBuilding"/>) keep the skeleton up until they come. Code only, no XAML.
 /// </para>
 /// </summary>
 internal sealed partial class FilesCard : Grid
@@ -56,6 +57,11 @@ internal sealed partial class FilesCard : Grid
     private int _token;
 
     private bool _released;
+
+    /// <summary>Files put in the list while its rows are still made off the UI thread (a long list whose filter or mode
+    /// changed during the read): their count and how many are not listed, shown with the rows once they come; the
+    /// skeleton stays meanwhile. Null otherwise.</summary>
+    private (int Count, int Omitted)? _awaitingRows;
 
     /// <param name="title">The header's title.</param>
     /// <param name="glyph">The header's icon.</param>
@@ -151,6 +157,13 @@ internal sealed partial class FilesCard : Grid
         _list.CopyRequested += (text, what) => CopyRequested?.Invoke(text, what);
         _list.RevealRequested += relative => RevealRequested?.Invoke(relative);
         _list.FileClicked += file => FileClicked?.Invoke(file);
+        _list.RowsShown += () =>
+        {
+            if (_awaitingRows is not { } awaiting || _released)
+                return;
+            _awaitingRows = null;
+            ShowFilled(awaiting.Count, awaiting.Omitted);
+        };
         if (_searchButton is not null)
             _searchButton.Click += (_, _) => SetSearching(_searchBox.Visibility != Visibility.Visible);
         _modeButton.Click += (_, _) => ToggleMode();
@@ -364,6 +377,7 @@ internal sealed partial class FilesCard : Grid
 
     private void CancelRead()
     {
+        _awaitingRows = null;
         if (_read is not { } read)
             return;
         _read = null;
@@ -373,6 +387,7 @@ internal sealed partial class FilesCard : Grid
 
     private void PlaceholderNow()
     {
+        _awaitingRows = null;
         Filled = false;
         _count.Text = "";
         _omitted.Visibility = Visibility.Collapsed;
@@ -397,10 +412,25 @@ internal sealed partial class FilesCard : Grid
 
     private void FillNow(IReadOnlyList<FileChange> files, int omitted, string? open, List<FileListRow>? rows)
     {
+        _list.Show(files, open, rows: rows);
+        // A long list's rows still made off the UI thread (FileListView.IsBuilding): over the skeleton they show only
+        // once made (its spinner fades in meanwhile); over rows already shown, those stay until then.
+        if (_list.IsBuilding && _skeleton.Visibility == Visibility.Visible)
+        {
+            _awaitingRows = (files.Count, omitted);
+            return;
+        }
+
+        _awaitingRows = null;
+        ShowFilled(files.Count, omitted);
+    }
+
+    /// <summary>The list, its count and the note of the files not listed, in place of the skeleton.</summary>
+    private void ShowFilled(int count, int omitted)
+    {
         HidePlaceholder();
         var culture = System.Globalization.CultureInfo.CurrentCulture;
-        _count.Text = (files.Count + (long)omitted).ToString(culture);
-        _list.Show(files, open, rows: rows);
+        _count.Text = (count + (long)omitted).ToString(culture);
         _list.Visibility = Visibility.Visible;
         if (omitted > 0)
         {
@@ -413,6 +443,7 @@ internal sealed partial class FilesCard : Grid
 
     private void FailNow(string message)
     {
+        _awaitingRows = null;
         HidePlaceholder();
         _failure.Text = "Histq couldn't read the files: " + DisplayText.Sanitize(message);
         _failure.Visibility = Visibility.Visible;

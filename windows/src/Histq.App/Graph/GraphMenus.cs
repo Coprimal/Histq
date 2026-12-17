@@ -565,11 +565,13 @@ internal static class GraphMenus
             ? snapshot.Commits[index]
             : null;
         string shortHash = hash[..Math.Min(7, hash.Length)];
-        // A first page may come without refs: the last ones read.
+        // A first page may come without refs: the last ones read. Looked up in their index, made with the data off the
+        // UI thread (813dc7c: RefIndex), never by a scan of every ref.
         Refs? headRefs = data.Refs ?? host.Refs;
+        RefIndex? headIndex = headRefs is null ? null : host.Session.RefIndexOf(headRefs);
         string? currentBranch = headRefs?.Head is Head.Branch checkedOut ? checkedOut.Name : null;
         var items = new List<MenuFlyoutItemBase>();
-        foreach (LocalBranch branch in headRefs?.LocalBranches.Where(branch => branch.Commit == hash) ?? [])
+        foreach (LocalBranch branch in headIndex?.RefsAt(hash).Local ?? [])
         {
             string refName = branch.RefName;
             items.Add(actions.Item($"Checkout {DisplayText.Sanitize(branch.Name)}", () => CheckoutFlow.Start(host, refName),
@@ -676,24 +678,25 @@ internal static class GraphMenus
         // The commit's refs (also those behind the badge column's "+N"), in the badges' order.
         if (data.Refs is { } refs)
         {
+            RefIndex refIndex = host.Session.RefIndexOf(refs);
+            (IReadOnlyList<LocalBranch> locals, IReadOnlyList<RemoteBranch> remotes, IReadOnlyList<TagRef> tags) =
+                refIndex.RefsAt(hash);
             // The checked-out branch and its tip: a branch's "Compare with Current Branch" compares it with that.
-            LocalBranch? current = refs.Head is Head.Branch head
-                ? refs.LocalBranches.FirstOrDefault(branch => string.Equals(branch.Name, head.Name, StringComparison.Ordinal))
-                : null;
+            LocalBranch? current = refs.Head is Head.Branch head ? refIndex.Local.GetValueOrDefault(head.Name) : null;
             items.Add(new MenuFlyoutSeparator());
-            foreach (LocalBranch branch in refs.LocalBranches.Where(branch => branch.Commit == hash))
+            foreach (LocalBranch branch in locals)
             {
                 CompareTarget? withCurrent = ReferenceEquals(branch, current) ? null : WithCurrent(current, branch.Name, hash);
                 items.Add(RefSubmenu("Branch ", SidebarRowKind.Local, branch.Name, host, actions, withCurrent, compare));
             }
 
-            foreach (RemoteBranch branch in refs.RemoteBranches.Where(branch => branch.Commit == hash))
+            foreach (RemoteBranch branch in remotes)
             {
                 items.Add(RefSubmenu("Remote Branch ", SidebarRowKind.Remote, branch.Name, host, actions,
                     WithCurrent(current, branch.Name, hash), compare));
             }
 
-            foreach (TagRef tag in refs.Tags.Where(tag => (tag.Commit ?? tag.Target) == hash))
+            foreach (TagRef tag in tags)
                 items.Add(RefSubmenu("Tag ", SidebarRowKind.Tag, tag.Name, host, actions, null, compare));
         }
 

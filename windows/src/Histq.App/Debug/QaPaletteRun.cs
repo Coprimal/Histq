@@ -1,10 +1,12 @@
 #if HISTQ_QA
 // QA builds `-HistqPaletteProbe <case>` (M11 task 6.4, gate P1; after the Mac's DEBUG -HistqPaletteType probe, c6b60ad,
-// HistqApp.swift paletteProbe): the command palette's opening and typing, and the file search's load and typing, timed
-// on the UI thread, written to `<stateDir>\Probes\palette-<case>.json` and graded by
-// `windows/scripts/qa-data.sh check-palette`.
+// HistqApp.swift paletteProbe): the command palette's opening and typing, the file search's load and typing, and (M11
+// task 9.1, the Mac's filter-50k stall gate) HEAD's Files card filter typed into, timed on the UI thread, written to
+// `<stateDir>\Probes\palette-<case>.json` and graded by `windows/scripts/qa-data.sh check-palette`.
 using System.Diagnostics;
 using System.Text.Json;
+using Histq.App.Detail;
+using Histq.App.Graph;
 using Histq.App.Palette;
 using Histq.App.Repo;
 using Histq.App.Shell;
@@ -15,9 +17,10 @@ using Microsoft.UI.Xaml.Media;
 namespace Histq.App
 {
     /// <summary>
-    /// <c>-HistqPaletteProbe open|type|file-search</c> (M11 gate P1; QA builds, with <c>-HistqStateDir</c>, alone):
+    /// <c>-HistqPaletteProbe open|type|file-search|file-filter</c> (M11 gate P1 and the phase 9 filter-50k gate; QA
+    /// builds, with <c>-HistqStateDir</c>, alone):
     /// refused (exit 2) without <c>-HistqStateDir</c> or with another case. Once the front window's repo tab has its rows
-    /// (<c>type</c> and <c>file-search</c> need one, e.g. <c>-HistqOpen &lt;fx-many-refs&gt;</c> or
+    /// (<c>type</c>, <c>file-search</c> and <c>file-filter</c> need one, e.g. <c>-HistqOpen &lt;fx-many-refs&gt;</c> or
     /// <c>&lt;fx-many-files&gt;</c>; <c>open</c> takes a Welcome tab too) and a second has passed:
     /// <list type="bullet">
     /// <item><c>open</c>: the palette opened through its key's path (<see cref="Accelerators.Run(ShortcutCommand,
@@ -35,6 +38,10 @@ namespace Histq.App
     /// <item><c>file-search</c>: Repository › File History…'s path (the file search in History mode): the placeholder
     /// placed in the opening's call (it shows only once something is typed: INFO), the opening's largest frame gap, the
     /// files' load time and count (INFO), then <see cref="FileQuery"/> typed as above and what its rows draw.</item>
+    /// <item><c>file-filter</c>: HEAD's row selected (its click path) and its Files card's rows waited for (the files
+    /// listed: <c>files</c>; on fx-many-files 50,000 in a tree), then <see cref="FileQuery"/> typed into the card's
+    /// search field as above, each key's rank being the list's rows made again (off the UI thread past
+    /// <see cref="FileListView.InlineLimit"/> files), and the first file row's name.</item>
     /// </list>
     /// Records ids, counts, booleans and timings, and the first drawn row's title (a fixture's row, sanitized, at most 80
     /// characters); no other path or typed text beyond the fixed strings. Exit 0 when every
@@ -52,7 +59,7 @@ namespace Histq.App
 
         private const int OpenRounds = 4;
 
-        private static readonly string[] Cases = ["open", "type", "file-search"];
+        private static readonly string[] Cases = ["open", "type", "file-search", "file-filter"];
         private static readonly TimeSpan Watchdog = TimeSpan.FromMinutes(5);
         private static readonly TimeSpan SettleLimit = TimeSpan.FromSeconds(10);
         private static readonly TimeSpan LoadLimit = TimeSpan.FromSeconds(120);
@@ -151,6 +158,9 @@ namespace Histq.App
                         break;
                     case "type":
                         await TypeAsync(window);
+                        break;
+                    case "file-filter":
+                        await FileFilterAsync(window);
                         break;
                     default:
                         await FileSearchAsync(window);
@@ -331,6 +341,42 @@ namespace Histq.App
             Step();
             _step = "close";
             search.Close(restoreFocus: true);
+            Step();
+        }
+
+        /// <summary>HEAD's Files card: its rows, then <see cref="FileQuery"/> typed into its filter (the file-filter
+        /// case).</summary>
+        private async Task FileFilterAsync(MainWindow window)
+        {
+            _step = "files";
+            if (window.SelectedMenuHost is not RepoLayoutView layout)
+                throw new StepFailed("the selected tab has no repo layout");
+            GraphData data = layout.QaGraph.Data ?? throw new StepFailed("the graph has no data");
+            string head = data.Refs?.Head?.Commit ?? throw new StepFailed("HEAD has no commit");
+            if (!layout.QaGraph.Select(new GraphItem(GraphItemKind.Commit, head)))
+                throw new StepFailed("HEAD has no row in the graph");
+            CommitDetailPanel detail = layout.QaDetail;
+            FilesCard card = detail.QaFilesCard;
+            FileListView list = card.QaList;
+            await WaitAsync(() => detail.QaFilesExpected && detail.QaShowsFiles && !list.IsBuilding && list.RowCount > 0,
+                LoadLimit, "HEAD's files did not show");
+            lock (_gate)
+                _result.Files = list.QaFileCount;
+            // The rows' first frames go by before the typing is timed.
+            await Task.Delay(TimeSpan.FromSeconds(1));
+            Step();
+
+            _step = "keys";
+            List<KeyProbe> keys = await TypeKeysAsync(FileQuery, card.QaFilter, () => !list.IsBuilding,
+                () => list.QaFileRows().Count());
+            lock (_gate)
+            {
+                _result.Keys = keys;
+                _result.MaxKeyGapMs = keys.Max(key => key.MaxGapMs);
+                _result.FirstRowTitle = list.QaFileRows().FirstOrDefault() is { } first ? Title(first.Name) : null;
+                _result.TypeNameShown = false;
+            }
+
             Step();
         }
 

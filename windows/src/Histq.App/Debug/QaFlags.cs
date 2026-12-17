@@ -163,11 +163,12 @@ namespace Histq.App
     /// then every Settings search row with a reveal id searched, its result clicked and its row checked on its page
     /// (tagged, shown, in view) with the click's timings, into <c>Probes\settings-reveal.json</c>, then exit; see
     /// <see cref="QaSettingsRun"/>.</item>
-    /// <item><c>-HistqPaletteProbe open|type|file-search</c> (with <c>-HistqStateDir</c> and, for type and file-search,
-    /// a repo tab, e.g. <c>-HistqOpen &lt;fx-many-refs&gt;</c> or <c>&lt;fx-many-files&gt;</c>, alone; M11 gate P1): the
-    /// command palette opened through its key's path (its first rows' frame, the UI thread's frame gaps), typed into, or
-    /// the file search's load and typing, into <c>Probes\palette-&lt;case&gt;.json</c>, then exit; see
-    /// <see cref="QaPaletteRun"/>.</item>
+    /// <item><c>-HistqPaletteProbe open|type|file-search|file-filter</c> (with <c>-HistqStateDir</c> and, for type,
+    /// file-search and file-filter, a repo tab, e.g. <c>-HistqOpen &lt;fx-many-refs&gt;</c> or
+    /// <c>&lt;fx-many-files&gt;</c>, alone; M11 gate P1, file-filter the phase 9 filter-50k gate): the command palette
+    /// opened through its key's path (its first rows' frame, the UI thread's frame gaps), typed into, the file search's
+    /// load and typing, or HEAD's Files card filter typed into, into <c>Probes\palette-&lt;case&gt;.json</c>, then
+    /// exit; see <see cref="QaPaletteRun"/>.</item>
     /// <item><c>-HistqDiffProbe reload|new-file|comment-box|nonascii-10k</c> (with <c>-HistqStateDir</c> and a repo tab:
     /// <c>-HistqOpen &lt;fx-diff-nonascii&gt;</c>, or for comment-box <c>-HistqGitHubStub YES</c> and
     /// <c>-HistqOpen &lt;pr-stub-repo&gt;</c>, alone; M11 gate D1): the diff table's rows across a quiet reload, another
@@ -20823,6 +20824,17 @@ namespace Histq.App.Detail
     internal sealed partial class FilesCard
     {
         internal FileListView QaList => _list;
+
+        /// <summary>The search field opened and <paramref name="text"/> typed into it, its filter applied in this call
+        /// (the field's own TextChanged comes later and finds the same query): <see cref="QaPaletteRun"/>'s
+        /// file-filter case.</summary>
+        internal void QaFilter(string text)
+        {
+            if (_searchBox.Visibility != Visibility.Visible)
+                SetSearching(true);
+            _searchBox.Text = text;
+            _list.SetQuery(text);
+        }
     }
 
     /// <summary>What the row click probe's files mode reads and drives of a file list.</summary>
@@ -20830,6 +20842,9 @@ namespace Histq.App.Detail
     {
         /// <summary>The file rows shown (never a folder row), in order.</summary>
         internal IEnumerable<FileListRow> QaFileRows() => _rows.Where(row => row.File is not null);
+
+        /// <summary>The files listed (through no filter).</summary>
+        internal int QaFileCount => _files.Count;
 
         /// <summary>A click on <paramref name="row"/> as the list's ItemClick handles it: the row selected, then
         /// <see cref="FileClicked"/>.</summary>

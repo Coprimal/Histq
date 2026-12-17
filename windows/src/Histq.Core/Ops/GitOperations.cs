@@ -742,6 +742,22 @@ public sealed partial class GitOperations
         return LaneAsync(ops => journal.StepAsync(direction, ops), ct);
     }
 
+    // Maintenance (ported from GitOperations.swift at d4ecc67, optimizeRepository 1159-1167).
+
+    /// <summary>Optimize Repository's fixed arguments: the commit-graph of every reachable commit, with changed-path
+    /// Bloom filters, written as a split chain. No user text ever reaches them.</summary>
+    public static IReadOnlyList<string> OptimizeRepositoryArguments { get; } =
+        ["commit-graph", "write", "--reachable", "--split", "--changed-paths"];
+
+    /// <summary>
+    /// Writes the commit-graph (<see cref="OptimizeRepositoryArguments"/>) so the log and the graph read faster in big
+    /// repos. No timeout (a local write has none; a huge repo takes minutes) and not journaled: it changes no ref, index
+    /// or working tree. Outside the write lane, so the writes started meanwhile do not wait minutes behind it: git takes
+    /// its own <c>commit-graph-chain.lock</c> (as <c>git maintenance</c> does when it runs the same write beside other
+    /// commands).
+    /// </summary>
+    public Task OptimizeRepositoryAsync() => ExecAsync(OptimizeRepositoryArguments);
+
     // Validation.
 
     /// <summary>A new local branch name: not empty, no leading <c>-</c>, not <c>HEAD</c>, and

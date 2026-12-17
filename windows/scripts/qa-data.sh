@@ -1376,7 +1376,7 @@
 #   windows/scripts/qa-data.sh check-palette <dir>
 #       Grades a -HistqPaletteProbe run (QaPaletteRun in windows/src/Histq.App/Debug/QaPaletteRun.cs, M11 gate P1):
 #       the palette-<case>.json in <dir> or <dir>/Probes (or a file literally named "Probes\palette-<case>.json"),
-#       exactly one of open, type and file-search. PASS needs a readable JSON object, not refused, ok true with
+#       exactly one of open, type, file-search and file-filter (M11 phase 9's filter-50k gate). PASS needs a readable JSON object, not refused, ok true with
 #       failedStep null, and per case: open, at least one opening, each with rows >= 1 and its first row realized in the
 #       opening frame (realizedFrame 0 or 1: the CompositionTarget.Rendering events between the call and the row's
 #       container getting its content) and its rows drawn as rows (firstRowTitle, the first row's title element's text
@@ -1386,15 +1386,17 @@
 #       largest frame gap (the UI thread's hold) under 100 ms (the Mac's main-thread stall threshold,
 #       docs/plans/2026-12-14-main-thread-stalls/results.md), the last key's rank with rows >= 1, and the typed rows
 #       drawn as rows (top-level firstRowTitle and typeNameShown, as an opening's); file-search, files >= 1, and one
-#       key per character of "mod12 file07" graded as type's. maxKeyGapMs is re-derived here from the
+#       key per character of "mod12 file07" graded as type's; file-filter, files >= 1 (HEAD's Files card: 50,000 on
+#       fx-many-files) and one key per character of "mod12 file07" typed into its filter, graded as type's (a key's
+#       rank in: the list's rows made again, off the UI thread). maxKeyGapMs is re-derived here from the
 #       keys. INFO: each opening's callMs, realizedMs and maxGapMs, the snapshot's ms, each key's callMs and rankMs,
 #       the file search's placeholder placed in the opening's call (it shows only once something is typed) and load
 #       ms, steps. Prints each check, then "check-palette:
 #       PASS|FAIL"; exits 1 on any FAIL or a missing or unreadable file, 2 on bad arguments. The VM run: a QA build, a
 #       fresh state folder with preferences.json {"autoFetchMinutes":0}, a fresh fixture copy (index refreshed), Histq
 #       launched with -HistqStateDir <state> -HistqPaletteProbe open (-HistqOpen <fx-many-refs copy> or none), type
-#       (-HistqOpen <fx-many-refs copy>) or file-search (-HistqOpen <fx-many-files copy>). Exit 0 when every step ran, 1
-#       otherwise, 2 refused, 3 watchdog. Fetch <state>\Probes, grade it here.
+#       (-HistqOpen <fx-many-refs copy>), file-search or file-filter (-HistqOpen <fx-many-files copy>). Exit 0 when
+#       every step ran, 1 otherwise, 2 refused, 3 watchdog. Fetch <state>\Probes, grade it here.
 #   windows/scripts/qa-data.sh check-diff <dir>
 #       Grades a -HistqDiffProbe run (QaDiffRun in windows/src/Histq.App/Debug/QaDiffRun.cs, M11 gate D1): the
 #       diff-<case>.json in <dir> or <dir>/Probes (or a file literally named "Probes\diff-<case>.json"), exactly one of
@@ -9982,7 +9984,7 @@ import sys
 folder = sys.argv[1]
 MISSING = object()
 LIMIT_MS = 100
-TYPED = {"type": "checkout b0123", "file-search": "mod12 file07"}
+TYPED = {"type": "checkout b0123", "file-search": "mod12 file07", "file-filter": "mod12 file07"}
 failed = False
 
 
@@ -10016,7 +10018,7 @@ number = lambda x: isinstance(x, (int, float)) and not isinstance(x, bool)
 count = lambda x: isinstance(x, int) and not isinstance(x, bool)
 
 found = []
-for case in ("open", "type", "file-search"):
+for case in ("open", "type", "file-search", "file-filter"):
     name = f"palette-{case}.json"
     for p in (os.path.join(folder, name), os.path.join(folder, "Probes", name), os.path.join(folder, "Probes\\" + name)):
         if os.path.isfile(p):
@@ -10076,11 +10078,13 @@ if case in ("open", "type"):
             f"snapshot rows >= max(branches, 500) ({need}): rows {show(snapshot)}, branches {show(branches)}")
         print(f"INFO  snapshot ms {show(probe.get('snapshotMs', MISSING))}")
 else:
-    print(f"INFO  placeholder placed in the opening's call (shown once something is typed): "
-          f"{show(probe.get('placeholderPlacedInCall', MISSING))}")
+    if case == "file-search":
+        print(f"INFO  placeholder placed in the opening's call (shown once something is typed): "
+              f"{show(probe.get('placeholderPlacedInCall', MISSING))}")
     files = probe.get("files", MISSING)
     row(count(files) and files >= 1, f"files >= 1: {show(files)}")
-    print(f"INFO  file load ms: {show(probe.get('fileLoadMs', MISSING))}")
+    if case == "file-search":
+        print(f"INFO  file load ms: {show(probe.get('fileLoadMs', MISSING))}")
 
 if case in TYPED:
     keys = probe.get("keys", MISSING)

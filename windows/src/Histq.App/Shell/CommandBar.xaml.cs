@@ -744,7 +744,8 @@ public sealed partial class CommandBar : UserControl
     /// The repo menu, built as it opens: the window's repo tabs (the selected one checked; a pick selects that tab at
     /// once, as a click on it does), the recent repos not open here (a pick opens it), then Open…, Clone… (the Mac's
     /// File › Clone…, HistqApp.swift 1766 at 888c259: the Clone dialog, <see cref="WindowManager.CloneAsync"/>, on a
-    /// Welcome tab too), Settings… and, on a repo tab, Show Reflog, Apply Patch… and Apply Patch from Clipboard (the
+    /// Welcome tab too), Settings… and, on a repo tab, Show Reflog, Optimize Repository… (<see cref="OptimizeRepository"/>;
+    /// off while one runs), Apply Patch… and Apply Patch from Clipboard (the
     /// Apply Patch dialog, <see cref="ApplyPatchDialog"/>; off with the reason during an operation) and the
     /// Submodules submenu (the Mac's RepoMenus.repository, GraphMenus.swift 1140-1166 at 888c259: Add Submodule…,
     /// Update All, Sync All, as the Submodules card's menu, <see cref="SidebarView.SubmodulesMenu"/>, so a repo with no
@@ -818,6 +819,10 @@ public sealed partial class CommandBar : UserControl
         MenuFlyoutItem reflog = Plain("Show Reflog", () => session.SelectTool(new RepoTool.Reflog()));
         reflog.IsEnabled = session.HasRows;
         RepoMenu.Items.Add(reflog);
+        // Optimize Repository… (RepoMenus.repository, GraphMenus.swift 1155-1172 at d4ecc67): confirmed, off while one
+        // runs; run once the menu closed (its confirm opens).
+        RepoMenu.Items.Add(_repoActions.Item("Optimize Repository…", () => OptimizeRepository(session),
+            enabled: session.HasRows && !session.IsOptimizing));
         // Apply Patch… and Apply Patch from Clipboard (RepoMenus.repository at 888c259): the preview dialog, off with the
         // reason during an operation; run once the menu closed (a picker or a dialog opens).
         AddSeparator();
@@ -838,6 +843,34 @@ public sealed partial class CommandBar : UserControl
         foreach (MenuFlyoutItemBase item in SidebarView.SubmodulesMenu(host, _repoActions))
             submodules.Items.Add(item);
         RepoMenu.Items.Add(submodules);
+    }
+
+    /// <summary>
+    /// Optimize Repository… of the Repository menu and the palette (RepoMenus.repository, GraphMenus.swift 1155-1172 at
+    /// d4ecc67): asks first, not as a destructive action (it touches no branch, file or change), then runs
+    /// <see cref="RepoTabSession.OptimizeRepositoryAsync"/>, whose running status, toast and refusal of a second run are
+    /// the session's. Nothing while another dialog is up in the window or once the session closed. UI thread.
+    /// </summary>
+    internal void OptimizeRepository(RepoTabSession session) => _ = OptimizeRepositoryAsync(session);
+
+    private async Task OptimizeRepositoryAsync(RepoTabSession session)
+    {
+        try
+        {
+            if (session.IsOptimizing || _window.Content?.XamlRoot is not { } root)
+                return;
+            (ConfirmChoice? choice, _) = await ConfirmDialog.ChooseAsync(root,
+                new DialogText("Optimize the repository?"),
+                new DialogText("Writes a commit-graph file so history and the graph load faster in big repositories. It "
+                    + "is safe: no branch, file or change is touched. It can take a while on a large repository."),
+                "Optimize", null, "Cancel", isDestructive: false, asksAlways: false);
+            if (choice == ConfirmChoice.Primary)
+                await session.OptimizeRepositoryAsync();
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("Optimize Repository (not run)", error);
+        }
     }
 
     /// <summary>

@@ -411,6 +411,19 @@ public sealed partial class TabStrip : Panel, ITabDragHost
     internal void OnFlyoutClosed() => FlyoutClosed?.Invoke(this, EventArgs.Empty);
 
     /// <summary>
+    /// The strip is shown again (the tab position switched to Top): it was not synced while the tabs were on the left,
+    /// so the selection it last showed may have closed or moved since. The next <see cref="Sync"/> puts the selected
+    /// tab in place without a slide from that stale one and brings it into view, as a window's first update does
+    /// (1b35df3: startsWithSwitch in TabStrip.swift and WindowModel.swift at d4ecc67).
+    /// </summary>
+    internal void RevealOnNextSync()
+    {
+        _selectedId = null;
+        _sliding = false;
+        _revealPending = true;
+    }
+
+    /// <summary>
     /// Brings the row in line with <paramref name="model"/>: one element per tab, group chip and worktree head (kept
     /// across syncs), each element's state and UI Automation name, the stow buttons' counts. Placement waits for the
     /// next layout pass; a new selection slides there and scrolls into view.

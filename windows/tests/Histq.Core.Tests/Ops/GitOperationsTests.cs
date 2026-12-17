@@ -1806,6 +1806,38 @@ public sealed class GitOperationsTests
         Assert.Equal(commit, await fx.GitAsync("rev-parse", "stash@{0}"));
     }
 
+    // Optimize Repository (GitOperations.swift 1159-1167 at d4ecc67): it runs outside the write lane, so it finishes while
+    // another write holds the lane, and writes the split commit-graph chain with its fixed arguments.
+    [Fact]
+    public async Task OptimizeRepositoryRunsOutsideTheWriteLane()
+    {
+        using var fx = await Repo.CreateAsync();
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var held = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task lane = fx.Ops.LaneAsync(async _ =>
+        {
+            held.SetResult();
+            await release.Task;
+        }, Token);
+        await held.Task;
+        try
+        {
+            await fx.Ops.OptimizeRepositoryAsync().WaitAsync(TimeSpan.FromSeconds(60), Token);
+        }
+        finally
+        {
+            release.SetResult();
+            await lane;
+        }
+
+        var chain = Path.Combine(
+            (await fx.GitAsync("rev-parse", "--path-format=absolute", "--git-common-dir")).Trim(),
+            "objects", "info", "commit-graphs", "commit-graph-chain");
+        Assert.True(File.Exists(chain));
+        Assert.Equal(["commit-graph", "write", "--reachable", "--split", "--changed-paths"],
+            GitOperations.OptimizeRepositoryArguments);
+    }
+
     /// <summary>Runs <paramref name="operation"/>, which must be refused with
     /// <see cref="GitOperationErrorKind.PathInsideLink"/> for <paramref name="path"/>, and checks that the outside file
     /// <paramref name="outside"/>, the link, HEAD, the status and the operation in progress stayed.</summary>

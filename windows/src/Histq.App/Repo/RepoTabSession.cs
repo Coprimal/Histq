@@ -191,6 +191,10 @@ internal sealed partial class RepoTabSession : IDisposable
     private WorktreeFade? _fade;
     private Refs? _refs;
     private IReadOnlyDictionary<string, RefBadge[]>? _badges;
+
+    /// <summary>The index of the last refs handed out with data (<see cref="RefIndexOf"/>): made by the pump, read on
+    /// the UI thread (Volatile).</summary>
+    private RefIndex? _refIndex;
     private int _generation;
     private bool _shownAny;
     private bool _watchTried;
@@ -251,6 +255,60 @@ internal sealed partial class RepoTabSession : IDisposable
     /// (sanitize to show). UI thread.</summary>
     internal IReadOnlyList<string> RunningTitles =>
         [.. _running.Select(operation => DisplayText.RedactUrlCredentials(operation.Title))];
+
+    /// <summary>Optimize Repository's title: its running status, its toasts and its Activity log entries.</summary>
+    internal const string OptimizeTitle = "Optimize repository";
+
+    /// <summary>The Optimize Repository running in this tab; null when none. UI thread.</summary>
+    private RunningOperation? _optimizing;
+
+    /// <summary>Optimize Repository runs in this tab: its menu items and palette row are off, as it is outside the write
+    /// lane and a second one would redo the work or fail on git's lock (RepoMenus.repository, GraphMenus.swift 1155-1172
+    /// at d4ecc67). UI thread.</summary>
+    internal bool IsOptimizing => _optimizing is not null;
+
+    /// <summary>
+    /// Optimize Repository, confirmed by the caller (the Mac's Write.optimizeRepository, RepoSession.swift 6436-6438 and
+    /// 6727-6729 at d4ecc67): <see cref="GitOperations.OptimizeRepositoryAsync"/> off the UI thread, outside the write
+    /// lane and not through <see cref="RunAsync{T}"/>, so the tab's other writes run meanwhile, Undo and Redo stay as
+    /// they are and the last not-undoable reason is kept (it changes nothing undo covers). Its title shows in
+    /// <see cref="RunningTitle"/> from the click's frame; then a success toast ("Repository optimized: …") or the
+    /// failure's. Nothing when one already runs or the tab closed. True when it went through. UI thread; returns there.
+    /// </summary>
+    internal async Task<bool> OptimizeRepositoryAsync()
+    {
+        if (_disposed || _optimizing is not null)
+            return false;
+        var operation = new RepoOperation(OptimizeTitle);
+        RunningOperation running = BeginRunning(OptimizeTitle);
+        _optimizing = running;
+        try
+        {
+            CancellationToken ct = _cancel.Token;
+            await Task.Run(async () =>
+            {
+                ct.ThrowIfCancellationRequested();
+                // Before the operations: the tab's write environment follows its profile.
+                await ProfileResolved.WaitAsync(ct).ConfigureAwait(false);
+                GitOperations ops = await WriteOperationsAsync(operation).ConfigureAwait(false);
+                await ops.OptimizeRepositoryAsync().ConfigureAwait(false);
+            }, CancellationToken.None);
+            if (!_disposed)
+                OperationSucceeded?.Invoke(OptimizeTitle, "Repository optimized: history and the graph load faster.");
+            return true;
+        }
+        catch (Exception error)
+        {
+            if (!_disposed && error is not OperationCanceledException)
+                WriteFailed?.Invoke(Failure(operation, error));
+            return false;
+        }
+        finally
+        {
+            _optimizing = null;
+            EndRunning(running);
+        }
+    }
 
     /// <summary>
     /// Adds an outcome on top of <see cref="Activity"/>, dropping the oldest past <see cref="ActivityLimit"/>
@@ -1113,8 +1171,18 @@ internal sealed partial class RepoTabSession : IDisposable
 
     /// <summary>The graph's and the sidebar's data for <paramref name="snapshot"/>: the worktrees, badges and refs as
     /// read last.</summary>
-    private GraphData Data(RepoSnapshot snapshot, WorktreeFade? fade) =>
-        new(snapshot, _worktrees, fade, _badges, _refs, _worktreesRead);
+    private GraphData Data(RepoSnapshot snapshot, WorktreeFade? fade)
+    {
+        // The refs' index goes out beside them, made here off the UI thread when they changed (813dc7c: RefIndex).
+        if (_refs is { } refs && !ReferenceEquals(Volatile.Read(ref _refIndex)?.Refs, refs))
+            Volatile.Write(ref _refIndex, new RefIndex(refs));
+        return new(snapshot, _worktrees, fade, _badges, _refs, _worktreesRead);
+    }
+
+    /// <summary><paramref name="refs"/>' index (<see cref="RefIndex"/>): the one made with the data that brought them,
+    /// else (refs from elsewhere) one made now. UI thread.</summary>
+    internal RefIndex RefIndexOf(Refs refs) =>
+        Volatile.Read(ref _refIndex) is { } index && ReferenceEquals(index.Refs, refs) ? index : new RefIndex(refs);
 
     /// <summary>Hands <paramref name="data"/> to the UI thread, in place of any data still waiting, with a changed
     /// operation read before it (<see cref="StageOperation"/>). The pump's.</summary>
@@ -1677,5 +1745,66 @@ internal sealed partial class RepoTabSession : IDisposable
             CrashLog.Recovered("ChildProcessJob (git runs outside the job)", error);
             return null;
         }
+    }
+}
+
+/// <summary>
+/// <see cref="Core.Refs"/>' branches by name and its refs by the commit they point at (ported from RefIndex in
+/// App/Repo/RepoSession.swift at d4ecc67, 813dc7c; by commit for the commit menu's own refs), so a menu finds them
+/// without scanning thousands of refs. The first branch of a name wins, as a scan did; the refs at a commit keep the
+/// refs' order. Made once per refs read, off the UI thread (<see cref="RepoTabSession.RefIndexOf"/>); never changed after.
+/// </summary>
+internal sealed class RefIndex
+{
+    private static readonly (List<LocalBranch> Local, List<RemoteBranch> Remote, List<TagRef> Tags) None = ([], [], []);
+
+    private readonly Dictionary<string, LocalBranch> _local = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, RemoteBranch> _remote = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, (List<LocalBranch> Local, List<RemoteBranch> Remote, List<TagRef> Tags)> _at =
+        new(StringComparer.Ordinal);
+
+    internal RefIndex(Refs refs)
+    {
+        Refs = refs;
+        foreach (LocalBranch branch in refs.LocalBranches)
+        {
+            _local.TryAdd(branch.Name, branch);
+            At(branch.Commit).Local.Add(branch);
+        }
+
+        foreach (RemoteBranch branch in refs.RemoteBranches)
+        {
+            _remote.TryAdd(branch.Name, branch);
+            At(branch.Commit).Remote.Add(branch);
+        }
+
+        foreach (TagRef tag in refs.Tags)
+            At(tag.Commit ?? tag.Target).Tags.Add(tag);
+    }
+
+    /// <summary>The refs indexed.</summary>
+    internal Refs Refs { get; }
+
+    /// <summary>The local branches by short name.</summary>
+    internal IReadOnlyDictionary<string, LocalBranch> Local => _local;
+
+    /// <summary>The remote branches by short name (<c>origin/main</c>).</summary>
+    internal IReadOnlyDictionary<string, RemoteBranch> Remote => _remote;
+
+    /// <summary>The local and remote branches and the tags (peeled to their commit) at <paramref name="commit"/>, in the
+    /// refs' order.</summary>
+    internal (IReadOnlyList<LocalBranch> Local, IReadOnlyList<RemoteBranch> Remote, IReadOnlyList<TagRef> Tags) RefsAt(
+        string commit) =>
+        _at.TryGetValue(commit, out var refs) ? (refs.Local, refs.Remote, refs.Tags) : (None.Local, None.Remote, None.Tags);
+
+    private (List<LocalBranch> Local, List<RemoteBranch> Remote, List<TagRef> Tags) At(string commit)
+    {
+        if (!_at.TryGetValue(commit, out var refs))
+        {
+            refs = ([], [], []);
+            _at[commit] = refs;
+        }
+
+        return refs;
     }
 }

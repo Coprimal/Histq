@@ -76,6 +76,14 @@ internal sealed record FileRowAction(string Glyph, string Name, bool Busy, Actio
 /// The rows follow the text size live (<see cref="TextScale"/>, FileListView.swift at d4ecc67): their texts scale and a
 /// row is <see cref="ScaledRowHeight"/> tall; the list follows it while loaded.
 /// </para>
+/// <para>
+/// A list of more than <see cref="InlineLimit"/> files makes its rows on a background task (ported from FileListView
+/// and FileTree in App/Detail/FileListView.swift at d4ecc67, 1b35df3 and 0a59667): a filter key, a paths / tree switch
+/// or new files never hold the UI thread while a 50,000-file tree is made. Each rebuild is numbered, so only the newest
+/// one's rows are shown; until they come the previous rows stay in place (and the scroll with them) but take no click,
+/// key or menu, so none of their actions runs on the new list (<see cref="IsBuilding"/>). Not dimmed: a build under
+/// SpinnerDelay must not flash. A shorter list's rows are made in the call, as before.
+/// </para>
 /// </summary>
 internal sealed partial class FileListView : Grid
 {
@@ -94,6 +102,10 @@ internal sealed partial class FileListView : Grid
     private string? _selectedPath;
     private List<FileListRow> _rows = [];
     private bool _restoring;
+
+    /// <summary>The number of the newest rebuild: a background build's rows are shown only while it is still the
+    /// newest (a newer filter key, switch or list drops them).</summary>
+    private int _build;
 
     public FileListView()
     {
@@ -210,12 +222,38 @@ internal sealed partial class FileListView : Grid
     /// <summary>The rows shown now (through the query).</summary>
     internal int RowCount => _rows.Count;
 
+    /// <summary>Lists of up to this many files get their rows in the call; longer ones on a background task
+    /// (FileTree.inlineLimit at d4ecc67).</summary>
+    internal const int InlineLimit = 5_000;
+
+    /// <summary>A long list's rows are being made off the UI thread: the rows shown are the previous ones, which take no
+    /// click, key or menu meanwhile. UI thread.</summary>
+    internal bool IsBuilding { get; private set; }
+
+    /// <summary>A background build's rows were put in place (<see cref="IsBuilding"/> is false again). UI
+    /// thread.</summary>
+    internal event Action? RowsShown;
+
+    /// <summary>Where the list scrolls when a rebuild's rows are put in place.</summary>
+    private enum RowsPlace
+    {
+        /// <summary>As a new source puts it (the top).</summary>
+        Source,
+
+        /// <summary>To the first row (<see cref="Show"/>).</summary>
+        Top,
+
+        /// <summary>Back to the scroll position the list had when the rebuild started (<see cref="Update"/>).</summary>
+        InPlace,
+    }
+
     /// <summary>
     /// Lists <paramref name="files"/> (raw), with the file at <paramref name="selectedPath"/> selected (null for none)
     /// and <paramref name="sizes"/> by path (null shows no sizes), from the top. UI thread.
     /// </summary>
     /// <param name="rows">The rows <see cref="BuildRows"/> made for these files, sizes, <see cref="Query"/> and
-    /// <see cref="IsTree"/> (off the UI thread, for a big list); null to make them here.</param>
+    /// <see cref="IsTree"/> (off the UI thread, for a big list); null to make them here (on a background task past
+    /// <see cref="InlineLimit"/> files: <see cref="IsBuilding"/> until <see cref="RowsShown"/>).</param>
     internal void Show(
         IReadOnlyList<FileChange> files, string? selectedPath, IReadOnlyDictionary<string, long>? sizes = null,
         List<FileListRow>? rows = null)
@@ -223,9 +261,7 @@ internal sealed partial class FileListView : Grid
         _files = files;
         _sizes = sizes;
         _selectedPath = selectedPath;
-        Rebuild(rows);
-        if (_rows.Count > 0)
-            _list.ScrollIntoView(_rows[0]);
+        Rebuild(rows, RowsPlace.Top);
     }
 
     /// <summary>
@@ -256,6 +292,15 @@ internal sealed partial class FileListView : Grid
         if (ReferenceEquals(sizes, _sizes))
             return;
         _sizes = sizes;
+        // A background build in flight made its rows with the old sizes: they take these once in place.
+        if (!IsBuilding)
+            ApplySizes();
+    }
+
+    /// <summary>Puts <see cref="_sizes"/> on the listed rows in place (<see cref="SetSizes"/>).</summary>
+    private void ApplySizes()
+    {
+        IReadOnlyDictionary<string, long>? sizes = _sizes;
         for (int index = 0; index < _rows.Count; index++)
         {
             FileListRow row = _rows[index];
@@ -271,16 +316,7 @@ internal sealed partial class FileListView : Grid
     }
 
     /// <summary>The rows made again at the scroll position the list had.</summary>
-    private void RebuildInPlace()
-    {
-        ScrollViewer? scroll = FindScrollViewer(_list);
-        double offset = scroll?.VerticalOffset ?? 0;
-        Rebuild();
-        if (scroll is null || offset <= 0)
-            return;
-        _list.UpdateLayout();
-        scroll.ChangeView(null, offset, null, disableAnimation: true);
-    }
+    private void RebuildInPlace() => Rebuild(null, RowsPlace.InPlace);
 
     /// <summary>Shows the realized rows' action buttons again (a write started or ended). UI thread.</summary>
     internal void RefreshActions()
@@ -335,13 +371,87 @@ internal sealed partial class FileListView : Grid
         SyncSelection();
     }
 
-    private void Rebuild(List<FileListRow>? rows = null)
+    /// <summary>
+    /// The rows of the files, query, mode and sizes as they are now: <paramref name="rows"/> when given (made off the UI
+    /// thread for them), else made in the call for a list of up to <see cref="InlineLimit"/> files, else on a background
+    /// task whose rows are put in place only while this is still the newest rebuild (<see cref="IsBuilding"/> until
+    /// then). <paramref name="place"/>: where the list scrolls once they are in place. UI thread.
+    /// </summary>
+    private void Rebuild(List<FileListRow>? rows = null, RowsPlace place = RowsPlace.Source)
     {
-        _rows = rows ?? BuildRows(_files, _query, IsTree, _sizes);
+        int build = ++_build;
+        double offset = place == RowsPlace.InPlace ? FindScrollViewer(_list)?.VerticalOffset ?? 0 : 0;
+        if (rows is not null || _files.Count <= InlineLimit)
+        {
+            SetBuilding(false);
+            Take(rows ?? BuildRows(_files, _query, IsTree, _sizes), place, offset);
+            return;
+        }
+
+        // What the rows are made of, as it is now: the caller never changes the lists or the sizes it handed over.
+        IReadOnlyList<FileChange> files = _files;
+        string query = _query;
+        bool tree = IsTree;
+        IReadOnlyDictionary<string, long>? sizes = _sizes;
+        SetBuilding(true);
+        Microsoft.UI.Dispatching.DispatcherQueue dispatcher = DispatcherQueue;
+        _ = Task.Run(() =>
+        {
+            List<FileListRow> built;
+            try
+            {
+                built = BuildRows(files, query, tree, sizes);
+            }
+            catch (Exception error)
+            {
+                CrashLog.Recovered("FileListView (rows not made)", error);
+                built = [];
+            }
+
+            dispatcher.TryEnqueue(() =>
+            {
+                if (build != _build)
+                    return;
+                SetBuilding(false);
+                Take(built, place, offset);
+                // Sizes that came during the build.
+                if (!ReferenceEquals(sizes, _sizes))
+                    ApplySizes();
+                RowsShown?.Invoke();
+            });
+        }, CancellationToken.None);
+    }
+
+    /// <summary>Shows <paramref name="rows"/>, the empty text when there are none and the open file's row selected, then
+    /// scrolls as <paramref name="place"/> says (<paramref name="offset"/>: the position to go back to).</summary>
+    private void Take(List<FileListRow> rows, RowsPlace place, double offset)
+    {
+        _rows = rows;
         _list.ItemsSource = _rows;
         _empty.Text = _files.Count == 0 ? NoFilesText : "No matching files";
         _empty.Visibility = _rows.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         SyncSelection();
+        if (place == RowsPlace.Top && _rows.Count > 0)
+        {
+            _list.ScrollIntoView(_rows[0]);
+        }
+        else if (place == RowsPlace.InPlace && offset > 0 && FindScrollViewer(_list) is { } scroll)
+        {
+            _list.UpdateLayout();
+            scroll.ChangeView(null, offset, null, disableAnimation: true);
+        }
+    }
+
+    /// <summary>While a background build runs the rows shown take no pointer (and, in their handlers, no key or menu),
+    /// and the empty text, which would speak of the previous list, is hidden.</summary>
+    private void SetBuilding(bool building)
+    {
+        if (building == IsBuilding)
+            return;
+        IsBuilding = building;
+        _list.IsHitTestVisible = !building;
+        if (building)
+            _empty.Visibility = Visibility.Collapsed;
     }
 
     /// <summary>
@@ -440,7 +550,7 @@ internal sealed partial class FileListView : Grid
 
     private void OnItemClick(object sender, ItemClickEventArgs e)
     {
-        if (e.ClickedItem is not FileListRow { File: { } file } row)
+        if (IsBuilding || e.ClickedItem is not FileListRow { File: { } file } row)
             return;
         _selectedPath = row.Path;
         SyncSelection();
@@ -498,7 +608,7 @@ internal sealed partial class FileListView : Grid
     /// <summary>A key on a focused row goes to <see cref="RowKey"/> first.</summary>
     private void OnListPreviewKeyDown(object sender, KeyRoutedEventArgs e)
     {
-        if (RowKey is { } rowKey && e.OriginalSource is ListViewItem container
+        if (!IsBuilding && RowKey is { } rowKey && e.OriginalSource is ListViewItem container
             && _list.ItemFromContainer(container) is FileListRow row && Accelerators.ComboOf(e.Key) is { } combo
             && rowKey(row, combo))
             e.Handled = true;
@@ -515,6 +625,9 @@ internal sealed partial class FileListView : Grid
     internal void ShowMenu(FileListRow row, UIElement target, ContextRequestedEventArgs e)
     {
         e.Handled = true;
+        // The previous list's row while the new rows are made: its actions would run on files no longer listed.
+        if (IsBuilding)
+            return;
         MenuFlyout? menu = RefMenus.Build(actions => Entries(row, actions));
         if (menu is null)
             return;

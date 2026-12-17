@@ -17,9 +17,9 @@
 //   (RefMenus.RebaseAsync), as the ref menus run them. The rest of the Mac's operations (the WIP, commit, stash, tag and
 //   remote menus, a local branch's other items, Pull ▾ / Push ▾, the submodule menus) wait for a data form of those
 //   menus.
-// - Repository rows run the command bar's commands (Fetch, Pull, Push, Stash, Pop), Apply Patch… and Show in Explorer
-//   as their menu items do; Create Branch, Filter by Author… and Show Onboarding… have no Windows row yet. Show / Hide
-//   Terminal is View's item (M10 carry-over).
+// - Repository rows run the command bar's commands (Fetch, Pull, Push, Stash, Pop), Apply Patch…, Show in Explorer and
+//   Optimize Repository… as their menu items do; Create Branch, Filter by Author… and Show Onboarding… have no Windows
+//   row yet. Show / Hide Terminal is View's item (M10 carry-over).
 using Histq.App.Repo;
 using Histq.App.Settings;
 using Histq.App.Shell;
@@ -88,6 +88,7 @@ internal static class PaletteCommands
         HistoryAvailability Redo,
         IReadOnlyDictionary<ShortcutCommand, bool> RepoEnabled,
         bool CanApplyPatch,
+        bool CanOptimize,
         bool ViewKnown,
         bool HiddenOrSolo,
         bool HideStale,
@@ -163,7 +164,8 @@ internal static class PaletteCommands
             window, manager, session, host, session?.ShownRefs, session?.CheckingOut is not null,
             session is not null && root is not null ? session.Availability(false, root) : new HistoryAvailability(false, "Undo"),
             session is not null && root is not null ? session.Availability(true, root) : new HistoryAvailability(false, "Redo"),
-            repoEnabled, Accelerators.CanApplyPatch(session), host?.ViewKnown == true,
+            repoEnabled, Accelerators.CanApplyPatch(session), session is { HasRows: true, IsOptimizing: false },
+            host?.ViewKnown == true,
             visibility is not null && (visibility.Hidden.Count > 0 || visibility.Solo.Count > 0),
             host?.View.HideStale == true, session?.OpenFile, session?.HasRows == true,
             [.. tabs.Tabs.Select(tab => new TabRow(tab.Id, tab.Title, tab.Path))], selected, moved, moves,
@@ -208,7 +210,8 @@ internal static class PaletteCommands
     }
 
     /// <summary>Undo and Redo (enabled as Edit's items, the journal's next entry as the detail), the command bar's repo
-    /// commands (enabled as their buttons), Apply Patch… and Apply Patch from Clipboard, Show in Explorer, then Show All
+    /// commands (enabled as their buttons), Apply Patch… and Apply Patch from Clipboard, Show in Explorer, Optimize
+    /// Repository… (off while one runs), then Show All
     /// Branches and Hide / Show Stale Branches (the Local card's menu).</summary>
     private static IEnumerable<Row> Repository(Capture c, RepoTabSession session, IRepoMenuHost host)
     {
@@ -236,6 +239,10 @@ internal static class PaletteCommands
 
         yield return new Row(ShortcutCommand.ShowInFinder.Title, Menu(c, "Repository", ShortcutCommand.ShowInFinder),
             PaletteSection.Repository, RepoGlyph, true, () => Accelerators.Run(ShortcutCommand.ShowInFinder, window));
+        // The command bar's repo menu item (RepoMenus.repository, GraphMenus.swift 1155-1172 at d4ecc67): its confirm,
+        // off while one runs.
+        yield return new Row("Optimize Repository…", "Repository", PaletteSection.Repository, RepoGlyph, c.CanOptimize,
+            () => window.CommandBar.OptimizeRepository(session));
         yield return new Row("Show All Branches", "Graph", PaletteSection.Repository, EyeGlyph,
             c.ViewKnown && c.HiddenOrSolo, host.ShowAll);
         bool hideStale = c.HideStale;
