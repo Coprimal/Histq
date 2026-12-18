@@ -285,6 +285,23 @@ internal sealed partial class WindowManager
         _store.Schedule();
     }
 
+    /// <summary>Runs when the last window has closed and Histq is ending (the updater applies a Ready update then).
+    /// UI thread; set by the app.</summary>
+    internal Action? QuitHook { get; init; }
+
+    /// <summary>Runs <see cref="QuitHook"/>; a failing hook never keeps Histq open.</summary>
+    private void RunQuitHook()
+    {
+        try
+        {
+            QuitHook?.Invoke();
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("Quit hook", error);
+        }
+    }
+
     /// <summary>Brings the front window forward (a second launch handed its activation here).</summary>
     public void BringForward()
     {
@@ -366,14 +383,14 @@ internal sealed partial class WindowManager
     /// </summary>
     public void QuitAll() => _ = QuitAllAsync();
 
-    /// <summary><see cref="QuitAll"/>: every window with unsaved editor text asks first, one by one (front first); a
+    /// <summary><see cref="QuitAll"/>: true when the quit went ahead. Every window with unsaved editor text asks first, one by one (front first); a
     /// Cancel stops the quit, so a later Exit asks again. A quit asking already, or under way, is not entered again.
     /// <see cref="_quitting"/> is set only once none is left with unsaved text, so the windows stay usable, and close as
     /// before, while the prompts are up.</summary>
-    private async Task QuitAllAsync()
+    public async Task<bool> QuitAllAsync()
     {
         if (_quitting || _askingToQuit)
-            return;
+            return false;
         _askingToQuit = true;
         try
         {
@@ -383,7 +400,7 @@ internal sealed partial class WindowManager
             while (true)
             {
                 if (!await AskEveryWindowAsync(() => _windows))
-                    return;
+                    return false;
                 List<MainWindow> onboarding = [.. _windows.Where(Accelerators.IsOnboarding)];
                 if (onboarding.Count == 0)
                     break;
@@ -396,7 +413,7 @@ internal sealed partial class WindowManager
         {
             // Not awaited (QuitAll): the quit stops, as a Cancel does; a later Exit asks again.
             CrashLog.Recovered("Exit (kept)", error);
-            return;
+            return false;
         }
         finally
         {
@@ -444,6 +461,7 @@ internal sealed partial class WindowManager
         // The quit could not complete: the windows left stay usable, and a later Exit tries again.
         if (failed)
             _quitting = false;
+        return !failed;
     }
 
     /// <summary>
@@ -2300,6 +2318,7 @@ internal sealed partial class WindowManager
                 if (!AIChatModel.WaitForStores(WriteFlushTimeout))
                     Trace.WriteLine("Histq: AI chat saves still running at quit");
                 CloseSettings();
+                RunQuitHook();
             }
 
             return;
@@ -2312,6 +2331,7 @@ internal sealed partial class WindowManager
             FlushWrites();
             _windows.Remove(window);
             CloseSettings();
+            RunQuitHook();
             return;
         }
 

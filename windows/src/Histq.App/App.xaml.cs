@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using Histq.App.Onboarding;
 using Histq.App.Shell;
+using Histq.App.Updates;
 using Histq.Core;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
@@ -16,6 +17,7 @@ public partial class App : Application
 {
     private readonly DispatcherQueue _dispatcher;
     private WindowManager? _windows;
+    private UpdateService? _updates;
 
     public App()
     {
@@ -37,6 +39,9 @@ public partial class App : Application
 
     /// <summary>The session read at launch, or null when there is none.</summary>
     internal SessionStore.Loaded? LoadedSession { get; private set; }
+
+    /// <summary>The updater (Updates/UpdateService.cs), made at launch; null before it. UI thread.</summary>
+    internal UpdateService? Updates => _updates;
 
     protected override async void OnLaunched(Microsoft.UI.Xaml.LaunchActivatedEventArgs args)
     {
@@ -75,10 +80,20 @@ public partial class App : Application
         // Read here, before any preference write is queued (a write holds the preferences' lock while it saves).
         bool onboardingDone = preferences.Get<bool>(PrefKey.OnboardingDone);
         var recentRepos = new RecentRepos(preferences, PrefKey.RecentRepos);
+        // Made before the windows (their quit hook applies a Ready update); its toasts go to the front window.
+        var updates = new UpdateService(StatePaths, _dispatcher);
+        _updates = updates;
         _windows = new WindowManager(sessionStore, LoadedSession?.Session.Workspaces, preferences, recentRepos)
         {
             LeftoverSweep = leftoverSweep,
+            QuitHook = updates.ApplyOnQuit,
         };
+        updates.Notify = (kind, title, detail) =>
+        {
+            if (_windows?.Windows is [var front, ..])
+                front.ShowToast(kind, title, detail, null);
+        };
+        updates.ExitRequested += () => _windows?.QuitAllAsync() ?? Task.FromResult(false);
         Task restored = _windows.Restore(LoadedSession);
         // A folder or workspace file given on the command line (all builds, as on the Mac) opens once the restored
         // windows are open, in this call when they already are (a QA build's -HistqOpen folder too).
@@ -89,6 +104,7 @@ public partial class App : Application
         QaFlags.Read([.. Environment.GetCommandLineArgs().Skip(1)]).Start(_windows, restored, launched, StatePaths);
 #endif
         _ = StartLaunchOnboardingAsync(_windows, launched, onboardingDone);
+        updates.Start();
     }
 
     /// <summary>The launch's sweep of leftover <c>demo-*</c> folders in the state folder's <c>Onboarding</c> folder.

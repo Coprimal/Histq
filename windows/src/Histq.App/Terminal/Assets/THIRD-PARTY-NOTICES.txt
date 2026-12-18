@@ -2,10 +2,9 @@ Third-party notices for Histq for Windows
 
 Histq is licensed under GPL-3.0. It includes the third-party code below, each part under its own license:
 part 1, the terminal page's vendored files; part 2, the NuGet packages Histq.App, Histq.Core and
-Histq.Platform reference whose license asks for its notice to be kept (MIT, BSD). The other NuGet
-packages they reference are under Microsoft's own license terms (Windows App SDK, Win2D, the Windows
-SDK build tools and Win32 metadata) and are not listed here; neither are the .NET and Windows App SDK
-runtimes published with the app.
+Histq.Platform reference whose license asks for its notice to be kept (MIT, BSD); part 3, the runtimes
+published with the app. The other NuGet packages they reference are under Microsoft's own license terms
+(Win2D, the Windows SDK build tools and Win32 metadata) and are not listed here.
 
 ================================================================================
 Part 1: Third-party code in Histq's terminal page (windows/src/Histq.App/Terminal/Assets)
@@ -471,3 +470,48 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+================================================================================
+Velopack 1.2.161
+Referenced by: Histq.App (the installer, the updater and the in-app update check)
+License: MIT (the package's nuspec license expression)
+Text: the package carries no license file; the MIT License with the nuspec's copyright line (Copyright (c) Velopack Ltd)
+
+The MIT License (MIT)
+
+Copyright (c) Velopack Ltd
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+================================================================================
+Part 3: Runtimes published with the app
+
+================================================================================
+.NET runtime and libraries (Microsoft.NETCore.App and Microsoft.WindowsDesktop.App, .NET 10)
+Included in the app's folder (self-contained).
+License: MIT
+Copyright (c) .NET Foundation and Contributors. The runtime's own license file and its third-party notices
+(LICENSE.TXT and THIRD-PARTY-NOTICES.TXT) are published with the .NET SDK and at
+https://github.com/dotnet/runtime/blob/main/LICENSE.TXT
+
+================================================================================
+Windows App SDK (Microsoft.WindowsAppSDK component packages, see windows/Directory.Packages.props)
+Included in the app's folder (self-contained).
+License: Microsoft Software License Terms for the Windows App SDK, shipped with each package as LICENSE.txt
+(https://aka.ms/windowsappsdk-license). Windows App SDK is a trademark of Microsoft Corporation.
