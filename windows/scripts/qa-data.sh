@@ -1758,6 +1758,81 @@
 #       entry (but .DS_Store, a WARN), a file or a link, is refused, nothing graded; a missing run is a FAIL (an empty
 #       folder fails every run row). Prints each check's lines, PASS or FAIL per row and "exit-m11: PASS|FAIL, n of m
 #       passed"; exits 1 on any FAIL, missing run or refused folder, 2 on bad arguments.
+#   windows/scripts/qa-data.sh exit-m12-plan [results-dir]
+#       Prints the M12 exit run for the Windows VM (default results-dir ~/Downloads/HistqQA-probes/m12/exit), its rows
+#       numbered: the First line, Setup (S1 the lock, S2 the VM's status and its 1512x897@1x display, S3 du of C:\HistqQA
+#       and C:\Build\Histq, the Histq processes started from C:\HistqQA\builds stopped and the VM emptied of earlier
+#       M12, M11, M10 and M9 runs, copies and runners, S4 the fixtures made in one go on the Mac (the perf zips copied
+#       first from ~/Downloads/HistqQA-data when they are there; fixtures ops, conflicts and avatars with the
+#       terminal-*.txt files; m12-w1; ai-fixture --canary --keep-canary: fx-ai-canary.zip and m9-12-canary.ps1 paired
+#       with M9's ~/Downloads/HistqQA-probes/m9/canary.txt, never made again and never copied into the VM;
+#       perf-fixtures; pr-stub-repo; exit-m10-script, exit-m11-script and exit-m12-script: the runners m10-run.ps1,
+#       m11-run.ps1 and m12-run.ps1) with a pairing line, S5 the copy, S6 the copies checked, the Histq/ credentials
+#       listed (cmdkey's own list checked first), sshd's state and SHA-256 of each copy, S7 the Mac's hashes), then the
+#       Release block first, only while no other Windows guest runs (perf rule: R1 vm-build.sh -Configuration Release,
+#       R2 the install; exit-m9's M4 perf runs on classic and on the stacked preset with the blame walk on 8 runs graded
+#       on its warm median (check-tool --warm), gate B1 twice per preset with phase 1's walk alone (stacked seeded as
+#       preferences.json {"layoutPreset":"stacked"}), M10's cat5mb case), then
+#       the Debug block last (D1 vm-build.sh -Arch both -Test, its log the m12-vmbuild row; D2 the install; gate O1 a with
+#       PATH, ProgramFiles, ProgramFiles(x86), LOCALAPPDATA and USERPROFILE pointed at an empty folder and
+#       -HistqGitSearch none, O1 b-e in one walk on the GitHub and AI stubs with pr-stub-repo's hosted repositories, O1 f
+#       show, markDone and the kill row; gate W1 and its Clone dialog regression, M11's m11-clonedialog row over sshd with
+#       SSHD IN and SSHD OUT around it; gate T1 classic with top tabs, left tabs, focus and tour:graph; the K1 rerun on
+#       fx-ops; every M10 terminal case (m10-run.ps1; buttons holds the Start placeholder's toggle); M11's drop menus
+#       alone and with a linked worktree and its Settings reveal-all (m11-run.ps1); exit-m9's m9-6-save-key,
+#       m9-6-load-models (the models popup of M12 phase 4.4) and m9-12-general-apply (a General setting card with the
+#       canary); then the real-input sessions on the Debug build: the onboarding's keys, refusals, tour and entry points,
+#       Welcome Clone and Init, Shift+F10 in the conflict editor, M10's full real-key list with the Win+M and caption
+#       Minimize focus rows and one real Open in Terminal launch closed afterwards, exit-m8's click-menus with a drag
+#       over a "+1" row, and exit-m8's click-github, click-gitlab, click-bitbucket and click-avatars; each session's
+#       items numbered and its result file's form). Each run: its needs, a PowerShell line, a fetch line (its zip in
+#       C:\HistqQA\m12\out, C:\HistqQA\m11\out or C:\HistqQA\m10\out unzipped as <results-dir>/<name>/ by unzip-run), a
+#       crash.log line and its stand-alone grader line. Then Cleanup, whose first three lines are graded rows, their
+#       output saved as <results-dir>/<row>/output.txt: m12-crash (C1 crash.log, processes and a key and token grep),
+#       m12-cmdkey (C2 no Histq/ target in Credential Manager, cmdkey's own list checked first), m12-sshd (C3 the Histq
+#       processes started from C:\HistqQA\builds stopped, every run's and session's folders, fixtures, runners, the
+#       pr-stub and m12-w1 fixtures and the installed build removed (exit 1 first, nothing removed, while SSHD IN's
+#       C:\HistqQA\m11-ssh is left), sshd Stopped and Manual or exit 1, both du lines); then the exit-m12 line, C4 the
+#       build output with diskUsedGB, C5 the lock, the incoming folder, the fetched captures and the Mac's
+#       ~/Downloads/HistqQA-data/m12-exit; and what is checked by hand. Every recursive delete goes through
+#       Remove-QaTree (rd /s /q, never into a junction). A results-dir that is empty, /, $HOME or holds a single quote is
+#       refused (exit 2).
+#   windows/scripts/qa-data.sh exit-m12-script
+#       Prints the M12 exit run's runner (PowerShell 5, ASCII), copied to C:\HistqQA\data\m12-run.ps1 and run as
+#       powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\HistqQA\data\m12-run.ps1 -Name <run> for every
+#       exit-m12-plan row of m12-run.ps1 (perf, B1, O1, W1, T1 and the K1 rerun; the rows m11-run.ps1, m10-run.ps1 and
+#       exit-m9's lines already run keep those runners): it empties the run's root C:\HistqQA\m12\<name>, its state folder
+#       C:\HistqQA\state\<name> and its zip, makes the setup (a fixture copy, index refreshed; pr-stub-repo's fixture
+#       made with -State on the run's folder for the O1 walk and W1; fx-m12-w1.zip expanded in C:\HistqQA\data for W1),
+#       seeds preferences.json without a BOM ({"autoFetchMinutes":0}; a tour context's tabPosition left or layoutPreset
+#       focus; markDone's one recent folder; none for the empty gate rows, O1 a and a classic perf run;
+#       {"layoutPreset":"stacked"} for a stacked perf run), runs the installed C:\HistqQA\builds\arm64\Histq.exe with
+#       -Wait (O1 a through a ProcessStartInfo whose PATH, ProgramFiles, ProgramFiles(x86), LOCALAPPDATA and USERPROFILE
+#       point at an empty folder; the kill row: -HistqOnboarding tour until a demo-* folder shows, killed by its PID,
+#       then the run's gate launch on the same state folder and Probes\kill.txt with the demo folders before and after),
+#       zips Probes, Logs and preferences.json to C:\HistqQA\m12\out\<name>.zip, removes the run's root and exits with
+#       Histq's code.
+#   windows/scripts/qa-data.sh exit-m12 <results-dir> [--canary <file>] [--fixtures <dir>] [--baseline <dir>]
+#       Grades the M12 exit run's results, named as exit-m12-plan names them (each a folder): canary-pairing (the canary
+#       file, default ~/Downloads/HistqQA-probes/m9/canary.txt, is in fx-ai-canary.zip's canary-private.txt in
+#       --fixtures, default ~/Downloads/HistqQA-data/m12-exit), then one row per run: no Logs/crash.log and the run's
+#       probe file there; a perf run its planned fields (aiBubbleShown true, aiChatGenerating false) and exit-m4's gates
+#       (check-tool 160 for the file history, the blame on its warm median: check-tool 100 --warm, the recolour median
+#       350), a B1 run its spec and check-tool 100 --warm; check-onboarding a on O1 a, b, c, d and e on the walk, f show,
+#       f markDone, and f show plus Probes/kill.txt (a demo folder before the kill, 0 after the relaunch) on the kill
+#       row; check-welcome; check-tour [--tour-id graph]; check-shortcuts; a reused row as exit-m11 grades it (a terminal
+#       case: its shell and check-terminal --case; check-settings; check-graph [--worktree ops-wt]; exit-m6's clonedialog
+#       checks; an AI row as exit-m9 grades it); m12-vmbuild's vm-build.log ("==> arm64 app OK", "==> x64 app OK", the
+#       Histq.Core.Tests and Histq.Platform.Tests "Passed!" summaries with Failed 0 and Passed > 0, no "Failed!" one; the
+#       counts INFO); a real-input session's result.txt ("session: <name>", one "layout:" line, "crash: none", exactly
+#       one "PASS <n>: <evidence>" of at least 10 characters for each of its numbered items, no FAIL, DEVIATION or other
+#       PASS line); m12-crash's output.txt ("scanned", no crash.log, process or key and token line), m12-cmdkey's
+#       ("cmdkey: <n> line(s)", "no Histq/ target") and m12-sshd's ("sshd: Stopped, Manual", "clean"); then
+#       canary-whole-run (check-ai-canary --whole-run over the folder, the AI rows named) and leak-grep over the whole
+#       folder. --baseline is taken for exit-m11's call shape and not read (M12 has no layout gate). A folder holding any
+#       other entry (but .DS_Store, a WARN), a file or a link, is refused, nothing graded; a missing run is a FAIL (an
+#       empty folder fails every row). Prints each check's lines, PASS or FAIL per row and "exit-m12: PASS|FAIL, n of m
+#       passed"; exits 1 on any FAIL, missing run or refused folder, 2 on bad arguments.
 set -euo pipefail
 
 die() { echo "qa-data: $*" >&2; exit 1; }
@@ -1790,7 +1865,8 @@ usage() {
     "| exit-m9 <results-dir> [--canary <file>] [--fixtures <dir>] | exit-m9-plan [results-dir]" \
     "| exit-m10 <results-dir> [--canary <file>] [--fixtures <dir>] | exit-m10-plan [results-dir] | exit-m10-script" \
     "| exit-m11 <results-dir> [--canary <file>] [--fixtures <dir>] [--baseline <dir>] | exit-m11-plan [results-dir]" \
-    "| exit-m11-script" >&2
+    "| exit-m11-script | exit-m12 <results-dir> [--canary <file>] [--fixtures <dir>] [--baseline <dir>]" \
+    "| exit-m12-plan [results-dir] | exit-m12-script" >&2
   exit 2
 }
 
@@ -17608,6 +17684,965 @@ exit_m11() {
   [ -z "$failures" ]
 }
 
+# The M12 exit run's folders and copies. Reused rows keep their own runners, names and folders: m11-run.ps1
+# (C:\HistqQA\m11 and its out folder), m10-run.ps1 (C:\HistqQA\m10) and exit-m9's lines (rerooted here to
+# C:\HistqQA\m12, as exit-m11 reroots them).
+m12_root='C:\HistqQA\m12'
+m12_out='C:\HistqQA\m12\out'
+m12_data="\$HOME/Downloads/HistqQA-data/m12-exit"
+# The files Setup copies into C:\HistqQA\data (made on the Mac in one go). M9's canary file is never copied: no M12 row
+# reads it (m9-12-canary.ps1 runs on fx-ai-canary.zip, paired with it in S4).
+m12_copies='fx-ops.zip fx-conflicts.zip fx-avatars.zip fx-m12-w1.zip fx-big-1m.zip fx-deep-file.zip fx-big-file.zip terminal-5mb.txt terminal-dsr.txt terminal-osc52.txt terminal-osc8.txt fx-ai-canary.zip m9-12-canary.ps1 m8-pr-stub.ps1 m10-run.ps1 m11-run.ps1 m12-run.ps1'
+
+# The M12 exit run's rows in VM order, fields split at "|" as exit_m11_runs: the name (its entry
+# <results-dir>/<name>/), the block (release: vm-build.sh -Configuration Release, first, while no other Windows guest
+# runs; debug: vm-build.sh -Arch both -Test, last; input: the real-input sessions on the Debug build; cleanup: Cleanup's
+# graded lines), the kind, the setup, the probe file, the check, the planned fields (a session's preferences.json; -
+# none) and the flags as flag|value pairs (- none). Kinds run by m12-run.ps1: perf (setup <fixture> or
+# stacked:<fixture>), onboarding (gate O1 a: setup nogit, the env-stripped launch; the walk: setup pr-stub-hosted),
+# gate (O1 f: setup empty or recents), kill (O1 f's kill row), welcome (gate W1: setup w1), tour (gate T1: setup
+# tour-top, tour-left or tour-focus) and shortcuts (the K1 rerun: setup ops). Reused: term (m10-run.ps1), m9 (exit-m9's
+# line), settings, graph and clonedialog (m11-run.ps1; SSHD IN and OUT around the last). Written by the orchestrator
+# and graded from the row's folder: vmbuild (D1's log), input (a session's result.txt) and crash, cmdkey, sshd
+# (Cleanup C1-C3's output.txt). Checks: onboarding:<rows>, f:<decision>, welcome, tour[:<id>], shortcuts, tool:<ms>,
+# warm:<ms> (check-tool --warm), recolour:<ms> and the reused rows' own.
+exit_m12_runs() {
+  local name setup probe check fields rest layout block kind shell runs
+  # Release: exit-m9's M4 perf runs (bubble shown, no chat, real avatars on the stub) on classic and stacked, the blame
+  # with 8 runs graded on its warm median; gate B1 twice per preset with phase 1's walk (stacked: preferences.json
+  # {"layoutPreset":"stacked"}, as the stacked perf runs; -HistqLayoutPreset is read only with -HistqLayoutProbe);
+  # M10's cat5mb case.
+  for layout in "" stacked; do
+    while IFS='|' read -r name setup probe check fields rest; do
+      case "$name" in
+        m9-14-perf-*)
+          if [ "$check" = tool:100 ]; then
+            check=warm:100
+            rest="${rest/blame:src\/Engine.swift,3|/blame:src/Engine.swift,8,warm|}"
+            case "$rest" in
+              -HistqToolWalk\|blame:src/Engine.swift,8,warm\|*) ;;
+              *) die "exit-m12: exit-m9's blame row is not the planned one: $rest" ;;
+            esac
+          fi
+          echo "m12-perf-${layout:+$layout-}${name#m9-14-perf-}|release|perf|${layout:+$layout:}${setup#zip:}|$probe|$check|$fields|$rest" ;;
+      esac
+    done < <(exit_m9_runs)
+  done
+  for name in classic-1 classic-2 stacked-1 stacked-2; do
+    setup=deep-file
+    case "$name" in stacked-*) setup=stacked:deep-file ;; esac
+    echo "m12-b1-$name|release|perf|$setup|tool-walk.json|warm:100|-|-HistqToolWalk|blame:src/Engine.swift,8,warm"
+  done
+  runs="$(exit_m10_runs)"
+  while IFS='|' read -r name block kind setup shell probe check fields rest; do
+    if [ "$kind" = case ] && [ "$block" = release ]; then echo "$name|release|term|$shell|$probe|$check|-|-"; fi
+  done <<<"$runs"
+  # Debug: D1's build log, gate O1 (a: no git; b-e: one walk on the stubs; f: the real gate on an empty state, with a
+  # seeded recent folder and after a kill), gate W1 and its Clone dialog regression (M11's row over sshd), gate T1 in
+  # its three contexts and from tour:graph, the K1 rerun, every M10 terminal case (buttons: the Start placeholder's
+  # toggle starts the shell, Mac parity), M11's drop menus and Settings reveal-all, then the AI rows: the Settings > AI
+  # key store the onboarding's AI step shares, the models popup (phase 4.4) and a General setting card with the canary.
+  echo "m12-vmbuild|debug|vmbuild|-|vm-build.log|vmbuild|-|-"
+  echo "m12-o1-a|debug|onboarding|nogit|onboarding.json|onboarding:a|-|-HistqGitSearch|none|-HistqOnboarding|welcome|-HistqOnboardingProbe|walk"
+  echo "m12-o1-walk|debug|onboarding|pr-stub-hosted|onboarding.json|onboarding:b,c,d,e|-|-HistqOnboarding|welcome|-HistqOnboardingProbe|walk|-HistqGitHubStub|YES|-HistqAIStub|YES|-HistqKeychain|memory"
+  echo "m12-o1-f-show|debug|gate|empty|onboarding.json|f:show|-|-HistqOnboarding|auto|-HistqOnboardingProbe|gate"
+  echo "m12-o1-f-markdone|debug|gate|recents|onboarding.json|f:markDone|-|-HistqOnboarding|auto|-HistqOnboardingProbe|gate"
+  echo "m12-o1-f-kill|debug|kill|empty|onboarding.json|f:show|-|-HistqOnboarding|auto|-HistqOnboardingProbe|gate"
+  echo "m12-w1|debug|welcome|w1|welcome.json|welcome|-|-HistqGitHubStub|YES|-HistqWelcomeCloneURL|file:///C:/HistqQA/data/m12-w1/remote.git|-HistqWelcomeFolderName|w1-clone|-HistqWelcomeProbe|all"
+  runs="$(exit_m11_runs)"
+  while IFS='|' read -r name rest; do
+    if [ "$name" = m11-clonedialog ]; then echo "$name|$rest"; fi
+  done <<<"$runs"
+  echo "m12-t1-classic|debug|tour|tour-top|onboarding.json|tour|-|-HistqOnboarding|tour|-HistqOnboardingProbe|tour"
+  echo "m12-t1-left|debug|tour|tour-left|onboarding.json|tour|-|-HistqOnboarding|tour|-HistqOnboardingProbe|tour"
+  echo "m12-t1-focus|debug|tour|tour-focus|onboarding.json|tour|-|-HistqOnboarding|tour|-HistqOnboardingProbe|tour"
+  echo "m12-t1-graph|debug|tour|tour-top|onboarding.json|tour:graph|-|-HistqOnboarding|tour:graph|-HistqOnboardingProbe|tour"
+  echo "m12-k1|debug|shortcuts|ops|shortcuts.json|shortcuts|-|-HistqShortcutProbe|YES"
+  runs="$(exit_m10_runs)"
+  while IFS='|' read -r name block kind setup shell probe check fields rest; do
+    if [ "$kind" = case ] && [ "$block" = debug ]; then echo "$name|debug|term|$shell|$probe|$check|-|-"; fi
+  done <<<"$runs"
+  runs="$(exit_m11_runs)"
+  while IFS='|' read -r name rest; do
+    case "$name" in m11-graph-drop | m11-graph-drop-worktree | m11-settings) echo "$name|$rest" ;; esac
+  done <<<"$runs"
+  while IFS='|' read -r name setup kind check fields rest; do
+    case "$name" in
+      m9-6-save-key | m9-6-load-models | m9-12-general-apply) echo "$name|debug|m9|$setup|-|$check|$fields|$rest" ;;
+    esac
+  done < <(exit_m9_runs)
+  while IFS='|' read -r name setup fields rest; do
+    echo "$name|input|input|$setup|result.txt|input|$fields|$rest"
+  done < <(exit_m12_clicks)
+  echo "m12-crash|cleanup|crash|-|output.txt|crash|-|-"
+  echo "m12-cmdkey|cleanup|cmdkey|-|output.txt|cmdkey|-|-"
+  echo "m12-sshd|cleanup|sshd|-|output.txt|sshd|-|-"
+}
+
+# exit_m12_own <kind>: the kinds m12-run.ps1 runs.
+exit_m12_own() {
+  case "$1" in perf | onboarding | gate | kill | welcome | tour | shortcuts) return 0 ;; esac
+  return 1
+}
+
+# exit-m12-script: the runner, a PowerShell 5 script (ASCII), copied to C:\HistqQA\data\m12-run.ps1 and run in the VM as
+#   powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\HistqQA\data\m12-run.ps1 -Name <run>
+# for every exit_m12_runs row of the kinds perf, onboarding, gate, kill, welcome, tour and shortcuts. It empties the
+# run's root C:\HistqQA\m12\<name>, state folder C:\HistqQA\state\<name> and zip, makes the setup (a fixture copy with
+# its index refreshed; pr-stub-repo's fixture with -State on the run's folder; fx-m12-w1.zip expanded in
+# C:\HistqQA\data), seeds preferences.json without a BOM ({"autoFetchMinutes":0} by default; the tour contexts' tab
+# position or layout; the recents row's one recent folder; none for the empty gate rows, the no-git row and a classic
+# perf run; {"layoutPreset":"stacked"} for a stacked perf run), runs the installed C:\HistqQA\builds\arm64\Histq.exe
+# with -Wait (nogit: PATH, ProgramFiles, ProgramFiles(x86), LOCALAPPDATA and USERPROFILE pointed at an empty folder;
+# kill: -HistqOnboarding tour until a demo-* folder shows, killed by its PID, then the run's own launch on the same
+# state folder, Probes\kill.txt written), zips Probes, Logs and preferences.json to C:\HistqQA\m12\out\<name>.zip,
+# removes the run's root and exits with Histq's code. Every recursive delete goes through Remove-QaTree.
+exit_m12_script() {
+  [ $# -eq 0 ] || usage
+  local name block kind setup probe check fields rest names="" flags flag value first
+  while IFS='|' read -r name block kind setup probe check fields rest; do
+    exit_m12_own "$kind" || continue
+    names="${names:+$names, }$(ps_quote "$name")"
+  done < <(exit_m12_runs)
+  cat <<HEAD
+# Generated by windows/scripts/qa-data.sh exit-m12-script: the M12 exit run's runner (exit-m12-plan). Run with
+# powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\\HistqQA\\data\\m12-run.ps1 -Name <run>
+param([Parameter(Mandatory = \$true)][ValidateSet($names)][string]\$Name)
+HEAD
+  cat <<'HEAD'
+$ErrorActionPreference = 'Stop'
+$g = 'C:\Program Files\Git\cmd\git.exe'
+$exe = 'C:\HistqQA\builds\arm64\Histq.exe'
+$data = 'C:\HistqQA\data'
+$out = 'C:\HistqQA\m12\out'
+# Windows PowerShell 5.1's Remove-Item -Recurse can follow a junction inside the tree: a directory goes with rd /s /q,
+# a link itself with rmdir, a file with Remove-Item; a missing path is skipped.
+function Remove-QaTree([string[]]$Path) {
+    foreach ($i in @(Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue)) {
+        if (-not $i.PSIsContainer) { Remove-Item -LiteralPath $i.FullName -Force }
+        elseif ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) { cmd /c rmdir "$($i.FullName)" }
+        else { cmd /c rd /s /q "$($i.FullName)" }
+    }
+}
+# fx-<Fixture>.zip expanded into $root (its folder <Fixture>), the index refreshed; the repo's path.
+function Expand-Fixture([string]$Fixture) {
+    Expand-Archive -Path (Join-Path $data "fx-$Fixture.zip") -DestinationPath $root
+    $repo = Join-Path $root $Fixture
+    if (-not (Test-Path (Join-Path $repo '.git'))) { throw "no repo at $repo (fx-$Fixture.zip)" }
+    & $g -C $repo update-index -q --refresh | Out-Null
+    return $repo
+}
+$runs = @{
+HEAD
+  while IFS='|' read -r name block kind setup probe check fields rest <&3; do
+    exit_m12_own "$kind" || continue
+    printf '    %s = @{ Kind = %s; Setup = %s; Args = @(' "$(ps_quote "$name")" "$(ps_quote "$kind")" "$(ps_quote "$setup")"
+    flags="$rest" first=1
+    [ "$flags" != - ] || flags=""
+    while [ -n "$flags" ]; do
+      flag="${flags%%|*}"
+      flags="${flags#*|}"
+      value="${flags%%|*}"
+      if [ "$value" = "$flags" ]; then flags=""; else flags="${flags#*|}"; fi
+      case "$value" in *'"'*) die "exit-m12: a flag value holds a double quote: $flag" ;; esac
+      [ "$first" = 1 ] || printf ', '
+      # PowerShell 5's Start-Process joins its arguments with spaces: each value is quoted for Histq's command line.
+      printf '%s, %s' "$(ps_quote "$flag")" "$(ps_quote "\"$value\"")"
+      first=0
+    done
+    printf ') }\n'
+  done 3< <(exit_m12_runs)
+  cat <<'BODY'
+}
+$run = $runs[$Name]
+$root = Join-Path 'C:\HistqQA\m12' $Name
+$state = Join-Path 'C:\HistqQA\state' $Name
+$zip = Join-Path $out ($Name + '.zip')
+Remove-QaTree @($root, $state, $zip)
+New-Item -ItemType Directory -Force $root, $state, $out | Out-Null
+$setup = $run.Setup
+$prefs = '{"autoFetchMinutes":0}'
+$repo = ''
+if ($setup -eq 'empty' -or $setup -eq 'nogit') {
+    # The first-run gate's empty state: no preferences at all.
+    $prefs = ''
+} elseif ($setup -eq 'recents') {
+    # One recent folder (not a repo: the gate only counts it), so the real gate marks the onboarding done.
+    $recent = New-Item -ItemType Directory -Force (Join-Path $root 'recent')
+    $prefs = '{"autoFetchMinutes":0,"recentRepos":["' + ($recent.FullName -replace '\\', '\\') + '"]}'
+} elseif ($setup -eq 'pr-stub-hosted' -or $setup -eq 'w1') {
+    if ($setup -eq 'w1') {
+        # The clone URL's remote, file:///C:/HistqQA/data/m12-w1/remote.git (qa-data.sh m12-w1).
+        Remove-QaTree @((Join-Path $data 'm12-w1'))
+        Expand-Archive -Path (Join-Path $data 'fx-m12-w1.zip') -DestinationPath $data
+        if (-not (Test-Path (Join-Path $data 'm12-w1\remote.git\HEAD'))) { throw 'no m12-w1\remote.git (fx-m12-w1.zip)' }
+    }
+    # pr-stub-repo's hosted bare repositories (the GitHub stub's clone list); the script empties and seeds the state
+    # folder itself (auto-fetch off).
+    & (Join-Path $data 'm8-pr-stub.ps1') -Force -State $state | Select-Object -Last 1
+    $prefs = ''
+} elseif ($setup.StartsWith('tour-')) {
+    switch ($setup) {
+        'tour-top' { $prefs = '{"autoFetchMinutes":0}' }
+        'tour-left' { $prefs = '{"autoFetchMinutes":0,"tabPosition":"left"}' }
+        'tour-focus' { $prefs = '{"autoFetchMinutes":0,"layoutPreset":"focus"}' }
+        default { throw "unknown tour context $setup" }
+    }
+} elseif ($run.Kind -eq 'perf') {
+    # exit-m9's perf runs seed no preferences; the stacked ones only the preset.
+    $stacked = $setup.StartsWith('stacked:')
+    $prefs = ''
+    if ($stacked) { $setup = $setup.Substring(8); $prefs = '{"layoutPreset":"stacked"}' }
+    $repo = Expand-Fixture $setup
+} elseif ($setup -ne 'none') {
+    $repo = Expand-Fixture $setup
+}
+if ($prefs) { [IO.File]::WriteAllText((Join-Path $state 'preferences.json'), $prefs) }
+$a = @('-HistqStateDir', $state)
+if ($repo) { $a += @('-HistqOpen', $repo) }
+$a += $run.Args
+if ($setup -eq 'nogit') {
+    # O1 a: PATH and every folder variable the git search reads point at an empty folder (Windows resets ProgramFiles
+    # for each process, so -HistqGitSearch none in the flags makes the NotFound).
+    $empty = New-Item -ItemType Directory -Force (Join-Path $root 'empty')
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $exe
+    $psi.Arguments = $a -join ' '
+    $psi.UseShellExecute = $false
+    foreach ($v in 'PATH', 'ProgramFiles', 'ProgramFiles(x86)', 'LOCALAPPDATA', 'USERPROFILE') { $psi.EnvironmentVariables[$v] = $empty.FullName }
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $p.WaitForExit()
+    $code = $p.ExitCode
+} elseif ($run.Kind -eq 'kill') {
+    # O1 f's kill row: the tour step makes the demo, Histq is killed by its PID, then the real gate runs again on the
+    # same state folder; kill.txt records the demo folders before the kill and after the relaunch.
+    $p = Start-Process -FilePath $exe -ArgumentList @('-HistqStateDir', $state, '-HistqOnboarding', 'tour') -PassThru
+    $demo = $null
+    for ($i = 0; $i -lt 60 -and -not $demo; $i++) {
+        Start-Sleep -Seconds 1
+        $demo = Get-ChildItem (Join-Path $state 'Onboarding') -Directory -Filter 'demo-*' -ErrorAction SilentlyContinue | Select-Object -First 1
+    }
+    Start-Sleep -Seconds 3
+    Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+    Wait-Process -Id $p.Id -Timeout 30 -ErrorAction SilentlyContinue
+    $code = (Start-Process -FilePath $exe -ArgumentList $a -Wait -PassThru).ExitCode
+    $left = @(Get-ChildItem (Join-Path $state 'Onboarding') -Directory -Filter 'demo-*' -ErrorAction SilentlyContinue).Count
+    New-Item -ItemType Directory -Force (Join-Path $state 'Probes') | Out-Null
+    [IO.File]::WriteAllLines((Join-Path $state 'Probes\kill.txt'), [string[]]@("demoBeforeKill: $([bool]$demo)", "demoFoldersAfterRelaunch: $left"))
+} else {
+    $code = (Start-Process -FilePath $exe -ArgumentList $a -Wait -PassThru).ExitCode
+}
+$items = @(@('Probes', 'Logs', 'preferences.json') | ForEach-Object { Join-Path $state $_ } | Where-Object { Test-Path $_ })
+if ($items.Count -gt 0) { Compress-Archive -Force -Path $items -DestinationPath $zip }
+# The fixture copies go once zipped (disk); the state folder stays until Cleanup C3.
+Remove-QaTree @($root)
+"$Name exit $code"
+if (Test-Path (Join-Path $state 'Logs\crash.log')) { "$Name crash.log present" }
+exit $code
+BODY
+}
+
+# exit_m12_grader <kind> <path> <probe> <check>: the stand-alone grader line of a run (see exit_m12_runs).
+exit_m12_grader() {
+  local kind="$1" path="$2" probe="$3" check="$4" one line=""
+  case "$kind" in
+    term | m9 | settings | graph) exit_m11_grader "$kind" "$path" "$probe" "$check" - ;;
+    clonedialog) echo "(graded only by exit-m12, as exit-m11 grades it: exit-m6's clonedialog checks with M11 phase 12's form-kept-open check on Probes/$probe)" ;;
+    onboarding)
+      for one in $(printf '%s' "${check#onboarding:}" | tr ',' ' '); do
+        line="${line:+$line && }windows/scripts/qa-data.sh check-onboarding '$path' $one"
+      done
+      printf '%s\n' "$line" ;;
+    gate) printf "windows/scripts/qa-data.sh check-onboarding '%s' f %s\n" "$path" "${check#f:}" ;;
+    kill) printf "windows/scripts/qa-data.sh check-onboarding '%s' f %s (and exit-m12's kill.txt: a demo folder before the kill, 0 after the relaunch)\n" "$path" "${check#f:}" ;;
+    welcome) printf "windows/scripts/qa-data.sh check-welcome '%s'\n" "$path" ;;
+    tour)
+      case "$check" in
+        tour:*) printf "windows/scripts/qa-data.sh check-tour '%s' --tour-id %s\n" "$path" "${check#tour:}" ;;
+        *) printf "windows/scripts/qa-data.sh check-tour '%s'\n" "$path" ;;
+      esac ;;
+    shortcuts) printf "windows/scripts/qa-data.sh check-shortcuts '%s'\n" "$path" ;;
+    perf)
+      case "$check" in
+        warm:*) printf "windows/scripts/qa-data.sh check-tool '%s/Probes/%s' %s --warm\n" "$path" "$probe" "${check#warm:}" ;;
+        tool:*) printf "windows/scripts/qa-data.sh check-tool '%s/Probes/%s' %s\n" "$path" "$probe" "${check#tool:}" ;;
+        *) printf '(graded only by exit-m12: the recolour median <= %s ms, as exit-m4 grades it)\n' "${check#recolour:}" ;;
+      esac ;;
+  esac
+}
+
+# exit_m12_needs <name> <kind> <setup>: what a run does, beyond Setup.
+exit_m12_needs() {
+  case "$2" in
+    term | settings | graph | clonedialog) exit_m11_needs "$1" "$2" "$3" ;;
+    m9)
+      exit_m9_needs "$1" "$3"
+      [ "$1" != m9-6-load-models ] || echo "         (M12 phase 4.4: the Loaded models popup in vmpal_tree: \"Filter models\" and one named row per model)" ;;
+    perf)
+      case "$1:$3" in
+        m12-b1-*:stacked:*) echo "a fresh fx-${3#stacked:} copy (index refreshed); preferences.json {\"layoutPreset\":\"stacked\"}; gate B1's walk alone (8 runs, the first cold)" ;;
+        m12-b1-*) echo "a fresh fx-$3 copy (index refreshed), no preferences; gate B1's walk alone (8 runs, the first cold)" ;;
+        *:stacked:*) echo "a fresh fx-${3#stacked:} copy; preferences.json {\"layoutPreset\":\"stacked\"}; exit-m9's perf flags (bubble shown, no chat, real avatars on the stub)" ;;
+        *) echo "a fresh fx-$3 copy; no preferences; exit-m9's perf flags (bubble shown, no chat, real avatars on the stub)" ;;
+      esac
+      case "$1" in *-blame) echo "         (the blame walk with 8 runs and warm: graded on the warm median of runs 2-8, the cold run INFO)" ;; esac ;;
+    onboarding)
+      case "$3" in
+        nogit) echo "a fresh state folder, no preferences; Histq started with PATH, ProgramFiles, ProgramFiles(x86), LOCALAPPDATA and USERPROFILE pointed at an empty folder (Windows resets ProgramFiles per process: -HistqGitSearch none makes the NotFound, phase 2's Results)" ;;
+        *) echo "pr-stub-repo's fixture made again with -State on this run's folder (the stub's hosted repositories for the Clone step; auto-fetch off); the GitHub and AI stubs, memory keys" ;;
+      esac ;;
+    gate)
+      case "$3" in
+        recents) echo "a fresh state folder whose preferences.json lists one recent folder: the real gate marks the onboarding done" ;;
+        *) echo "an empty state folder (no preferences at all): the real gate shows the card" ;;
+      esac ;;
+    kill) echo "an empty state folder; Histq with -HistqOnboarding tour until a demo-* folder shows (<= 60 s), killed by its PID, then this run's gate launch on the same folder (Probes\\kill.txt records the demo folders)" ;;
+    welcome) echo "fx-m12-w1.zip expanded in C:\\HistqQA\\data (the clone URL's remote) and pr-stub-repo's fixture made again with -State on this run's folder (the stub's hosted repositories)" ;;
+    tour)
+      case "$3" in
+        tour-left) echo "a fresh state folder with preferences.json {\"autoFetchMinutes\":0,\"tabPosition\":\"left\"}; the display at 1512x897@1x" ;;
+        tour-focus) echo "a fresh state folder with preferences.json {\"autoFetchMinutes\":0,\"layoutPreset\":\"focus\"}; the display at 1512x897@1x" ;;
+        *) echo "a fresh state folder with preferences.json {\"autoFetchMinutes\":0} (classic, tabs on top); the display at 1512x897@1x" ;;
+      esac ;;
+    shortcuts) echo "a fresh fx-ops copy opened, auto-fetch off; an unlocked desktop with Histq's window in front (the altChord step sends real keys): touch nothing in the VM while it runs" ;;
+  esac
+}
+
+# The real-input sessions on the Debug build (no probe; each window stays up until it is closed; never fetched: none
+# holds the canary), fields name|setup|preferences|flags: setup onboarding (no repo), welcome (no repo; fx-m12-w1.zip
+# expanded in C:\HistqQA\data and a folder holding keep.txt for Init), conflicts, ops (a fresh fx-ops copy with a stash,
+# a linked worktree ops-w2 on a new branch qa-wt at ff-target and an untracked file, as exit-m8's click-menus), avatars
+# or pr-stub (the pr-stub-repo fixture, as exit-m8's click sessions); the flags as flag|value pairs (- none).
+exit_m12_clicks() {
+  cat <<'CLICKS'
+m12-click-onboarding|onboarding|{"autoFetchMinutes":0}|-HistqOnboarding|welcome|-HistqGitHubStub|YES|-HistqAIStub|YES|-HistqKeychain|memory
+m12-click-welcome|welcome|{"autoFetchMinutes":0}|-HistqGitHubStub|YES
+m12-click-conflicts|conflicts|{"autoFetchMinutes":0}|-
+m12-click-terminal|ops|{"autoFetchMinutes":0,"terminalOpenWithNewTab":true}|-
+m12-click-menus|ops|{"autoFetchMinutes":0}|-
+m12-click-github|pr-stub|-|-HistqGitHubStub|YES
+m12-click-gitlab|pr-stub|-|-HistqGitHubStub|YES|-HistqHostingStubKind|gitlab|-HistqStubPageSeed|YES
+m12-click-bitbucket|pr-stub|-|-HistqGitHubStub|YES|-HistqHostingStubKind|bitbucket
+m12-click-avatars|avatars|-|-HistqGitHubStub|YES
+CLICKS
+}
+
+# exit_m12_click_line <name> <setup> <preferences> <flags>: the session's PowerShell line (one argument for -Command).
+exit_m12_click_line() {
+  local name="$1" setup="$2" prefs="$3" flags="$4" state="C:\\HistqQA\\state\\$1" root="$m12_root\\$1" open=""
+  [ "$flags" != - ] || flags=""
+  if [ "$setup" = pr-stub ]; then
+    printf '& C:\\HistqQA\\data\\m8-pr-stub.ps1 -Force -State %s | Select-Object -Last 1; ' "$state"
+    printf '%s%s; "exit=$LASTEXITCODE"\n' "$m8_launch" "$(exit_m9_args "$state" "$m8_demo" "$flags")"
+    return
+  fi
+  printf '%s' "${m9_rm}\$g='C:\\Program Files\\Git\\cmd\\git.exe'; \$r='$root'; Remove-QaTree \$r, $state; New-Item -ItemType Directory -Force \$r, $state | Out-Null; "
+  case "$setup" in
+    onboarding) ;;
+    welcome)
+      printf '%s' "Remove-QaTree C:\\HistqQA\\data\\m12-w1; Expand-Archive -Force C:\\HistqQA\\data\\fx-m12-w1.zip C:\\HistqQA\\data; "
+      printf '%s' "New-Item -ItemType Directory -Force \"\$r\\with-file\" | Out-Null; [IO.File]::WriteAllText(\"\$r\\with-file\\keep.txt\", \"keep\`n\"); " ;;
+    *)
+      printf '%s' "Expand-Archive -Force C:\\HistqQA\\data\\fx-$setup.zip \$r; \$o=\"\$r\\$setup\"; "
+      if [ "$setup" = ops ]; then
+        printf '%s' "& \$g -C \$o stash -q; & \$g -C \$o worktree add -q \"\$r\\ops-w2\" -b qa-wt ff-target 2>&1 | Out-Null; "
+        printf '%s' "[IO.File]::WriteAllText(\"\$o\\qa-untracked.txt\", \"qa\`n\"); "
+      fi
+      printf '%s' "& \$g -C \$o update-index -q --refresh; "
+      open="$root\\$setup" ;;
+  esac
+  [ "$prefs" = - ] || printf '%s' "[IO.File]::WriteAllText('$state\\preferences.json', '$prefs'); "
+  printf '%s%s; "exit=$LASTEXITCODE"\n' "$m8_launch" "$(exit_m9_args "$state" "$open" "$flags")"
+}
+
+# exit_m12_m8_items <session>: exit-m8's click list for that session (its Phase verify (4) paragraph) as one item.
+exit_m12_m8_items() {
+  local list
+  list="$(exit_m8_manual | awk -v s="    $1 (" '
+    index($0, s) == 1 { on = 1; sub(/^    /, "- "); print; next }
+    on && (/^    [^ ]/ || /^  [^ ]/) { exit }
+    on { sub(/^    /, ""); print }')"
+  [ -n "$list" ] || die "exit-m12: exit-m8's $1 list was not found"
+  printf '%s\n' "$list"
+}
+
+# exit_m12_click_items <session>: the session's items, each "- <text>" with "  " continuation lines; exit-m12-plan
+# numbers them 1..n and exit-m12 needs one "PASS <n>: <evidence>" line for each in the session's result.txt.
+exit_m12_click_items() {
+  case "$1" in
+    m12-click-onboarding)
+      cat <<'ITEMS'
+- the card's keys (phase 2): Enter on Welcome -> the Git step; Right -> the next step; Left -> back; Esc -> the step
+  skipped (the next one); with the Profile step's Email box focused, Left / Right / Enter only move the caret or type
+  (the step stays)
+- under the card (phase 3): a click and a middle-click on the title-bar tab and a click on New Tab do nothing; Ctrl+W,
+  Ctrl+T, Ctrl+K and Ctrl+Z do nothing; F10 opens the app menu with the refused items greyed (Esc closes it)
+- the account steps: GitHub and AI left with Skip this step (no sign-in, no key: the stub rows grade them); no Clone
+  step follows GitHub (not connected)
+- the tour by real clicks (phase 7): Skip this step up to the tour step: the demo tab opens and the first stop shows;
+  only the popover is live: a click and a middle-click on a tab and a click inside the hole do nothing (no tab or
+  selection change)
+- Next on the popover through every stop and Back once; Esc on a later stop ends the tour on the finish step; Start
+  using: the card and the demo tab gone, and the Onboarding folder holds 0 demo-* folders:
+  (Get-ChildItem C:\HistqQA\state\m12-click-onboarding\Onboarding -Directory -Filter demo-* -ErrorAction
+  SilentlyContinue).Count -> 0
+- Help > Show Onboarding... opens the card on its first step; Skip onboarding (confirm, accept) ends it
+- the palette's row (phase 3): Ctrl+K, type onboarding, Enter on "Show Onboarding..." -> the card; Skip onboarding
+  ends it
+- a second Show Onboarding (phase 3): File > New Window; Help > Show Onboarding... in the first window, then Help >
+  Show Onboarding... in the second -> the first window comes forward on its current step, no card in the second;
+  Skip onboarding, then close the second window
+- Settings > General > Show Onboarding... (phase 6): Settings closes and the card shows on the main window
+- the caption close (X) with the card on the tour step (Skip this step up to it, the demo tab open): the window closes
+  (the session line ends) and the count line above prints 0
+ITEMS
+      ;;
+    m12-click-welcome)
+      cat <<'ITEMS'
+- the option cards Open, Clone and Init each switch at once on a click (vmpal_tree right after the click shows the
+  picked card, the other two collapsed)
+- Clone from a URL (Source URL): file:///C:/HistqQA/data/m12-w1/remote.git, the folder name w1-real, the location
+  C:\HistqQA\m12\m12-click-welcome, Clone -> the repo opens in this Welcome tab (main, 3 commits)
+- a clone kept across a tab switch: New Tab, Clone the same URL as w1-switch, switch to the first tab right after
+  Clone and back: the progress or the result is still shown and the repo opens in its own tab
+- Init in a new folder: Init -> the folder picker -> New folder (init-new) under C:\HistqQA\m12\m12-click-welcome ->
+  Select Folder -> a repository made and opened
+- Init on C:\HistqQA\m12\m12-click-welcome\with-file (holds keep.txt) -> opened as a repository, keep.txt unchanged
+  (Get-Content prints keep)
+ITEMS
+      ;;
+    m12-click-conflicts)
+      cat <<'ITEMS'
+- Shift+F10 in the conflict editor (phase 4.3; lf.txt open): Shift+F10 in pane A, the Menu (Apps) key in pane B and
+  Shift+F10 on an Output row each open the conflicted file's row menu (Mark as Resolved (Stage File), File History,
+  Blame, Copy ..., Reveal in Explorer); Esc closes it; nothing staged
+- typing in Output after those menus: an Output row's edit box still edits (its text changes as typed, no stray key);
+  Shift+F10 inside the edit box shows the text box's own menu
+ITEMS
+      ;;
+    m12-click-terminal)
+      exit_m10_clicks | sed 's/^    //'
+      cat <<'ITEMS'
+- Win+M with the graph focused (a row clicked, Down moved the selection), restore from the taskbar: Down moves the
+  selection again and xyz typed never reaches the shell; again with the caption Minimize button (phase 4.1)
+- Win+M with the terminal focused, restore from the taskbar: typing reaches the shell; again with the caption
+  Minimize button (phase 4.1)
+- one real Open in Terminal (phase 3.2): Ctrl+Alt+T with the graph focused -> Windows Terminal (or PowerShell) opens in
+  the repo folder (its prompt names ...\m12-click-terminal\ops); close it (alt+F4 on its window, focus checked) and
+  Get-Process WindowsTerminal, OpenConsole -ErrorAction SilentlyContinue lists none left from it
+ITEMS
+      ;;
+    m12-click-menus)
+      exit_m12_m8_items click-menus
+      cat <<'ITEMS'
+- a drag over a "+1" row (phase 7.4): ff-target and qa-wt share a row (ops-w2 holds qa-wt); narrow the refs column
+  until that row shows "+1"; drag the feature badge over the row: its badge stack opens (no "+1" drawn under it); a
+  drop on the badge that was hidden gives the drop menu ("Merge feature into ..."); Esc closes it and nothing runs
+ITEMS
+      ;;
+    m12-click-github | m12-click-gitlab | m12-click-bitbucket | m12-click-avatars) exit_m12_m8_items "${1#m12-}" ;;
+    *) die "exit-m12: no real-input list for $1" ;;
+  esac
+}
+
+# exit_m12_click_count <session>: its number of items.
+exit_m12_click_count() {
+  exit_m12_click_items "$1" | grep -c '^- '
+}
+
+# The real-input block's head (printed before the first session): the result file's form and the helper lines.
+exit_m12_real_input() {
+  echo "Real input (after the debug rows, on the Debug build; US keyboard layout; vmpal_tree before every click, mask on"
+  echo "  for clicks and typing; one session at a time: vm-install stops every running Histq, so close a session's window"
+  echo "  before the next line). Each session line starts in the background (timeoutSeconds 10800; it ends when the"
+  echo "  window closes); then its crash line (expect no output). Its graded result: <results-dir>/<session>/result.txt,"
+  echo "  written on the Mac by the orchestrator (ASCII; mkdir the folder first), one line each:"
+  echo "    session: <session>"
+  echo "    layout: <the keyboard layout, e.g. US>"
+  echo "    crash: none                (its crash line printed nothing)"
+  echo "    PASS <n>: <evidence>       (one per numbered item, n = 1..count; the evidence, at least 10 characters, is what"
+  echo "                                vmpal_tree, the screen or a helper line showed)"
+  echo "  An item that fails or deviates is written FAIL <n>: <evidence> (the row FAILs; record it in phase 8's Results"
+  echo "  as M11's 82/83). No token, key, canary or path outside C:\\HistqQA goes into it. The sessions are never fetched"
+  echo "  (none holds the canary); the pr-stub sessions run no -Canary. GitHub and AI are never signed in to (the stubs"
+  echo "  are on as a safety net only)."
+  echo "  Helper lines for m12-click-terminal (M10's real-key list):"
+  echo "  children: (Histq's descendants, written to $m12_out\\click-children.txt for the \"left\" line)"
+  printf '            %s\n' "\$all=@(Get-CimInstance Win32_Process); \$ids=@(Get-Process Histq -ErrorAction SilentlyContinue | ForEach-Object { \$_.Id }); \$found=@(); do { \$next=@(\$all | Where-Object { (\$ids -contains \$_.ParentProcessId) -and (\$found -notcontains \$_.ProcessId) }); \$found += @(\$next | ForEach-Object { \$_.ProcessId }); \$ids=@(\$next | ForEach-Object { \$_.ProcessId }) } while (\$next.Count -gt 0); \$all | Where-Object { \$found -contains \$_.ProcessId } | ForEach-Object { \"child \$(\$_.Name) \$(\$_.ProcessId) parent \$(\$_.ParentProcessId)\" }; New-Item -ItemType Directory -Force $m12_out | Out-Null; [IO.File]::WriteAllLines('$m12_out\\click-children.txt', [string[]]@(\$found | ForEach-Object { [string]\$_ }))"
+  echo "  left:     (after File > Exit; expect \"none left of n\", n >= 2: the shell and its ping)"
+  printf '            %s\n' "\$ids=@(Get-Content $m12_out\\click-children.txt -ErrorAction Stop | Where-Object { \$_ }); \$left=@(\$ids | Where-Object { Get-Process -Id \$_ -ErrorAction SilentlyContinue }); if (\$left.Count -gt 0) { \"left: \$(\$left -join ', ')\"; exit 1 }; \"none left of \$(\$ids.Count)\"; exit 0"
+  echo "  clipboard: (prints only True or False, never the clipboard; clear it after with cmd /c \"echo off| clip\")"
+  echo "            \"clipboard holds histq-copy-1: \$((Get-Clipboard -Raw) -match 'histq-copy-1')\""
+}
+
+# exit_m12_cleanup_ps <kind>: Cleanup's graded lines (crash: C1, cmdkey: C2, sshd: C3).
+exit_m12_cleanup_ps() {
+  local states="C:\\HistqQA\\state\\m12-*, C:\\HistqQA\\state\\m11-*, C:\\HistqQA\\state\\m10-*, C:\\HistqQA\\state\\m9-*"
+  case "$1" in
+    crash)
+      printf '%s' "Get-ChildItem C:\\HistqQA\\state\\m12-*\\Logs\\crash.log, C:\\HistqQA\\state\\m11-*\\Logs\\crash.log, C:\\HistqQA\\state\\m10-*\\Logs\\crash.log, C:\\HistqQA\\state\\m9-*\\Logs\\crash.log, (Join-Path \$env:APPDATA 'Histq\\Logs\\crash.log') -ErrorAction SilentlyContinue | ForEach-Object { \"crash.log left: \$(\$_.FullName)\" }; "
+      printf '%s' "Get-Process Histq, git, ssh, histq-askpass, git-credential-manager -ErrorAction SilentlyContinue | ForEach-Object { \"process left: \$(\$_.ProcessName) \$(\$_.Id)\" }; "
+      printf '%s' "Get-CimInstance Win32_Process -Filter \"Name='msedgewebview2.exe'\" | Where-Object { \$_.CommandLine -like '*C:\\HistqQA\\*' } | ForEach-Object { \"process left: msedgewebview2 \$(\$_.ProcessId)\" }; "
+      printf '%s' "\$p='(?i:gh[opusr]_[A-Za-z0-9]{8,})|(?i:github_pat_)|(?i:glpat-)|(?i:x-access-token)|\\bBearer\\s+[A-Za-z0-9._~+/=-]|(?i:refresh_token)|histq_stub_fake_token|eyJ[A-Za-z0-9_-]{10,}\\.|ATBB[A-Za-z0-9_=-]{8,}|(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{16,}|sk-ant-|(?<![A-Za-z0-9])xai-[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{30,}|histq_ai_stub_fake_key'; "
+      printf '%s' "Get-ChildItem -Recurse -File -Force $states -Include *.json, *.log -ErrorAction SilentlyContinue | "
+      printf '%s\n' "Where-Object { \$_.FullName -notlike '*\\EBWebView\\*' -and \$_.FullName -notlike '*\\WebView2-Terminal\\*' } | Select-String -CaseSensitive -List -Pattern \$p | ForEach-Object { \"key or token pattern in: \$(\$_.Path)\" }; 'scanned'" ;;
+    cmdkey)
+      printf '%s' "\$all=@(cmdkey.exe /list); \$ckExit=\$LASTEXITCODE; if (\$ckExit -ne 0 -or -not (\$all -match 'Currently stored credentials')) { \"cmdkey failed: exit \$ckExit, \$(\$all.Count) line(s)\"; exit 1 }; "
+      printf '%s\n' "\"cmdkey: \$(\$all.Count) line(s)\"; \$left=@(\$all | Select-String -SimpleMatch 'Histq/'); if (\$left.Count -gt 0) { \"not clean: \$(\$left.Count) Histq/ line(s) left\"; \$left | ForEach-Object { \$_.Line.Trim() }; exit 1 }; 'no Histq/ target'; exit 0" ;;
+    sshd)
+      printf '%s' "Get-Process Histq -ErrorAction SilentlyContinue | Where-Object { \$_.Path -like 'C:\\HistqQA\\builds\\*' } | Stop-Process -Force -PassThru -ErrorAction SilentlyContinue | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue; "
+      printf '%s' "if (Test-Path $m11_ssh_marks) { 'not clean: $m11_ssh_marks is left (SSHD OUT not run): run SSHD OUT first'; exit 1 }; "
+      printf '%s' "\$targets=@('$m12_root', '$m11_root', '$m10_root', 'C:\\HistqQA\\state\\m12-*', 'C:\\HistqQA\\state\\m11-*', 'C:\\HistqQA\\state\\m10-*', 'C:\\HistqQA\\state\\m9-*', 'C:\\HistqQA\\data\\m9-*', 'C:\\HistqQA\\data\\canary.txt', 'C:\\HistqQA\\data\\m8-pr-stub', 'C:\\HistqQA\\data\\m12-w1', "
+      printf '%s' "$(for f in $m12_copies; do printf "'C:\\\\HistqQA\\\\data\\\\%s', " "$f"; done)'C:\\HistqQA\\builds\\arm64'); "
+      printf '%s' "${m9_rm}Remove-QaTree \$targets; "
+      printf '%s' "\$sv=Get-Service sshd -ErrorAction SilentlyContinue; \$sshdBad=\$false; if (\$sv) { \"sshd: \$(\$sv.Status), \$(\$sv.StartType)\"; \$sshdBad=(\$sv.Status -ne 'Stopped' -or \$sv.StartType -ne 'Manual') } else { 'sshd: absent (expected installed, Stopped, Manual)'; \$sshdBad=\$true }; $m8_du; $m9_build_du; "
+      printf '%s\n' "\$left=@(\$targets | Where-Object { Test-Path \$_ } | ForEach-Object { Get-Item \$_ -Force -ErrorAction SilentlyContinue } | ForEach-Object { \$_.FullName }); if (\$left.Count -gt 0) { \"not clean: \$(\$left -join ', ')\"; exit 1 }; if (\$sshdBad) { 'not clean: sshd is not Stopped, Manual'; exit 1 }; 'clean'; exit 0" ;;
+  esac
+}
+
+# exit_m12_print_run <index> <count> <dir> <name> <kind> <setup> <probe> <check> <fields> <flags>: one row's lines.
+exit_m12_print_run() {
+  local index="$1" count="$2" dir="$3" name="$4" kind="$5" setup="$6" probe="$7" check="$8" fields="$9" flags="${10}"
+  local shown="$fields"
+  [ "$shown" != - ] || shown=none
+  echo
+  case "$kind" in
+    vmbuild)
+      echo "[$index/$count] $name  (D1: the Debug build of both apps and the tests, check $check)"
+      echo "  needs: VMBUILD only when no other session builds or measures in $m8_vm (vm-build.ps1 deletes out\\<arch>\\app)"
+      echo "  run:   (Mac, any shell) rm -rf '$dir/$name' && mkdir '$dir/$name' && bash -c 'set -o pipefail; bash windows/scripts/vm-build.sh -Arch both -Test 2>&1 | tee \"$dir/$name/vm-build.log\"'; echo \"exit=\$?\""
+      echo "  check: (graded only by exit-m12: \"==> arm64 app OK\" and \"==> x64 app OK\", Histq.Core.Tests and Histq.Platform.Tests \"Passed!\" with Failed 0; record the counts)"
+      return ;;
+    input)
+      echo "[$index/$count] $name  (real input, $setup, $(exit_m12_click_count "$name") item(s), preferences $shown)"
+      printf '  session: '
+      exit_m12_click_line "$name" "$setup" "$fields" "$flags"
+      printf '  crash: "Get-Content C:\\HistqQA\\state\\%s\\Logs\\crash.log -ErrorAction SilentlyContinue"\n' "$name"
+      echo "  result: '$dir/$name/result.txt'"
+      echo "  items:"
+      exit_m12_click_items "$name" | awk '/^- / { n++; sub(/^- /, ""); printf "    [%d] %s\n", n, $0; next } { sub(/^  /, ""); print "        " $0 }'
+      echo "  check: (graded only by exit-m12: session $name, a layout line, crash: none, PASS 1..$(exit_m12_click_count "$name") with evidence, no FAIL line)"
+      return ;;
+    crash | cmdkey | sshd)
+      case "$kind" in
+        crash) echo "[$index/$count] $name  (C1: crash.log, processes and a key and token grep of the runs' logs and probes; prints file names only; expect only \"scanned\")" ;;
+        cmdkey) echo "[$index/$count] $name  (C2: Credential Manager holds no Histq/ target at all: no AI key, no stub token; expect \"cmdkey: n line(s)\", then \"no Histq/ target\", exit 0; never delete a target without asking)" ;;
+        sshd) echo "[$index/$count] $name  (C3: the Histq runs of C:\\HistqQA\\builds stopped; every run's and session's folders, fixtures, runners, the pr-stub and m12-w1 fixtures and the installed build removed; sshd's state and du after; expect \"sshd: Stopped, Manual\", both du lines, then \"clean\", exit 0; exit 1 first, nothing removed, while SSHD IN's $m11_ssh_marks is left)" ;;
+      esac
+      printf '  ps:    '
+      exit_m12_cleanup_ps "$kind"
+      echo "  save:  the output as printed into '$dir/$name/output.txt' (rm -rf '$dir/$name' && mkdir '$dir/$name' first)"
+      echo "  check: (graded only by exit-m12 from that file)"
+      return ;;
+  esac
+  echo "[$index/$count] $name  ($kind, $setup, check $check, fields $shown)"
+  echo "  needs: $(exit_m12_needs "$name" "$kind" "$setup")"
+  printf '  ps:    '
+  case "$kind" in
+    term) exit_m10_ps "$name" case "$setup" ;;
+    m9)
+      # exit-m9's line, its copies under C:\HistqQA\m12 and its zip in the M12 out folder.
+      [ "$flags" != - ] || flags=""
+      (m9_root="$m12_root" m9_out="$m12_out"; exit_m9_ps "$name" "$setup" dir "$flags") ;;
+    settings | graph | clonedialog)
+      printf 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\\HistqQA\\data\\m11-run.ps1 -Name %s; "exit=$LASTEXITCODE"\n' "$name" ;;
+    *) printf 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\\HistqQA\\data\\m12-run.ps1 -Name %s; "exit=$LASTEXITCODE"\n' "$name" ;;
+  esac
+  printf '  fetch: '
+  case "$kind" in
+    term) exit_m10_fetch "$dir" "$name" ;;
+    settings | graph | clonedialog) exit_m11_fetch "$dir" "$name" "$m11_out" ;;
+    *) exit_m11_fetch "$dir" "$name" "$m12_out" ;;
+  esac
+  printf '  crash: "$VMPAL" --cli exec "%s" --timeout 1m -- powershell.exe -NoProfile -Command ' "$m8_vm"
+  printf '"Get-Content C:\\HistqQA\\state\\%s\\Logs\\crash.log -ErrorAction SilentlyContinue"\n' "$name"
+  echo "  check: $(exit_m12_grader "$kind" "$dir/$name" "$probe" "$check")"
+}
+
+# The checks exit-m12 does not do: the Mac chains, the VM-side numbers and the user-run list.
+exit_m12_manual() {
+  cat <<'NOTE'
+Not checked here (phase 8 task 8.2; record each in its ## Results):
+  (1) The MAC and STUB chains on the Mac (the Debug VMBUILD's counts are the m12-vmbuild row; record them).
+  (2) VM cleaned: du of C:\HistqQA and C:\Build\Histq before (S3) and after (m12-sshd, C4); the bin / obj build output
+    removed with the VM's diskUsedGB before and after (C4); the lock released and the VM stopped if this session
+    started it (C5).
+  (3) Any row that failed and is accepted as a deviation: its evidence in the Results (as M11's 82/83).
+  (4) User-run, not part of this run (windows/README.md, M12): a Bitbucket sign-in; the loopback checks with real
+    Bitbucket and Microsoft accounts; a clone from a real signed-in GitHub account; a real first launch on an empty
+    %APPDATA%\Histq (and a truly git-less machine); the tour's rects and every other check at 200 %; the conflict
+    Output's dead-key and IME input; M11's user-run items.
+NOTE
+}
+
+exit_m12_plan() {
+  [ $# -le 1 ] || usage
+  local dir="${1-$HOME/Downloads/HistqQA-probes/m12/exit}" count index=0 block="" b
+  while [ "${dir%/}" != "$dir" ]; do dir="${dir%/}"; done
+  case "$dir" in
+    "" | "${HOME%/}" | *"'"*)
+      echo "qa-data: refused results folder '${1-}': empty, /, \$HOME or holding a single quote (its rm lines are run as printed)" >&2
+      exit 2 ;;
+  esac
+  local name kind setup probe check fields rest entries="" zips="" prev=""
+  count="$(exit_m12_runs | grep -c .)"
+  while IFS='|' read -r name rest; do
+    entries="$entries $name"
+    zips="$zips $name.zip"
+  done < <(exit_m12_runs)
+  echo "\$WINVM: the Windows VM's VMPal name or id (export it first)."
+  echo "M12 exit run: $count rows in $m8_vm (plan README: VM chain and Gates; phase 8 task 8.2), then:"
+  echo "  windows/scripts/qa-data.sh exit-m12 $dir"
+  echo "  (canary $m9_canary, fixtures $m12_data; --canary <file> / --fixtures <dir> for others). The canary is"
+  echo "  M9's, never made again and never copied into the VM: S4's ai-fixture --canary --keep-canary pairs fx-ai-canary.zip"
+  echo "  (m9-12-canary.ps1's fixture) with it."
+  echo "Order (plan README): Setup; the Release block first, only while vmpal_list_vms shows no other Windows guest"
+  echo "  running (perf rule; otherwise wait and re-check); the Debug block last (the -Arch both -Test build replaces the"
+  echo "  Release one, then every debug row and the real-input sessions); then Cleanup, whose C1-C3 outputs are rows too."
+  echo "Each run: its \"ps\" line is one PowerShell argument, given as is (no Mac shell quoting) to $m8_vm's vmpal_exec:"
+  echo "  command powershell.exe, args -NoProfile -ExecutionPolicy Bypass -Command <ps>, timeoutSeconds 1800 (10800 for an"
+  echo "  interactive run; or saved as an ASCII .ps1 in C:\\HistqQA\\data and run with -File). It runs the runner"
+  echo "  (m12-run.ps1; m11-run.ps1 and m10-run.ps1 for the rows they already run, under their M11 and M10 names and"
+  echo "  folders; exit-m9's line for the AI rows) on a fresh fixture copy and state folder C:\\HistqQA\\state\\<name>, prints"
+  echo "  exit=<Histq's code> (0 expected) and leaves <out>\\<name>.zip. Then its \"fetch\" line (<results-dir>/<name>/), its"
+  echo "  \"crash\" line (expect no output) and its \"check\" line, which grades it alone. Interactive runs (needs: ...) start"
+  echo "  in the background. \"admin\" lines (SSHD IN and OUT) go to vmpal_exec_admin the same way."
+  echo "  First: mkdir -p '$dir' '$dir-incoming' && (cd '$dir' && rm -rf$entries) && (cd '$dir-incoming' && rm -f$zips m12-hashes.txt)"
+  echo
+  echo "Setup, in this order:"
+  echo "  S1 lock (Mac; fails when it is held: wait and re-check about every 20 minutes, never take it over; add"
+  echo "     started_vm=$m8_vm when this session starts the VM; vm= its current name):"
+  echo "     ( set -C; mkdir -p ~/.vmpal-locks; printf 'project=Histq\\nsession=%s\\nstarted=%s\\npurpose=M12 exit\\nvm=%s\\n' \"<this session>\" \"\$(date -u +%Y-%m-%dT%H:%M:%SZ)\" \"<the VM's current name>\" > ~/.vmpal-locks/windows.lock )"
+  echo "  S2 status: \"\$VMPAL\" --cli status \"$m8_vm\" -> running and free (stopped: vmpal_start_vm, then wait for VMPal"
+  echo "     Tools; busy: wait, never take it); the display at 1512x897@1x (vmpal_get_vm; never changed)."
+  echo "  S3 du before, the Histq runs of C:\\HistqQA\\builds stopped (no other Histq in the VM), and the VM emptied of"
+  echo "     earlier M12, M11, M10 and M9 runs, copies and runners:"
+  printf '     ps:    %s; %s; ' "$m8_du" "$m9_build_du"
+  printf '%s' "Get-Process Histq -ErrorAction SilentlyContinue | Where-Object { \$_.Path -like 'C:\\HistqQA\\builds\\*' } | Stop-Process -Force -PassThru -ErrorAction SilentlyContinue | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue; "
+  printf '%s' "${m9_rm}Remove-QaTree $m12_root, $m11_root, $m10_root, C:\\HistqQA\\state\\m12-*, C:\\HistqQA\\state\\m11-*, C:\\HistqQA\\state\\m10-*, C:\\HistqQA\\state\\m9-*, C:\\HistqQA\\data\\m9-*, C:\\HistqQA\\data\\canary.txt, C:\\HistqQA\\data\\m8-pr-stub, C:\\HistqQA\\data\\m12-w1, "
+  printf '%s' "$(for f in $m12_copies; do printf 'C:\\HistqQA\\data\\%s, ' "$f"; done)(Join-Path \$env:APPDATA 'Histq\\Logs\\crash.log'); "
+  printf '%s\n' "New-Item -ItemType Directory -Force C:\\HistqQA\\data, C:\\HistqQA\\state | Out-Null; 'emptied'"
+  echo "  S4 fixtures and the runners (Mac), in one go. ai-fixture --keep-canary reads $m9_canary"
+  echo "     (never made again) and pairs fx-ai-canary.zip and m9-12-canary.ps1 with it; perf-fixtures keeps a perf zip"
+  echo "     already there (copied first from ~/Downloads/HistqQA-data when it holds one: their contents are fixed):"
+  echo "     mkdir -p \"$m12_data\" && (for z in $m11_perf_zips; do [ -e \"$m12_data/\$z\" ] || [ ! -e \"\$HOME/Downloads/HistqQA-data/\$z\" ] || cp \"\$HOME/Downloads/HistqQA-data/\$z\" \"$m12_data/\" || exit 1; done) &&"
+  echo "     windows/scripts/qa-data.sh fixtures \"$m12_data\" ops conflicts avatars && windows/scripts/qa-data.sh m12-w1 \"$m12_data\" &&"
+  echo "     windows/scripts/qa-data.sh ai-fixture --canary --keep-canary \"$m12_data\" && windows/scripts/qa-data.sh perf-fixtures \"$m12_data\" &&"
+  echo "     windows/scripts/qa-data.sh pr-stub-repo > \"$m12_data/m8-pr-stub.ps1\" && windows/scripts/qa-data.sh exit-m10-script > \"$m12_data/m10-run.ps1\" &&"
+  echo "     windows/scripts/qa-data.sh exit-m11-script > \"$m12_data/m11-run.ps1\" && windows/scripts/qa-data.sh exit-m12-script > \"$m12_data/m12-run.ps1\""
+  echo "     Paired (expect \"paired fx-ai-canary\"; the canary is never printed; exit-m12's canary-pairing row checks it"
+  echo "     again):"
+  echo "     c=\"$m9_canary\"; if [ -s \"\$c\" ] && [ \"\$(grep -cxE 'HISTQ_CANARY_[0-9a-f]{32}' \"\$c\")\" = 1 ] && ! grep -qvxE 'HISTQ_CANARY_[0-9a-f]{32}' \"\$c\"; then unzip -p \"$m12_data/fx-ai-canary.zip\" ai-canary/canary-private.txt | grep -qF -f \"\$c\" && echo 'paired fx-ai-canary' || echo 'NOT paired fx-ai-canary'; else echo \"NOT paired: \$c is not one HISTQ_CANARY_<32 hex> line\"; fi"
+  echo "  S5 copy (Mac -> VM): for f in $m12_copies; do \"\$VMPAL\" --cli cp \"$m12_data/\$f\" \"$m8_vm\"':C:\\HistqQA\\data' || break; done"
+  echo "  S6 the copies and git checked, the Histq/ credentials listed (expect \"cmdkey: n line(s)\" and no \"credential:\""
+  echo "     line; a cmdkey failure or a list without its \"Currently stored credentials\" header throws), sshd Stopped and"
+  echo "     Manual, the copies' SHA-256 (also written to $m12_out\\m12-hashes.txt for S7), then setup: ready:"
+  printf '     ps:    %s' "\$g='C:\\Program Files\\Git\\cmd\\git.exe'; \$f=@('$(printf '%s' "$m12_copies" | sed "s/ /', '/g")'); "
+  printf '%s' "foreach (\$z in \$f) { if (-not (Test-Path \"C:\\HistqQA\\data\\\$z\")) { throw \"missing C:\\HistqQA\\data\\\$z (S4, S5)\" } }; "
+  printf '%s' "if (-not (Test-Path \$g)) { throw \"no git at \$g\" }; "
+  printf '%s' "\$ck=@(cmdkey.exe /list); \$ckExit=\$LASTEXITCODE; if (\$ckExit -ne 0 -or -not (\$ck -match 'Currently stored credentials')) { throw \"cmdkey /list failed or printed no credential list (exit \$ckExit, \$(\$ck.Count) line(s))\" }; "
+  printf '%s' "\"cmdkey: \$(\$ck.Count) line(s)\"; \$ck | Select-String -SimpleMatch 'Histq/' | ForEach-Object { 'credential: ' + \$_.Line.Trim() }; "
+  printf '%s' "\$sv=Get-Service sshd; \"sshd: \$(\$sv.Status), \$(\$sv.StartType)\"; "
+  printf '%s' "\$h=@(foreach (\$z in \$f) { (Get-FileHash -Algorithm SHA256 \"C:\\HistqQA\\data\\\$z\").Hash.ToLower() + '  ' + \$z }); \$h; "
+  printf '%s\n' "New-Item -ItemType Directory -Force $m12_out | Out-Null; [IO.File]::WriteAllLines('$m12_out\\m12-hashes.txt', [string[]]\$h); 'setup: ready'"
+  echo "  S7 (Mac) the VM's hashes fetched and compared with the Mac's (expect \"hashes: same\"; diff prints any other line):"
+  echo "     rm -f '$dir-incoming/m12-hashes.txt' && \"\$VMPAL\" --cli cp \"$m8_vm\"':$m12_out\\m12-hashes.txt' '$dir-incoming/' &&"
+  echo "     diff <(cd \"$m12_data\" && shasum -a 256 $m12_copies) <(tr -d '\\r' < '$dir-incoming/m12-hashes.txt') && echo 'hashes: same'"
+  local install="\$b='C:\\Build\\Histq\\out\\arm64'; if (-not (Test-Path \"\$b\\vm-install.ps1\") -or -not (Test-Path \"\$b\\app\\Histq.exe\")) { throw \"no build at \$b (vm-build.sh)\" }; & \$b\\vm-install.ps1 -Folder \$b | Select-Object -Last 1; if (-not (Test-Path C:\\HistqQA\\builds\\arm64\\Histq.exe)) { throw 'not installed in C:\\HistqQA\\builds\\arm64' }"
+  while IFS='|' read -r name b kind setup probe check fields rest <&3; do
+    [ -n "$name" ] || continue
+    if [ "$b" != "$block" ]; then
+      block="$b"
+      echo
+      case "$block" in
+        release)
+          echo "Release block (first: perf rows run only while vmpal_list_vms shows no other Windows guest running; the M4 perf"
+          echo "  gates with the blame on its warm median, gate B1 twice per preset and M10's cat5mb on a Release build):"
+          echo "  R1 build (Mac; VMBUILD, only when no other session builds or measures in $m8_vm): bash windows/scripts/vm-build.sh"
+          echo "     -Configuration Release -> C:\\Build\\Histq\\out\\arm64 (Release with the QA flags)."
+          echo "  R2 install (the runners start C:\\HistqQA\\builds\\arm64\\Histq.exe): ps: $install; 'installed: Release'" ;;
+        debug)
+          echo "Debug block (last: its build replaces the Release one in C:\\HistqQA\\builds\\arm64; D1 is the m12-vmbuild row,"
+          echo "  then D2, every debug row and the real-input sessions):" ;;
+        input) exit_m12_real_input ;;
+        cleanup)
+          echo "Cleanup (VM), after every fetch and session, in this order; C1-C3 are graded rows (their output saved as"
+          echo "  printed, exit-m12 reads it):" ;;
+      esac
+    fi
+    if [ "$kind" = clonedialog ] && [ "$prev" != clonedialog ]; then
+      exit_m11_sshd_in
+    elif [ "$kind" != clonedialog ] && [ "$prev" = clonedialog ]; then
+      exit_m11_sshd_out
+    fi
+    prev="$kind"
+    index=$((index + 1))
+    exit_m12_print_run "$index" "$count" "$dir" "$name" "$kind" "$setup" "$probe" "$check" "$fields" "$rest"
+    if [ "$kind" = vmbuild ]; then
+      echo
+      echo "  D2 install (the runners start C:\\HistqQA\\builds\\arm64\\Histq.exe): ps: $install; 'installed: Debug'"
+    fi
+  done 3< <(exit_m12_runs)
+  echo
+  echo "  Grade (Mac, after m12-sshd's output is saved): windows/scripts/qa-data.sh exit-m12 $dir"
+  echo "  C4 the build output (only after exit-m12 passed and its results are recorded, and only when no other session"
+  echo "     builds in $m8_vm): the VM's diskUsedGB (vmpal_get_vm) before and after; the package caches under"
+  echo "     C:\\Build\\Histq (nuget and the others) stay:"
+  printf '     ps:    %s\n' "${m9_rm}Remove-QaTree @(Get-ChildItem -Directory -Recurse -Force C:\\Build\\Histq\\src\\windows -Include bin, obj -ErrorAction SilentlyContinue | ForEach-Object { \$_.FullName }); Remove-QaTree C:\\Build\\Histq\\out; $m9_build_du; (Get-ChildItem -Directory C:\\Build\\Histq | ForEach-Object { \$_.Name }) -join ', '"
+  echo "  C5 (Mac) the lock released (rm ~/.vmpal-locks/windows.lock) and the VM stopped (vmpal_stop_vm, not force) if"
+  echo "     this session started it; rm -rf '$dir-incoming'; once the numbers are recorded, the captures and the Mac's"
+  echo "     fixture folder go too (they never leave the QA machines for good; the canary file stays):"
+  echo "     find '$dir' -maxdepth 2 -name 'ai-bodies*' -prune -exec rm -rf {} + && rm -rf \"$m12_data\""
+  echo
+  exit_m12_manual
+}
+
+# exit_m12_probe <kind> <row-folder> [<session> <count>]: the M12 rows exit-m12 grades itself, from a file in the row's
+# folder. kill: Probes/kill.txt says a demo folder was there before the kill and 0 after the relaunch. vmbuild:
+# vm-build.log holds "==> arm64 app OK" and "==> x64 app OK", at least one "Passed!" summary for Histq.Core.Tests.dll and
+# for Histq.Platform.Tests.dll, each with Failed 0 and Passed > 0, and no "Failed!" summary (the counts INFO). input:
+# result.txt names the session, a keyboard layout and "crash: none", has exactly one "PASS <n>: <evidence>" (evidence
+# >= 10 characters) for each n in 1..<count>, and no FAIL, DEVIATION or other PASS line. crash: output.txt holds
+# "scanned" and no "crash.log left:", "process left:" or "key or token pattern in:" line. cmdkey: "cmdkey: <n> line(s)"
+# and "no Histq/ target", no "not clean" or "cmdkey failed" line. sshd: "sshd: Stopped, Manual" and "clean", no "not
+# clean" line. Exits 1 on a FAIL.
+exit_m12_probe() {
+  python3 -I - "$@" <<'PY'
+import os
+import re
+import sys
+
+kind, folder = sys.argv[1], sys.argv[2]
+args = sys.argv[3:]
+failed = False
+
+
+def v(value, limit=160):
+    text = re.sub(r"[\x00-\x1f\x7f]", " ", str(value))
+    return text if len(text) <= limit else text[:limit] + "..."
+
+
+def check(ok, text):
+    global failed
+    print(f"{'PASS' if ok else 'FAIL'}  {text}")
+    failed = failed or not ok
+
+
+def lines_of(*names):
+    for name in names:
+        path = os.path.join(folder, *name.split("/"))
+        for candidate in (path, os.path.join(folder, name.replace("/", "\\"))):
+            if os.path.isfile(candidate) and not os.path.islink(candidate):
+                with open(candidate, "rb") as f:
+                    text = f.read().decode("utf-8-sig", errors="replace")
+                return [line.rstrip("\r").strip() for line in text.split("\n")]
+    check(False, f"{names[0]} in the row's folder")
+    return None
+
+
+if kind == "kill":
+    lines = lines_of("Probes/kill.txt", "kill.txt")
+    if lines is not None:
+        check("demoBeforeKill: True" in lines, "a demo-* folder was there before the kill (demoBeforeKill: True)")
+        check("demoFoldersAfterRelaunch: 0" in lines, "0 demo-* folders after the relaunch (demoFoldersAfterRelaunch: 0)")
+elif kind == "vmbuild":
+    lines = lines_of("vm-build.log")
+    if lines is not None:
+        for arch in ("arm64", "x64"):
+            check(any(line.startswith(f"==> {arch} app OK") for line in lines), f"==> {arch} app OK")
+        summary = re.compile(r"(Passed|Failed)!\s+-\s+Failed:\s+(\d+),\s+Passed:\s+(\d+),\s+Skipped:\s+(\d+),"
+                             r"\s+Total:\s+(\d+).*\s-\s(\S+\.dll)")
+        found = [m for m in (summary.search(line) for line in lines) if m]
+        for dll in ("Histq.Core.Tests.dll", "Histq.Platform.Tests.dll"):
+            rows = [m for m in found if m.group(6) == dll]
+            ok = bool(rows) and all(m.group(1) == "Passed" and m.group(2) == "0" and int(m.group(3)) > 0 for m in rows)
+            check(ok, f"{dll}: {len(rows)} summary line(s), each Passed! with Failed 0 and Passed > 0")
+            for m in rows:
+                print(f"INFO  {dll}: failed {m.group(2)}, passed {m.group(3)}, skipped {m.group(4)}, total {m.group(5)}")
+        check(not any(m.group(1) == "Failed" for m in found), "no Failed! test summary")
+elif kind == "input":
+    session, count = args[0], int(args[1])
+    lines = lines_of("result.txt")
+    if lines is not None:
+        check(f"session: {session}" in lines, f"session: {session}")
+        layouts = [line[len("layout:"):].strip() for line in lines if line.startswith("layout:")]
+        check(len(layouts) == 1 and bool(layouts[0]), f"one keyboard layout line: {v(layouts)}")
+        check("crash: none" in lines, "crash: none (the session's crash line printed nothing)")
+        passes = {}
+        other = []
+        for line in lines:
+            m = re.fullmatch(r"PASS (\d+): (.*)", line)
+            if m and 1 <= int(m.group(1)) <= count:
+                passes.setdefault(int(m.group(1)), []).append(m.group(2).strip())
+            elif re.match(r"(?i)(PASS|FAIL|DEVIATION)\b", line):
+                other.append(line)
+        for n in range(1, count + 1):
+            got = passes.get(n, [])
+            check(len(got) == 1 and len(got[0]) >= 10,
+                  f"item {n}: one PASS line with evidence" + (f": {v(got[0])}" if len(got) == 1 else f" ({len(got)} found)"))
+        check(not other, f"no FAIL, DEVIATION or other PASS line: {len(other)}"
+              + "".join(f"\n      {v(line)}" for line in other))
+elif kind in ("crash", "cmdkey", "sshd"):
+    lines = lines_of("output.txt")
+    if lines is not None:
+        if kind == "crash":
+            check("scanned" in lines, "scanned (the grep ran to its end)")
+            bad = [line for line in lines if line.startswith(("crash.log left:", "process left:", "key or token pattern in:"))]
+            check(not bad, f"no crash.log, process or key and token line: {len(bad)}"
+                  + "".join(f"\n      {v(line)}" for line in bad))
+        elif kind == "cmdkey":
+            check(any(re.fullmatch(r"cmdkey: \d+ line\(s\)", line) for line in lines), "cmdkey: <n> line(s) (its list read)")
+            check("no Histq/ target" in lines, "no Histq/ target")
+            check(not any(line.startswith(("not clean", "cmdkey failed")) for line in lines), "no \"not clean\" or \"cmdkey failed\" line")
+        else:
+            check("sshd: Stopped, Manual" in lines, "sshd: Stopped, Manual")
+            check("clean" in lines and not any(line.startswith("not clean") for line in lines),
+                  "clean (every run folder, fixture and the installed build removed)")
+else:
+    print(f"qa-data: unknown exit-m12 probe kind {kind}", file=sys.stderr)
+    sys.exit(2)
+sys.exit(1 if failed else 0)
+PY
+}
+
+# exit_m12_check <kind> <path> <setup> <probe> <check> <fields> <spec> <canary> <name>: one row's check (see
+# exit_m12_runs); exits 1 on a FAIL. A reused row is graded as exit-m11 grades it; a recorded row from its file; every
+# other row: no crash.log, its probe file there, then its graders, each in its own subshell (a die ends only that one).
+exit_m12_check() {
+  local kind="$1" path="$2" setup="$3" probe="$4" check="$5" fields="$6" spec="$7" canary="$8" name="$9" rc=0 file one
+  case "$kind" in
+    term | m9 | settings | graph | clonedialog)
+      exit_m11_check "$kind" "$path" "$setup" "$probe" "$check" "$fields" "$spec" "$canary"
+      return ;;
+    vmbuild | crash | cmdkey | sshd)
+      exit_m12_probe "$kind" "$path"
+      return ;;
+    input)
+      exit_m12_probe input "$path" "$name" "$(exit_m12_click_count "$name")"
+      return ;;
+  esac
+  if [ -e "$path/Logs/crash.log" ] || [ -e "$path/Logs\\crash.log" ]; then
+    echo "FAIL  the run folder holds Logs/crash.log"
+    rc=1
+  else
+    echo "PASS  no Logs/crash.log in the run folder"
+  fi
+  file="$(exit_m10_file "$path" "$probe")"
+  if [ ! -f "$file" ]; then
+    echo "FAIL  $probe in the run folder (Probes/$probe)"
+    return 1
+  fi
+  case "$kind" in
+    onboarding)
+      for one in $(printf '%s' "${check#onboarding:}" | tr ',' ' '); do
+        (check_onboarding "$file" "$one") || rc=1
+      done ;;
+    gate) (check_onboarding "$file" f "${check#f:}") || rc=1 ;;
+    kill)
+      (check_onboarding "$file" f "${check#f:}") || rc=1
+      (exit_m12_probe kill "$path") || rc=1 ;;
+    welcome) (check_welcome "$file") || rc=1 ;;
+    tour)
+      case "$check" in
+        tour:*) (check_tour "$file" --tour-id "${check#tour:}") || rc=1 ;;
+        *) (check_tour "$file") || rc=1 ;;
+      esac ;;
+    shortcuts) (check_shortcuts "$path") || rc=1 ;;
+    perf)
+      [ "$fields" = - ] || (exit_m8_probe ident "$file" "$fields") || rc=1
+      case "$check" in
+        warm:*) (exit_m4_probe spec "$file" "$spec" && check_tool "$file" "${check#warm:}" --warm) || rc=1 ;;
+        *) (exit_m4_check "$check" "$file" "$spec") || rc=1 ;;
+      esac
+      case "$setup" in stacked:*) (exit_m11_probe layout "$path" stacked) || true ;; esac ;;
+    *) die "unknown exit-m12 kind '$kind'" ;;
+  esac
+  return "$rc"
+}
+
+exit_m12() {
+  local dir="" canary="$HOME/Downloads/HistqQA-probes/m9/canary.txt" fixtures="$HOME/Downloads/HistqQA-data/m12-exit"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --canary | --fixtures | --baseline)
+        [ $# -ge 2 ] || usage
+        case "$1" in
+          --canary) canary="$2" ;;
+          --fixtures) fixtures="$2" ;;
+          # exit-m11's call shape: M12 has no layout gate, so no baseline is read.
+          *) ;;
+        esac
+        shift 2
+        ;;
+      -*) usage ;;
+      *)
+        [ -z "$dir" ] || usage
+        dir="$1"
+        shift
+        ;;
+    esac
+  done
+  [ -n "$dir" ] || usage
+  [ -d "$dir" ] || { echo "qa-data: no such folder: $dir" >&2; exit 2; }
+  local expected="" ai=() entry base unknown="" passed=0 failures="" total=0
+  local name block kind setup probe check fields rest spec path
+  while IFS='|' read -r name block kind setup rest; do
+    [ -n "$name" ] || continue
+    expected="$expected $name"
+    [ "$kind" != m9 ] || ai+=("$name")
+  done < <(exit_m12_runs)
+  # Only this plan's entries, each a folder (not a link): a stale or misnamed one is never graded, so the folder is
+  # refused.
+  while IFS= read -r entry; do
+    base="${entry##*/}"
+    if [ "$base" = .DS_Store ]; then
+      echo "WARN  ignored: $base"
+    elif ! has_word "$base" "$expected" || [ -L "$entry" ] || [ ! -d "$entry" ]; then
+      unknown="$unknown $base"
+    fi
+  done < <(find "$dir" -mindepth 1 -maxdepth 1)
+  if [ -n "$unknown" ]; then
+    echo "FAIL  not from exit-m12-plan's list (stale or misnamed, never graded):$unknown"
+    echo "exit-m12: FAIL, $dir refused: empty it and copy the run's files again"
+    exit 1
+  fi
+  echo "== canary-pairing ($canary with $fixtures/fx-ai-canary.zip)"
+  exit_m9_row canary-pairing exit_m9_pairing "$fixtures" "$canary" fx-ai-canary.zip:ai-canary
+  while IFS='|' read -r name block kind setup probe check fields rest <&3; do
+    [ -n "$name" ] || continue
+    spec=""
+    if [ "$rest" != - ]; then
+      spec="${rest#*|}"
+      spec="${spec%%|*}"
+    fi
+    path="$dir/$name"
+    echo "== $name ($block, $kind, $setup, check $check)"
+    if [ ! -d "$path" ]; then
+      total=$((total + 1))
+      echo "FAIL  $name: missing $path"
+      failures="$failures $name"
+      continue
+    fi
+    # A subshell: a FAIL (exit 1, or die in a checker) ends only this row's check.
+    exit_m9_row "$name" eval '(exit_m12_check "$kind" "$path" "$setup" "$probe" "$check" "$fields" "$spec" "$canary" "$name")'
+  done 3< <(exit_m12_runs)
+  # The standing canary over the whole run: every file of every row, each AI row's folder with its one probe, nonStub 0
+  # and its captures numbered 1..stubAnswered (the other rows' folders hold no AI probe: not named).
+  echo "== canary-whole-run (check-ai-canary --whole-run over every file in $dir, the ${#ai[@]} AI runs' folders named)"
+  exit_m9_row canary-whole-run eval '(check_ai_canary --whole-run "$dir" "$canary" ${ai[@]+"${ai[@]}"})'
+  # Every file of the folder once more: no key or token text anywhere.
+  echo "== leak-grep (every file in $dir)"
+  exit_m9_row leak-grep eval '(leak_grep "$dir")'
+  echo
+  if [ -n "$failures" ]; then
+    echo "exit-m12: FAIL, $passed of $total passed; failed:$failures"
+  else
+    echo "exit-m12: PASS, $passed of $total passed"
+  fi
+  exit_m12_manual
+  [ -z "$failures" ]
+}
+
 [ $# -ge 1 ] || usage
 command="$1"
 shift
@@ -17678,5 +18713,8 @@ case "$command" in
   exit-m11) exit_m11 "$@" ;;
   exit-m11-plan) exit_m11_plan "$@" ;;
   exit-m11-script) exit_m11_script "$@" ;;
+  exit-m12) exit_m12 "$@" ;;
+  exit-m12-plan) exit_m12_plan "$@" ;;
+  exit-m12-script) exit_m12_script "$@" ;;
   *) usage ;;
 esac
