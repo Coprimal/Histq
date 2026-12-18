@@ -43,7 +43,7 @@
     %LOCALAPPDATA%\Histq). Replaces the -Folder install.
 
 .PARAMETER Uninstall
-    Stops Histq and runs Velopack's Update.exe --uninstall from %LOCALAPPDATA%\Histq (flags to be confirmed by the P0b run).
+    Stops Histq and runs Velopack's `Update.exe uninstall --silent` from %LOCALAPPDATA%\Histq.
 
 .EXAMPLE
     powershell -NoProfile -ExecutionPolicy Bypass -File Z:\Downloads\Histq-win\<RUN>\vm-install.ps1 -Folder Z:\Downloads\Histq-win\<RUN> -Launch
@@ -93,7 +93,10 @@ function Find-AppFolder {
 
 function Invoke-Velopack([string]$exe, [string[]]$exeArgs) {
     Get-Process Histq -ErrorAction SilentlyContinue | Stop-Process -Force
-    $proc = Start-Process -FilePath $exe -ArgumentList $exeArgs -Wait -PassThru
+    # WaitForExit, not Start-Process -Wait: -Wait also waits for the processes the child spawns, and Update.exe's
+    # uninstall leaves a helper that removes its own folder after it exits.
+    $proc = Start-Process -FilePath $exe -ArgumentList $exeArgs -PassThru
+    $proc.WaitForExit()
     Write-Host "$(Split-Path -Leaf $exe) exited with code $($proc.ExitCode)"
     exit $proc.ExitCode
 }
@@ -102,7 +105,7 @@ try {
     if ($Uninstall) {
         $update = Join-Path $env:LOCALAPPDATA 'Histq\Update.exe'
         if (-not (Test-Path -LiteralPath $update -PathType Leaf)) { throw "No Velopack install: '$update' not found." }
-        Invoke-Velopack $update @('--uninstall')
+        Invoke-Velopack $update @('uninstall', '--silent')
     }
     if ($Setup) {
         if (-not (Test-Path -LiteralPath $Setup)) { throw "Setup '$Setup' not found." }
