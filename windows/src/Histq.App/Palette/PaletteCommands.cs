@@ -118,14 +118,22 @@ internal static class PaletteCommands
     {
         Capture capture = CaptureOf(window);
         List<PaletteItem> head = Items(capture, PaletteModel.Limit);
-        return (head, FullAsync(capture));
+        // The window's earlier build (its palette closed, or this one reopened over it) stops at its next turn.
+        var source = new CancellationTokenSource();
+        if (Builds.TryGetValue(window, out CancellationTokenSource? earlier))
+            earlier.Cancel();
+        Builds.AddOrUpdate(window, source);
+        return (head, FullAsync(capture, source.Token));
     }
+
+    /// <summary>Each window's latest snapshot build; the one before it is cancelled when a new one starts.</summary>
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<MainWindow, CancellationTokenSource> Builds = new();
 
     /// <summary>The whole snapshot: the menus' rows built on the UI thread first (<see cref="MenuRowsAsync"/>), then the
     /// rows made on a worker. Starts on the UI thread.</summary>
-    private static async Task<PaletteSnapshot> FullAsync(Capture capture)
+    private static async Task<PaletteSnapshot> FullAsync(Capture capture, CancellationToken token)
     {
-        IReadOnlyList<Row> menus = await MenuRowsAsync(capture);
+        IReadOnlyList<Row> menus = await MenuRowsAsync(capture, token);
         Capture full = capture with { Menus = menus };
         return await Task.Run(() => PaletteSnapshot.Of(Items(full, int.MaxValue)));
     }
@@ -394,10 +402,11 @@ internal static class PaletteCommands
     /// ref has its own rows) and every "Checkout ..." item but the detached one are left out, and of another branch's
     /// submenus only the Merge choices are listed. UI thread; a few menus per turn, so a long list of refs holds it no
     /// longer than a frame or two.</summary>
-    private static async Task<IReadOnlyList<Row>> MenuRowsAsync(Capture c)
+    private static async Task<IReadOnlyList<Row>> MenuRowsAsync(Capture c, CancellationToken token)
     {
         // The opening's call returns first.
-        await Task.Yield();
+        var dispatcher = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread();
+        await YieldAsync(dispatcher, token);
         var rows = new List<Row>();
         if (c.Session is not { } session || c.Host is not { } host)
             return rows;
@@ -457,15 +466,17 @@ internal static class PaletteCommands
                 Add(actions => GraphMenus.StashRow(stash.Hash, stashes, host, actions),
                     $"Stash {stash.Selector} {stash.Message}", StashGlyph);
                 if (++built % MenusPerTurn == 0)
-                    await Task.Yield();
+                    await YieldAsync(dispatcher, token);
             }
         }
 
         if (c.Refs is not { } refs)
             return rows;
         string? current = CurrentBranch(refs);
+        int refMenuCount = 0;
         if (current is not null)
         {
+            refMenuCount++;
             Add(actions => RefMenus.Ref(SidebarRowKind.Local, current, host, actions), $"Branch {current}", BranchGlyph,
                 IsCheckout);
         }
@@ -474,30 +485,55 @@ internal static class PaletteCommands
         {
             if (string.Equals(branch.Name, current, StringComparison.Ordinal))
                 continue;
+            if (refMenuCount++ >= MaxRefMenus)
+                break;
             Add(actions => RefMenus.Ref(SidebarRowKind.Local, branch.Name, host, actions), $"Branch {branch.Name}",
                 BranchGlyph, IsCheckout, mergeOnly: true);
             if (++built % MenusPerTurn == 0)
-                await Task.Yield();
+                await YieldAsync(dispatcher, token);
         }
 
         foreach (RemoteBranch branch in refs.RemoteBranches)
         {
+            if (refMenuCount++ >= MaxRefMenus)
+                break;
             Add(actions => RefMenus.Ref(SidebarRowKind.Remote, branch.Name, host, actions),
                 $"Remote branch {branch.Name}", CloudGlyph, IsCheckout);
             if (++built % MenusPerTurn == 0)
-                await Task.Yield();
+                await YieldAsync(dispatcher, token);
         }
 
         foreach (TagRef tag in refs.Tags)
         {
+            if (refMenuCount++ >= MaxRefMenus)
+                break;
             Add(actions => RefMenus.Ref(SidebarRowKind.Tag, tag.Name, host, actions), $"Tag {tag.Name}", TagGlyph);
             if (++built % MenusPerTurn == 0)
-                await Task.Yield();
+                await YieldAsync(dispatcher, token);
         }
 
         Add(actions => SidebarView.Remotes(host, actions), "Remotes", RemotesGlyph);
         return rows;
     }
+
+    /// <summary>Gives the UI thread's lower-priority work (layout, drawing, input) its turn: a chain of Normal-priority
+    /// continuations (Task.Yield) would run ahead of it, and hold the frames back until the last menu is built.</summary>
+    private static Task YieldAsync(Microsoft.UI.Dispatching.DispatcherQueue? dispatcher, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (dispatcher is null)
+            return Task.Delay(1);
+        var done = new TaskCompletionSource();
+        if (!dispatcher.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () => done.SetResult()))
+            done.SetResult();
+        return done.Task;
+    }
+
+    /// <summary>How many refs get their own menu's rows (local branches first, then remote branches, then tags). Every ref
+    /// stays in the palette through its "Checkout ..." row; a repo with more refs than this (the 7,500-ref fixture made
+    /// 85,000 rows, whose ranking held the UI thread in garbage collections) loses only the rest's other operations.
+    /// </summary>
+    internal const int MaxRefMenus = 1500;
 
     /// <summary>How many menus are built before the UI thread gets a turn.</summary>
     private const int MenusPerTurn = 8;

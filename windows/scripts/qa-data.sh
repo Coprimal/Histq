@@ -11197,11 +11197,16 @@ elif case == "refs":
           f"in {show(refs.get('snapshotMs', MISSING))} ms")
     print(f"INFO  menu rows: wip {show(refs.get('wipRows', MISSING))}, file {show(refs.get('fileRows', MISSING))}, "
           f"merge {show(refs.get('mergeRows', MISSING))}")
+    # Only the first MAX_REF_MENUS refs (local, then remote, then tags; PaletteCommands.MaxRefMenus) have menu rows.
+    max_menus = 1500
+    local_menus = min(max((num("localBranches") or 0) - 1, 0), max_menus - 1)
+    remote_menus = min(num("remoteBranches") or 0, max_menus - 1 - local_menus)
+    tag_menus = min(num("tags") or 0, max(max_menus - 1 - local_menus - remote_menus, 0))
     for key, want, text in (
             ("commitRows", 1, "the selected commit's menu is listed"),
             ("branchRows", 1 if (num("localBranches") or 0) >= 1 else 0, "the branches' menus are listed"),
-            ("remoteBranchRows", num("remoteBranches") or 0, "each remote branch has a row at least"),
-            ("tagRows", num("tags") or 0, "each tag has a row at least"),
+            ("remoteBranchRows", remote_menus, "each remote branch within the cap has a row at least"),
+            ("tagRows", tag_menus, "each tag within the cap has a row at least"),
             ("stashRows", num("stashes") or 0, "each stash has a row at least"),
             ("remotesRows", 1, "the Remotes menu is listed (Add Remote...)"),
             ("mergeRows", num("mergeRowsFloor") or 0, "every other branch's Merge choices are listed")):

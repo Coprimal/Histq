@@ -385,6 +385,9 @@ internal static class RefMenus
         string name, string? upstream, IRepoMenuHost host, TabContextMenu.MenuActions actions)
     {
         var submenu = new MenuFlyoutSubItem { Text = "Set Upstream" };
+        // The palette's rows (a recorder) leave the choice list out: one item per remote branch for every branch.
+        if (actions.IsRecording)
+            return submenu;
         foreach (RemoteBranch remote in host.Refs?.RemoteBranches ?? [])
         {
             // The remote branch's name as the refs read it, never a typed one.

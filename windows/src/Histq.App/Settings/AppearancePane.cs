@@ -204,8 +204,12 @@ internal sealed class AppearancePane : StackPanel, ISettingsRevealPane
             () => manager.GraphLook.FadeOtherWorktrees, manager.SetFadeOtherWorktrees);
 
         StackPanel sidebar = Group("Sidebar", out rows, "A tab with no section left goes away, except Branches.");
-        _revealRows["sidebar_section_order"] = _sidebarRows;
-        _revealRows["hidden_sidebar_sections"] = _sidebarRows;
+        // The reveal lands on this small caption: the list below it (rebuilt on a change) is taller than a window.
+        TextBlock sidebarCaption = SettingsRows.Caption("Order and visibility");
+        sidebarCaption.Margin = new Thickness(0, 0, 0, 6);
+        _revealRows["sidebar_section_order"] = sidebarCaption;
+        _revealRows["hidden_sidebar_sections"] = sidebarCaption;
+        rows.Children.Add(sidebarCaption);
         rows.Children.Add(_sidebarRows);
         ShowSidebarRows();
 

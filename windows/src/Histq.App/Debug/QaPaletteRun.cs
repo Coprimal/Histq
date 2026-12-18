@@ -378,7 +378,10 @@ namespace Histq.App
             int others = refs.LocalBranches.Count - 1;
             // Each other local branch has two Merge submenus (X into current, current into X), each remote branch one;
             // three choices each.
-            int mergeFloor = 3 * (2 * others + refs.RemoteBranches.Count);
+            // Only the first PaletteCommands.MaxRefMenus refs have menu rows (the checked-out branch counts as one).
+            int localMenus = Math.Min(others, PaletteCommands.MaxRefMenus - 1);
+            int remoteMenus = Math.Min(refs.RemoteBranches.Count, PaletteCommands.MaxRefMenus - 1 - localMenus);
+            int mergeFloor = 3 * (2 * localMenus + remoteMenus);
             string[] kinds = ["Working tree", "Commit ", "File ", "Stash ", "Branch ", "Remote branch ", "Tag ", "Remotes"];
             var counts = new int[kinds.Length];
             int last = -1;

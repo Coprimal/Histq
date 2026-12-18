@@ -441,6 +441,10 @@ internal static class TabContextMenu
         /// <summary>Each item made while recording, with its action (which catches its own failure as a menu's does).</summary>
         internal IReadOnlyDictionary<MenuFlyoutItemBase, Action> Recorded => _recorded ?? [];
 
+        /// <summary>Whether this is a recorder: a menu with a long choice list (Set Upstream: every remote branch) is not
+        /// built for it, since one such list per branch is millions of items.</summary>
+        internal bool IsRecording => _recorded is not null;
+
         /// <summary>An item titled <paramref name="text"/> whose click runs <paramref name="action"/> once the menu has
         /// closed; <paramref name="destructive"/> gives it the red of the Mac's destructive entries
         /// (<see cref="MenuStyles.Destructive"/>).</summary>
