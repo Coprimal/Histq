@@ -143,6 +143,10 @@ public sealed partial class MainWindow : Window
     /// restored and activated from the keyboard or the taskbar; a click into the window drops it.</summary>
     private bool _focusOnRestore;
 
+    /// <summary>The window closed (its Closed ran): the focus handlers do nothing from then on, as WinUI still raises
+    /// Activated (Deactivated) after the close, when reading Content throws.</summary>
+    private bool _closed;
+
     /// <summary>Where the tabs show: the app's position as the window opens (<see cref="WindowManager.CurrentTabPosition"/>),
     /// then each switch (<see cref="SetTabPosition"/>). Only the view it names is synced.</summary>
     private TabPosition _tabPosition;
@@ -466,7 +470,7 @@ public sealed partial class MainWindow : Window
     /// </summary>
     internal void FocusShownTab() => DispatcherQueue.TryEnqueue(() =>
     {
-        if (Onboarding is not null || Content?.XamlRoot is null)
+        if (Onboarding is not null || ContentRoot() is null)
             return;
         UIElement? target = SelectedMenuHost is DependencyObject layout
             ? FirstVisible<Histq.App.Graph.GraphCanvas>(layout)
@@ -512,13 +516,24 @@ public sealed partial class MainWindow : Window
     /// </summary>
     private void FollowFocus()
     {
-        RootGrid.GotFocus += (_, args) =>
+        void OnGotFocus(object _, RoutedEventArgs args)
         {
-            if (_active && !_minimized)
+            if (!_closed && _active && !_minimized)
                 RememberFocus(args.OriginalSource as DependencyObject);
+        }
+
+        void OnChanged(AppWindow _, AppWindowChangedEventArgs __) => OnPresenterStateChanged();
+        void OnActivated(object _, WindowActivatedEventArgs args) => OnFocusActivation(args.WindowActivationState);
+        RootGrid.GotFocus += OnGotFocus;
+        AppWindow.Changed += OnChanged;
+        Activated += OnActivated;
+        Closed += (_, _) =>
+        {
+            _closed = true;
+            RootGrid.GotFocus -= OnGotFocus;
+            AppWindow.Changed -= OnChanged;
+            Activated -= OnActivated;
         };
-        AppWindow.Changed += (_, _) => OnPresenterStateChanged();
-        Activated += (_, args) => OnFocusActivation(args.WindowActivationState);
     }
 
     /// <summary>The window was minimized or restored. Minimized: the focus is remembered (the terminal's case handed to
@@ -526,6 +541,8 @@ public sealed partial class MainWindow : Window
     /// the drawers show again and the focus comes back once the window is also active.</summary>
     private void OnPresenterStateChanged()
     {
+        if (_closed)
+            return;
         bool minimized = AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Minimized };
         if (minimized == _minimized)
             return;
@@ -552,6 +569,8 @@ public sealed partial class MainWindow : Window
     /// or the taskbar; a click into the window drops it (the user chose where the keys go).</summary>
     private void OnFocusActivation(WindowActivationState state)
     {
+        if (_closed)
+            return;
         _active = state != WindowActivationState.Deactivated;
         if (!_active)
         {
@@ -579,7 +598,7 @@ public sealed partial class MainWindow : Window
     /// </summary>
     private void RestoreFocusAfterMinimize()
     {
-        if (_minimized || !_active || !_focusOnRestore)
+        if (_closed || _minimized || !_active || !_focusOnRestore)
             return;
         _focusOnRestore = false;
         FrameworkElement? target = LastFocus();
@@ -617,7 +636,7 @@ public sealed partial class MainWindow : Window
     /// and still shows, else the card's first control. Nothing when the card is gone meanwhile.</summary>
     private void FocusOnboardingCard(OnboardingCard card, FrameworkElement? target)
     {
-        if (!ReferenceEquals(_onboardingCard, card) || !CanRestoreFocus())
+        if (_closed || !ReferenceEquals(_onboardingCard, card) || !CanRestoreFocus())
             return;
         if (target is not null && IsLive(target) && IsUnder(target, card) && target.Focus(FocusState.Programmatic))
             return;
@@ -627,7 +646,7 @@ public sealed partial class MainWindow : Window
     /// <summary>The window may move the focus: no dialog is up and the focus is not in a popup (a menu, a flyout).</summary>
     private bool CanRestoreFocus()
     {
-        if (Content?.XamlRoot is not { } root || DialogGate.IsShowing(root))
+        if (ContentRoot() is not { } root || DialogGate.IsShowing(root))
             return false;
         return !IsFocusInPopup();
     }
@@ -647,14 +666,30 @@ public sealed partial class MainWindow : Window
     private FrameworkElement? LastFocus() =>
         _lastFocus is not null && _lastFocus.TryGetTarget(out FrameworkElement? element) ? element : null;
 
+    /// <summary>The content's XamlRoot; null once the window closed, when reading Content throws (0x800710DD), also
+    /// in an event WinUI raises during the close before Closed ran.</summary>
+    private XamlRoot? ContentRoot()
+    {
+        if (_closed)
+            return null;
+        try
+        {
+            return Content?.XamlRoot;
+        }
+        catch (COMException)
+        {
+            return null;
+        }
+    }
+
     private DependencyObject? FocusedElement() =>
-        Content?.XamlRoot is { } root
+        ContentRoot() is { } root
             ? Microsoft.UI.Xaml.Input.FocusManager.GetFocusedElement(root) as DependencyObject
             : null;
 
     /// <summary><paramref name="element"/> is loaded in this window's tree, under its content and shows.</summary>
     private bool IsLive(FrameworkElement element) =>
-        element.IsLoaded && Content?.XamlRoot is { } root && ReferenceEquals(element.XamlRoot, root)
+        element.IsLoaded && ContentRoot() is { } root && ReferenceEquals(element.XamlRoot, root)
         && IsInContent(element);
 
     /// <summary><paramref name="element"/> is under the window's content (not in a popup), not in the title bar, and no
