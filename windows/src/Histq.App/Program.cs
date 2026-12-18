@@ -23,8 +23,13 @@ public static class Program
     {
         // First, before anything else: Velopack runs its install, update and uninstall hooks here and exits. The startup
         // auto-apply is off so a second launch cannot replace the running instance (updates apply on the Update button or
-        // on quit). The hooks are empty until phase 5.
-        VelopackApp.Build().SetAutoApplyOnStartup(false).Run();
+        // on quit). The hooks write and remove the .histqws association (per user, only for Velopack's own layout).
+        VelopackApp.Build()
+            .SetAutoApplyOnStartup(false)
+            .OnAfterInstallFastCallback(_ => RegisterAssociation())
+            .OnAfterUpdateFastCallback(_ => RegisterAssociation())
+            .OnBeforeUninstallFastCallback(_ => Histq.Platform.SystemServices.FileAssociation.Unregister())
+            .Run();
         WinRT.ComWrappersSupport.InitializeComWrappers();
         // Before the first git starts: its processes inherit the mode, so a stopped clone shows no system error box.
         Histq.Platform.SystemServices.ErrorDialogs.SuppressCriticalErrorBoxes();
@@ -112,6 +117,20 @@ public static class Program
             SpikeHarness.Start(args);
 #endif
         });
+    }
+
+    /// <summary>
+    /// Writes the association for the installed exe, only when this process runs from Velopack's layout
+    /// (<c>...\Histq\current\Histq.exe</c>); anything else (a hook run from another folder) writes nothing.
+    /// </summary>
+    private static void RegisterAssociation()
+    {
+        string? exe = Environment.ProcessPath;
+        string? folder = Path.GetFileName(Path.GetDirectoryName(exe));
+        if (exe is not null && string.Equals(folder, "current", StringComparison.OrdinalIgnoreCase))
+            Histq.Platform.SystemServices.FileAssociation.Register(exe);
+        else
+            System.Diagnostics.Trace.WriteLine($"Histq: association not written, the hook runs from {exe}");
     }
 
     /// <summary>

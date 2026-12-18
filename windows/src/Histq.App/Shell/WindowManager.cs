@@ -1620,8 +1620,9 @@ internal sealed partial class WindowManager
     /// when the window runs one already, is gone, or while quitting. UI thread.
     /// <para>
     /// The Mac's openAfterOnboarding (folders opened from outside during the onboarding, opened when it ends) is not
-    /// ported: on Windows a second launch's arguments are ignored (<see cref="App.OnRedirectedActivation"/>) and a first
-    /// launch with paths gets Stay from the gate (<see cref="OnboardingGate"/>), so no folder arrives meanwhile.
+    /// ported: on Windows a second launch during the onboarding only brings the window forward and its folders are not
+    /// opened later (<see cref="App.OnRedirectedActivation"/>), and a first launch with paths gets Stay from the gate
+    /// (<see cref="OnboardingGate"/>), so no folder arrives meanwhile.
     /// </para>
     /// <para>
     /// The card shows at once, also while the launch's <see cref="LeftoverSweep"/> still runs (a start in the launch's

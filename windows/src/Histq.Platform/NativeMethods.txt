@@ -39,3 +39,4 @@ PROC_THREAD_ATTRIBUTE_JOB_LIST
 GetExitCodeProcess
 CloseHandle
 SetConsoleCtrlHandler
+SHChangeNotify

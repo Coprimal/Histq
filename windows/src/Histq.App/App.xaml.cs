@@ -199,12 +199,39 @@ public partial class App : Application
     }
 
     /// <summary>
-    /// A second launch on this state folder handed its activation here (on a worker thread): bring the front window
-    /// forward. Its arguments (a folder to open) are not handled yet.
+    /// A second launch on this state folder handed its activation here (on a worker thread): the front window comes
+    /// forward at once, and the launch's folders and workspace files open as at a first launch (the same checks and
+    /// skips), except while an onboarding runs, which only gets its window forward.
     /// </summary>
     internal void OnRedirectedActivation(object? sender, AppActivationArguments args)
     {
-        Trace.WriteLine($"Histq: activation redirected from a second launch ({args.Kind}); its arguments are ignored");
-        _dispatcher.TryEnqueue(() => _windows?.BringForward());
+        try
+        {
+            Task<IReadOnlyList<(string Path, bool IsWorkspace)>>? entries = null;
+            if (args is { Kind: ExtendedActivationKind.Launch, Data: Windows.ApplicationModel.Activation.ILaunchActivatedEventArgs launch })
+            {
+                List<string> arguments = [.. CommandLine.Split(launch.Arguments)];
+                // The arguments come without the program name; if one is there anyway, it is not a folder to open.
+                if (arguments is [var first, ..] && Environment.ProcessPath is { } exe
+                    && string.Equals(Path.GetFileName(first), Path.GetFileName(exe), StringComparison.OrdinalIgnoreCase))
+                    arguments.RemoveAt(0);
+                IReadOnlyList<string> paths = LaunchFlags.Positional(arguments);
+                if (paths.Count > 0)
+                    entries = Task.Run(() => WindowManager.LaunchEntries(paths));
+            }
+            _dispatcher.TryEnqueue(() =>
+            {
+                if (_windows is not { } windows)
+                    return;
+                windows.BringForward();
+                if (entries is not null && !windows.Windows.Any(window => window.Onboarding is not null))
+                    _ = windows.OpenAtLaunchAsync(Task.CompletedTask, entries);
+            });
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("OnRedirectedActivation (second launch's arguments not opened)", error);
+            _dispatcher.TryEnqueue(() => _windows?.BringForward());
+        }
     }
 }
