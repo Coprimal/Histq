@@ -191,14 +191,18 @@ namespace Histq.App
     /// <item><c>-HistqGraphProbe drop</c> (with <c>-HistqStateDir</c> and <c>-HistqOpen &lt;fx-ops&gt;</c>, alone; M11
     /// task 11.3): the drop menu of a branch badge dropped on another built for a fixed list of source and target refs
     /// (nothing runs), its entries into <c>Probes\graph-drop.json</c>, then exit; see <see cref="QaGraphRun"/>.</item>
-    /// <item><c>-HistqOnboardingProbe walk|gate</c> (with <c>-HistqStateDir</c>, alone; M12 gate O1): walk, with
+    /// <item><c>-HistqOnboardingProbe walk|gate|tour</c> (with <c>-HistqStateDir</c>, alone; M12 gates O1 and T1): walk, with
     /// <c>-HistqOnboarding welcome</c>, steps through the onboarding (Next, Back and Skip this step on every step with
     /// their frame times, the git step's state and install guide, the tour's demo facts, Start using's clean-up, Skip
     /// onboarding confirmed, the global git config unchanged; with <c>-HistqGitHubStub YES -HistqAIStub YES
     /// -HistqKeychain memory</c> also its accounts section, M12 task 6.2: GitHub connected through the stub, a stub
     /// repository cloned from the clone step, the fake AI key saved, the stubs' request counts); gate, e.g. with <c>-HistqOnboarding auto</c>, records
-    /// the launch gate's outcome and the leftover sweep; into <c>Probes\onboarding.json</c>, then exit; see
-    /// <see cref="QaOnboardingRun"/>.</item>
+    /// the launch gate's outcome and the leftover sweep; tour (M12 task 7.5), with <c>-HistqOnboarding tour</c> or
+    /// <c>tour:&lt;id&gt;</c> and the context from the launch's preferences (<c>layoutPreset</c>, <c>tabPosition</c> or
+    /// <c>-HistqTabPosition</c>), walks the spotlight's stops with the popover's Next (each stop's target, hole and
+    /// popover rects with a fresh read of the target, a mid-tour resize, the demo's HEAD, refs and index before and
+    /// after, Done to the finish step, then Back on a fresh tour's first stop); into <c>Probes\onboarding.json</c>, then
+    /// exit; see <see cref="QaOnboardingRun"/>.</item>
     /// <item>The Welcome flags (the Mac's DEBUG flags, WelcomeView.swift 128-135 and 1103 at dc864cb; M12 task 5.2),
     /// parsed once into <see cref="Welcome.WelcomeState"/>'s QA statics and read as each Welcome tab's clone form is
     /// made: <c>-HistqWelcomeSource github</c> (<see cref="Welcome.WelcomeState.QaSource"/>: the form starts on the GitHub

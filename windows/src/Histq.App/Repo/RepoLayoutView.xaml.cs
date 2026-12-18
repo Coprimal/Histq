@@ -4,6 +4,7 @@ using Histq.App.Detail;
 using Histq.App.Diff;
 using Histq.App.Graph;
 using Histq.App.History;
+using Histq.App.Onboarding;
 using Histq.App.Settings;
 using Histq.App.Shell;
 using Histq.App.Shell.Dialogs;
@@ -2660,6 +2661,38 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
 
     /// <summary>The tab's terminal drawer, for probes; null until it first shows.</summary>
     internal TerminalDrawer? Terminal => _terminal;
+
+    // Spotlight
+
+    /// <summary>The parts of the onboarding tour's <paramref name="target"/> in this layout (the Mac's
+    /// .spotlightTarget sites at dc864cb): the graph's card, the detail panel, the terminal drawer, the sidebar's and the
+    /// WIP panel's cards; empty for a target it does not hold. <see cref="SpotlightTargets"/> keeps the shown
+    /// ones.</summary>
+    internal IReadOnlyList<FrameworkElement> SpotlightParts(SpotlightTarget target)
+    {
+        switch (target)
+        {
+            case SpotlightTarget.Graph:
+                return [_graphCard];
+            case SpotlightTarget.Detail:
+                return [DetailPanel];
+            case SpotlightTarget.TerminalDrawer when _terminal is { } drawer:
+                return [drawer];
+            case SpotlightTarget.SidebarRefs or SpotlightTarget.SidebarStashesWorktrees or SpotlightTarget.SidebarPRs:
+                return _sidebar.SpotlightParts(target);
+            case SpotlightTarget.Staging or SpotlightTarget.CommitBox when _wipDetail is { } wip:
+                return wip.SpotlightParts(target);
+            default:
+                return [];
+        }
+    }
+
+    /// <summary>The graph's WIP row (wipRowFrame in GraphView.swift at dc864cb) in its canvas's coordinates, cut to the
+    /// rows' viewport; null when the graph has no WIP row or it is scrolled out of view.</summary>
+    internal (GraphCanvas Canvas, Windows.Foundation.Rect Row)? SpotlightWipRow =>
+        _graph.Canvas.RowRect(_graph.RowOf(new GraphItem(GraphItemKind.Wip, "wip"))) is { } row
+            ? (_graph.Canvas, row)
+            : null;
 
     /// <summary>This layout's tab id (<see cref="ProfileTab"/>), kept once found.</summary>
     private Guid? TabId => _tabId ??= ProfileTab()?.Id;

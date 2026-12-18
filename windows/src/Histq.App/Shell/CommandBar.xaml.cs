@@ -1,6 +1,7 @@
 using Histq.App.AI;
 using Histq.App.AI.Chat;
 using Histq.App.Graph;
+using Histq.App.Onboarding;
 using Histq.App.Repo;
 using Histq.App.Shell.Dialogs;
 using Histq.App.Shell.Tabs;
@@ -688,6 +689,23 @@ public sealed partial class CommandBar : UserControl
         ToolTipService.SetToolTip(tip, text);
         AutomationProperties.SetHelpText(button, text);
     }
+
+    /// <summary>The item the onboarding tour's <paramref name="target"/> frames (HeaderToolbar.frame(of:) at dc864cb), a
+    /// whole capsule for History, Sync and Branch Actions; null for a target that is not the command bar's. A hidden
+    /// unit is left out of the row, so <see cref="SpotlightTargets"/> finds it detached.</summary>
+    internal FrameworkElement? SpotlightItem(SpotlightTarget target) => target switch
+    {
+        SpotlightTarget.WorkspaceMenu => WorkspaceLabel,
+        SpotlightTarget.RepoMenu => RepoButton,
+        SpotlightTarget.BranchMenu => BranchTip,
+        SpotlightTarget.Profile => ProfileButton,
+        SpotlightTarget.History => HistoryGroup,
+        SpotlightTarget.Sync => SyncGroup,
+        SpotlightTarget.BranchActions => BranchGroup,
+        SpotlightTarget.Terminal => TerminalTip,
+        SpotlightTarget.Search => PaletteTip,
+        _ => null,
+    };
 
     /// <summary>Brings the repo dropdown in line with the selected tab: its folder's name (never the tab's alias, which
     /// only shortens the tab itself) and its path as tooltip.</summary>

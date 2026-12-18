@@ -1567,6 +1567,34 @@
 #       the kill row: -HistqOnboarding tour, a demo-* folder seen in <state>\Onboarding, Stop-Process, then the f show
 #       launch again on the same state folder. Exit 0 when every step ran, 1 otherwise, 2 refused, 3 watchdog. Fetch
 #       <state>\Probes, grade it here.
+#   windows/scripts/qa-data.sh check-tour <json|dir> [--tour-id <id>]
+#       Grades a -HistqOnboardingProbe tour run (QaOnboardingRun, M12 task 7.5, gate T1): the onboarding.json given, or
+#       in <dir> or <dir>/Probes (or a file literally named "Probes\onboarding.json"). Needs a readable JSON object, not
+#       refused, ok true with failedStep null, mode tour, launch flag kind tour. A missing key FAILs. Checks: the context
+#       recorded (layout, tab position, Show AI features, workspace window) and the stop list exactly the one its rules
+#       give (the Mac order; workspaceMenu only in a workspace window; tabStrip on top XOR verticalTabs on the left; no
+#       sidebar / detail / staging / commitBox stop in focus, all of them otherwise); the first stop: the list's first,
+#       or with --tour-id <id> the stop that id names or, when the context leaves it out, the next one the list has (0
+#       for an unknown id; the run's launchStop must be that id, or "unknown"; without --tour-id it must be a plain
+#       tour run); every stop from there shown in order, none skipped, with its index and the list's count; per stop
+#       (and after each resize step): the target rect non-empty, the hole = the target inflated by the run's
+#       holePadding within +-1 epx on every edge, the target = a fresh SpotlightTargets.RectOf read on a later frame and
+#       (when the target is one element) = the element's TransformToVisual, both within +-1 epx, the popover rect and
+#       the popover's own bounds inside the window's size (>= 0, <= size) and equal within +-1, the stop's context the
+#       run's; the mid-tour resize on the graph stop (else the last one shown): the window smaller, then its size back
+#       (+-1), maximized again when it was; the demo's HEAD, for-each-ref digest and count, index presence, size,
+#       modified time and digest the same before the first stop and after the last; Done on the last stop reached the
+#       finish step with the spotlight down, the card's title and the demo tab closed; then Back on a fresh tour's first
+#       stop (the tour restarted from the finish step on the list's first stop, a demo folder and tab there before)
+#       went to fadeWorktrees (the step before the tour), already current as the spotlight went down, the card showing
+#       it, the demo tab closed and 0 demo-* folders left (polled up to 10 s). INFO: settle frames and ms, Next ms, the
+#       scale, the window position, the parts of a multi-part target. Prints each check, then "check-tour: PASS|FAIL";
+#       exits 1 on any FAIL or a missing or unreadable file, 2 on bad arguments. The VM runs (a fresh state folder
+#       each, preferences.json seeded without a BOM, Histq launched with -HistqStateDir <state> -HistqOnboarding tour
+#       -HistqOnboardingProbe tour): classic + top tabs {"autoFetchMinutes":0}; left tabs
+#       {"autoFetchMinutes":0,"tabPosition":"left"}; focus {"autoFetchMinutes":0,"layoutPreset":"focus"}; a
+#       tour:<id> run: -HistqOnboarding tour:<id>, graded with --tour-id <id>. Exit 0 when every step ran, 1
+#       otherwise, 2 refused, 3 watchdog. Fetch <state>\Probes, grade it here.
 #   windows/scripts/qa-data.sh m12-w1 <out>
 #       Builds M12 gate W1's clone remote and zips it as <out>/fx-m12-w1.zip (folder m12-w1, kept as the zip's top
 #       folder, as the other fixtures): m12-w1/remote.git, a bare repository whose HEAD is main, with 3 commits on main
@@ -1753,6 +1781,7 @@ usage() {
     "| check-terminal-gate <dir> | check-terminal <dir> --case <case> | check-layout <dir> [--baseline <dir>] [--matrix]" \
     "| check-shortcuts <dir> | check-prefs-live <dir> | check-settings <dir> | check-palette <dir> | check-diff <dir>" \
     "| check-graph <dir> [--worktree <folder>] | check-onboarding <json|dir> <a|b|c|d|e|f> [show|markDone|stay]" \
+    "| check-tour <json|dir> [--tour-id <id>]" \
     "| m12-w1 <out> | check-welcome <json|dir>" \
     "| check-rows <fixture> <rows.json> | check-scroll <scroll.json|diffscroll.json> | dump <n> [out]" \
     "| check <spike.json> [n] | exit-m4 <results-dir> | exit-m4-plan [results-dir]" \
@@ -11422,6 +11451,344 @@ m12_w1() {
   zip_fixture "$top" "$out/fx-m12-w1.zip"
 }
 
+check_tour() {
+  [ $# -eq 1 ] || [ $# -eq 3 ] || usage
+  local tour_id=""
+  if [ $# -eq 3 ]; then
+    [ "$2" = "--tour-id" ] || usage
+    [[ "$3" =~ ^[A-Za-z]+$ ]] || usage
+    tour_id="$3"
+  fi
+  [ -e "$1" ] || die "no such file or folder: $1"
+  python3 -I - "$1" "$tour_id" <<'PY'
+import json
+import os
+import re
+import sys
+
+target, tour_id = sys.argv[1], (sys.argv[2] or None)
+MISSING = object()
+TOL = 1.0
+failed = False
+
+
+def v(value, limit=300):
+    """A VM value as printed (null for none): control characters blanked, at most <limit> characters."""
+    text = "null" if value is None else re.sub(r"[\x00-\x1f\x7f]", " ", str(value))
+    return text if len(text) <= limit else text[:limit] + "..."
+
+
+def show(value):
+    if value is MISSING:
+        return "missing"
+    if value is None or isinstance(value, (bool, int, float)):
+        return json.dumps(value)
+    if isinstance(value, str):
+        return v(value, 80)
+    if is_rect(value):
+        return f"({value['x']}, {value['y']}, {value['w']} x {value['h']})"
+    if is_size(value):
+        return f"{value['w']} x {value['h']}"
+    return type(value).__name__
+
+
+def row(ok, text):
+    global failed
+    print(f"{'PASS' if ok else 'FAIL'}  {text}")
+    failed |= not ok
+
+
+def end():
+    print("check-tour: FAIL" if failed else "check-tour: PASS")
+    sys.exit(1 if failed else 0)
+
+
+def get(obj, key):
+    return obj.get(key, MISSING) if isinstance(obj, dict) else MISSING
+
+
+def number(x):
+    return isinstance(x, (int, float)) and not isinstance(x, bool)
+
+
+def integer(x):
+    return isinstance(x, int) and not isinstance(x, bool)
+
+
+def is_rect(r):
+    return isinstance(r, dict) and all(number(r.get(k)) for k in ("x", "y", "w", "h"))
+
+
+def is_size(s):
+    return isinstance(s, dict) and all(number(s.get(k)) for k in ("w", "h"))
+
+
+def edges(r):
+    return (r["x"], r["y"], r["x"] + r["w"], r["y"] + r["h"])
+
+
+def near(a, b, tol=TOL):
+    return is_rect(a) and is_rect(b) and all(abs(p - q) <= tol + 1e-9 for p, q in zip(edges(a), edges(b)))
+
+
+def inflated(r, pad):
+    return {"x": r["x"] - pad, "y": r["y"] - pad, "w": r["w"] + 2 * pad, "h": r["h"] + 2 * pad}
+
+
+def inside(r, size):
+    eps = 0.01
+    return (is_rect(r) and is_size(size) and r["x"] >= -eps and r["y"] >= -eps
+            and r["x"] + r["w"] <= size["w"] + eps and r["y"] + r["h"] <= size["h"] + eps)
+
+
+# Every stop's target in tour order (TourStops.Order), those a context leaves out too.
+ORDER = ["repoMenu", "workspaceMenu", "branchMenu", "profile", "sync", "branchActions", "history", "tabStrip",
+         "verticalTabs", "sidebarRefs", "sidebarStashesWorktrees", "sidebarPRs", "graph", "detail", "wipRow",
+         "staging", "commitBox", "terminal", "search"]
+# The stops Focus leaves out (the sidebar's, the detail panel's and the WIP panel's).
+SIDE = {"sidebarRefs", "sidebarStashesWorktrees", "sidebarPRs", "detail", "staging", "commitBox"}
+
+
+def expected_stops(context):
+    left = context["tabPosition"] == "left"
+    focus = context["layout"] == "focus"
+    out = []
+    for stop in ORDER:
+        if stop == "workspaceMenu" and not context["hasWorkspace"]:
+            continue
+        if stop == "tabStrip" and left or stop == "verticalTabs" and not left:
+            continue
+        if stop in SIDE and focus:
+            continue
+        out.append(stop)
+    return out
+
+
+def index_of(stop_id, stops):
+    """TourStops.IndexOf: the stop the id names or, when the context left it out, the first one after it; 0 for an
+    unknown id or when none follows."""
+    if stop_id not in ORDER:
+        return 0
+    after = set(ORDER[ORDER.index(stop_id):])
+    return next((i for i, s in enumerate(stops) if s in after), 0)
+
+
+name = "onboarding.json"
+if os.path.isfile(target):
+    path = target
+else:
+    path = next((p for p in (os.path.join(target, name), os.path.join(target, "Probes", name),
+                             os.path.join(target, "Probes\\" + name)) if os.path.isfile(p)), None)
+probe = None
+if path is not None:
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            probe = json.load(f)
+    except (OSError, ValueError):
+        probe = None
+if not isinstance(probe, dict):
+    print(f"FAIL  {v(target)} is or holds a readable {name} object (or Probes/{name})")
+    print("check-tour: FAIL")
+    sys.exit(1)
+
+print("INFO  tour run" + (f", --tour-id {tour_id}" if tour_id else ""))
+refused = get(probe, "refused")
+row(refused is False, f"not refused: {show(refused)} {v(probe.get('refusal')) if refused is True else ''}".rstrip())
+if refused is True:
+    end()
+verdict, step = get(probe, "ok"), probe.get("failedStep")
+row(verdict is True and step is None,
+    f"runner verdict ok true, failedStep null: ok {show(verdict)}, failedStep {v(step)}, error {v(probe.get('error'))}")
+row(get(probe, "mode") == "tour", f"mode tour: {show(get(probe, 'mode'))}")
+row(get(probe, "launchFlag") == "tour", f"launchFlag tour: {show(get(probe, 'launchFlag'))}")
+stages = probe.get("stages")
+print("INFO  stages: " + (", ".join(v(s, 30) for s in stages) if isinstance(stages, list) else "missing"))
+tour = get(probe, "tour")
+if not isinstance(tour, dict):
+    row(False, "tour object present")
+    end()
+
+# The context and the stop list it gives.
+pad = get(tour, "holePadding")
+row(number(pad) and pad > 0, f"holePadding > 0: {show(pad)}")
+pad = pad if number(pad) else 0
+context = get(tour, "context")
+context_ok = (isinstance(context, dict) and get(context, "layout") in ("classic", "stacked", "columns", "focus")
+              and get(context, "tabPosition") in ("top", "left")
+              and isinstance(get(context, "showsAI"), bool) and isinstance(get(context, "hasWorkspace"), bool))
+row(context_ok, "context recorded (layout, tabPosition, showsAI, hasWorkspace): "
+    + (", ".join(f"{k} {show(get(context, k))}" for k in ("layout", "tabPosition", "showsAI", "hasWorkspace"))
+       if isinstance(context, dict) else show(context)))
+if not context_ok:
+    end()
+print(f"INFO  scale {show(get(tour, 'scale'))}, start step {show(get(tour, 'startStep'))}, demo "
+      f"{show(get(tour, 'demoStatus'))}, window position "
+      + (f"{tour['windowPosition'].get('x')},{tour['windowPosition'].get('y')}"
+         if isinstance(get(tour, 'windowPosition'), dict) else "missing"))
+stop_list = get(tour, "stopList")
+want_list = expected_stops(context)
+list_ok = isinstance(stop_list, list) and all(isinstance(s, str) for s in stop_list)
+row(list_ok and stop_list == want_list,
+    f"stop list matches the context rules: {', '.join(stop_list) if list_ok else show(stop_list)}"
+    + ("" if list_ok and stop_list == want_list else f" (expected {', '.join(want_list)})"))
+if not list_ok:
+    end()
+left = context["tabPosition"] == "left"
+row(("verticalTabs" in stop_list) == left and ("tabStrip" in stop_list) == (not left),
+    f"tabStrip XOR verticalTabs by tab position {context['tabPosition']}: tabStrip "
+    f"{'in' if 'tabStrip' in stop_list else 'out'}, verticalTabs {'in' if 'verticalTabs' in stop_list else 'out'}")
+side_in = [s for s in stop_list if s in SIDE]
+if context["layout"] == "focus":
+    row(not side_in, f"focus: no sidebar / detail / staging / commitBox stop: {', '.join(side_in) or 'none'}")
+else:
+    row(len(side_in) == len(SIDE), f"{context['layout']}: the sidebar / detail / staging / commitBox stops in: "
+        f"{', '.join(side_in) or 'none'}")
+
+# The first stop.
+launch_stop = tour.get("launchStop")
+start = 0
+if tour_id is not None:
+    start = index_of(tour_id, stop_list)
+    want_launch = tour_id if tour_id in ORDER else "unknown"
+    row(launch_stop == want_launch, f"launchStop {want_launch}: {show(launch_stop)}")
+else:
+    row(launch_stop is None, f"a plain tour launch (launchStop null; pass --tour-id for a tour:<id> run): "
+        f"{show(launch_stop)}")
+want_first = stop_list[start] if stop_list else None
+row(get(tour, "firstStop") == want_first and get(tour, "firstIndex") == start,
+    f"first stop {want_first} at {start}: {show(get(tour, 'firstStop'))} at {show(get(tour, 'firstIndex'))}")
+
+
+def stop_checks(stop, label, window_ctx=True):
+    sid = get(stop, "stopId")
+    t, hole, again = get(stop, "targetRect"), get(stop, "holeRect"), get(stop, "rectAgain")
+    pop, pop_actual, size = get(stop, "popoverRect"), get(stop, "popoverActual"), get(stop, "windowSize")
+    row(is_rect(t) and t["w"] > 0 and t["h"] > 0, f"{label}: target rect non-empty: {show(t)}")
+    if is_rect(t):
+        row(is_rect(hole) and near(hole, inflated(t, pad)),
+            f"{label}: hole = target + {pad} (±{TOL}): {show(hole)}")
+        row(is_rect(again) and near(again, t), f"{label}: target = a fresh read of it (±{TOL}): {show(again)}")
+        element = get(stop, "elementRect")
+        if element is MISSING or element is None:
+            print(f"INFO  {label}: no single element ({show(get(stop, 'elementParts'))} parts shown)")
+        else:
+            row(near(element, t), f"{label}: target = its element's TransformToVisual (±{TOL}): {show(element)}")
+    row(is_size(size) and size["w"] > 0 and size["h"] > 0, f"{label}: window size: {show(size)}")
+    row(inside(pop, size), f"{label}: popover inside the window: {show(pop)}")
+    if pop_actual is MISSING or pop_actual is None:
+        row(False, f"{label}: the popover's own bounds recorded")
+    else:
+        row(inside(pop_actual, size) and near(pop_actual, pop),
+            f"{label}: the popover's own bounds inside the window and = its rect (±{TOL}): {show(pop_actual)}")
+    if window_ctx:
+        row(get(stop, "contextLayout") == context["layout"]
+            and get(stop, "contextTabPosition") == context["tabPosition"],
+            f"{label}: context {context['layout']} / {context['tabPosition']}: {show(get(stop, 'contextLayout'))} / "
+            f"{show(get(stop, 'contextTabPosition'))}")
+    print(f"INFO  {label}: settled {show(get(stop, 'settled'))} in {show(get(stop, 'settleFrames'))} frames, "
+          f"{show(get(stop, 'settleMs'))} ms; Next {show(get(stop, 'nextMs'))} ms")
+    return sid
+
+
+# Every stop from the first, in order, none skipped.
+stops = get(tour, "stops")
+if not isinstance(stops, list) or not all(isinstance(s, dict) for s in stops):
+    row(False, "stops recorded")
+    end()
+walked = [get(s, "stopId") for s in stops]
+want_walked = stop_list[start:]
+row(walked == want_walked, f"stops shown, in order, none skipped: {', '.join(show(s) for s in walked)}"
+    + ("" if walked == want_walked else f" (expected {', '.join(want_walked)})"))
+for position, stop in enumerate(stops):
+    sid = get(stop, "stopId")
+    label = f"stop {show(sid)}"
+    want_index = start + position
+    row(get(stop, "index") == want_index and get(stop, "count") == len(stop_list),
+        f"{label}: index {want_index} of {len(stop_list)}: {show(get(stop, 'index'))} of {show(get(stop, 'count'))}")
+    stop_checks(stop, label)
+
+# The mid-tour resize.
+resize = get(tour, "resize")
+if not isinstance(resize, dict):
+    row(False, "mid-tour resize recorded")
+else:
+    want_at = "graph" if "graph" in walked else (walked[-1] if walked else None)
+    row(get(resize, "stopId") == want_at, f"resize on stop {want_at}: {show(get(resize, 'stopId'))}")
+    original = get(resize, "original")
+    smaller, restored = get(resize, "smaller"), get(resize, "restored")
+    print(f"INFO  resize: maximized at start {show(get(resize, 'maximizedAtStart'))}, original {show(original)}")
+    for part, label in ((smaller, "resize smaller"), (restored, "resize restored")):
+        if not isinstance(part, dict):
+            row(False, f"{label} recorded")
+            continue
+        row(get(part, "stopId") == want_at, f"{label}: still on {want_at}: {show(get(part, 'stopId'))}")
+        stop_checks(part, label)
+    if is_size(original) and isinstance(smaller, dict) and is_size(get(smaller, "windowSize")):
+        s = smaller["windowSize"]
+        row(s["w"] <= original["w"] + TOL and s["h"] <= original["h"] + TOL
+            and (s["w"] < original["w"] - TOL or s["h"] < original["h"] - TOL),
+            f"resize smaller: the window got smaller: {show(s)} from {show(original)}")
+    else:
+        row(False, f"resize smaller: window sizes recorded: {show(original)}")
+    if is_size(original) and isinstance(restored, dict) and is_size(get(restored, "windowSize")):
+        r = restored["windowSize"]
+        row(abs(r["w"] - original["w"]) <= TOL and abs(r["h"] - original["h"]) <= TOL,
+            f"resize restored: the window's size back: {show(r)}")
+    if get(resize, "maximizedAtStart") is True:
+        row(get(resize, "remaximized") is True, f"resize: maximized again: {show(get(resize, 'remaximized'))}")
+
+# No git change: HEAD, refs and index.
+before, after = get(tour, "gitBefore"), get(tour, "gitAfter")
+if not isinstance(before, dict) or not isinstance(after, dict):
+    row(False, f"git read before the first stop and after the last: {show(before)} / {show(after)}")
+else:
+    row(get(before, "error") is MISSING and get(after, "error") is MISSING,
+        f"git read without error: {show(get(before, 'error'))} / {show(get(after, 'error'))}")
+    for key in ("head", "refsDigest", "refCount", "indexExists", "indexSize", "indexMtimeTicks", "indexDigest"):
+        b, a = get(before, key), get(after, key)
+        row(b is not MISSING and b is not None and b == a,
+            f"git {key} unchanged by the tour: " + ("same" if b == a and b is not MISSING else
+                                                     f"{show(b)} -> {show(a)}"))
+
+# Done on the last stop: the finish step.
+row(get(tour, "leftBy") == "Done", f"the tour left by Done on the last stop: {show(get(tour, 'leftBy'))} "
+    f"({show(get(tour, 'leftMs'))} ms)")
+finish = get(tour, "finish")
+row(isinstance(finish, dict) and get(finish, "reached") is True and get(finish, "step") == "finish",
+    f"finish step reached: {show(get(finish, 'step'))}")
+for key, text in (("layerHidden", "the spotlight down"), ("cardTitleOk", "the card shows the finish step"),
+                  ("demoTabGone", "the demo tab closed")):
+    row(get(finish, key) is True, f"finish: {text}: {show(get(finish, key))}")
+
+# Back on a fresh tour's first stop: the step before the tour, the demo gone.
+back = get(tour, "backFromFirst")
+if not isinstance(back, dict):
+    row(False, "Back from the first stop recorded")
+    end()
+row(get(back, "restartStep") == "tour", f"back: the card's Back from finish starts the tour again: "
+    f"{show(get(back, 'restartStep'))}")
+row(get(back, "firstIndex") == 0 and get(back, "firstStop") == (stop_list[0] if stop_list else None),
+    f"back: the fresh tour on its first stop {stop_list[0] if stop_list else None}: {show(get(back, 'firstStop'))} at "
+    f"{show(get(back, 'firstIndex'))}")
+folders_before = get(back, "demoFoldersBefore")
+row(integer(folders_before) and folders_before >= 1 and get(back, "demoTabBefore") is True,
+    f"back: a demo folder and tab before Back: {show(folders_before)} folder(s), tab {show(get(back, 'demoTabBefore'))}")
+expected_step = get(back, "expectedStep")
+row(expected_step == "fadeWorktrees", f"back: the step before the tour is fadeWorktrees: {show(expected_step)}")
+row(get(back, "stepAfter") == expected_step and expected_step not in (MISSING, None),
+    f"back: Back on the first stop goes to it: {show(get(back, 'stepAfter'))} ({show(get(back, 'leftMs'))} ms)")
+row(get(back, "stepAtHide") == expected_step and expected_step not in (MISSING, None),
+    f"back: on that step as the spotlight went down: {show(get(back, 'stepAtHide'))}")
+for key, text in (("layerHidden", "the spotlight down"), ("cardShown", "the card shown"),
+                  ("cardTitleOk", "the card shows that step"), ("demoTabGone", "the demo tab closed")):
+    row(get(back, key) is True, f"back: {text}: {show(get(back, key))}")
+left_folders = get(back, "demoFoldersLeft")
+row(left_folders == 0 and integer(left_folders),
+    f"back: the demo folder gone (polled <= 10 s): {show(left_folders)} left, {show(get(back, 'foldersGoneMs'))} ms")
+end()
+PY
+}
+
 check_welcome() {
   [ $# -eq 1 ] || usage
   [ -e "$1" ] || die "no such file or folder: $1"
@@ -17285,6 +17652,7 @@ case "$command" in
   check-diff) check_diff "$@" ;;
   check-graph) check_graph "$@" ;;
   check-onboarding) check_onboarding "$@" ;;
+  check-tour) check_tour "$@" ;;
   m12-w1) m12_w1 "$@" ;;
   check-welcome) check_welcome "$@" ;;
   check-rows) check_rows "$@" ;;

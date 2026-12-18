@@ -1,5 +1,6 @@
 using System.Globalization;
 using Histq.App.Graph;
+using Histq.App.Onboarding;
 using Histq.App.Repo;
 using Histq.App.Shell;
 using Histq.App.Shell.Dialogs;
@@ -372,6 +373,16 @@ public sealed partial class WipPanel : UserControl
 
     /// <summary>The status the cards list now (the last data's); null before the first.</summary>
     internal WorkingStatus? Status => _status;
+
+    /// <summary>The parts of the onboarding tour's <paramref name="target"/> (WIPPanel.swift at dc864cb): the Unstaged and
+    /// Staged cards make Unstaged and Staged, the commit box's card Commit; a hidden card is left out by
+    /// <see cref="SpotlightTargets"/>.</summary>
+    internal IReadOnlyList<FrameworkElement> SpotlightParts(SpotlightTarget target) => target switch
+    {
+        SpotlightTarget.Staging => [UnstagedCard, StagedCard],
+        SpotlightTarget.CommitBox => [CommitCard],
+        _ => [],
+    };
 
     /// <summary>New data: the cards list its status when it changed (by value); true then. UI thread.</summary>
     internal bool Refresh(GraphData data)

@@ -126,8 +126,12 @@ public sealed partial class MainWindow : Window
 
     private OnboardingModel? _onboarding;
 
-    /// <summary>The onboarding's card over the window while <see cref="Onboarding"/> is set; null otherwise.</summary>
+    /// <summary>The onboarding's card over the window while <see cref="Onboarding"/> is set and the tour's spotlight
+    /// does not show; null otherwise.</summary>
     private OnboardingCard? _onboardingCard;
+
+    /// <summary>The tour's spotlight, made on first use (<see cref="Spotlight"/>); in RootGrid only while it shows.</summary>
+    private SpotlightLayer? _spotlight;
 
     /// <summary>The last element of the window's content (the title bar's excluded) that had the keyboard focus while
     /// the window was active and not minimized: what a restore gives the keys back to (<see cref="FollowFocus"/>).
@@ -450,22 +454,73 @@ public sealed partial class MainWindow : Window
     /// click's frame), and removes it once cleared: the card spans RootGrid's three rows above the toasts and takes
     /// every click, and the title bar's tab strip and logo take none meanwhile (<see cref="Shell.TitleBar.BlocksInput"/>), so
     /// only the caption buttons stay live. The card takes the keyboard as it shows; <see cref="FocusShownTab"/> gives it
-    /// back when the onboarding ends (<see cref="WindowManager.EndOnboarding"/>). UI thread.
+    /// back when the onboarding ends (<see cref="WindowManager.EndOnboarding"/>). While the tour's spotlight shows, the
+    /// card stays down (<see cref="Spotlight"/>); an ended onboarding takes the spotlight down too. UI thread.
     /// </summary>
     private void ShowOnboardingCard()
     {
-        if (_onboardingCard is { } shown)
-        {
-            _onboardingCard = null;
-            shown.Detach();
-            RootGrid.Children.Remove(shown);
-        }
-
-        AppTitleBar.BlocksInput = Onboarding is not null;
-        if (Onboarding is not { } onboarding)
+        RemoveOnboardingCard();
+        // The tour's spotlight goes with its onboarding.
+        if (Onboarding is null)
+            _spotlight?.Hide();
+        AppTitleBar.BlocksInput = Onboarding is not null || _spotlight?.IsShown == true;
+        if (Onboarding is not { } onboarding || _spotlight?.IsShown == true)
             return;
         _onboardingCard = new OnboardingCard(this, onboarding);
         RootGrid.Children.Add(_onboardingCard);
+    }
+
+    private void RemoveOnboardingCard()
+    {
+        if (_onboardingCard is not { } shown)
+            return;
+        _onboardingCard = null;
+        shown.Detach();
+        RootGrid.Children.Remove(shown);
+    }
+
+    /// <summary>
+    /// The tour's spotlight over this window (the Mac's SpotlightLayer), made on first use: its
+    /// <see cref="SpotlightLayer.Show"/> puts it over the whole window in that call, above the toasts, and takes the
+    /// onboarding's card down meanwhile (the Mac hides the card during the tour's stops; the card's focus guard would
+    /// refuse the popover the keyboard); <see cref="SpotlightLayer.Hide"/> takes it out and brings the card back while
+    /// the onboarding runs. The title bar takes no clicks but the caption buttons' while it shows. UI thread.
+    /// </summary>
+    internal SpotlightLayer Spotlight
+    {
+        get
+        {
+            if (_spotlight is null)
+            {
+                _spotlight = new SpotlightLayer(this);
+                _spotlight.ShownChanged += OnSpotlightShownChanged;
+            }
+
+            return _spotlight;
+        }
+    }
+
+    private void OnSpotlightShownChanged()
+    {
+        if (_closed || _spotlight is not { } layer)
+            return;
+        if (layer.IsShown)
+        {
+            // The card first: its focus guard must be gone before the popover takes the keyboard.
+            RemoveOnboardingCard();
+            if (!RootGrid.Children.Contains(layer))
+                RootGrid.Children.Add(layer);
+            AppTitleBar.BlocksInput = true;
+            return;
+        }
+
+        RootGrid.Children.Remove(layer);
+        AppTitleBar.BlocksInput = Onboarding is not null;
+        if (Onboarding is { } onboarding && _onboardingCard is null)
+        {
+            _onboardingCard = new OnboardingCard(this, onboarding);
+            RootGrid.Children.Add(_onboardingCard);
+        }
     }
 
     /// <summary>
@@ -620,6 +675,20 @@ public sealed partial class MainWindow : Window
             return;
         _focusOnRestore = false;
         FrameworkElement? target = LastFocus();
+        if (_spotlight is { IsShown: true } spotlight)
+        {
+            // The spotlight's focus guard owns the keys: its popover takes them.
+            Terminals.CancelFocusRestore();
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                if (_closed || !spotlight.IsShown || !CanRestoreFocus())
+                    return;
+                GiveWin32Focus();
+                spotlight.TakeFocus();
+            });
+            return;
+        }
+
         if (_onboardingCard is { } card)
         {
             Terminals.CancelFocusRestore();

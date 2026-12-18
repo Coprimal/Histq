@@ -7,8 +7,13 @@
 // The clone step's form (the Mac's welcome model) and its clones belong to the model, so a clone goes on when the card
 // shows another step: one that went through waits in PendingClones (in the recent repos at once) and opens when the
 // onboarding ends; one still running then goes on in a Welcome tab (WindowManager.EndOnboarding, MainWindow
-// .AdoptWelcomeClone). Not ported in this phase: the tour's spotlight stops (phase 7: startTour, nextStop,
-// previousStop). Until then the tour step creates the demo, opens it in the demo tab under the card, and Next leaves it.
+// .AdoptWelcomeClone).
+//
+// The tour (TourStops, the window's SpotlightLayer through TourHost): once the demo tab shows its graph, the stops for
+// the window's context are read and the spotlight moves from stop to stop, each stop's prepare selecting what it frames
+// on the demo tab (never a git write) and a stop whose target has no rect after a layout pass skipped. The layer's Next
+// and Back move it, Done (or Next after the last stop) and Esc / Skip go on to the finish step, and Back from the first
+// stop goes to the step before the tour (the demo discarded), as the Mac (OnboardingModel.swift move(by:)).
 using System.ComponentModel;
 using System.Diagnostics;
 using Histq.App.AI;
@@ -138,6 +143,30 @@ internal sealed class OnboardingModel
     private OnboardingAppearance _appliedBase;
 
     private OnboardingAppearance _appearance;
+
+    /// <summary>The window's spotlight, stops, demo layout and target rects; null: no tour over the demo (the tour step
+    /// keeps its card).</summary>
+    private readonly TourHost? _tour;
+
+    /// <summary>The tour's stops for the window's context, read when the demo shows its graph; empty before.</summary>
+    private IReadOnlyList<TourStop> _tourStops = [];
+
+    /// <summary>The stop the spotlight frames, an index in <see cref="_tourStops"/>.</summary>
+    private int _stopIndex;
+
+    /// <summary>The spotlight shows a stop (the card is down meanwhile).</summary>
+    private bool _spotlightRunning;
+
+    /// <summary>The tour waits for the demo's graph and its first stop: Skip onboarding waits too.</summary>
+    private bool _tourOpening;
+
+    /// <summary>A move to another stop runs (its prepare and layout pass): Next and Back wait for it.</summary>
+    private bool _moving;
+
+    /// <summary>Bumped each time the tour starts or is left, so an opening or a move from before stops at its next
+    /// check.</summary>
+    private int _tourRun;
+
     private bool _gitMissing;
     private bool _ended;
     private bool _confirmingSkip;
@@ -152,10 +181,12 @@ internal sealed class OnboardingModel
     /// <param name="cloneRequest">What the clone step's form is made with, given the form's host close.</param>
     /// <param name="finishClone">Shows a clone's outcome in the window, handing a folder cloned to its second
     /// argument.</param>
+    /// <param name="tour">The window's spotlight and what the tour reads of the window; null: the tour step shows only
+    /// its card.</param>
     internal OnboardingModel(
         WindowManager manager, StatePaths paths, Func<string, bool> openDemo, Action closeDemo, Action end,
         Func<Task<bool>> confirmSkipAll, Task leftoverSweep, Func<CancellationToken, CloneDialogRequest> cloneRequest,
-        Action<CloneOutcome, Action<string>> finishClone)
+        Action<CloneOutcome, Action<string>> finishClone, TourHost? tour = null)
     {
         _manager = manager;
         _paths = paths;
@@ -166,6 +197,16 @@ internal sealed class OnboardingModel
         _leftoverSweep = leftoverSweep;
         _cloneRequest = cloneRequest;
         _finishClone = finishClone;
+        _tour = tour;
+        if (tour is not null)
+        {
+            // The layer outlives this model (Help › Show Onboarding makes another one): Release lets go.
+            tour.Spotlight.Next += OnSpotlightNext;
+            tour.Spotlight.Done += OnSpotlightDone;
+            tour.Spotlight.Back += OnSpotlightBack;
+            tour.Spotlight.Ended += OnSpotlightEnded;
+        }
+
         _appearance = OnboardingAppearance.Live(manager);
         _appliedBase = _appearance;
         // The GitHub step lists the profile's accounts and the clone step shows only while it has one: both follow it
@@ -199,10 +240,11 @@ internal sealed class OnboardingModel
     /// <see cref="DemoStatus.Failed"/>.</summary>
     internal string? DemoFailure { get; private set; }
 
-    /// <summary>The tour is on its way: its demo is being made and opened. Skip onboarding waits meanwhile, as the demo
-    /// tab's opening would come under its confirmation. Phase 7 keeps it true until the spotlight starts (the Mac's
-    /// tourStarting); with no spotlight yet, the tour step stays open once its demo shows.</summary>
-    internal bool TourStarting => Current == Step.Tour && Demo == DemoStatus.Creating;
+    /// <summary>The tour is on its way: its demo is being made and opened, and the spotlight has not shown its first
+    /// stop yet (the Mac's tourStarting). Skip onboarding waits meanwhile, as the demo tab's opening would come under its
+    /// confirmation and the spotlight would cover it.</summary>
+    internal bool TourStarting =>
+        Current == Step.Tour && !_spotlightRunning && (Demo == DemoStatus.Creating || _tourOpening);
 
     /// <summary>Set when no usable git was found (by the git step's check, or when the tour could not resolve git).</summary>
     internal bool GitMissing
@@ -253,7 +295,8 @@ internal sealed class OnboardingModel
     /// <summary>The onboarding ended (finished or skipped); nothing changes any more.</summary>
     internal bool IsEnded => _ended;
 
-    /// <summary>The <c>-HistqOnboarding tour:&lt;id&gt;</c> stop the tour starts at; phase 7 reads it.</summary>
+    /// <summary>The <c>-HistqOnboarding tour:&lt;id&gt;</c> stop the next tour starts at (once,
+    /// <see cref="TourStops.IndexOf"/>); null: the first stop.</summary>
     internal string? StartStop { get; private set; }
 
     /// <summary>The card's title for <paramref name="step"/> (OnboardingCard.swift at dc864cb).</summary>
@@ -335,6 +378,14 @@ internal sealed class OnboardingModel
         _ended = true;
         _manager.ProfileLibrary.Changed -= OnProfilesChanged;
         AISetup.Shared.Changed -= OnAISetupChanged;
+        if (_tour is { } tour)
+        {
+            tour.Spotlight.Next -= OnSpotlightNext;
+            tour.Spotlight.Done -= OnSpotlightDone;
+            tour.Spotlight.Back -= OnSpotlightBack;
+            tour.Spotlight.Ended -= OnSpotlightEnded;
+        }
+
         _signInClosed.Cancel();
         List<string> pending = handOver ? [.. _pendingClones] : [];
         _pendingClones.Clear();
@@ -452,6 +503,8 @@ internal sealed class OnboardingModel
     /// </summary>
     internal Task DiscardDemo()
     {
+        // The spotlight is taken down by whoever leaves the tour (GoTo, or the window when the onboarding ends).
+        ResetTour();
         Task pending = StopCreation();
         if (_demo is { } made)
         {
@@ -509,9 +562,19 @@ internal sealed class OnboardingModel
     {
         if (_ended)
             return;
-        if (Current == Step.Tour && step != Step.Tour)
-            _ = DiscardDemo();
+        bool leavesTour = Current == Step.Tour && step != Step.Tour;
+        // The step first: taking the spotlight down brings the card back (MainWindow), and it shows this step's body,
+        // never the tour's for a frame.
         Current = step;
+        if (leavesTour)
+        {
+            bool shown = _spotlightRunning;
+            ResetTour();
+            if (shown)
+                _tour?.Spotlight.Hide();
+            _ = DiscardDemo();
+        }
+
         if (step == Step.Tour)
             CreateDemo();
         RaiseChanged();
@@ -650,6 +713,199 @@ internal sealed class OnboardingModel
         }
     }
 
+    // The tour.
+
+    /// <summary>How long the tour waits for the demo tab's graph before it starts anyway (the Mac's waitForDemo).</summary>
+    private static readonly TimeSpan DemoLoadLimit = TimeSpan.FromSeconds(6);
+
+    /// <summary>How long a stop's target gets to show after its prepare (a panel shows once its selection loads) before
+    /// the stop is skipped (the Mac's firstShown).</summary>
+    private static readonly TimeSpan StopLayoutLimit = TimeSpan.FromSeconds(1);
+
+    /// <summary>Once the demo tab shows its graph: the window's stops, then the spotlight on the launch's stop (or the
+    /// first) or, when none of them shows, the finish step (the Mac's startTour). The caller raises
+    /// <see cref="Changed"/>. Nothing without a spotlight.</summary>
+    private void StartTour()
+    {
+        if (_tour is null)
+            return;
+        ResetTour();
+        _tourOpening = true;
+        _ = OpenTourAsync(_tourRun);
+    }
+
+    private async Task OpenTourAsync(int run)
+    {
+        try
+        {
+            if (!await WaitForDemoAsync(run))
+                return;
+            // Read now, after the appearance picks were applied (CreateDemoAsync).
+            IReadOnlyList<TourStop> stops = _tour!.Stops();
+            _tourStops = stops;
+            int start = StartStop is { } id ? TourStops.IndexOf(id, stops) : 0;
+            StartStop = null;
+            int? index = await FirstShownAsync(start, 1, run);
+            if (!IsTouring(run))
+                return;
+            _tourOpening = false;
+            if (index is { } shown)
+                ShowStop(shown);
+            else
+                Next();
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("Onboarding tour (not started)", error);
+        }
+        finally
+        {
+            // Never left opening: Skip onboarding and the card's Next stay live.
+            if (run == _tourRun && _tourOpening)
+            {
+                _tourOpening = false;
+                RaiseChanged();
+            }
+        }
+    }
+
+    /// <summary>Moves the spotlight <paramref name="step"/> stops on, skipping those the window does not show; past the
+    /// last, the finish step; before the first, the step before the tour. Nothing while a move or the opening runs.</summary>
+    private void Move(int step)
+    {
+        if (_moving || !_spotlightRunning || !IsTouring(_tourRun))
+            return;
+        _moving = true;
+        _ = MoveAsync(_stopIndex + step, step, _tourRun);
+    }
+
+    private async Task MoveAsync(int from, int step, int run)
+    {
+        try
+        {
+            int? index = await FirstShownAsync(from, step, run);
+            if (!IsTouring(run))
+                return;
+            _moving = false;
+            if (index is { } shown)
+                ShowStop(shown);
+            else if (step > 0)
+                Next();
+            else
+                Back();
+        }
+        catch (Exception error)
+        {
+            // The spotlight stays on its stop; Next, Back and Esc stay live.
+            CrashLog.Recovered("Onboarding tour stop", error);
+        }
+        finally
+        {
+            if (run == _tourRun)
+                _moving = false;
+        }
+    }
+
+    /// <summary>The spotlight on stop <paramref name="index"/>, in this call; the first one takes the card down
+    /// (MainWindow, on the layer's ShownChanged).</summary>
+    private void ShowStop(int index)
+    {
+        _stopIndex = index;
+        bool first = !_spotlightRunning;
+        _spotlightRunning = true;
+        TourStop stop = _tourStops[index];
+        _tour!.Spotlight.Show(stop.Title, stop.Text, stop.Target, index, _tourStops.Count);
+        if (first)
+            RaiseChanged();
+    }
+
+    /// <summary>Forgets the tour's stops and stops an opening or a move in flight; the spotlight is left as it is (its
+    /// caller takes it down).</summary>
+    private void ResetTour()
+    {
+        _tourRun++;
+        _tourStops = [];
+        _stopIndex = 0;
+        _spotlightRunning = false;
+        _tourOpening = false;
+        _moving = false;
+    }
+
+    /// <summary>Still on the tour run <paramref name="run"/>: not left, not ended, the demo open.</summary>
+    private bool IsTouring(int run) =>
+        _tour is not null && run == _tourRun && !_ended && Current == Step.Tour && Demo == DemoStatus.Ready;
+
+    /// <summary>Waits until the demo tab's graph has its data and is laid out (at most <see cref="DemoLoadLimit"/>: a
+    /// slow load starts the tour anyway, and stops without a rect are skipped). False when the tour was left
+    /// meanwhile.</summary>
+    private async Task<bool> WaitForDemoAsync(int run)
+    {
+        await WaitUntilAsync(DemoLoadLimit, run, () =>
+            _tour!.DemoLayout() is { TourDataLoaded: true } && _tour.RectOf(SpotlightTarget.Graph) is not null);
+        return IsTouring(run);
+    }
+
+    /// <summary>
+    /// The first stop from <paramref name="index"/> on, going <paramref name="step"/> at a time, whose target the window
+    /// shows once its prepare ran on the demo tab and the window laid out; null past either end or when the tour was
+    /// left. The layout pass runs in this call, so a stop that resolves at once shows in the click's frame; one whose
+    /// panel loads first gets <see cref="StopLayoutLimit"/> before it is skipped.
+    /// </summary>
+    private async Task<int?> FirstShownAsync(int index, int step, int run)
+    {
+        while (index >= 0 && index < _tourStops.Count)
+        {
+            if (!IsTouring(run) || _tour!.DemoLayout() is not { } layout)
+                return null;
+            TourStop stop = _tourStops[index];
+            if (stop.Prepare is { } prepare)
+            {
+                prepare(layout);
+                layout.UpdateLayout();
+            }
+
+            if (await WaitUntilAsync(StopLayoutLimit, run, () => _tour.RectOf(stop.Target) is not null))
+                return index;
+            if (!IsTouring(run))
+                return null;
+            index += step;
+        }
+
+        return null;
+    }
+
+    /// <summary>Checks <paramref name="condition"/> now, then every 50 ms until it holds, the tour run
+    /// <paramref name="run"/> is left or <paramref name="timeout"/> passes; whether it held. Resumes on the UI
+    /// thread.</summary>
+    private async Task<bool> WaitUntilAsync(TimeSpan timeout, int run, Func<bool> condition)
+    {
+        var watch = Stopwatch.StartNew();
+        while (IsTouring(run))
+        {
+            if (condition())
+                return true;
+            if (watch.Elapsed >= timeout)
+                return false;
+            await Task.Delay(50);
+        }
+
+        return false;
+    }
+
+    private void OnSpotlightNext() => Move(1);
+
+    /// <summary>Done on the last stop: past it, the finish step (the Mac's nextStop).</summary>
+    private void OnSpotlightDone() => Move(1);
+
+    private void OnSpotlightBack() => Move(-1);
+
+    /// <summary>Esc or Skip: the tour ends at the finish step (the Mac's skipTour).</summary>
+    private void OnSpotlightEnded()
+    {
+        if (_spotlightRunning && !_ended && Current == Step.Tour)
+            Next();
+    }
+
     // The demo repository.
 
     private void CreateDemo()
@@ -697,6 +953,7 @@ internal sealed class OnboardingModel
                 if (_openDemo(made.Demo.Repo))
                 {
                     Demo = DemoStatus.Ready;
+                    StartTour();
                 }
                 else
                 {

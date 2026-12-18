@@ -5,7 +5,10 @@
 // Skip onboarding with its confirmation; or the launch gate's outcome and the leftover sweep. Written to `<stateDir>\Probes\onboarding.json` and graded by
 // `windows/scripts/qa-data.sh check-onboarding`. M12 task 6.2 (gate O1 row e): with the GitHub and AI stubs and the
 // memory keychain, the walk's accounts section connects GitHub through the stub's device flow, clones the stub's first
-// listed repository from the clone step and saves the fake AI key from the AI step.
+// listed repository from the clone step and saves the fake AI key from the AI step. M12 task 7.5 (gate T1):
+// `-HistqOnboardingProbe tour` walks the tour's spotlight stops with the popover's Next, recording each stop's target,
+// hole and popover rects with a fresh read of the target, a mid-tour resize, the demo's HEAD / refs / index before and
+// after, Done to the finish step, then Back on a fresh tour's first stop (graded by `qa-data.sh check-tour`).
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Security.Cryptography;
@@ -19,21 +22,26 @@ using Histq.App.Repo;
 using Histq.App.Settings;
 using Histq.App.Shell;
 using Histq.App.Shell.Dialogs;
+using Histq.App.Shell.Tabs;
 using Histq.App.Support;
 using Histq.Core;
 using Histq.Platform.SystemServices;
+using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Automation.Provider;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
+using Windows.Graphics;
+using Rect = Windows.Foundation.Rect;
 
 namespace Histq.App
 {
     /// <summary>
-    /// <c>-HistqOnboardingProbe walk|gate</c> (M12 task 2.6; QA builds, alone): refused (exit 2) without
-    /// <c>-HistqStateDir</c> or with another mode. Sets <see cref="BrowserLaunch.RecordOnly"/> first, so no click of the
+    /// <c>-HistqOnboardingProbe walk|gate|tour</c> (M12 tasks 2.6 and 7.5; QA builds, alone): refused (exit 2) without
+    /// <c>-HistqStateDir</c>, with another mode, or for <c>tour</c> without <c>-HistqOnboarding tour</c> or
+    /// <c>tour:&lt;id&gt;</c>. Sets <see cref="BrowserLaunch.RecordOnly"/> first, so no click of the
     /// run opens a browser.
     /// <list type="bullet">
     /// <item><c>walk</c> (with <c>-HistqOnboarding welcome</c>, or <c>auto</c> on an empty state folder): waits for the
@@ -87,6 +95,20 @@ namespace Histq.App
     /// true; stay: neither within 3 s), whether a card shows, the demo tabs, the <c>demo-*</c> folders left in the
     /// state folder's <c>Onboarding</c> folder after the sweep, and the gate recomputed from the same inputs
     /// (INFO).</item>
+    /// <item><c>tour</c> (task 7.5, gate T1; with <c>-HistqOnboarding tour</c> or <c>tour:&lt;id&gt;</c>, the context set
+    /// by the launch's preferences): waits for the tour's first stop, records the context (layout preset, tab position,
+    /// Show AI features, workspace window), the stop list it gives (<see cref="TourStops.Stops"/>), the first stop and
+    /// the layer's hole padding, and the demo's HEAD, a digest of <c>for-each-ref</c> and its index's size, time and
+    /// digest. Then for every stop, once the layer's target rect agrees with a fresh <see cref="SpotlightTargets.RectOf"/>
+    /// on two frames in a row (at most 2 s): the stop id, index and count, the layer's target, hole and popover rects
+    /// (RootGrid coordinates, epx), that fresh read, the target's own element through <c>TransformToVisual</c> when it is
+    /// one element, the popover's own bounds, the window's size and the context; then the popover's Next (Done on the
+    /// last stop, after the git facts are read again). On the graph stop (or the last one when the tour has none
+    /// shown): the window restored when maximized, made smaller with <c>AppWindow.Resize</c> and given its size back,
+    /// the stop recorded after each. After Done: the finish step reached, the layer down, the card's title. Last, the
+    /// card's Back from the finish step starts a fresh tour, and the popover's Back on its first stop: the step reached
+    /// (expected: the one before the tour), the step as the layer went down, the card, the demo tab and the
+    /// <c>demo-*</c> folders before and after (polled up to 10 s).</item>
     /// </list>
     /// Records ids, booleans, counts and timings only (no path, no git output). Exit 0 when every step ran, 1 otherwise,
     /// 3 on the watchdog. A part of the accounts section that could not run is recorded in it (<c>failedPart</c>,
@@ -98,6 +120,7 @@ namespace Histq.App
         private const string Flag = "-HistqOnboardingProbe";
         private const string Walk = "walk";
         private const string Gate = "gate";
+        private const string Tour = "tour";
         private const string DownloadName = "Download Git for Windows";
         private const string SkipTitle = "Skip the onboarding?";
         private const string AddAccountName = "Add GitHub Account";
@@ -165,7 +188,7 @@ namespace Histq.App
             _file = Path.Combine(paths.Root, "Probes", "onboarding.json");
             _onboardingFolder = Path.Combine(paths.Root, "Onboarding");
             _stateRoot = paths.Root;
-            _result.Mode = _mode is Walk or Gate ? _mode : null;
+            _result.Mode = _mode is Walk or Gate or Tour ? _mode : null;
             _result.LaunchFlag = LaunchFlagKind(QaFlags.OnboardingFlag);
             if (!paths.IsStateDirMode)
             {
@@ -174,9 +197,15 @@ namespace Histq.App
                 return;
             }
 
-            if (_mode is not (Walk or Gate))
+            if (_mode is not (Walk or Gate or Tour))
             {
-                _ = RefuseAsync(ready, $"refused: {Flag} takes {Walk} or {Gate}");
+                _ = RefuseAsync(ready, $"refused: {Flag} takes {Walk}, {Gate} or {Tour}");
+                return;
+            }
+
+            if (_mode == Tour && LaunchFlagKind(QaFlags.OnboardingFlag) != "tour")
+            {
+                _ = RefuseAsync(ready, $"refused: {Flag} {Tour} needs -HistqOnboarding tour or tour:<id>");
                 return;
             }
 
@@ -186,7 +215,12 @@ namespace Histq.App
                 _ => Finish($"watchdog: the run did not finish in {Watchdog.TotalMinutes} minutes", 3, "watchdog"),
                 TaskScheduler.Default);
             Application.Current.UnhandledException += (_, e) => Finish(e.Exception.GetType().Name, 1, "crash");
-            _ = _mode == Walk ? RunWalkAsync(windows, ready) : RunGateAsync(windows, ready, paths);
+            _ = _mode switch
+            {
+                Walk => RunWalkAsync(windows, ready),
+                Tour => RunTourAsync(windows, ready),
+                _ => RunGateAsync(windows, ready, paths),
+            };
         }
 
         private async Task RefuseAsync(Task ready, string reason)
@@ -360,6 +394,11 @@ namespace Histq.App
                     if (here == OnboardingModel.Step.Tour && walk.Demo is null)
                     {
                         walk.Demo = await DemoFactsAsync(window, model, windows);
+                        // The tour opens its spotlight once the demo shows its graph: wait for it (bounded), so the
+                        // refusals and the Next below always meet the spotlight's first stop, never a tour still opening.
+                        await UntilAsync(() => model.IsEnded || model.Current != here || !model.TourStarting,
+                            TourOpenLimit);
+                        walk.TourSpotlightShown = window.Spotlight.IsShown;
                         walk.Refusals.Add(await RefusalsAsync(window, model, windows, "tour"));
                     }
 
@@ -437,6 +476,430 @@ namespace Histq.App
             windows.QaQuit();
             await Task.Run(() => Finish(failure, failure is null ? 0 : 1, "finished"));
         }
+
+        // The tour (M12 task 7.5, gate T1).
+
+        /// <summary>How long the tour's first stop gets to show after the launch's onboarding started (the demo is made,
+        /// then the tour waits for its graph).</summary>
+        private static readonly TimeSpan TourOpenLimit = TimeSpan.FromSeconds(120);
+
+        /// <summary>How long a stop's hole gets to follow a fresh read of its target (two equal frames in a row).</summary>
+        private static readonly TimeSpan SettleLimit = TimeSpan.FromSeconds(2);
+
+        /// <summary>How long the window gets to take a size asked.</summary>
+        private static readonly TimeSpan ResizeLimit = TimeSpan.FromSeconds(3);
+
+        private async Task RunTourAsync(WindowManager windows, Task ready)
+        {
+            string? failure = null;
+            var tour = new TourProbe { HolePadding = SpotlightPlacement.HolePadding, LaunchStop = LaunchStop() };
+            lock (_gate)
+                _result.Tour = tour;
+            try
+            {
+                await ready;
+                _step = "sweep";
+                await windows.LeftoverSweep;
+                Step();
+
+                _step = "start";
+                (MainWindow window, OnboardingModel model) = await WaitForOnboardingAsync(windows)
+                    ?? throw new StepFailed("no onboarding started (launch with -HistqOnboarding tour or tour:<id>)");
+                tour.StartStep = Id(model.Current);
+                if (model.Current != OnboardingModel.Step.Tour)
+                    throw new StepFailed("the onboarding did not start on the tour step");
+                SpotlightLayer layer = window.Spotlight;
+                await UntilAsync(() => model.IsEnded || model.Current != OnboardingModel.Step.Tour || layer.IsShown,
+                    TourOpenLimit);
+                tour.DemoStatus = DemoStatusId(model.Demo);
+                if (!layer.IsShown)
+                    throw new StepFailed("the tour's first stop did not show");
+                var root = (FrameworkElement)window.Content;
+                tour.Scale = root.XamlRoot?.RasterizationScale;
+                tour.WindowPosition = new PointBox(window.AppWindow.Position.X, window.AppWindow.Position.Y);
+                tour.Context = ContextOf(windows, window);
+                tour.StopList = [.. TourStops.Stops(
+                    new TourContext(windows.CurrentLayoutPreset, windows.CurrentTabPosition, AISetup.Shared.ShowFeatures,
+                        window.Workspace is not null), windows.Shortcuts).Select(stop => stop.Id)];
+                tour.FirstStop = layer.Target?.Id();
+                tour.FirstIndex = layer.Index;
+                string repo = window.Tabs.Tabs.FirstOrDefault(tab => tab.IsDemo)?.Path
+                    ?? throw new StepFailed("no demo tab with a folder");
+                Step();
+
+                _step = "git-before";
+                Preferences preferences = windows.Preferences;
+                tour.GitBefore = await Task.Run(() => GitSnapshotAsync(repo, preferences));
+                Step();
+
+                _step = "stops";
+                for (int guard = 0; ; guard++)
+                {
+                    if (guard > 64)
+                        throw new StepFailed("the tour showed more than 64 stops");
+                    TourStopProbe stop = await StopAsync(window, windows, layer);
+                    tour.Stops.Add(stop);
+                    bool last = layer.Index >= layer.Count - 1;
+                    if (tour.Resize is null && (stop.StopId == SpotlightTarget.Graph.Id() || last))
+                    {
+                        _step = "resize";
+                        tour.Resize = await ResizeAsync(window, windows, layer);
+                        _step = "stops";
+                    }
+
+                    if (last)
+                    {
+                        // Before Done: Done leaves the tour, which removes the demo.
+                        _step = "git-after";
+                        tour.GitAfter = await Task.Run(() => GitSnapshotAsync(repo, preferences));
+                        _step = "stops";
+                    }
+
+                    string label = last ? "Done" : "Next";
+                    Button button = PopoverButton(layer, label)
+                        ?? throw new StepFailed($"the popover shows no {label} button");
+                    int index = layer.Index;
+                    long start = Stopwatch.GetTimestamp();
+                    if (!Invoke(button))
+                        throw new StepFailed($"the popover's {label} is disabled");
+                    bool moved = await UntilAsync(
+                        () => model.IsEnded || model.Current != OnboardingModel.Step.Tour || !layer.IsShown
+                              || layer.Index != index, StepLimit);
+                    if (!moved)
+                        throw new StepFailed($"{label} on stop {index} did not move the spotlight");
+                    if (model.IsEnded || model.Current != OnboardingModel.Step.Tour || !layer.IsShown)
+                    {
+                        tour.LeftBy = label;
+                        tour.LeftMs = Ms(start);
+                        break;
+                    }
+
+                    stop.NextMs = Ms(start);
+                }
+
+                Step();
+
+                _step = "finish";
+                await UntilAsync(() => model.IsEnded || model.Current == OnboardingModel.Step.Finish, ShortLimit);
+                await QaTabProbes.FramesAsync(1);
+                tour.Finish = new TourFinishProbe
+                {
+                    Step = model.IsEnded ? "ended" : Id(model.Current),
+                    Reached = !model.IsEnded && model.Current == OnboardingModel.Step.Finish,
+                    LayerHidden = !layer.IsShown,
+                    CardTitleOk = string.Equals(CardTitle(window), OnboardingModel.TitleOf(OnboardingModel.Step.Finish),
+                        StringComparison.Ordinal),
+                    DemoTabGone = window.Tabs.DemoTabId is null,
+                };
+                Step();
+
+                _step = "back-first";
+                tour.BackFromFirst = await BackFromFirstAsync(window, model, layer);
+                Step();
+            }
+            catch (Exception error)
+            {
+                failure = Failure(error);
+            }
+
+            windows.QaQuit();
+            await Task.Run(() => Finish(failure, failure is null ? 0 : 1, "finished"));
+        }
+
+        /// <summary>The <c>tour:&lt;id&gt;</c> launch's stop id when it names a target (unknown: "unknown"); null for a
+        /// plain <c>tour</c> launch. Never the raw value.</summary>
+        private static string? LaunchStop()
+        {
+            string? flag = QaFlags.OnboardingFlag;
+            if (flag is null || !flag.StartsWith("tour:", StringComparison.Ordinal))
+                return null;
+            return SpotlightTargets.TryParse(flag[5..], out SpotlightTarget target) ? target.Id() : "unknown";
+        }
+
+        private static string DemoStatusId(OnboardingModel.DemoStatus status) => status switch
+        {
+            OnboardingModel.DemoStatus.Ready => "ready",
+            OnboardingModel.DemoStatus.Failed => "failed",
+            OnboardingModel.DemoStatus.Creating => "creating",
+            _ => "idle",
+        };
+
+        /// <summary>What decides the tour's stops, as the window reads it (WindowManager.TourHostOf).</summary>
+        private static TourContextProbe ContextOf(WindowManager windows, MainWindow window) => new()
+        {
+            Layout = windows.CurrentLayoutPreset.RawValue,
+            TabPosition = windows.CurrentTabPosition == TabPosition.Left ? "left" : "top",
+            ShowsAI = AISetup.Shared.ShowFeatures,
+            HasWorkspace = window.Workspace is not null,
+        };
+
+        /// <summary>
+        /// The stop the spotlight shows now, once its hole follows a fresh read of its target: on each frame (at most
+        /// <see cref="SettleLimit"/>) <see cref="SpotlightTargets.RectOf"/> is read again and compared with the layer's
+        /// <see cref="SpotlightLayer.TargetRect"/>, until they agree (±0.5 epx) on two frames in a row. Records the layer's
+        /// target, hole and popover rects, that fresh read (<c>rectAgain</c>), the target's own element through
+        /// <c>TransformToVisual</c> when it is a single element (<c>elementRect</c>), the popover's own bounds, the
+        /// window's size and the context.
+        /// </summary>
+        private static async Task<TourStopProbe> StopAsync(MainWindow window, WindowManager windows, SpotlightLayer layer)
+        {
+            var root = (FrameworkElement)window.Content;
+            long start = Stopwatch.GetTimestamp();
+            Rect? fresh = null;
+            int frames = 0;
+            int agreed = 0;
+            while (agreed < 2 && Stopwatch.GetElapsedTime(start) < SettleLimit)
+            {
+                await QaTabProbes.FramesAsync(1);
+                frames++;
+                fresh = layer.Target is { } target ? SpotlightTargets.RectOf(target, window) : null;
+                agreed = Near(fresh, layer.TargetRect) ? agreed + 1 : 0;
+            }
+
+            (Rect? element, int parts) = layer.Target is { } shown ? ElementRect(window, root, shown) : (null, 0);
+            TourContextProbe context = ContextOf(windows, window);
+            return new TourStopProbe
+            {
+                StopId = layer.Target?.Id(),
+                Index = layer.Index,
+                Count = layer.Count,
+                TargetRect = Box(layer.TargetRect),
+                HoleRect = Box(layer.HoleRect),
+                PopoverRect = Box(layer.PopoverRect),
+                RectAgain = Box(fresh),
+                ElementRect = Box(element),
+                ElementParts = parts,
+                PopoverActual = Box(PopoverBounds(layer, root)),
+                WindowSize = new SizeBox(Round(root.ActualWidth), Round(root.ActualHeight)),
+                ContextLayout = context.Layout,
+                ContextTabPosition = context.TabPosition,
+                Settled = agreed >= 2,
+                SettleFrames = frames,
+                SettleMs = Ms(start),
+            };
+        }
+
+        /// <summary>Both null, or both rects within 0.5 epx on every edge.</summary>
+        private static bool Near(Rect? a, Rect? b)
+        {
+            if (a is not { } x || b is not { } y)
+                return a is null && b is null;
+            return Math.Abs(x.X - y.X) <= 0.5 && Math.Abs(x.Y - y.Y) <= 0.5
+                && Math.Abs(x.X + x.Width - (y.X + y.Width)) <= 0.5 && Math.Abs(x.Y + x.Height - (y.Y + y.Height)) <= 0.5;
+        }
+
+        /// <summary>
+        /// The target's own element in <paramref name="root"/>'s coordinates through <c>TransformToVisual</c>, when it
+        /// is a single shown element (a command bar item, the tab strip, the vertical tabs, the graph's card, the detail
+        /// panel; a sidebar or WIP panel target with one card shown); null for the WIP row (drawn on a canvas) or a target
+        /// of several shown parts. With the count of its shown parts.
+        /// </summary>
+        private static (Rect? Rect, int Parts) ElementRect(MainWindow window, FrameworkElement root, SpotlightTarget target)
+        {
+            IReadOnlyList<FrameworkElement> parts = target switch
+            {
+                SpotlightTarget.TabStrip => [window.SpotlightTitleBar.TabStrip],
+                SpotlightTarget.VerticalTabs => [window.SpotlightVerticalTabs],
+                SpotlightTarget.WipRow => [],
+                _ when window.CommandBar.SpotlightItem(target) is { } item => [item],
+                _ when window.SelectedMenuHost is RepoLayoutView layout => layout.SpotlightParts(target),
+                _ => [],
+            };
+            List<FrameworkElement> shown =
+                [.. parts.Where(part => part.ActualWidth > 0 && part.ActualHeight > 0 && IsShown(part, root))];
+            if (shown.Count != 1)
+                return (null, shown.Count);
+            FrameworkElement only = shown[0];
+            return (only.TransformToVisual(root).TransformBounds(new Rect(0, 0, only.ActualWidth, only.ActualHeight)), 1);
+        }
+
+        /// <summary>The popover's own bounds in <paramref name="root"/>'s coordinates (the layer's card: a Border holding
+        /// the popover's panel); null when not found.</summary>
+        private static Rect? PopoverBounds(SpotlightLayer layer, FrameworkElement root)
+        {
+            Border? popover = layer.Children.OfType<Border>().FirstOrDefault(border => border.Child is StackPanel);
+            return popover is { ActualWidth: > 0, ActualHeight: > 0 }
+                ? popover.TransformToVisual(root).TransformBounds(new Rect(0, 0, popover.ActualWidth, popover.ActualHeight))
+                : null;
+        }
+
+        /// <summary>The popover's shown button labelled <paramref name="label"/> (Back, Next, Done).</summary>
+        private static Button? PopoverButton(SpotlightLayer layer, string label) =>
+            Descendants(layer).OfType<Button>().FirstOrDefault(button =>
+                (string.Equals(AutomationProperties.GetName(button), label, StringComparison.Ordinal)
+                 || (button.Content is string content && string.Equals(content, label, StringComparison.Ordinal)))
+                && IsShown(button, layer));
+
+        /// <summary>
+        /// The mid-tour resize on the stop shown now: a maximized window is restored first; then the window
+        /// (<c>AppWindow.Resize</c>) made smaller within the screen, the stop recorded once laid out, then the size it had
+        /// again, the stop recorded again; a window maximized at the start is maximized again after.
+        /// </summary>
+        private static async Task<TourResizeProbe> ResizeAsync(MainWindow window, WindowManager windows, SpotlightLayer layer)
+        {
+            var root = (FrameworkElement)window.Content;
+            AppWindow app = window.AppWindow;
+            var probe = new TourResizeProbe { StopId = layer.Target?.Id() };
+            if (app.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Maximized } maximized)
+            {
+                probe.MaximizedAtStart = true;
+                SizeInt32 was = app.Size;
+                maximized.Restore();
+                await UntilAsync(() => app.Size != was, ResizeLimit);
+                await QaTabProbes.FramesAsync(2);
+            }
+
+            SizeInt32 original = app.Size;
+            probe.Original = new SizeBox(Round(root.ActualWidth), Round(root.ActualHeight));
+            var smaller = new SizeInt32(
+                Math.Max((int)(original.Width * 0.8), Math.Min(original.Width, 960)),
+                Math.Max((int)(original.Height * 0.85), Math.Min(original.Height, 600)));
+            probe.Smaller = await ResizedStopAsync(window, windows, layer, app, smaller);
+            probe.Restored = await ResizedStopAsync(window, windows, layer, app, original);
+            if (probe.MaximizedAtStart && app.Presenter is OverlappedPresenter presenter)
+            {
+                SizeInt32 was = app.Size;
+                presenter.Maximize();
+                await UntilAsync(() => app.Size != was, ResizeLimit);
+                await QaTabProbes.FramesAsync(2);
+                probe.Remaximized = presenter.State == OverlappedPresenterState.Maximized;
+            }
+
+            return probe;
+        }
+
+        /// <summary>The window resized to <paramref name="size"/> (physical pixels), then the shown stop once laid
+        /// out.</summary>
+        private static async Task<TourStopProbe> ResizedStopAsync(
+            MainWindow window, WindowManager windows, SpotlightLayer layer, AppWindow app, SizeInt32 size)
+        {
+            var root = (FrameworkElement)window.Content;
+            (double width, double height) = (root.ActualWidth, root.ActualHeight);
+            app.Resize(size);
+            await UntilAsync(() => root.ActualWidth != width || root.ActualHeight != height, ResizeLimit);
+            await QaTabProbes.FramesAsync(2);
+            return await StopAsync(window, windows, layer);
+        }
+
+        /// <summary>
+        /// Back on the first stop of a fresh tour, as the Mac: from the finish step the card's Back goes to the tour step
+        /// again (its demo made again, its first stop shown); then the popover's Back. Records the step reached (and the
+        /// step as the layer went down, so the card it brings back shows that step), the step expected (the one before
+        /// the tour in the onboarding's list), the card, the demo tab, and the <c>demo-*</c> folders before and after
+        /// (polled up to <see cref="GoneLimit"/>).
+        /// </summary>
+        private async Task<TourBackProbe> BackFromFirstAsync(MainWindow window, OnboardingModel model, SpotlightLayer layer)
+        {
+            var probe = new TourBackProbe();
+            if (model.IsEnded || model.Current != OnboardingModel.Step.Finish)
+                throw new StepFailed("not on the finish step after the tour");
+            model.Back();
+            probe.RestartStep = Id(model.Current);
+            await UntilAsync(() => model.IsEnded || model.Current != OnboardingModel.Step.Tour || layer.IsShown,
+                TourOpenLimit);
+            if (!layer.IsShown)
+                throw new StepFailed("the fresh tour's first stop did not show");
+            await QaTabProbes.FramesAsync(2);
+            probe.FirstStop = layer.Target?.Id();
+            probe.FirstIndex = layer.Index;
+            IReadOnlyList<OnboardingModel.Step> steps = model.Steps;
+            int at = IndexOf(steps, OnboardingModel.Step.Tour);
+            probe.ExpectedStep = at > 0 ? Id(steps[at - 1]) : null;
+            string folder = _onboardingFolder;
+            probe.DemoFoldersBefore = await Task.Run(() => DemoFolderCount(folder));
+            probe.DemoTabBefore = window.Tabs.DemoTabId is not null;
+
+            string? stepAtHide = null;
+            void OnShownChanged()
+            {
+                if (!layer.IsShown)
+                    stepAtHide ??= model.IsEnded ? "ended" : Id(model.Current);
+            }
+
+            layer.ShownChanged += OnShownChanged;
+            try
+            {
+                Button back = PopoverButton(layer, "Back") ?? throw new StepFailed("the popover shows no Back button");
+                long start = Stopwatch.GetTimestamp();
+                if (!Invoke(back))
+                    throw new StepFailed("the popover's Back is disabled");
+                bool left = await UntilAsync(
+                    () => model.IsEnded || model.Current != OnboardingModel.Step.Tour, StepLimit);
+                probe.LeftMs = left ? Ms(start) : null;
+            }
+            finally
+            {
+                layer.ShownChanged -= OnShownChanged;
+            }
+
+            await QaTabProbes.FramesAsync(1);
+            probe.StepAfter = model.IsEnded ? "ended" : Id(model.Current);
+            probe.StepAtHide = stepAtHide;
+            probe.LayerHidden = !layer.IsShown;
+            probe.CardShown = CardOf(window) is not null;
+            probe.CardTitleOk = !model.IsEnded
+                && string.Equals(CardTitle(window), OnboardingModel.TitleOf(model.Current), StringComparison.Ordinal);
+            probe.DemoTabGone = window.Tabs.DemoTabId is null;
+            long gone = Stopwatch.GetTimestamp();
+            int count = await Task.Run(() => DemoFolderCount(folder));
+            while (count != 0 && Stopwatch.GetElapsedTime(gone) < GoneLimit)
+            {
+                await Task.Delay(200);
+                count = await Task.Run(() => DemoFolderCount(folder));
+            }
+
+            probe.DemoFoldersLeft = count;
+            probe.FoldersGoneMs = count == 0 ? Ms(gone) : null;
+            return probe;
+        }
+
+        /// <summary>The demo repository's HEAD, a SHA-256 over <c>git for-each-ref</c> (object and ref name per line)
+        /// with the ref count, and its index file's size, modified time and SHA-256: read-only git (no status, no
+        /// optional locks), so the probe itself never changes them. Worker thread.</summary>
+        private static async Task<GitSnapshotProbe> GitSnapshotAsync(string repo, Preferences preferences)
+        {
+            var probe = new GitSnapshotProbe();
+            try
+            {
+                Func<string[], Task<string>> run = await FactGitAsync(repo, preferences).ConfigureAwait(false);
+                string head = (await run(["rev-parse", "--verify", "HEAD"]).ConfigureAwait(false)).Trim();
+                probe.Head = HexId().IsMatch(head) ? head : null;
+                string refs = await run(["for-each-ref", "--format=%(objectname) %(refname)"]).ConfigureAwait(false);
+                probe.RefCount = refs.Split('\n', StringSplitOptions.RemoveEmptyEntries).Length;
+                probe.RefsDigest = Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(refs)));
+                string index = (await run(["rev-parse", "--git-path", "index"]).ConfigureAwait(false)).Trim();
+                var file = new FileInfo(Path.GetFullPath(Path.Combine(repo, index)));
+                probe.IndexExists = file.Exists;
+                if (file.Exists)
+                {
+                    probe.IndexSize = file.Length;
+                    probe.IndexMtimeTicks = file.LastWriteTimeUtc.Ticks;
+                    probe.IndexDigest = Convert.ToHexString(SHA256.HashData(await File.ReadAllBytesAsync(file.FullName)
+                        .ConfigureAwait(false)));
+                }
+            }
+            catch (GitError error)
+            {
+                probe.Error = $"GitError:{error.Kind}";
+            }
+            catch (GitExecutableError error)
+            {
+                probe.Error = $"GitExecutableError:{error.Kind}";
+            }
+            catch (Exception error)
+            {
+                probe.Error = error.GetType().Name;
+            }
+
+            return probe;
+        }
+
+        private static Regex HexId() => new("^[0-9a-f]{40}([0-9a-f]{24})?$", RegexOptions.CultureInvariant);
+
+        private static double Round(double value) => Math.Round(value, 2);
+
+        private static RectBox? Box(Rect? rect) =>
+            rect is { } r ? new RectBox(Round(r.X), Round(r.Y), Round(r.Width), Round(r.Height)) : null;
 
         /// <summary>The first window's onboarding once the launch started it (at most <see cref="StartLimit"/>).</summary>
         private static async Task<(MainWindow, OnboardingModel)?> WaitForOnboardingAsync(WindowManager windows)
@@ -662,24 +1125,9 @@ namespace Histq.App
             probe.MarkerPresent = @base is not null && File.Exists(Path.Combine(@base, DemoRepository.Marker));
             try
             {
-                GitExecutable git = await GitWarmup.GitAsync(preferences.Get<string>(PrefKey.GitPath))
-                    .ConfigureAwait(false);
-                Action<Process>? join = null;
-                try
-                {
-                    join = ChildProcessJob.Shared.Assign;
-                }
-                catch (Win32Exception)
-                {
-                    // Runs outside the app's job, as the demo's builder does then.
-                }
+                Func<string[], Task<string>> run = await FactGitAsync(repo, preferences).ConfigureAwait(false);
 
-                var runner = new GitRunner(git.ExecutablePath, join);
-                Dictionary<string, string> env = FactEnvironment(git.ExecutablePath);
-
-                async Task<string> Run(params string[] args) =>
-                    (await runner.RunAsync(args, repo, env, timeout: TimeSpan.FromSeconds(30)).ConfigureAwait(false))
-                    .Text;
+                Task<string> Run(params string[] args) => run(args);
 
                 static string[] Lines(string text) =>
                     text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
@@ -711,6 +1159,27 @@ namespace Histq.App
             {
                 probe.FactsError = error.GetType().Name;
             }
+        }
+
+        /// <summary>Runs git in <paramref name="repo"/> as the probe's facts are read (<see cref="FactEnvironment"/>), with
+        /// the app's git, in the app's job when it can; each call returns git's output. Worker thread.</summary>
+        private static async Task<Func<string[], Task<string>>> FactGitAsync(string repo, Preferences preferences)
+        {
+            GitExecutable git = await GitWarmup.GitAsync(preferences.Get<string>(PrefKey.GitPath)).ConfigureAwait(false);
+            Action<Process>? join = null;
+            try
+            {
+                join = ChildProcessJob.Shared.Assign;
+            }
+            catch (Win32Exception)
+            {
+                // Runs outside the app's job, as the demo's builder does then.
+            }
+
+            var runner = new GitRunner(git.ExecutablePath, join);
+            Dictionary<string, string> env = FactEnvironment(git.ExecutablePath);
+            return async args =>
+                (await runner.RunAsync(args, repo, env, timeout: TimeSpan.FromSeconds(30)).ConfigureAwait(false)).Text;
         }
 
         /// <summary>The app's base environment for <paramref name="git"/> without any inherited git variable, with no
@@ -1654,6 +2123,10 @@ namespace Histq.App
             public bool? GlobalConfigUnchanged { get; set; }
             public int? BrowserLaunched { get; set; }
             public AccountsProbe? Accounts { get; set; }
+
+            /// <summary>The tour's spotlight showed its first stop when the walk went on from the tour step
+            /// (INFO).</summary>
+            public bool? TourSpotlightShown { get; set; }
         }
 
         /// <summary>The accounts section (task 6.2, O1 row e).</summary>
@@ -1777,6 +2250,143 @@ namespace Histq.App
         }
 
         /// <summary>Probes\onboarding.json.</summary>
+        /// <summary>The tour run (task 7.5): rects in RootGrid's coordinates, in effective pixels (2 decimals).</summary>
+        private sealed class TourProbe
+        {
+            /// <summary>The layer's padding between a target and its hole (SpotlightPlacement.HolePadding).</summary>
+            public double HolePadding { get; set; }
+
+            /// <summary>The <c>tour:&lt;id&gt;</c> launch's stop id ("unknown" for an id no target has); null for
+            /// <c>tour</c>.</summary>
+            public string? LaunchStop { get; set; }
+
+            public string? StartStep { get; set; }
+            public string? DemoStatus { get; set; }
+            public double? Scale { get; set; }
+
+            /// <summary>The window's outer top-left on the screen (physical pixels), for comparing with UI Automation
+            /// boxes.</summary>
+            public PointBox? WindowPosition { get; set; }
+
+            public TourContextProbe? Context { get; set; }
+
+            /// <summary>The stop ids for the context, in tour order (TourStops.Stops, as the tour reads them).</summary>
+            public List<string>? StopList { get; set; }
+
+            public string? FirstStop { get; set; }
+            public int? FirstIndex { get; set; }
+            public GitSnapshotProbe? GitBefore { get; set; }
+            public List<TourStopProbe> Stops { get; set; } = [];
+            public TourResizeProbe? Resize { get; set; }
+
+            /// <summary>Before Done on the last stop.</summary>
+            public GitSnapshotProbe? GitAfter { get; set; }
+
+            /// <summary>The popover button that left the tour (Done on the last stop) and its ms.</summary>
+            public string? LeftBy { get; set; }
+            public double? LeftMs { get; set; }
+            public TourFinishProbe? Finish { get; set; }
+            public TourBackProbe? BackFromFirst { get; set; }
+        }
+
+        private sealed class TourContextProbe
+        {
+            public string? Layout { get; set; }
+            public string? TabPosition { get; set; }
+
+            public bool ShowsAI { get; set; }
+
+            public bool HasWorkspace { get; set; }
+        }
+
+        private sealed class TourStopProbe
+        {
+            public string? StopId { get; set; }
+            public int Index { get; set; }
+            public int Count { get; set; }
+            public RectBox? TargetRect { get; set; }
+            public RectBox? HoleRect { get; set; }
+            public RectBox? PopoverRect { get; set; }
+
+            /// <summary>SpotlightTargets.RectOf read again on a later frame.</summary>
+            public RectBox? RectAgain { get; set; }
+
+            /// <summary>The target's single element through TransformToVisual; null for the WIP row or several
+            /// parts.</summary>
+            public RectBox? ElementRect { get; set; }
+
+            public int ElementParts { get; set; }
+
+            /// <summary>The popover's own bounds through TransformToVisual.</summary>
+            public RectBox? PopoverActual { get; set; }
+
+            public SizeBox? WindowSize { get; set; }
+            public string? ContextLayout { get; set; }
+            public string? ContextTabPosition { get; set; }
+            public bool Settled { get; set; }
+            public int SettleFrames { get; set; }
+            public double SettleMs { get; set; }
+
+            /// <summary>Next on this stop until the next stop showed.</summary>
+            public double? NextMs { get; set; }
+        }
+
+        private sealed class TourResizeProbe
+        {
+            public string? StopId { get; set; }
+            public bool MaximizedAtStart { get; set; }
+            public SizeBox? Original { get; set; }
+            public TourStopProbe? Smaller { get; set; }
+            public TourStopProbe? Restored { get; set; }
+            public bool? Remaximized { get; set; }
+        }
+
+        private sealed class TourFinishProbe
+        {
+            public string? Step { get; set; }
+            public bool Reached { get; set; }
+            public bool LayerHidden { get; set; }
+            public bool CardTitleOk { get; set; }
+            public bool DemoTabGone { get; set; }
+        }
+
+        private sealed class TourBackProbe
+        {
+            public string? RestartStep { get; set; }
+            public string? FirstStop { get; set; }
+            public int? FirstIndex { get; set; }
+            public string? ExpectedStep { get; set; }
+            public int DemoFoldersBefore { get; set; }
+            public bool DemoTabBefore { get; set; }
+            public double? LeftMs { get; set; }
+            public string? StepAfter { get; set; }
+            public string? StepAtHide { get; set; }
+            public bool LayerHidden { get; set; }
+            public bool CardShown { get; set; }
+            public bool CardTitleOk { get; set; }
+            public bool DemoTabGone { get; set; }
+            public int DemoFoldersLeft { get; set; }
+            public double? FoldersGoneMs { get; set; }
+        }
+
+        private sealed class GitSnapshotProbe
+        {
+            public string? Head { get; set; }
+            public string? RefsDigest { get; set; }
+            public int? RefCount { get; set; }
+            public bool? IndexExists { get; set; }
+            public long? IndexSize { get; set; }
+            public long? IndexMtimeTicks { get; set; }
+            public string? IndexDigest { get; set; }
+            public string? Error { get; set; }
+        }
+
+        private sealed record RectBox(double X, double Y, double W, double H);
+
+        private sealed record SizeBox(double W, double H);
+
+        private sealed record PointBox(int X, int Y);
+
         private sealed class OnboardingProbe
         {
             public string? Mode { get; set; }
@@ -1790,6 +2400,7 @@ namespace Histq.App
             public string? FailedStep { get; set; }
             public WalkProbe? Walk { get; set; }
             public GateProbe? Gate { get; set; }
+            public TourProbe? Tour { get; set; }
             public List<string> Stages { get; set; } = [];
         }
     }

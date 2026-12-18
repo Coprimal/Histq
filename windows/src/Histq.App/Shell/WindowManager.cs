@@ -1594,10 +1594,11 @@ internal sealed partial class WindowManager
 
     /// <summary>
     /// Starts the onboarding over <paramref name="window"/> at <paramref name="step"/> (on the tour, at the stop
-    /// <paramref name="stop"/> names; phase 7), as the Mac's WindowModel.startOnboarding (WindowModel.swift 2181-2204 at
+    /// <paramref name="stop"/> names, <see cref="TourStops.IndexOf"/>), as the Mac's WindowModel.startOnboarding (WindowModel.swift 2181-2204 at
     /// dc864cb): what is open over the window closes first (the palette, the file search, the Settings window, its
     /// dialogs), then the model is wired to this window: its demo tab (<see cref="OpenDemoTab"/>,
-    /// <see cref="CloseDemoTab"/>), the Skip onboarding confirmation and its end (<see cref="EndOnboarding"/>). Nothing
+    /// <see cref="CloseDemoTab"/>), its spotlight and tour stops (<see cref="TourHostOf"/>), the Skip onboarding
+    /// confirmation and its end (<see cref="EndOnboarding"/>). Nothing
     /// when the window runs one already, is gone, or while quitting. UI thread.
     /// <para>
     /// The Mac's openAfterOnboarding (folders opened from outside during the onboarding, opened when it ends) is not
@@ -1629,10 +1630,26 @@ internal sealed partial class WindowManager
             confirmSkipAll: () => ConfirmSkipOnboardingAsync(window),
             leftoverSweep: LeftoverSweep,
             cloneRequest: closed => CloneRequest(window, closed),
-            finishClone: (outcome, keep) => FinishOnboardingClone(window, outcome, keep));
+            finishClone: (outcome, keep) => FinishOnboardingClone(window, outcome, keep),
+            tour: TourHostOf(window));
         window.Onboarding = onboarding;
         onboarding.Start(step, stop);
     }
+
+    /// <summary>What the onboarding's tour drives in <paramref name="window"/> (the Mac's startOnboarding spotlight and
+    /// stops): its spotlight, the stops for its context read when the tour starts (layout preset, tab position, Show AI
+    /// features, whether it is a workspace's window), the demo tab's layout while it is the selected tab, and where a
+    /// target is now.</summary>
+    private TourHost TourHostOf(MainWindow window) => new(
+        window.Spotlight,
+        () => TourStops.Stops(
+            new TourContext(CurrentLayoutPreset, CurrentTabPosition, AISetup.Shared.ShowFeatures,
+                window.Workspace is not null),
+            Shortcuts),
+        () => window.Tabs.DemoTabId is { } demo && window.Tabs.SelectedTabId == demo
+            ? window.SelectedMenuHost as RepoLayoutView
+            : null,
+        target => SpotlightTargets.RectOf(target, window));
 
     /// <summary>
     /// Ends <paramref name="window"/>'s onboarding without marking it done (its Finish and Skip mark it first, then
