@@ -2,9 +2,9 @@
 // finds, and the query's match against them. Core knows the panes by their ids (the App's SettingsPanes.All ids) and the
 // rows by the ids their pane tags them with for a reveal (ISettingsRevealPane.RevealRow); a row without one reveals its
 // group. Windows: the rows of the panes that exist today, in each Windows page's order, with the Mac's titles and
-// keywords (no GitHub CLI row: its import is not ported; no Author emojis and no Sidebar rows: not on the Windows
-// Appearance page yet); later panes add theirs. M12 task 6.3 adds General › Onboarding › Show onboarding (a button,
-// no preference). M11 task 5.2 adds General's new rows
+// keywords (no GitHub CLI row: its import is not ported); later panes add theirs. M12 task 6.3 adds General ›
+// Onboarding › Show onboarding (a button, no preference). M13 task 8.3 adds Appearance's Author emojis and Sidebar
+// rows. M11 task 5.2 adds General's new rows
 // and the Appearance pane; M11 task 7.1 the Keyboard Shortcuts pane (SettingsSearch.swift's shortcutItems: one row per
 // shown command, its reveal id the command's id, plus the pane's own row, which holds PrefKey.KeyboardShortcuts).
 // Windows also lists AI › Commit messages › Custom instructions, which the Mac's index leaves out (its page has the box).
@@ -107,7 +107,7 @@ public static class SettingsSearch
 
         // Appearance
         new("appearance", "Tabs", "Tab position", ["top", "left", "tab strip"], "tab_position", PrefKey.TabPosition),
-        new("appearance", "Tabs", "Default tab icon", ["emoji", "icon", "book"], "default_tab_icon",
+        new("appearance", "Tabs", "Default tab icon", ["emoji", "icon", "image", "book"], "default_tab_icon",
             PrefKey.DefaultTabEmoji),
         new("appearance", "Tabs", "Default icon color", ["color", "icon", "book"], "default_icon_color",
             PrefKey.DefaultTabIconColor),
@@ -117,6 +117,8 @@ public static class SettingsSearch
         new("appearance", "Avatars", "Commit avatars",
             ["avatar", "picture", "photo", "generated", "real", "initials", "colored", "color"],
             "commit_avatars", PrefKey.AvatarMode),
+        new("appearance", "Avatars", "Author emojis", ["emoji", "avatar", "author", "email"], "author_emojis",
+            PrefKey.AuthorEmojis),
         new("appearance", "Commit list", "Date format", ["date", "time", "24 h"], "date_format", PrefKey.DateFormat),
         new("appearance", "Commit list", "Row height", ["compact", "regular", "comfortable", "density"], "row_height",
             PrefKey.RowDensity),
@@ -128,6 +130,13 @@ public static class SettingsSearch
             "lane_colors", PrefKey.LaneColors),
         new("appearance", "Commit list", "Fade other worktrees", ["worktree", "dim", "fade", "branch"],
             "fade_other_worktrees", PrefKey.GraphFadeOtherWorktrees),
+        new("appearance", "Sidebar", null,
+            ["sidebar sections", "hide", "reorder", "Branches", "Tags", "Pull requests", "Issues", "Local", "Remote",
+                "Worktrees", "Submodules"]),
+        new("appearance", "Sidebar", "Section order", ["reorder", "move", "up", "down", "sections"],
+            "sidebar_section_order", PrefKey.SidebarSectionOrder),
+        new("appearance", "Sidebar", "Hidden sections", ["hide", "show", "sections", "switch"],
+            "hidden_sidebar_sections", PrefKey.HiddenSidebarSections),
         new("appearance", "Graph columns", "Commit message", ["column"], "commit_message_column",
             PrefKey.GraphShowMessage),
         new("appearance", "Graph columns", "Author", ["column"], "author_column", PrefKey.GraphShowAuthor),
@@ -270,12 +279,6 @@ public static class SettingsSearch
             "the Mac's file history side panel; Windows keeps file history in panel 2"),
         (PrefKey.HiddenRefs, NoRowKind.MacOnly,
             "the refs an older Mac build hid, which the Mac folds into each repository's view; never written here"),
-
-        // Not built on Windows yet.
-        (PrefKey.AuthorEmojis, NoRowKind.NotBuilt, "Appearance › Avatars › Author emojis (M13 parity audit)"),
-        (PrefKey.SidebarSectionOrder, NoRowKind.NotBuilt, "Appearance › Sidebar's section order (M13 parity audit)"),
-        (PrefKey.HiddenSidebarSections, NoRowKind.NotBuilt,
-            "Appearance › Sidebar's hidden sections (M13 parity audit)"),
 
         // Read by neither platform (at d4ecc67).
         (PrefKey.DefaultProfileID, NoRowKind.Unused,

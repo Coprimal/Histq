@@ -95,10 +95,46 @@ internal sealed class SidebarSections
         }
 
         var hiddenIds = ParseList(hidden).ToHashSet();
+        Ordered = ids;
+        Hidden = hiddenIds;
         Visible = ids.Where(id => !hiddenIds.Contains(id)).ToList();
     }
 
     public IReadOnlyList<SidebarSectionId> Visible { get; }
+
+    /// <summary>Every section, hidden ones too, in the user's order (the Mac's <c>SidebarSections(order:, hidden: "")</c>).</summary>
+    public IReadOnlyList<SidebarSectionId> Ordered { get; }
+
+    /// <summary>The hidden sections.</summary>
+    public IReadOnlySet<SidebarSectionId> Hidden { get; }
+
+    /// <summary>The order preference after <paramref name="id"/> swaps with its neighbor in its tab (up or down); null
+    /// when it has none there (AppearanceSettings.move).</summary>
+    public string? MovedOrder(SidebarSectionId id, bool up)
+    {
+        var order = Ordered.ToList();
+        List<SidebarSectionId> tabIds = [.. order.Where(other => other.Tab() == id.Tab())];
+        int index = tabIds.IndexOf(id);
+        int neighbor = index + (up ? -1 : 1);
+        if (index < 0 || neighbor < 0 || neighbor >= tabIds.Count)
+            return null;
+        int from = order.IndexOf(id);
+        int to = order.IndexOf(tabIds[neighbor]);
+        (order[from], order[to]) = (order[to], order[from]);
+        return string.Join(',', order.Select(section => section.Name()));
+    }
+
+    /// <summary>The hidden preference after <paramref name="id"/> is hidden or shown (SidebarSections.setHidden).</summary>
+    public string HiddenWith(SidebarSectionId id, bool hides) => HiddenList(section => section == id ? hides : Hidden.Contains(section));
+
+    /// <summary>The hidden preference as stored: the hidden ids in the default order, comma-separated.</summary>
+    public string HiddenText => HiddenList(Hidden.Contains);
+
+    private static string HiddenList(Func<SidebarSectionId, bool> hidden) =>
+        string.Join(',', SidebarSectionIds.All.Where(hidden).Select(section => section.Name()));
+
+    /// <summary>The order preference as stored: <see cref="Ordered"/>, comma-separated.</summary>
+    public string OrderText => string.Join(',', Ordered.Select(section => section.Name()));
 
     /// <summary>The sections as <paramref name="preferences"/> have them (read where the app reads its other prefs at
     /// launch, never on a UI thread that may wait on a write).</summary>

@@ -731,6 +731,9 @@ internal sealed class SettingsWindow : Window
         return new QaRowPlace(true, true, top >= -1 && bottom <= viewport + 1, top, bottom, viewport);
     }
 
+    /// <summary>QA: pane <paramref name="id"/>'s built page; null before it is built.</summary>
+    internal UIElement? QaContent(string id) => _built.TryGetValue(id, out BuiltPane? page) ? page.Content : null;
+
     /// <summary>QA: pane <paramref name="id"/> is selected and shows, built (its page visible) or as the
     /// skeleton.</summary>
     internal bool QaShowsPane(string id) =>

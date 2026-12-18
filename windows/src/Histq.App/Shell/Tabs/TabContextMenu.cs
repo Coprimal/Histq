@@ -418,6 +418,7 @@ internal static class TabContextMenu
     /// sync takes out). A Click after the menu closed runs at once. The repo's ref and graph menus use it too.</summary>
     internal sealed class MenuActions
     {
+        private readonly Dictionary<MenuFlyoutItemBase, Action>? _recorded;
         private Action? _pending;
         private bool _closed;
 
@@ -428,6 +429,18 @@ internal static class TabContextMenu
                 Run();
             };
 
+        /// <summary>A recording mode: no menu to show, so the items made through it keep their action in
+        /// <see cref="Recorded"/> (no click handler, tooltip or red) for the command palette to run, whatever the item's
+        /// place in its menu's tree.</summary>
+        private MenuActions() => _recorded = [];
+
+        /// <summary>A recorder (see the private constructor); the palette's per-ref rows read the menus through
+        /// it.</summary>
+        internal static MenuActions Recording() => new();
+
+        /// <summary>Each item made while recording, with its action (which catches its own failure as a menu's does).</summary>
+        internal IReadOnlyDictionary<MenuFlyoutItemBase, Action> Recorded => _recorded ?? [];
+
         /// <summary>An item titled <paramref name="text"/> whose click runs <paramref name="action"/> once the menu has
         /// closed; <paramref name="destructive"/> gives it the red of the Mac's destructive entries
         /// (<see cref="MenuStyles.Destructive"/>).</summary>
@@ -435,6 +448,12 @@ internal static class TabContextMenu
             string text, Action action, bool enabled = true, string? toolTip = null, bool destructive = false)
         {
             var item = new MenuFlyoutItem { Text = text, IsEnabled = enabled };
+            if (_recorded is not null)
+            {
+                _recorded[item] = () => Guarded(action);
+                return item;
+            }
+
             if (toolTip is not null)
                 ToolTipService.SetToolTip(item, toolTip);
             if (destructive)
@@ -446,7 +465,10 @@ internal static class TabContextMenu
         public ToggleMenuFlyoutItem Toggle(string text, bool isChecked, Action action)
         {
             var item = new ToggleMenuFlyoutItem { Text = text, IsChecked = isChecked };
-            item.Click += (_, _) => Pick(action);
+            if (_recorded is not null)
+                _recorded[item] = () => Guarded(action);
+            else
+                item.Click += (_, _) => Pick(action);
             return item;
         }
 
@@ -464,6 +486,11 @@ internal static class TabContextMenu
             if (_pending is not { } action)
                 return;
             _pending = null;
+            Guarded(action);
+        }
+
+        private static void Guarded(Action action)
+        {
             try
             {
                 action();

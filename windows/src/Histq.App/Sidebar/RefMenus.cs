@@ -431,7 +431,7 @@ internal static class RefMenus
     }
 
     /// <summary>A "Merge X into Y" submenu's choices (mergeChoices at 52c12c9): the item's title and the mode.</summary>
-    private static readonly (string Title, GitOperations.MergeMode Mode)[] MergeChoices =
+    internal static readonly (string Title, GitOperations.MergeMode Mode)[] MergeChoices =
     [
         ("Fast-forward if possible", GitOperations.MergeMode.FastForward),
         ("Fast-forward only", GitOperations.MergeMode.FastForwardOnly),

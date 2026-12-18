@@ -1439,10 +1439,13 @@
 #       file, 2 on bad arguments. The VM run (task 5.4): a QA build, a fresh state folder with preferences.json
 #       {"autoFetchMinutes":0}, Histq launched with -HistqStateDir <state> -HistqSettingsProbe reveal-all (no repo
 #       needed). Exit 0 when every step ran, 1 otherwise, 2 refused, 3 watchdog. Fetch <state>\Probes, grade it here.
+#       M13 task 8.4 adds the "parity" object (the Sidebar rows, Author emojis and default image driven on the Appearance
+#       page): each of hideTab, hideCard, hiddenStored, reorderCards, orderStored, restored, emojiDrawn, emojiListed,
+#       emojiStored, emojiRemoved, defaultImageStored, defaultImageOnTab and defaultImageCleared must be true.
 #   windows/scripts/qa-data.sh check-palette <dir>
 #       Grades a -HistqPaletteProbe run (QaPaletteRun in windows/src/Histq.App/Debug/QaPaletteRun.cs, M11 gate P1):
 #       the palette-<case>.json in <dir> or <dir>/Probes (or a file literally named "Probes\palette-<case>.json"),
-#       exactly one of open, type, file-search and file-filter (M11 phase 9's filter-50k gate). PASS needs a readable JSON object, not refused, ok true with
+#       exactly one of open, type, refs, file-search and file-filter (M11 phase 9's filter-50k gate; refs, M13 task 8.2). PASS needs a readable JSON object, not refused, ok true with
 #       failedStep null, and per case: open, at least one opening, each with rows >= 1 and its first row realized in the
 #       opening frame (realizedFrame 0 or 1: the CompositionTarget.Rendering events between the call and the row's
 #       container getting its content) and its rows drawn as rows (firstRowTitle, the first row's title element's text
@@ -1451,7 +1454,11 @@
 #       count and >= 500, and one key per character of "checkout b0123", each with its rank in (fresh true) and the
 #       largest frame gap (the UI thread's hold) under 100 ms (the Mac's main-thread stall threshold,
 #       docs/plans/2026-12-14-main-thread-stalls/results.md), the last key's rank with rows >= 1, and the typed rows
-#       drawn as rows (top-level firstRowTitle and typeNameShown, as an opening's); file-search, files >= 1, and one
+#       drawn as rows (top-level firstRowTitle and typeNameShown, as an opening's); refs, the per-ref rows (-HistqPaletteProbe refs,
+#       -HistqOpen <fx-many-refs copy>): the selected commit's, each branch's, remote branch's, tag's and stash's menu rows and the
+#       Remotes menu listed (counts against the repo's refs), the Merge choices of every other branch (mergeRows >= mergeRowsFloor), no
+#       Checkout duplicate, the sources in the Mac's order, the Copy > Branch Name row run and the clipboard holding the name (null,
+#       unreadable, is not graded); INFO the snapshot's rows and ms; file-search, files >= 1, and one
 #       key per character of "mod12 file07" graded as type's; file-filter, files >= 1 (HEAD's Files card: 50,000 on
 #       fx-many-files) and one key per character of "mod12 file07" typed into its filter, graded as type's (a key's
 #       rank in: the list's rows made again, off the UI thread). maxKeyGapMs is re-derived here from the
@@ -10701,6 +10708,14 @@ for key, bad in derived.items():
     count = probe.get(key, MISSING)
     row(isinstance(count, int) and not isinstance(count, bool) and count == 0 and len(bad) == 0,
         f"{key} 0: probe {show(count)}, rows {len(bad)}" + (f" ({', '.join(label(r) for r in bad[:20])})" if bad else ""))
+# M13 task 8.4: the Appearance rows built in task 8.3, each driven on the open page and checked where it lands.
+PARITY = ("hideTab", "hideCard", "hiddenStored", "reorderCards", "orderStored", "restored", "emojiDrawn", "emojiListed",
+          "emojiStored", "emojiRemoved", "defaultImageStored", "defaultImageOnTab", "defaultImageCleared")
+parity = probe.get("parity", MISSING)
+parity = parity if isinstance(parity, dict) else {}
+row(len(parity) > 0, f"parity figures present: {len(parity)} of {len(PARITY)}")
+for key in PARITY:
+    row(parity.get(key) is True, f"parity {key} true: {show(parity.get(key, MISSING))}")
 print(f"INFO  noRowId: {show(probe.get('noRowId', MISSING))}")
 print(f"INFO  hidden: {show(probe.get('hidden', MISSING))}" + (f" ({', '.join(label(r) for r in hidden)})" if hidden else ""))
 print(f"INFO  maxPaneMs: {show(probe.get('maxPaneMs', MISSING))}, maxRevealMs: {show(probe.get('maxRevealMs', MISSING))}")
@@ -11112,7 +11127,7 @@ number = lambda x: isinstance(x, (int, float)) and not isinstance(x, bool)
 count = lambda x: isinstance(x, int) and not isinstance(x, bool)
 
 found = []
-for case in ("open", "type", "file-search", "file-filter"):
+for case in ("open", "type", "refs", "file-search", "file-filter"):
     name = f"palette-{case}.json"
     for p in (os.path.join(folder, name), os.path.join(folder, "Probes", name), os.path.join(folder, "Probes\\" + name)):
         if os.path.isfile(p):
@@ -11171,6 +11186,35 @@ if case in ("open", "type"):
         row(count(snapshot) and snapshot >= need,
             f"snapshot rows >= max(branches, 500) ({need}): rows {show(snapshot)}, branches {show(branches)}")
         print(f"INFO  snapshot ms {show(probe.get('snapshotMs', MISSING))}")
+elif case == "refs":
+    refs = probe.get("refs", MISSING)
+    refs = refs if isinstance(refs, dict) else {}
+    num = lambda key: refs.get(key) if count(refs.get(key)) else None
+    row(bool(refs), f"the per-ref figures are present: {sorted(refs)[:3] if refs else 'missing'}")
+    print(f"INFO  refs: local {show(refs.get('localBranches', MISSING))}, remote {show(refs.get('remoteBranches', MISSING))}, "
+          f"tags {show(refs.get('tags', MISSING))}, stashes {show(refs.get('stashes', MISSING))}, "
+          f"remotes {show(refs.get('remotes', MISSING))}; snapshot rows {show(refs.get('snapshotRows', MISSING))} "
+          f"in {show(refs.get('snapshotMs', MISSING))} ms")
+    print(f"INFO  menu rows: wip {show(refs.get('wipRows', MISSING))}, file {show(refs.get('fileRows', MISSING))}, "
+          f"merge {show(refs.get('mergeRows', MISSING))}")
+    for key, want, text in (
+            ("commitRows", 1, "the selected commit's menu is listed"),
+            ("branchRows", 1 if (num("localBranches") or 0) >= 1 else 0, "the branches' menus are listed"),
+            ("remoteBranchRows", num("remoteBranches") or 0, "each remote branch has a row at least"),
+            ("tagRows", num("tags") or 0, "each tag has a row at least"),
+            ("stashRows", num("stashes") or 0, "each stash has a row at least"),
+            ("remotesRows", 1, "the Remotes menu is listed (Add Remote...)"),
+            ("mergeRows", num("mergeRowsFloor") or 0, "every other branch's Merge choices are listed")):
+        got = num(key)
+        row(got is not None and got >= want, f"{text}: {key} {show(refs.get(key, MISSING))} >= {want}")
+    dup = refs.get("checkoutDuplicates", MISSING)
+    row(dup == 0 and count(dup), f"no Checkout item among the menu rows (the detached one apart): {show(dup)}")
+    order = refs.get("orderOk", MISSING)
+    row(order is True, f"the sources follow the Mac's order (working tree, commit, file, stash, branch, remote branch, "
+                       f"tag, remotes): {show(order)}")
+    ran, copied = refs.get("copyRan", MISSING), refs.get("copied", MISSING)
+    row(ran is True, f"the Copy > Branch Name row ran: {show(ran)}")
+    row(copied is True or copied is None, f"the clipboard holds the branch name (null: unreadable, not graded): {show(copied)}")
 else:
     if case == "file-search":
         print(f"INFO  placeholder placed in the opening's call (shown once something is typed): "

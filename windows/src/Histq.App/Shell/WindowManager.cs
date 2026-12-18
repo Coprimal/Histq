@@ -200,8 +200,13 @@ internal sealed partial class WindowManager
     public event EventHandler? GraphLookChanged;
 
     /// <summary>The sidebars' card order and hidden cards (sidebarSectionOrder, hiddenSidebarSections), as read at
-    /// launch.</summary>
-    internal SidebarSections SidebarSections { get; }
+    /// launch, then changed through <see cref="SetSidebarSections"/>, which every sidebar follows
+    /// (<see cref="SidebarSectionsChanged"/>).</summary>
+    internal SidebarSections SidebarSections { get; private set; }
+
+    /// <summary><see cref="SidebarSections"/> changed (Settings › Appearance › Sidebar): every sidebar takes it. UI
+    /// thread.</summary>
+    internal event EventHandler? SidebarSectionsChanged;
 
     /// <summary>The app's keyboard shortcuts, one set for every window (the Mac's ShortcutStore.shared).</summary>
     internal ShortcutStore Shortcuts { get; }
@@ -954,6 +959,25 @@ internal sealed partial class WindowManager
         GraphLook = GraphLook with { AvatarMode = mode };
         _ = SetPreference(PrefKey.AvatarMode, mode);
         GraphLookChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    /// <summary>Settings › Appearance › Sidebar: the sections' order and hidden ids as the two preferences keep them
+    /// (sidebarSectionOrder, hiddenSidebarSections); every sidebar follows at once, and a preference is written only
+    /// when it changed. UI thread.</summary>
+    internal void SetSidebarSections(string order, string hidden)
+    {
+        var next = new SidebarSections(order, hidden);
+        SidebarSections before = SidebarSections;
+        bool orderChanged = !string.Equals(next.OrderText, before.OrderText, StringComparison.Ordinal);
+        bool hiddenChanged = !string.Equals(next.HiddenText, before.HiddenText, StringComparison.Ordinal);
+        if (!orderChanged && !hiddenChanged)
+            return;
+        SidebarSections = next;
+        if (orderChanged)
+            _ = SetPreference(PrefKey.SidebarSectionOrder, next.OrderText);
+        if (hiddenChanged)
+            _ = SetPreference(PrefKey.HiddenSidebarSections, next.HiddenText);
+        SidebarSectionsChanged?.Invoke(this, EventArgs.Empty);
     }
 
     /// <summary>Set Author Emoji… / Remove Author Emoji: <paramref name="emoji"/> (null removes it) as the avatar of the

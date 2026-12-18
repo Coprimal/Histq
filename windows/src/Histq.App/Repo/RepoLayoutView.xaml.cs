@@ -2187,6 +2187,14 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         }
     }
 
+    /// <summary>What the palette's rows for the graph's menus (the working tree's, the selected commit's, the stashes')
+    /// are built from: the graph's data and selected row, Compare and Discard All Changes… as the row menu runs them; null
+    /// while the graph has no data. UI thread.</summary>
+    internal (GraphData Data, GraphItem? Selected, Action<CompareTarget> Compare, Action DiscardAll)? PaletteMenuInputs =>
+        _closed || _graph.Data is not { } data
+            ? null
+            : (data, _graph.SelectedItem, SelectCompare, () => _ = ConfirmDiscardAllChangesAsync());
+
     /// <summary>A graph row's menu (a right click, the menu key): at the pointer, else at the row. On a badge with a
     /// ref (a branch, a tag), that ref's menu (<see cref="RefMenus.Badge"/>) instead of the row's.</summary>
     private void OnGraphRowMenuRequested(GraphItem item, Windows.Foundation.Point? position, RefBadge? badge)

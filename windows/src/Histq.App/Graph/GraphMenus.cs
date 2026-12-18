@@ -90,7 +90,7 @@ internal static class GraphMenus
     /// <summary>The WIP row's menu: Compare (a two-row selection), Stash All Changes (titled "Stash", as the command
     /// bar's), Copy as Patch ▸ and Save as Patch ▸ (<see cref="WipPatch"/>), AI ▸ (<see cref="AIWorkingTree"/>), then
     /// Discard All Changes….</summary>
-    private static List<MenuFlyoutItemBase> Wip(
+    internal static List<MenuFlyoutItemBase> Wip(
         GraphItem item, GraphData data, IReadOnlyList<GraphItem> selection, Action<CompareTarget> compare,
         Action? discardAll, IRepoMenuHost host, TabContextMenu.MenuActions actions)
     {
@@ -556,7 +556,7 @@ internal static class GraphMenus
             ? [actions.Item("Compare", () => compare(pair))]
             : [];
 
-    private static List<MenuFlyoutItemBase> Commit(
+    internal static List<MenuFlyoutItemBase> Commit(
         string hash, GraphData data, IRepoMenuHost host, TabContextMenu.MenuActions actions,
         IReadOnlyList<GraphItem> selection, Action<CompareTarget> compare)
     {
