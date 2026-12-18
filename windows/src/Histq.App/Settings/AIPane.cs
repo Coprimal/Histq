@@ -111,7 +111,17 @@ internal sealed partial class AIPane : StackPanel, ISettingsRevealPane
     private readonly TextBlock _loadModelsTitle = new() { Text = "Load models" };
     private readonly DelayedSpinner _loadSpinner = new("Loading the models");
     private readonly DropDownButton _modelsButton = new() { MinHeight = 28 };
-    private readonly Flyout _modelsFlyout = new();
+    private readonly Popup _modelsPopup = new() { IsLightDismissEnabled = false };
+    private readonly Grid _modelsLayer = new() { Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent) };
+    private readonly Border _modelsCard = new()
+    {
+        Padding = new Thickness(12),
+        CornerRadius = new CornerRadius(8),
+        BorderThickness = new Thickness(1),
+        HorizontalAlignment = HorizontalAlignment.Left,
+        VerticalAlignment = VerticalAlignment.Top,
+        TabFocusNavigation = KeyboardNavigationMode.Cycle,
+    };
     private readonly TextBox _modelFilter = new() { PlaceholderText = "Filter", IsSpellCheckEnabled = false, IsTextPredictionEnabled = false };
     private readonly ListView _modelRows = new() { SelectionMode = ListViewSelectionMode.Single, IsItemClickEnabled = true, MaxHeight = 300 };
     private readonly TextBlock _noMatch = SettingsRows.Caption("No match");
@@ -367,29 +377,52 @@ internal sealed partial class AIPane : StackPanel, ISettingsRevealPane
     }
 
     /// <summary>"N models": a drop-down with a fuzzy filter over the ids (OpenRouter lists hundreds); picking one fills
-    /// the model field. The model in use is the selected row. Windows: the flyout draws inside the Settings window's
-    /// root (ShouldConstrainToRootBounds), not in a popup window of its own, so its filter box and list are in the
-    /// window's UI Automation tree with the rest of the page (M11 task 14.2; the window opens at 980 x 680 epx, and
-    /// one shrunk below the flyout's size shows it cut at its edge).</summary>
+    /// the model field. The model in use is the selected row. Windows: the card shows in an in-window Popup (a
+    /// transparent layer over the Settings window, the card under the button), not in a Flyout: the Flyout's filter
+    /// box and rows were missing from the UI Automation tree at M9 (windowed) and again at the M11 exit with
+    /// ShouldConstrainToRootBounds = true, while a ContentDialog was listed there (M3) and the Catch Up sheet, an
+    /// in-window Popup, was driven by vmpal_act (M9): expected to be read the same way (M12 task 4.4; the VM
+    /// decides). A click on the layer, Esc, a pick, the window's deactivation or the button leaving the tree closes
+    /// it, as the Flyout did.</summary>
     private void BuildModelsPicker()
     {
         AutomationProperties.SetName(_modelsButton, "Loaded models");
         AutomationProperties.SetName(_modelFilter, "Filter models");
         AutomationProperties.SetName(_modelRows, "Models");
-        _modelsFlyout.ShouldConstrainToRootBounds = true;
         var panel = new StackPanel { Spacing = 6, Width = 300 };
         AutomationProperties.SetName(panel, "Loaded models");
         panel.Children.Add(_modelFilter);
         panel.Children.Add(_modelRows);
         _noMatch.Visibility = Visibility.Collapsed;
         panel.Children.Add(_noMatch);
-        _modelsFlyout.Content = panel;
-        _modelsFlyout.Opening += (_, _) =>
+        _modelsCard.Background = new SolidColorBrush(PaletteResources.Color("SheetCardOpaqueColor"));
+        _modelsCard.BorderBrush = PaletteResources.Brush("RaisedRimBrush");
+        _modelsCard.Child = panel;
+        _modelsCard.SizeChanged += (_, _) => PlaceModels();
+        _modelsLayer.Children.Add(_modelsCard);
+        _modelsLayer.PointerPressed += (_, e) =>
         {
-            _modelFilter.Text = string.Empty;
-            ShowModelRows(_modelIds);
+            if (!ReferenceEquals(e.OriginalSource, _modelsLayer))
+                return;
+            e.Handled = true;
+            CloseModels(restoreFocus: true);
         };
-        _modelsButton.Flyout = _modelsFlyout;
+        _modelsLayer.KeyDown += (_, e) =>
+        {
+            if (e.Key != Windows.System.VirtualKey.Escape)
+                return;
+            e.Handled = true;
+            CloseModels(restoreFocus: true);
+        };
+        _modelsPopup.Opened += (_, _) => _modelFilter.Focus(FocusState.Programmatic);
+        _modelsPopup.Child = _modelsLayer;
+        _modelsButton.Click += (_, _) => OpenModels();
+        _modelsButton.Unloaded += (_, _) => CloseModels(restoreFocus: false);
+        _window.Activated += (_, e) =>
+        {
+            if (e.WindowActivationState == WindowActivationState.Deactivated)
+                CloseModels(restoreFocus: false);
+        };
         _modelFilter.TextChanged += (_, _) => _ = FilterAsync(_modelFilter.Text);
         _modelRows.ItemClick += (_, e) =>
         {
@@ -397,8 +430,55 @@ internal sealed partial class AIPane : StackPanel, ISettingsRevealPane
                 return;
             _setup.SetTypedModel(id, Provider);
             SettingsRows.Fill(_model, id, force: true);
-            _modelsFlyout.Hide();
+            CloseModels(restoreFocus: true);
         };
+    }
+
+    private void OpenModels()
+    {
+        if (_closed || _modelsPopup.IsOpen || _modelsButton.XamlRoot is not { } root)
+            return;
+        _modelFilter.Text = string.Empty;
+        ShowModelRows(_modelIds);
+        _modelsPopup.XamlRoot ??= root;
+        root.Changed += OnModelsRootChanged;
+        PlaceModels();
+        _modelsPopup.IsOpen = true;
+    }
+
+    private void CloseModels(bool restoreFocus)
+    {
+        if (!_modelsPopup.IsOpen)
+            return;
+        _modelsPopup.IsOpen = false;
+        if (_modelsPopup.XamlRoot is { } root)
+            root.Changed -= OnModelsRootChanged;
+        if (restoreFocus && !_closed)
+            _modelsButton.Focus(FocusState.Programmatic);
+    }
+
+    private void OnModelsRootChanged(XamlRoot sender, XamlRootChangedEventArgs args) => PlaceModels();
+
+    /// <summary>The layer covers the window; the card sits under the button (left edges aligned), above it when it
+    /// does not fit below, kept 8 epx inside the window.</summary>
+    private void PlaceModels()
+    {
+        if (_modelsPopup.XamlRoot is not { } root)
+            return;
+        const double edge = 8;
+        Windows.Foundation.Size size = root.Size;
+        _modelsLayer.Width = size.Width;
+        _modelsLayer.Height = size.Height;
+        Windows.Foundation.Point at = _modelsButton.TransformToVisual(null).TransformPoint(default);
+        double width = _modelsCard.ActualWidth;
+        double height = _modelsCard.ActualHeight;
+        double x = Math.Max(edge, Math.Min(at.X, size.Width - width - edge));
+        double below = at.Y + _modelsButton.ActualHeight + 4;
+        double above = at.Y - 4 - height;
+        double y = below + height <= size.Height - edge ? below
+            : above >= edge ? above
+            : Math.Max(edge, size.Height - edge - height);
+        _modelsCard.Margin = new Thickness(x, y, 0, 0);
     }
 
     private StackPanel ShowFeaturesGroup()
@@ -1068,7 +1148,7 @@ internal sealed partial class AIPane : StackPanel, ISettingsRevealPane
         _modelList = AIModelListState.Idle;
         _modelIds = [];
         _modelListError = string.Empty;
-        _modelsFlyout.Hide();
+        CloseModels(restoreFocus: false);
     }
 
     // The loaded models' filter.

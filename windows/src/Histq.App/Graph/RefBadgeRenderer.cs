@@ -409,10 +409,12 @@ internal sealed class RefBadgeRenderer : IDisposable
     /// the checked-out branch's. <paramref name="boldLine"/> (the row's commit is on the armed or focused line) draws the
     /// line <see cref="GraphMetrics.BoldLineWidth"/> thick. A branch's open pull request draws its chip on a whole
     /// badge. Each badge drawn is recorded for <see cref="BadgeAt"/>, each chip for <see cref="PullRequestAt"/>.
+    /// <paramref name="covered"/> (the hover stack's row): a cut row is still recorded for <see cref="IsCut"/> but draws
+    /// only its line, as the Mac's covered cell (GraphCells.swift isCovered at dc864cb), so no cut badge or "+N" shows beside the stack.
     /// </summary>
     public void Draw(
         CanvasDrawingSession ds, long row, IReadOnlyList<RefBadge> badges, float x, float top, float width, int color,
-        GraphMetrics metrics, float alpha, IReadOnlySet<string> lit, bool boldLine = false)
+        GraphMetrics metrics, float alpha, IReadOnlySet<string> lit, bool boldLine = false, bool covered = false)
     {
         if (float.IsNaN(_notHeadAlpha))
         {
@@ -447,7 +449,16 @@ internal sealed class RefBadgeRenderer : IDisposable
         bool drawn = true;
         bool whole = shown > 1 || (shown == badges.Count && Size(ds, badges[0]).Full <= available);
         if (!whole || shown < badges.Count)
+        {
             _cutRows.Add(row);
+            if (covered)
+            {
+                // The stack's card, drawn after every row, covers the line's left part: the Mac's overlay draws the
+                // line on from its right edge (GraphCells.swift stackLayout).
+                DrawRefsLine(ds, x + Leading, x + width, top, color, metrics, alpha, head, boldLine);
+                return;
+            }
+        }
         if (whole)
         {
             for (int i = 0; i < shown; i++)
@@ -500,8 +511,14 @@ internal sealed class RefBadgeRenderer : IDisposable
         }
 
         // The line to the node, full on the checked-out branch's row, thinner and fainter on the others.
-        float lineStart = drawn ? left - Gap : x + Leading;
-        float lineEnd = x + width;
+        DrawRefsLine(ds, drawn ? left - Gap : x + Leading, x + width, top, color, metrics, alpha, head, boldLine);
+    }
+
+    /// <summary>A row's line to its node, from <paramref name="lineStart"/> to <paramref name="lineEnd"/>.</summary>
+    private static void DrawRefsLine(
+        CanvasDrawingSession ds, float lineStart, float lineEnd, float top, int color, GraphMetrics metrics, float alpha,
+        bool head, bool boldLine)
+    {
         if (lineStart >= lineEnd)
             return;
         float mid = top + (float)metrics.RowHeight / 2;

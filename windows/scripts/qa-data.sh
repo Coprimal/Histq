@@ -113,10 +113,12 @@
 #       with its stages, region count, line length and size, file count or ref counts; a failing zip is deleted). An
 #       unzipped copy's index holds stale stat data: in the VM run `git update-index -q --refresh` in the fresh copy
 #       before any timing.
-#   windows/scripts/qa-data.sh check-tool <tool-walk.json> <limitMs>
+#   windows/scripts/qa-data.sh check-tool <tool-walk.json> <limitMs> [--warm]
 #       Checks a -HistqToolWalk output: ok, and medianFirstRowsMs <= limitMs (an integer; 160 for the file history
 #       gate). Prints each run's firstRowsMs, doneMs, chunksDoneMs (a blame) and rows, then PASS or FAIL; exits 1 on
-#       FAIL.
+#       FAIL. With --warm (a -HistqToolWalk <tool>,<runs>,warm output; gate B1): grades ok and warmMedianFirstRowsMs
+#       (runs 2..n) <= limitMs instead (missing: FAIL), and prints coldFirstRowsMs (run 1), the plain
+#       medianFirstRowsMs and each run's stages (ms from the select) as INFO.
 #   windows/scripts/qa-data.sh check-conflict-writes <conflict-run.json> [--chooser <kind>]
 #       Grades a -HistqConflictRun output with write steps (save, chunks, take:a|b, keep, delete, mergetool[:<tool>],
 #       leave[:save|dont|cancel]) on a fresh fx-conflicts copy: ok, every step ok, at least one write step,
@@ -1369,16 +1371,14 @@
 #       readable JSON object, not refused, the runner's verdict (ok true, failedStep null), overridesAtStart and
 #       overridesAtEnd 0, and every row below as expected (the expectations live here, not in the probe). commands:
 #       every default key of every shown command (the catalog's defaults in KeyBindings.cs, listed here) exactly once
-#       and no other row: Global keys resolved at the root to their own id (100 %; createBranch and openInTerminal also
-#       carry pending true and are graded INFO-PASS "resolved, handler pending", re-checked as executed at the M11 exit;
-#       commandPalette and fileHistory run since M11 phase 6, keyboardShortcuts since phase 7; pending on any other row
-#       fails),
+#       and no other row: Global keys resolved at the root to their own id (100 %; every one is a live command since
+#       M12 task 3.2, createBranch and openInTerminal included: pending true on any row fails),
 #       the Commit group to its id with the WIP panel shown (wip) and to null at the root, Table and In Context keys to
 #       null at the root.
 #       fixedKeys (root): Ctrl+Z undo, Ctrl+Y and Ctrl+Shift+Z redo, Ctrl+Q exit, F10 appMenu, Shift+F10 null.
 #       terminal: M10's app-kept keys (Ctrl+`, Ctrl+Tab, Ctrl+Shift+Tab, Ctrl+Shift+N/T/W, Ctrl+, and Ctrl+1..9) to
-#       their command, Ctrl+W, Ctrl+C, Ctrl+T, Ctrl+Z and F10 to null. text: Ctrl+Alt+F, Ctrl+Alt+J and Ctrl+Z null,
-#       Ctrl+F find, Ctrl+S save. override: New Tab set to Ctrl+Shift+K (no refusal, no conflict), then Ctrl+Shift+K
+#       their command, Ctrl+W, Ctrl+C, Ctrl+T, Ctrl+Z, F10 and Ctrl+B (the shell's) to null. text: Ctrl+Alt+F,
+#       Ctrl+Alt+J, Ctrl+Alt+T (AltGr: typing wins) and Ctrl+Z null, Ctrl+F find, Ctrl+S save. override: New Tab set to Ctrl+Shift+K (no refusal, no conflict), then Ctrl+Shift+K
 #       newTab, Ctrl+T and Ctrl+N null, the store's and the File menu's text Ctrl+Shift+K; after the reset Ctrl+Shift+K
 #       null, Ctrl+T and Ctrl+N newTab, both texts Ctrl+T. paneOverride (M11 task 7.1): Settings opened on Keyboard
 #       Shortcuts (opened true), Ctrl+Shift+K given to New Tab's first cap through the pane's recorder path (combo
@@ -1386,12 +1386,26 @@
 #       with the reset arrow shown; after the row's reset arrow all three Ctrl+T, no reset arrow.
 #       conflict: Ctrl+C refused with a reason, Ctrl+O reported as
 #       open's. executed (run for real through the dispatcher, no key event): Ctrl+Tab nextTab with the shown tab
-#       0 -> 1, Ctrl+1 tab1 with 1 -> 0, layoutStacked with the preset another -> stacked. A missing or empty section
-#       fails. INFO: unbound (the commands with no default key), steps. Prints every row, then
-#       "check-shortcuts: PASS|FAIL"; exits 1 on any FAIL or a missing or unreadable file, 2 on bad arguments.
-#       The VM run (task 3.4): a QA build; a fresh state folder with preferences.json {"autoFetchMinutes":0}; Histq
-#       launched with -HistqStateDir <state> -HistqShortcutProbe YES (no repo needed: the run opens a second, Welcome
-#       tab). Exit 0 PASS, 1 FAIL, 2 refused, 3 watchdog. Fetch <state>\Probes, grade it here.
+#       0 -> 1, Ctrl+1 tab1 with 1 -> 0, layoutStacked with the preset another -> stacked. live (M12 task 3.2, on the
+#       first tab, a repo): Ctrl+B createBranch with its form shown (createBranchFormShown true), Ctrl+Alt+T
+#       openInTerminal with a record-only launch (launch: fileName "wt.exe" with arguments exactly ["-d", "."], or
+#       "powershell.exe" with exactly ["-NoExit"] as INFO-PASS when Windows Terminal is not found; anything else fails;
+#       workingDirectoryIsRepo true), the same for the folder whose name holds ";" (semicolonLaunch: the folder never
+#       reaches argv), recordOnly true and launchesTried 0. altChord (M12 task 3.3, real keys sent with SendInput, the
+#       window in front): foreground true, keysSent true, releasesSeen true (each chord's Alt and Ctrl read up before
+#       the menu is watched for 0.6 s), logoFocused true (no text, no terminal page); Ctrl+Alt+T (Alt pressed first,
+#       released last) launched (ctrlAltTLaunched true) with no app menu after the Alt release (menuOpenAfterCtrlAltT
+#       false; this row also passes without the M12 task 3.3 fix: Ctrl's own key down clears the lone Alt); Alt+F5 (combo
+#       "Alt+F5", refusal null) given to Next Tab resolves to nextTab, its press moves the shown tab (before != after,
+#       neither "-1") and its Alt release opens no app menu (menuOpenAfterAltF5 false); a lone Alt press and release
+#       opens it (loneAltMenuOpened true). A missing or empty section fails. INFO: unbound (the
+#       commands with no default key), steps. Prints every row, then "check-shortcuts: PASS|FAIL"; exits 1 on any FAIL
+#       or a missing or unreadable file, 2 on bad arguments.
+#       The VM run (task 3.4; M12 task 3.2 adds the repo): a QA build; a fresh state folder with preferences.json
+#       {"autoFetchMinutes":0}; a fresh fx-ops copy; Histq launched with -HistqStateDir <state> -HistqOpen <fx-ops>
+#       -HistqShortcutProbe YES (the run opens a second, Welcome tab; the probe turns the record-only terminal launch on
+#       itself, -HistqExternalTerminal record does it for a hand run). Exit 0 PASS, 1 FAIL, 2 refused, 3 watchdog.
+#       Fetch <state>\Probes, grade it here.
 #   windows/scripts/qa-data.sh check-prefs-live <dir>
 #       Grades a -HistqPrefsProbe <key>=<value>[;...] run (QaPrefsRun in windows/src/Histq.App/Debug/QaFlags.cs, M11
 #       task 4.5; phases 5 and 15 reuse it): prefs-live.json in <dir> or <dir>/Probes (or a file literally named
@@ -1490,6 +1504,133 @@
 #       worktree run first & $g -C <copy> worktree add -q <copy>-wt ff-target, then the same launch, graded with
 #       --worktree <leaf of <copy>-wt>. Exit 0 when every pair was built, 1 otherwise, 2 refused, 3 watchdog. Fetch
 #       <state>\Probes, grade it here.
+#   windows/scripts/qa-data.sh check-onboarding <json|dir> <a|b|c|d|e|f> [show|markDone|stay]
+#       Grades a -HistqOnboardingProbe run (QaOnboardingRun in windows/src/Histq.App/Debug/QaOnboardingRun.cs, M12 gate
+#       O1 rows a-f): the onboarding.json given, or in <dir> or <dir>/Probes (or a file literally named
+#       "Probes\onboarding.json"). Every row needs a readable JSON object, not refused, ok true with failedStep null;
+#       rows a-e a walk run, row f a gate run. A missing key FAILs. Rows:
+#       a (no git): the git step's state notFound as resolved and as its body shows it, the install guide shown
+#       (Download Git for Windows, the winget line), Choose git… and Check again shown, RecordOnly on, the Download
+#       click recorded, and no browser launched (the step's and the run's counts 0). INFO: the tour's demo (unavailable
+#       without git).
+#       b (with git, walked to the tour): git found, the demo made (available, status ready), its folder a demo-*
+#       folder with the marker, HEAD main, merges >= 1, tag v1.0, stash count 1, worktree count 2 with fix/typo in
+#       histq-demo-fix-typo, status dirty, src/app.swift the only staged file, no facts error; the demo tab there and a
+#       demo, not in the recent repos, not in the saved tabs. INFO: the demo tab selected.
+#       c: the step list as walked (stepList, >= 2 ids, in the onboarding's step order, github and ai always in it,
+#       clone in it exactly when the walk read GitHub connected before Start using, gitHubConnectedAtEnd; clone in
+#       stepListAtStart exactly when it read it connected as it began, gitHubConnectedAtStart; both required booleans)
+#       and exactly the actions it implies:
+#       Back on the first step stays there, then for each step but the last Next (the next step), Back (this step
+#       again) and Skip this step (the next step), each on the expected step with the card's title showing it in the
+#       call (the expectations come from the recorded list, never a fixed one); then Skip onboarding: OnboardingDone set
+#       back to false, started again, its confirmation shown (title "Skip the onboarding?"), cancelled with the
+#       onboarding still on its step, shown again, accepted, ended, the card gone and OnboardingDone true. Then the
+#       refusals (task 3.4), on the card (the first step) and on the tour step each: Ctrl+W, Ctrl+T, the palette's
+#       first key and Ctrl+Z pressed through the root handler's path resolve to closeTab, newTab, commandPalette and
+#       undo, are refused, and change nothing (same tab count and selected tab, no palette, file search or dialog, the
+#       same windows, the onboarding still on its step); Ctrl+Q and F10 resolve to exit and appMenu, not refused
+#       (resolved only, never pressed). INFO: the call and frame times (never graded), the start step, each refusal
+#       section's step.
+#       d: Start using on the finish step ended the onboarding, its card gone, OnboardingDone true, no demo tab, no
+#       demo-* folder left, the global git config unchanged (INFO when there was none: then unchanged is vacuous, as
+#       in row a's env-stripped run; INFO when no demo was made).
+#       e (task 6.2; the walk's accounts section, run with the GitHub and AI stubs and the memory keychain): the section
+#       enabled with no failed part; (1) the step list at the start without clone and not connected before; (2) Add
+#       GitHub Account clicked, the dialog opened, the device code shown, Open recorded, the dialog closed, the
+#       account on the profile and listed on the step, GitHub connected, the clone step shown right after github (also
+#       in stepList); (3) the clone step's GitHub list loaded with >= 1 repository, the first one (a stub hosted
+#       repository) picked, Clone enabled and started; then either it went through (outcome Cloned, waiting at the end
+#       of the onboarding, opened in a tab after Start using) or it still ran at the end and a Welcome tab adopted it
+#       and opened it once done (openedAfterAdoption; or, not adopted, it ended just before Start using and opened in
+#       a tab);
+#       (4) the AI key: memory keychain, keys read, the seeded key gone before the save, the key box shown, Save enabled
+#       and clicked, the box emptied, the key saved and read back from the memory keychain as the fake key (a boolean);
+#       the requests: AI non-stub 0, hosting non-stub 0, foreign token 0, browser launches 0, the AI stub answered >= 1
+#       and the hosting stub >= 1; the profile's Credential Manager records left after the clean-up 0. INFO: why the
+#       section was skipped, the profile seeded, times, the "API key saved" line, the provider, the counters.
+#       f <expected>: the gate run's observed decision equals <expected> (show, markDone or stay; required), the sweep
+#       done with 0 demo-* folders left and no demo tab; show also needs the card shown and an onboarding running,
+#       markDone OnboardingDone false at launch and true now with no card. INFO: the recomputed gate decision, the
+#       recent counts, the launch flag kind.
+#       Prints each check, then "check-onboarding: PASS|FAIL"; exits 1 on any FAIL or a missing or unreadable file, 2
+#       on bad arguments. The VM runs (a fresh state folder each, Histq launched with -HistqStateDir <state> and):
+#       a: -HistqOnboarding welcome -HistqOnboardingProbe walk from a launch whose PATH, ProgramFiles,
+#       ProgramFiles(x86), LOCALAPPDATA and USERPROFILE point at an empty folder (-HistqGitSearch none, which empties
+#       the search list whatever the environment, only as a fallback when the app does not start that way); b, c, d:
+#       one run with -HistqOnboarding welcome -HistqOnboardingProbe walk (every walk ends with the Skip onboarding
+#       part; there is no separate skipall mode); e: a walk run with -HistqGitHubStub YES -HistqAIStub YES
+#       -HistqKeychain memory added, on a fresh state folder, with the pr-stub-repo fixture's hosted repositories in
+#       C:\HistqQA\data\m8-pr-stub\hosted (the same run grades b, c and d too; without the three flags the section is
+#       skipped and e FAILs); f show: -HistqOnboarding auto -HistqOnboardingProbe gate on
+#       an empty state folder; f markDone: the same with preferences.json {"recentRepos":["<a repo folder>"]} seeded;
+#       the kill row: -HistqOnboarding tour, a demo-* folder seen in <state>\Onboarding, Stop-Process, then the f show
+#       launch again on the same state folder. Exit 0 when every step ran, 1 otherwise, 2 refused, 3 watchdog. Fetch
+#       <state>\Probes, grade it here.
+#   windows/scripts/qa-data.sh check-tour <json|dir> [--tour-id <id>]
+#       Grades a -HistqOnboardingProbe tour run (QaOnboardingRun, M12 task 7.5, gate T1): the onboarding.json given, or
+#       in <dir> or <dir>/Probes (or a file literally named "Probes\onboarding.json"). Needs a readable JSON object, not
+#       refused, ok true with failedStep null, mode tour, launch flag kind tour. A missing key FAILs. Checks: the context
+#       recorded (layout, tab position, Show AI features, workspace window) and the stop list exactly the one its rules
+#       give (the Mac order; workspaceMenu only in a workspace window; tabStrip on top XOR verticalTabs on the left; no
+#       sidebar / detail / staging / commitBox stop in focus, all of them otherwise); the first stop: the list's first,
+#       or with --tour-id <id> the stop that id names or, when the context leaves it out, the next one the list has (0
+#       for an unknown id; the run's launchStop must be that id, or "unknown"; without --tour-id it must be a plain
+#       tour run); every stop from there shown in order, none skipped, with its index and the list's count; per stop
+#       (and after each resize step): the target rect non-empty, the hole = the target inflated by the run's
+#       holePadding within +-1 epx on every edge, the target = a fresh SpotlightTargets.RectOf read on a later frame and
+#       (when the target is one element) = the element's TransformToVisual, both within +-1 epx, the popover rect and
+#       the popover's own bounds inside the window's size (>= 0, <= size) and equal within +-1, the stop's context the
+#       run's; the mid-tour resize on the graph stop (else the last one shown): the window smaller, then its size back
+#       (+-1), maximized again when it was; the demo's HEAD, for-each-ref digest and count, index presence, size,
+#       modified time and digest the same before the first stop and after the last; Done on the last stop reached the
+#       finish step with the spotlight down, the card's title and the demo tab closed; then Back on a fresh tour's first
+#       stop (the tour restarted from the finish step on the list's first stop, a demo folder and tab there before)
+#       went to fadeWorktrees (the step before the tour), already current as the spotlight went down, the card showing
+#       it, the demo tab closed and 0 demo-* folders left (polled up to 10 s). INFO: settle frames and ms, Next ms, the
+#       scale, the window position, the parts of a multi-part target. Prints each check, then "check-tour: PASS|FAIL";
+#       exits 1 on any FAIL or a missing or unreadable file, 2 on bad arguments. The VM runs (a fresh state folder
+#       each, preferences.json seeded without a BOM, Histq launched with -HistqStateDir <state> -HistqOnboarding tour
+#       -HistqOnboardingProbe tour): classic + top tabs {"autoFetchMinutes":0}; left tabs
+#       {"autoFetchMinutes":0,"tabPosition":"left"}; focus {"autoFetchMinutes":0,"layoutPreset":"focus"}; a
+#       tour:<id> run: -HistqOnboarding tour:<id>, graded with --tour-id <id>. Exit 0 when every step ran, 1
+#       otherwise, 2 refused, 3 watchdog. Fetch <state>\Probes, grade it here.
+#   windows/scripts/qa-data.sh m12-w1 <out>
+#       Builds M12 gate W1's clone remote and zips it as <out>/fx-m12-w1.zip (folder m12-w1, kept as the zip's top
+#       folder, as the other fixtures): m12-w1/remote.git, a bare repository whose HEAD is main, with 3 commits on main
+#       (fixed identity and dates, so the same on every run; no submodules, no other branch or tag) and user.name /
+#       user.email in its own config. Expand-Archive it into C:\HistqQA\data in the VM; the Welcome probe clones
+#       file:///C:/HistqQA/data/m12-w1/remote.git.
+#   windows/scripts/qa-data.sh check-welcome <json|dir>
+#       Grades a -HistqWelcomeProbe all run (QaWelcomeRun in windows/src/Histq.App/Debug/QaWelcomeRun.cs, M12 gate W1):
+#       the welcome.json given, or in <dir> or <dir>/Probes (or a file literally named "Probes\welcome.json"). Needs a
+#       readable JSON object, not refused, ok true, exit 0 and no failed step. A missing key FAILs. Rows:
+#       options: open, clone and init each picked once, each card shown in the call with the other two collapsed,
+#       still shown at the next frame (a frame came: frameMs not null) and laid out (height > 0). INFO: callMs and
+#       frameMs (never graded).
+#       url: the form's URL came from -HistqWelcomeCloneURL, a file URL, Clone pressed, outcome Cloned, the Welcome tab
+#       now holds the clone (welcome/<folder name>), HEAD main with 3 commits. INFO: elapsedMs, canStartMs.
+#       switch: Clone pressed, the other tab selected right after it, the clone ran on (two frames later still running,
+#       or already Cloned), the tab selected again, outcome Cloned, the clone in its own tab
+#       (welcome/<name>-switch), the other tab still on its repo, HEAD main with 3 commits. INFO: whether it was still
+#       running away and after the switch back, the page made again with the same form.
+#       stub: the GitHub stub on (-HistqGitHubStub YES), the form on the GitHub source, the list loaded with at least
+#       one repository, the first one picked (a local bare repository of the stub's hosted folder; pr-stub-repo's
+#       fixture), outcome Cloned, the tab holds welcome/<name>-stub. A listed link that is not https on the account's
+#       host: its pick refused when the list has one; the stub lists none, so INFO (with the https rule's own answer
+#       for an http link, INFO).
+#       init: unc (\\server\share\x) and driveRoot (C:\) refused, reasons network and driveRoot, refused before git
+#       ran (Core's refusal words), the tab still a Welcome tab, and no path in the message shown; empty and withFile
+#       created (.git), opened in their tab (welcome-init/empty-repo, welcome-init/with-file), not refused; withFile
+#       keeps keep.txt byte for byte with no other entry but .git. INFO: each case's ms and HEAD branch (git's
+#       init.defaultBranch decides it).
+#       The Clone dialog regression (M11's clonedialog row over sshd) is W1's separate row, graded by its own checker.
+#       Prints each check, then "check-welcome: PASS|FAIL"; exits 1 on any FAIL or a missing or unreadable file, 2 on
+#       bad arguments. The VM run: a QA build, fx-m12-w1.zip expanded in C:\HistqQA\data, pr-stub-repo's fixture made
+#       (its hosted bare repositories), a fresh state folder, Histq launched with -HistqStateDir <state>
+#       -HistqGitHubStub YES -HistqWelcomeCloneURL file:///C:/HistqQA/data/m12-w1/remote.git -HistqWelcomeFolderName
+#       w1-clone -HistqWelcomeProbe all (optionally -HistqWelcomeRepoQuery dotfiles). Exit 0 when every step ran, 1
+#       otherwise, 2 refused, 3 watchdog. Fetch <state>\Probes, grade it here.
 #   windows/scripts/qa-data.sh exit-m10-plan [results-dir]
 #       Prints the M10 exit run for the Windows VM (default results-dir ~/Downloads/HistqQA-probes/m10/exit): the First
 #       line, Setup (S1 the lock, S2 the VM's status, S3 du of C:\HistqQA and C:\Build\Histq, the Histq processes
@@ -1617,11 +1758,86 @@
 #       entry (but .DS_Store, a WARN), a file or a link, is refused, nothing graded; a missing run is a FAIL (an empty
 #       folder fails every run row). Prints each check's lines, PASS or FAIL per row and "exit-m11: PASS|FAIL, n of m
 #       passed"; exits 1 on any FAIL, missing run or refused folder, 2 on bad arguments.
+#   windows/scripts/qa-data.sh exit-m12-plan [results-dir]
+#       Prints the M12 exit run for the Windows VM (default results-dir ~/Downloads/HistqQA-probes/m12/exit), its rows
+#       numbered: the First line, Setup (S1 the lock, S2 the VM's status and its 1512x897@1x display, S3 du of C:\HistqQA
+#       and C:\Build\Histq, the Histq processes started from C:\HistqQA\builds stopped and the VM emptied of earlier
+#       M12, M11, M10 and M9 runs, copies and runners, S4 the fixtures made in one go on the Mac (the perf zips copied
+#       first from ~/Downloads/HistqQA-data when they are there; fixtures ops, conflicts and avatars with the
+#       terminal-*.txt files; m12-w1; ai-fixture --canary --keep-canary: fx-ai-canary.zip and m9-12-canary.ps1 paired
+#       with M9's ~/Downloads/HistqQA-probes/m9/canary.txt, never made again and never copied into the VM;
+#       perf-fixtures; pr-stub-repo; exit-m10-script, exit-m11-script and exit-m12-script: the runners m10-run.ps1,
+#       m11-run.ps1 and m12-run.ps1) with a pairing line, S5 the copy, S6 the copies checked, the Histq/ credentials
+#       listed (cmdkey's own list checked first), sshd's state and SHA-256 of each copy, S7 the Mac's hashes), then the
+#       Release block first, only while no other Windows guest runs (perf rule: R1 vm-build.sh -Configuration Release,
+#       R2 the install; exit-m9's M4 perf runs on classic and on the stacked preset with the blame walk on 8 runs graded
+#       on its warm median (check-tool --warm), gate B1 twice per preset with phase 1's walk alone (stacked seeded as
+#       preferences.json {"layoutPreset":"stacked"}), M10's cat5mb case), then
+#       the Debug block last (D1 vm-build.sh -Arch both -Test, its log the m12-vmbuild row; D2 the install; gate O1 a with
+#       PATH, ProgramFiles, ProgramFiles(x86), LOCALAPPDATA and USERPROFILE pointed at an empty folder and
+#       -HistqGitSearch none, O1 b-e in one walk on the GitHub and AI stubs with pr-stub-repo's hosted repositories, O1 f
+#       show, markDone and the kill row; gate W1 and its Clone dialog regression, M11's m11-clonedialog row over sshd with
+#       SSHD IN and SSHD OUT around it; gate T1 classic with top tabs, left tabs, focus and tour:graph; the K1 rerun on
+#       fx-ops; every M10 terminal case (m10-run.ps1; buttons holds the Start placeholder's toggle); M11's drop menus
+#       alone and with a linked worktree and its Settings reveal-all (m11-run.ps1); exit-m9's m9-6-save-key,
+#       m9-6-load-models (the models popup of M12 phase 4.4) and m9-12-general-apply (a General setting card with the
+#       canary); then the real-input sessions on the Debug build: the onboarding's keys, refusals, tour and entry points,
+#       Welcome Clone and Init, Shift+F10 in the conflict editor, M10's full real-key list with the Win+M and caption
+#       Minimize focus rows and one real Open in Terminal launch closed afterwards, exit-m8's click-menus with a drag
+#       over a "+1" row, and exit-m8's click-github, click-gitlab, click-bitbucket and click-avatars; each session's
+#       items numbered and its result file's form). Each run: its needs, a PowerShell line, a fetch line (its zip in
+#       C:\HistqQA\m12\out, C:\HistqQA\m11\out or C:\HistqQA\m10\out unzipped as <results-dir>/<name>/ by unzip-run), a
+#       crash.log line and its stand-alone grader line. Then Cleanup, whose first three lines are graded rows, their
+#       output saved as <results-dir>/<row>/output.txt: m12-crash (C1 crash.log, processes and a key and token grep),
+#       m12-cmdkey (C2 no Histq/ target in Credential Manager, cmdkey's own list checked first), m12-sshd (C3 the Histq
+#       processes started from C:\HistqQA\builds stopped, every run's and session's folders, fixtures, runners, the
+#       pr-stub and m12-w1 fixtures and the installed build removed (exit 1 first, nothing removed, while SSHD IN's
+#       C:\HistqQA\m11-ssh is left), sshd Stopped and Manual or exit 1, both du lines); then the exit-m12 line, C4 the
+#       build output with diskUsedGB, C5 the lock, the incoming folder, the fetched captures and the Mac's
+#       ~/Downloads/HistqQA-data/m12-exit; and what is checked by hand. Every recursive delete goes through
+#       Remove-QaTree (rd /s /q, never into a junction). A results-dir that is empty, /, $HOME or holds a single quote is
+#       refused (exit 2).
+#   windows/scripts/qa-data.sh exit-m12-script
+#       Prints the M12 exit run's runner (PowerShell 5, ASCII), copied to C:\HistqQA\data\m12-run.ps1 and run as
+#       powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\HistqQA\data\m12-run.ps1 -Name <run> for every
+#       exit-m12-plan row of m12-run.ps1 (perf, B1, O1, W1, T1 and the K1 rerun; the rows m11-run.ps1, m10-run.ps1 and
+#       exit-m9's lines already run keep those runners): it empties the run's root C:\HistqQA\m12\<name>, its state folder
+#       C:\HistqQA\state\<name> and its zip, makes the setup (a fixture copy, index refreshed; pr-stub-repo's fixture
+#       made with -State on the run's folder for the O1 walk and W1; fx-m12-w1.zip expanded in C:\HistqQA\data for W1),
+#       seeds preferences.json without a BOM ({"autoFetchMinutes":0}; a tour context's tabPosition left or layoutPreset
+#       focus; markDone's one recent folder; none for the empty gate rows, O1 a and a classic perf run;
+#       {"layoutPreset":"stacked"} for a stacked perf run), runs the installed C:\HistqQA\builds\arm64\Histq.exe with
+#       -Wait (O1 a through a ProcessStartInfo whose PATH, ProgramFiles, ProgramFiles(x86), LOCALAPPDATA and USERPROFILE
+#       point at an empty folder; the kill row: -HistqOnboarding tour until a demo-* folder shows, killed by its PID,
+#       then the run's gate launch on the same state folder and Probes\kill.txt with the demo folders before and after),
+#       zips Probes, Logs and preferences.json to C:\HistqQA\m12\out\<name>.zip, removes the run's root and exits with
+#       Histq's code.
+#   windows/scripts/qa-data.sh exit-m12 <results-dir> [--canary <file>] [--fixtures <dir>] [--baseline <dir>]
+#       Grades the M12 exit run's results, named as exit-m12-plan names them (each a folder): canary-pairing (the canary
+#       file, default ~/Downloads/HistqQA-probes/m9/canary.txt, is in fx-ai-canary.zip's canary-private.txt in
+#       --fixtures, default ~/Downloads/HistqQA-data/m12-exit), then one row per run: no Logs/crash.log and the run's
+#       probe file there; a perf run its planned fields (aiBubbleShown true, aiChatGenerating false) and exit-m4's gates
+#       (check-tool 160 for the file history, the blame on its warm median: check-tool 100 --warm, the recolour median
+#       350), a B1 run its spec and check-tool 100 --warm; check-onboarding a on O1 a, b, c, d and e on the walk, f show,
+#       f markDone, and f show plus Probes/kill.txt (a demo folder before the kill, 0 after the relaunch) on the kill
+#       row; check-welcome; check-tour [--tour-id graph]; check-shortcuts; a reused row as exit-m11 grades it (a terminal
+#       case: its shell and check-terminal --case; check-settings; check-graph [--worktree ops-wt]; exit-m6's clonedialog
+#       checks; an AI row as exit-m9 grades it); m12-vmbuild's vm-build.log ("==> arm64 app OK", "==> x64 app OK", the
+#       Histq.Core.Tests and Histq.Platform.Tests "Passed!" summaries with Failed 0 and Passed > 0, no "Failed!" one; the
+#       counts INFO); a real-input session's result.txt ("session: <name>", one "layout:" line, "crash: none", exactly
+#       one "PASS <n>: <evidence>" of at least 10 characters for each of its numbered items, no FAIL, DEVIATION or other
+#       PASS line); m12-crash's output.txt ("scanned", no crash.log, process or key and token line), m12-cmdkey's
+#       ("cmdkey: <n> line(s)", "no Histq/ target") and m12-sshd's ("sshd: Stopped, Manual", "clean"); then
+#       canary-whole-run (check-ai-canary --whole-run over the folder, the AI rows named) and leak-grep over the whole
+#       folder. --baseline is taken for exit-m11's call shape and not read (M12 has no layout gate). A folder holding any
+#       other entry (but .DS_Store, a WARN), a file or a link, is refused, nothing graded; a missing run is a FAIL (an
+#       empty folder fails every row). Prints each check's lines, PASS or FAIL per row and "exit-m12: PASS|FAIL, n of m
+#       passed"; exits 1 on any FAIL, missing run or refused folder, 2 on bad arguments.
 set -euo pipefail
 
 die() { echo "qa-data: $*" >&2; exit 1; }
 usage() {
-  echo "usage: qa-data.sh fixtures [out] [name...] | perf-fixtures [out] | check-tool <tool-walk.json> <limitMs>" \
+  echo "usage: qa-data.sh fixtures [out] [name...] | perf-fixtures [out] | check-tool <tool-walk.json> <limitMs> [--warm]" \
     "| check-conflict <conflict-run.json> <limitMs> | check-conflict-writes <conflict-run.json> [--chooser <kind>]" \
     "| check-rebase <rebase-run.json> | check-activity <activity-log.json> [--secret <text>]... <title>..." \
     "| check-longline <long-line.json> <conflict-run.json> <limitMs>" \
@@ -1639,7 +1855,9 @@ usage() {
     "| check-sync <sync.json> <name> | check-toasts <toasts.json> | check-html <html-run.json> [--interactive]" \
     "| check-terminal-gate <dir> | check-terminal <dir> --case <case> | check-layout <dir> [--baseline <dir>] [--matrix]" \
     "| check-shortcuts <dir> | check-prefs-live <dir> | check-settings <dir> | check-palette <dir> | check-diff <dir>" \
-    "| check-graph <dir> [--worktree <folder>]" \
+    "| check-graph <dir> [--worktree <folder>] | check-onboarding <json|dir> <a|b|c|d|e|f> [show|markDone|stay]" \
+    "| check-tour <json|dir> [--tour-id <id>]" \
+    "| m12-w1 <out> | check-welcome <json|dir>" \
     "| check-rows <fixture> <rows.json> | check-scroll <scroll.json|diffscroll.json> | dump <n> [out]" \
     "| check <spike.json> [n] | exit-m4 <results-dir> | exit-m4-plan [results-dir]" \
     "| exit-m5 <results-dir> | exit-m5-plan [results-dir] | exit-m6 <results-dir> | exit-m6-plan [results-dir]" \
@@ -1647,7 +1865,8 @@ usage() {
     "| exit-m9 <results-dir> [--canary <file>] [--fixtures <dir>] | exit-m9-plan [results-dir]" \
     "| exit-m10 <results-dir> [--canary <file>] [--fixtures <dir>] | exit-m10-plan [results-dir] | exit-m10-script" \
     "| exit-m11 <results-dir> [--canary <file>] [--fixtures <dir>] [--baseline <dir>] | exit-m11-plan [results-dir]" \
-    "| exit-m11-script" >&2
+    "| exit-m11-script | exit-m12 <results-dir> [--canary <file>] [--fixtures <dir>] [--baseline <dir>]" \
+    "| exit-m12-plan [results-dir] | exit-m12-script" >&2
   exit 2
 }
 
@@ -2054,16 +2273,18 @@ PY
 )
 
 check_tool() {
-  [ $# -eq 2 ] || usage
+  [ $# -eq 2 ] || { [ $# -eq 3 ] && [ "${3:-}" = --warm ]; } || usage
   [ -f "$1" ] || die "no such file: $1"
   is_count "$2" || die "<limitMs> must be a positive number"
-  python3 -I - "$1" "$2" <<'PY'
+  python3 -I - "$1" "$2" "${3:-}" <<'PY'
 import json
 import sys
 
-path, limit = sys.argv[1], int(sys.argv[2])
+path, limit, warm = sys.argv[1], int(sys.argv[2]), sys.argv[3] == "--warm"
 with open(path, encoding="utf-8-sig") as f:
     probe = json.load(f)
+STAGES = ("select", "sizeCheckStart", "sizeCheckEnd", "bytesRead", "contentPosted", "contentShown", "firstDraw",
+          "porcelainStart", "porcelainFirstChunk")
 
 
 def number(value):
@@ -2074,13 +2295,21 @@ print(f"INFO  spec: {probe.get('spec')}  measure: {probe.get('measure')}")
 for index, run in enumerate(probe.get("runs") or [], 1):
     chunks = f" chunksDoneMs={run['chunksDoneMs']}" if "chunksDoneMs" in run else ""
     print(f"INFO  run {index}: firstRowsMs={run.get('firstRowsMs')} doneMs={run.get('doneMs')}{chunks} rows={run.get('rows')}")
+if warm:
+    for index, run in enumerate(probe.get("runs") or [], 1):
+        stages = run.get("stages") if isinstance(run.get("stages"), dict) else {}
+        text = " ".join(f"{name}={stages[name]}" for name in STAGES if name in stages)
+        print(f"INFO  run {index}{' (cold)' if run.get('cold') is True else ''} stages: {text or '-'}")
+    print(f"INFO  coldFirstRowsMs: {json.dumps(probe.get('coldFirstRowsMs'))}"
+          f"  medianFirstRowsMs (all runs): {json.dumps(probe.get('medianFirstRowsMs'))}")
 failed = False
 if probe.get("ok") is not True:
     print(f"FAIL  ok: {json.dumps(probe.get('ok'))}  error: {probe.get('error')}")
     failed = True
-median = number(probe.get("medianFirstRowsMs"))
+key = "warmMedianFirstRowsMs" if warm else "medianFirstRowsMs"
+median = number(probe.get(key))
 ok = median is not None and median <= limit
-print(f"{'PASS' if ok else 'FAIL'}  medianFirstRowsMs <= {limit}: {json.dumps(probe.get('medianFirstRowsMs'))}")
+print(f"{'PASS' if ok else 'FAIL'}  {key} <= {limit}: {json.dumps(probe.get(key))}")
 sys.exit(1 if failed or not ok else 0)
 PY
 }
@@ -9993,7 +10222,6 @@ import sys
 folder = sys.argv[1]
 MISSING = object()
 failed = False
-PENDING = {"createBranch", "openInTerminal"}
 # The default keys (KeyBindings.cs Defaults, Display form): Global commands resolve at the root.
 GLOBAL = {
     "settings": ["Ctrl+,"], "keyboardShortcuts": ["Ctrl+/"], "commandPalette": ["Ctrl+K", "Ctrl+P"],
@@ -10022,8 +10250,9 @@ FIXED = {"Ctrl+Z": "undo", "Ctrl+Y": "redo", "Ctrl+Shift+Z": "redo", "Ctrl+Q": "
 TERMINAL = {"Ctrl+`": "toggleTerminal", "Ctrl+Tab": "nextTab", "Ctrl+Shift+Tab": "previousTab",
             "Ctrl+Shift+N": "newWindow", "Ctrl+Shift+T": "reopenClosedTab", "Ctrl+Shift+W": "closeWindow",
             "Ctrl+,": "settings", **{f"Ctrl+{n}": f"tab{n}" for n in range(1, 10)},
-            "Ctrl+W": None, "Ctrl+C": None, "Ctrl+T": None, "Ctrl+Z": None, "F10": None}
-TEXT = {"Ctrl+Alt+F": None, "Ctrl+Alt+J": None, "Ctrl+Z": None, "Ctrl+F": "find", "Ctrl+S": "save"}
+            "Ctrl+W": None, "Ctrl+C": None, "Ctrl+T": None, "Ctrl+Z": None, "F10": None, "Ctrl+B": None}
+TEXT = {"Ctrl+Alt+F": None, "Ctrl+Alt+J": None, "Ctrl+Alt+T": None, "Ctrl+Z": None, "Ctrl+F": "find",
+        "Ctrl+S": "save"}
 
 
 def v(value, limit=300):
@@ -10105,15 +10334,13 @@ for r in section("commands"):
         continue
     seen.add(key)
     want, got = expected[key], r.get("resolved", MISSING)
+    # Every command is live since M12 task 3.2: a row still marked pending fails.
     pending = r.get("pending", False) is True
-    want_pending = want is not None and want in PENDING
-    ok = got == want and got is not MISSING and pending == want_pending
+    ok = got == want and got is not MISSING and not pending
     graded += 1
     resolved_ok += ok
-    note = "resolved, handler pending" if want_pending else f"expected {show(want)}"
-    if pending != want_pending:
-        note += f", pending {show(r.get('pending', MISSING))}"
-    row(ok, f"{label}: {note}", info=want_pending)
+    note = f"expected {show(want)}" + (", pending true" if pending else "")
+    row(ok, f"{label}: {note}")
 for key in sorted(set(expected) - seen, key=str):
     row(False, f"{key[0]} {key[1]} [{key[2]}]: no row")
 total = len(expected)
@@ -10220,6 +10447,54 @@ row(after == "stacked" and isinstance(before, str) and before != "stacked",
     f"executed layoutStacked: preset {show(before)} -> {show(after)}; expected another -> stacked")
 for extra in runs:
     row(False, f"executed {v(extra, 40)}: an unexpected row")
+
+# live (M12 task 3.2): Ctrl+B and Ctrl+Alt+T run on a repo tab, the terminal launch record-only.
+live = probe.get("live", MISSING)
+LAUNCHES = {"wt.exe": ["-d", "."], "powershell.exe": ["-NoExit"]}
+
+
+def launch(name, read):
+    """A record-only launch: a known exe with exactly its fixed arguments (never a path) in the expected folder."""
+    if not isinstance(read, dict):
+        row(False, f"live {name}: an object: {show(read)}")
+        return
+    exe, args = read.get("fileName", MISSING), read.get("arguments", MISSING)
+    fixed = isinstance(exe, str) and isinstance(args, list) and LAUNCHES.get(exe) == args \
+        and all(isinstance(a, str) for a in args)
+    shown = json.dumps([v(a, 60) for a in args]) if isinstance(args, list) else show(args)
+    row(fixed, f"live {name}: {show(exe)} {shown}; expected \"wt.exe\" [\"-d\", \".\"]"
+        + (" (Windows Terminal not found: PowerShell fallback)" if fixed and exe == "powershell.exe" else ""),
+        info=fixed and exe == "powershell.exe")
+    here = read.get("workingDirectoryIsRepo", MISSING)
+    row(here is True, f"live {name} workingDirectoryIsRepo: {show(here)}, expected true")
+
+
+if not isinstance(live, dict):
+    row(False, f"live: an object: {show(live)}")
+else:
+    for key, want in (("createBranchResolved", "createBranch"), ("createBranchFormShown", True),
+                      ("openInTerminalResolved", "openInTerminal"), ("recordOnly", True), ("launchesTried", 0)):
+        got = live.get(key, MISSING)
+        row(got == want and got is not MISSING and type(got) is type(want),
+            f"live {key}: {show(got)}, expected {show(want)}")
+    launch("launch", live.get("launch", MISSING))
+    launch("semicolonLaunch", live.get("semicolonLaunch", MISSING))
+
+# altChord (M12 task 3.3): real Alt chords; their Alt release opens no app menu, a lone Alt's does.
+alt = probe.get("altChord", MISSING)
+if not isinstance(alt, dict):
+    row(False, f"altChord: an object: {show(alt)}")
+else:
+    for key, want in (("foreground", True), ("keysSent", True), ("releasesSeen", True), ("logoFocused", True),
+                      ("ctrlAltTLaunched", True),
+                      ("menuOpenAfterCtrlAltT", False), ("combo", "Alt+F5"), ("refusal", None),
+                      ("resolved", "nextTab"), ("menuOpenAfterAltF5", False), ("loneAltMenuOpened", True)):
+        got = alt.get(key, MISSING)
+        row(got == want and got is not MISSING and type(got) is type(want),
+            f"altChord {key}: {show(got)}, expected {show(want)}")
+    before, after = alt.get("before", MISSING), alt.get("after", MISSING)
+    row(isinstance(before, str) and isinstance(after, str) and "-1" not in (before, after) and before != after,
+        f"altChord Alt+F5 ran nextTab: tab {show(before)} -> {show(after)}; expected another tab")
 
 steps = probe.get("steps")
 print("INFO  steps: " + (", ".join(v(s, 30) for s in steps) if isinstance(steps, list) else "missing"))
@@ -10418,6 +10693,354 @@ steps = probe.get("steps")
 print("INFO  steps: " + (", ".join(v(s, 30) for s in steps) if isinstance(steps, list) else "missing"))
 print("check-settings: FAIL" if failed else "check-settings: PASS")
 sys.exit(1 if failed else 0)
+PY
+}
+
+check_onboarding() {
+  [ $# -ge 2 ] && [ $# -le 3 ] || usage
+  case "$2" in
+    a|b|c|d|e) [ $# -eq 2 ] || usage ;;
+    f) [ $# -eq 3 ] || usage
+       case "$3" in show|markDone|stay) ;; *) usage ;; esac ;;
+    *) usage ;;
+  esac
+  [ -e "$1" ] || die "no such file or folder: $1"
+  python3 -I - "$@" <<'PY'
+import json
+import os
+import re
+import sys
+
+target, which = sys.argv[1], sys.argv[2]
+expected = sys.argv[3] if len(sys.argv) > 3 else None
+MISSING = object()
+failed = False
+
+
+def v(value, limit=300):
+    """A VM value as printed (null for none): control characters blanked, at most <limit> characters."""
+    text = "null" if value is None else re.sub(r"[\x00-\x1f\x7f]", " ", str(value))
+    return text if len(text) <= limit else text[:limit] + "..."
+
+
+def show(value):
+    if value is MISSING:
+        return "missing"
+    if value is None or isinstance(value, (bool, int, float)):
+        return json.dumps(value)
+    return v(value, 80) if isinstance(value, str) else type(value).__name__
+
+
+def row(ok, text):
+    global failed
+    print(f"{'PASS' if ok else 'FAIL'}  {text}")
+    failed |= not ok
+
+
+def end():
+    print("check-onboarding: FAIL" if failed else "check-onboarding: PASS")
+    sys.exit(1 if failed else 0)
+
+
+def get(obj, key):
+    return obj.get(key, MISSING) if isinstance(obj, dict) else MISSING
+
+
+def integer(x):
+    return isinstance(x, int) and not isinstance(x, bool)
+
+
+def number(x):
+    return isinstance(x, (int, float)) and not isinstance(x, bool)
+
+
+def equals(obj, key, want, label=None):
+    got = get(obj, key)
+    row(got is want if isinstance(want, bool) or want is None else (got == want and not isinstance(got, bool)),
+        f"{label or key} {json.dumps(want)}: {show(got)}")
+
+
+# The onboarding's step ids in the order the card walks them (OnboardingModel.Step), for the order check only.
+ORDER = ["welcome", "git", "profile", "github", "clone", "ai", "tabPosition", "layout", "avatars", "rowHeight",
+         "laneColors", "fadeWorktrees", "tour", "finish"]
+name = "onboarding.json"
+if os.path.isfile(target):
+    path = target
+else:
+    path = next((p for p in (os.path.join(target, name), os.path.join(target, "Probes", name),
+                             os.path.join(target, "Probes\\" + name)) if os.path.isfile(p)), None)
+probe = None
+if path is not None:
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            probe = json.load(f)
+    except (OSError, ValueError):
+        probe = None
+if not isinstance(probe, dict):
+    print(f"FAIL  {v(target)} is or holds a readable {name} object (or Probes/{name})")
+    print("check-onboarding: FAIL")
+    sys.exit(1)
+
+print(f"INFO  row {which}" + (f", expected {expected}" if expected else ""))
+refused = get(probe, "refused")
+row(refused is False, f"not refused: {show(refused)} {v(probe.get('refusal')) if refused is True else ''}".rstrip())
+if refused is True:
+    end()
+verdict, step = get(probe, "ok"), probe.get("failedStep")
+row(verdict is True and step is None,
+    f"runner verdict ok true, failedStep null: ok {show(verdict)}, failedStep {v(step)}, error {v(probe.get('error'))}")
+mode = get(probe, "mode")
+want_mode = "gate" if which == "f" else "walk"
+row(mode == want_mode, f"mode {want_mode}: {show(mode)}")
+stages = probe.get("stages")
+print("INFO  stages: " + (", ".join(v(s, 30) for s in stages) if isinstance(stages, list) else "missing"))
+print(f"INFO  launchFlag: {show(get(probe, 'launchFlag'))}")
+walk = get(probe, "walk")
+gate = get(probe, "gate")
+if which != "f" and not isinstance(walk, dict):
+    row(False, "walk object present")
+    end()
+if which == "f" and not isinstance(gate, dict):
+    row(False, "gate object present")
+    end()
+
+if which == "a":
+    git = get(walk, "git")
+    row(isinstance(git, dict), "git step recorded")
+    git = git if isinstance(git, dict) else {}
+    equals(git, "checkEnded", True)
+    equals(git, "state", "notFound", "git state (resolved)")
+    equals(git, "uiState", "notFound", "git state (shown)")
+    equals(git, "installGuideShown", True)
+    equals(git, "downloadVisible", True, "Download Git for Windows shown")
+    equals(git, "wingetShown", True, "winget line shown")
+    equals(git, "chooseGitShown", True, "Choose git… shown")
+    equals(git, "checkAgainShown", True, "Check again shown")
+    equals(git, "recordOnly", True)
+    equals(git, "downloadClicked", True)
+    equals(git, "downloadRecorded", True, "Download click recorded (git-scm.com)")
+    equals(git, "browserLaunched", 0, "no browser launched (git step)")
+    equals(walk, "browserLaunched", 0, "no browser launched (whole run)")
+    print(f"INFO  gitMissing: {show(get(git, 'gitMissing'))}, checkMs: {show(get(git, 'checkMs'))}")
+    demo = get(walk, "demo")
+    print(f"INFO  demo: available {show(get(demo, 'available'))}, status {show(get(demo, 'status'))}")
+elif which == "b":
+    git = get(walk, "git")
+    equals(git, "state", "found", "git state (resolved)")
+    equals(git, "uiState", "found", "git state (shown)")
+    demo = get(walk, "demo")
+    row(isinstance(demo, dict), "demo recorded")
+    equals(demo, "available", True)
+    equals(demo, "status", "ready")
+    for key in ("baseIsDemoFolder", "markerPresent", "headMain", "tagV1", "worktreeFixTypo", "statusDirty",
+                "stagedIsAppSwift", "tabExists", "tabIsDemo"):
+        equals(demo, key, True)
+    merges = get(demo, "merges")
+    row(integer(merges) and merges >= 1, f"merges on main >= 1: {show(merges)}")
+    equals(demo, "stashCount", 1)
+    equals(demo, "worktreeCount", 2)
+    equals(demo, "stagedCount", 1)
+    equals(demo, "inRecents", False, "demo tab in the recent repos")
+    equals(demo, "inSavedTabs", False, "demo tab in the saved tabs")
+    # The probe leaves null fields out: a missing factsError is none.
+    fe = demo.get("factsError") if isinstance(demo, dict) else MISSING
+    row(fe is None, f"factsError null: {show(fe)}")
+    print(f"INFO  tabSelected: {show(get(demo, 'tabSelected'))}")
+elif which == "c":
+    steps = get(walk, "stepList")
+    ok_steps = isinstance(steps, list) and len(steps) >= 2 and all(isinstance(s, str) for s in steps)
+    row(ok_steps, f"step list of >= 2 ids: {', '.join(v(s, 20) for s in steps) if isinstance(steps, list) else show(steps)}")
+    print(f"INFO  startStep: {show(get(walk, 'startStep'))}")
+    at_start = get(walk, "stepListAtStart")
+    print("INFO  stepListAtStart: " + (", ".join(v(s, 20) for s in at_start) if isinstance(at_start, list) else show(at_start)))
+    if ok_steps:
+        positions = [ORDER.index(s) if s in ORDER else -1 for s in steps]
+        row(all(p >= 0 for p in positions) and positions == sorted(set(positions)),
+            "step list in the onboarding's step order, each step once")
+        row("github" in steps and "ai" in steps, "github and ai in the step list (always shown)")
+        # Graded against the walk's own reads of GitHubConnected (recorded whether or not the accounts section ran).
+        at_end = get(walk, "gitHubConnectedAtEnd")
+        row(isinstance(at_end, bool) and ("clone" in steps) == at_end,
+            f"clone in the step list as walked exactly when GitHub was connected at the end: clone "
+            f"{'in' if 'clone' in steps else 'not in'} the list, gitHubConnectedAtEnd {show(at_end)}")
+        connected_start = get(walk, "gitHubConnectedAtStart")
+        listed_start = isinstance(at_start, list) and "clone" in at_start
+        row(isinstance(connected_start, bool) and isinstance(at_start, list) and listed_start == connected_start,
+            f"clone in the step list at the start exactly when GitHub was connected at the start: clone "
+            f"{'in' if listed_start else 'not in'} the list, gitHubConnectedAtStart {show(connected_start)}")
+    want = []
+    if ok_steps:
+        want.append(("back", steps[0], steps[0]))
+        for i in range(len(steps) - 1):
+            want.append(("next", steps[i], steps[i + 1]))
+            want.append(("back", steps[i + 1], steps[i]))
+            want.append(("skip", steps[i], steps[i + 1]))
+    actions = get(walk, "actions")
+    actions = actions if isinstance(actions, list) else []
+    row(len(actions) == len(want), f"actions: {len(actions)} recorded, {len(want)} expected")
+    for index, (action, start, to) in enumerate(want):
+        got = actions[index] if index < len(actions) and isinstance(actions[index], dict) else {}
+        ok = (get(got, "action") == action and get(got, "from") == start and get(got, "expected") == to
+              and get(got, "to") == to and get(got, "asExpected") is True and get(got, "cardTitled") is True)
+        row(ok, f"{action} on {v(start, 20)} -> {v(to, 20)}: action {show(get(got, 'action'))}, from "
+                f"{show(get(got, 'from'))}, to {show(get(got, 'to'))}, cardTitled {show(get(got, 'cardTitled'))}")
+    calls = [a.get("callMs") for a in actions if isinstance(a, dict) and number(a.get("callMs"))]
+    frames = [a.get("frameMs") for a in actions if isinstance(a, dict) and number(a.get("frameMs"))]
+    print(f"INFO  callMs max {max(calls) if calls else 'n/a'}, frameMs max {max(frames) if frames else 'n/a'}, "
+          f"frames missed {sum(1 for a in actions if isinstance(a, dict) and a.get('frameMs') is None)}")
+    skip = get(walk, "skipAll")
+    row(isinstance(skip, dict), "skip onboarding recorded")
+    for key in ("doneReset", "started", "confirmShown", "confirmTitleOk", "cancelKept", "confirmShownAgain",
+                "accepted", "ended", "cardGone", "onboardingDone"):
+        equals(skip, key, True, f"skip onboarding {key}")
+    print(f"INFO  skip onboarding startStep: {show(get(skip, 'startStep'))}")
+    refusals = get(walk, "refusals")
+    refusals = refusals if isinstance(refusals, list) else []
+    for where in ("card", "tour"):
+        section = next((r for r in refusals if isinstance(r, dict) and r.get("where") == where), None)
+        row(section is not None, f"refusals on the {where} recorded")
+        if section is None:
+            continue
+        print(f"INFO  refusals on the {where}: step {show(get(section, 'step'))}")
+        keys = get(section, "keys")
+        keys = [k for k in keys if isinstance(k, dict)] if isinstance(keys, list) else []
+        for expected in ("closeTab", "newTab", "commandPalette", "undo"):
+            k = next((k for k in keys if k.get("expected") == expected), {})
+            before, after = get(k, "tabsBefore"), get(k, "tabsAfter")
+            kept = {key: get(k, key) for key in ("selectedKept", "windowsKept", "onboardingKept", "stepKept")}
+            shown = {key: get(k, key) for key in ("paletteOpen", "fileSearchOpen", "dialogOpen")}
+            ok = (get(k, "resolved") == expected and get(k, "refused") is True and get(k, "pressed") is True
+                  and integer(before) and before == after and all(x is True for x in kept.values())
+                  and all(x is False for x in shown.values()))
+            row(ok, f"{where}: {show(get(k, 'key'))} resolves to {expected}, refused, nothing changed: resolved "
+                    f"{show(get(k, 'resolved'))}, refused {show(get(k, 'refused'))}, pressed {show(get(k, 'pressed'))}, "
+                    f"tabs {show(before)} -> {show(after)}, "
+                    + ", ".join(f"{key} {show(x)}" for key, x in {**kept, **shown}.items()))
+        for expected in ("exit", "appMenu"):
+            k = next((k for k in keys if k.get("expected") == expected), {})
+            ok = get(k, "resolved") == expected and get(k, "refused") is False and get(k, "pressed") is False
+            row(ok, f"{where}: {show(get(k, 'key'))} resolves to {expected}, not refused (resolved only): resolved "
+                    f"{show(get(k, 'resolved'))}, refused {show(get(k, 'refused'))}, pressed {show(get(k, 'pressed'))}")
+elif which == "d":
+    fin = get(walk, "finish")
+    row(isinstance(fin, dict), "Start using recorded")
+    equals(fin, "onStep", "finish")
+    for key in ("ended", "cardGone", "onboardingDone", "demoTabGone"):
+        equals(fin, key, True)
+    equals(fin, "demoFoldersLeft", 0, "demo-* folders left")
+    equals(walk, "globalConfigUnchanged", True, "global git config unchanged")
+    present = get(walk, "globalConfigPresent")
+    if present is not True:
+        print(f"INFO  globalConfigPresent {show(present)}: no global git config, so unchanged is vacuous")
+    demo = get(walk, "demo")
+    if get(demo, "status") != "ready":
+        print(f"INFO  no demo was made (status {show(get(demo, 'status'))}): the folder check is vacuous")
+    print(f"INFO  callMs {show(get(fin, 'callMs'))}, frameMs {show(get(fin, 'frameMs'))}, endedMs "
+          f"{show(get(fin, 'endedMs'))}, foldersGoneMs {show(get(fin, 'foldersGoneMs'))}")
+elif which == "e":
+    acc = get(walk, "accounts")
+    row(isinstance(acc, dict), "accounts section recorded")
+    acc = acc if isinstance(acc, dict) else {}
+    equals(acc, "enabled", True, "accounts section ran (-HistqGitHubStub YES -HistqAIStub YES -HistqKeychain memory)")
+    if acc.get("skipped") is not None:
+        print(f"INFO  skipped: {show(acc.get('skipped'))}")
+    failed_part = acc.get("failedPart")
+    row(failed_part is None and acc.get("error") is None,
+        f"no failed part: failedPart {show(failed_part)}, error {v(acc.get('error'))}")
+    # (1) Before an account.
+    at_start = get(walk, "stepListAtStart")
+    row(isinstance(at_start, list) and "github" in at_start and "ai" in at_start and "clone" not in at_start,
+        "step list at the start: github and ai, no clone: "
+        + (", ".join(v(s, 20) for s in at_start) if isinstance(at_start, list) else show(at_start)))
+    equals(acc, "cloneHiddenBefore", True, "clone step hidden before the account")
+    equals(acc, "connectedBefore", False, "GitHub connected before the sign-in")
+    # (2) Add GitHub Account through the stub's device flow.
+    for key in ("addClicked", "dialogOpened", "userCodeShown", "openRecorded", "dialogClosed", "signedIn",
+                "accountListed", "gitHubConnected", "cloneShownAfter", "cloneAfterGitHub"):
+        equals(acc, key, True)
+    steps = get(walk, "stepList")
+    row(isinstance(steps, list) and "github" in steps and "clone" in steps
+        and steps.index("clone") == steps.index("github") + 1,
+        "clone right after github in the step list as walked: "
+        + (", ".join(v(s, 20) for s in steps) if isinstance(steps, list) else show(steps)))
+    # (3) The clone step.
+    clone = get(acc, "clone")
+    row(isinstance(clone, dict), "clone step recorded")
+    clone = clone if isinstance(clone, dict) else {}
+    for key in ("sourceGitHub", "listLoaded", "pickedIsHosted", "pickTaken", "cloneEnabled", "started"):
+        equals(clone, key, True, f"clone {key}")
+    listed = get(clone, "listed")
+    row(integer(listed) and listed >= 1, f"clone list has >= 1 repository: {show(listed)}")
+    pending, running = get(clone, "pendingAtEnd"), get(clone, "runningAtEnd")
+    if pending is True:
+        equals(clone, "outcome", "Cloned", "clone outcome")
+        equals(clone, "openedInTab", True, "the clone opened in a tab after Start using")
+        print(f"INFO  inRecents {show(get(clone, 'inRecents'))}, openMs {show(get(clone, 'openMs'))}")
+    elif running is True:
+        adopted, opened = get(clone, "adoptedByWelcome"), get(clone, "openedInTab")
+        after = get(clone, "openedAfterAdoption")
+        row((adopted is True and after is True) or (adopted is False and opened is True),
+            f"the running clone adopted by a Welcome tab and opened there once done (or, ended just before Start "
+            f"using, opened in a tab): adoptedByWelcome {show(adopted)}, openedAfterAdoption {show(after)}, "
+            f"openedInTab {show(opened)}")
+        print(f"INFO  openMs {show(get(clone, 'openMs'))}")
+    else:
+        row(False, f"the clone went through or still ran at the end: pendingAtEnd {show(pending)}, runningAtEnd "
+                   f"{show(running)}, outcome {show(get(clone, 'outcome'))}")
+    print(f"INFO  clone: outcome {show(get(clone, 'outcome'))}, elapsedMs {show(get(clone, 'elapsedMs'))}, listMs "
+          f"{show(get(clone, 'listMs'))}, shown {show(get(clone, 'shown'))}, pendingAtStep "
+          f"{show(get(clone, 'pendingAtStep'))}, runningAtStep {show(get(clone, 'runningAtStep'))}")
+    # (4) The AI key.
+    key = get(acc, "aiKey")
+    row(isinstance(key, dict), "AI key step recorded")
+    key = key if isinstance(key, dict) else {}
+    for k in ("memoryKeychain", "keysLoaded", "keyGoneBeforeSave", "keyBoxShown", "saveEnabled", "saveClicked",
+              "keyBoxEmptied", "saved", "keyStoredInMemoryKeychain"):
+        equals(key, k, True, f"AI key {k}")
+    print(f"INFO  AI key: provider {show(get(key, 'provider'))}, providerSet {show(get(key, 'providerSet'))}, "
+          f"showFeatures {show(get(key, 'showFeatures'))}, savedShown {show(get(key, 'savedShown'))}, saveMs "
+          f"{show(get(key, 'saveMs'))}")
+    # Requests.
+    req = get(acc, "requests")
+    row(isinstance(req, dict), "request counts recorded")
+    req = req if isinstance(req, dict) else {}
+    equals(req, "aiNonStub", 0, "AI non-stub requests")
+    equals(req, "hostingNonStub", 0, "hosting non-stub requests")
+    equals(req, "foreignToken", 0, "hosting requests with a foreign token")
+    equals(req, "browserLaunched", 0, "browser launches")
+    for k in ("aiAnswered", "hostingAnswered"):
+        n = get(req, k)
+        row(integer(n) and n >= 1, f"{k} >= 1: {show(n)}")
+    print(f"INFO  requests: hostingRefused {show(get(req, 'hostingRefused'))}, hostingBypassed "
+          f"{show(get(req, 'hostingBypassed'))}")
+    # The sign-in's token left nothing in Credential Manager.
+    equals(acc, "credentialsLeft", 0, "the profile's Credential Manager records left")
+    print(f"INFO  profileSeeded {show(get(acc, 'profileSeeded'))}, signInMs {show(get(acc, 'signInMs'))}, "
+          f"credentialsDeleted {show(get(acc, 'credentialsDeleted'))}, cleanupWin32Error "
+          f"{show(acc.get('cleanupWin32Error'))}")
+else:
+    decision = get(gate, "decision")
+    row(decision == expected, f"gate decision {expected}: {show(decision)}")
+    equals(gate, "sweepDone", True)
+    equals(gate, "demoFoldersLeft", 0, "demo-* folders left after the sweep")
+    equals(gate, "demoTabs", 0, "demo tabs")
+    if expected == "show":
+        equals(gate, "cardShown", True)
+        equals(gate, "onboardingRunning", True)
+    elif expected == "markDone":
+        equals(gate, "doneAtLaunch", False)
+        equals(gate, "onboardingDone", True)
+        equals(gate, "cardShown", False)
+        equals(gate, "onboardingRunning", False)
+    else:
+        equals(gate, "cardShown", False)
+        equals(gate, "onboardingRunning", False)
+    computed = get(gate, "computed")
+    print(f"INFO  computed {show(computed)} ({'agrees' if computed == decision else 'differs'}), doneAtLaunch "
+          f"{show(get(gate, 'doneAtLaunch'))}, onboardingDone {show(get(gate, 'onboardingDone'))}, recentRepos "
+          f"{show(get(gate, 'recentRepos'))}, recentWorkspaces {show(get(gate, 'recentWorkspaces'))}, decisionMs "
+          f"{show(get(gate, 'decisionMs'))}")
+end()
 PY
 }
 
@@ -10853,6 +11476,610 @@ steps = probe.get("steps")
 print("INFO  steps: " + (", ".join(v(s, 30) for s in steps) if isinstance(steps, list) else "missing"))
 print("check-graph: FAIL" if failed else "check-graph: PASS")
 sys.exit(1 if failed else 0)
+PY
+}
+
+# m12-w1 <out>: gate W1's clone remote, m12-w1/remote.git (a bare repo, HEAD main, 3 commits, its own identity),
+# zipped as <out>/fx-m12-w1.zip; prints the zip.
+m12_w1() {
+  [ $# -eq 1 ] || usage
+  local out="$1"
+  mkdir -p "$out"
+  qa_tmp="$(mktemp -d "${TMPDIR:-/tmp}/histq-qa-m12-w1.XXXXXX")"
+  local top="$qa_tmp/m12-w1" work="$qa_tmp/work"
+  mkdir -p "$top" "$work" "$qa_tmp/home"
+  (
+    unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES \
+      GIT_COMMON_DIR GIT_NAMESPACE GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_TEMPLATE_DIR XDG_CONFIG_HOME
+    export HOME="$qa_tmp/home" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 TZ=UTC LC_ALL=C
+    export GIT_AUTHOR_NAME="Histq Fixture" GIT_AUTHOR_EMAIL="fixture@histq.invalid"
+    export GIT_COMMITTER_NAME="Histq Fixture" GIT_COMMITTER_EMAIL="fixture@histq.invalid"
+    export GIT_CONFIG_COUNT=2 \
+      GIT_CONFIG_KEY_0=commit.gpgSign GIT_CONFIG_VALUE_0=false \
+      GIT_CONFIG_KEY_1=gc.auto GIT_CONFIG_VALUE_1=0
+    local bare="$top/remote.git"
+    git init -q --bare "$bare"
+    git -C "$bare" symbolic-ref HEAD refs/heads/main
+    git -C "$bare" config user.name "Histq QA"
+    git -C "$bare" config user.email "qa@histq.invalid"
+    # The Mac's own settings, meaningless in the VM's copy.
+    git -C "$bare" config --unset core.ignorecase || true
+    git -C "$bare" config --unset core.precomposeunicode || true
+    cd "$work"
+    git init -q
+    git symbolic-ref HEAD refs/heads/main
+    git config core.autocrlf false
+    local t=1767355200 i
+    for i in 1 2 3; do
+      t=$((t + 3600))
+      printf 'Histq W1 remote, commit %s\n' "$i" >README.md
+      printf 'line %s\n' "$i" >"file-$i.txt"
+      git add README.md "file-$i.txt"
+      GIT_AUTHOR_DATE="$t +0000" GIT_COMMITTER_DATE="$t +0000" git commit -q -m "W1 commit $i"
+    done
+    git push -q "$bare" main
+    [ "$(git -C "$bare" rev-list --count main)" = 3 ] || die "m12-w1: not 3 commits on main"
+    [ "$(git -C "$bare" symbolic-ref HEAD)" = refs/heads/main ] || die "m12-w1: HEAD is not main"
+    [ "$(git -C "$bare" for-each-ref '--format=%(refname)' | tr '\n' ' ')" = "refs/heads/main " ] \
+      || die "m12-w1: refs other than main"
+    [ -z "$(git -C "$bare" ls-tree -r --name-only main -- .gitmodules)" ] || die "m12-w1: a .gitmodules"
+  )
+  zip_fixture "$top" "$out/fx-m12-w1.zip"
+}
+
+check_tour() {
+  [ $# -eq 1 ] || [ $# -eq 3 ] || usage
+  local tour_id=""
+  if [ $# -eq 3 ]; then
+    [ "$2" = "--tour-id" ] || usage
+    [[ "$3" =~ ^[A-Za-z]+$ ]] || usage
+    tour_id="$3"
+  fi
+  [ -e "$1" ] || die "no such file or folder: $1"
+  python3 -I - "$1" "$tour_id" <<'PY'
+import json
+import os
+import re
+import sys
+
+target, tour_id = sys.argv[1], (sys.argv[2] or None)
+MISSING = object()
+TOL = 1.0
+failed = False
+
+
+def v(value, limit=300):
+    """A VM value as printed (null for none): control characters blanked, at most <limit> characters."""
+    text = "null" if value is None else re.sub(r"[\x00-\x1f\x7f]", " ", str(value))
+    return text if len(text) <= limit else text[:limit] + "..."
+
+
+def show(value):
+    if value is MISSING:
+        return "missing"
+    if value is None or isinstance(value, (bool, int, float)):
+        return json.dumps(value)
+    if isinstance(value, str):
+        return v(value, 80)
+    if is_rect(value):
+        return f"({value['x']}, {value['y']}, {value['w']} x {value['h']})"
+    if is_size(value):
+        return f"{value['w']} x {value['h']}"
+    return type(value).__name__
+
+
+def row(ok, text):
+    global failed
+    print(f"{'PASS' if ok else 'FAIL'}  {text}")
+    failed |= not ok
+
+
+def end():
+    print("check-tour: FAIL" if failed else "check-tour: PASS")
+    sys.exit(1 if failed else 0)
+
+
+def get(obj, key):
+    return obj.get(key, MISSING) if isinstance(obj, dict) else MISSING
+
+
+def number(x):
+    return isinstance(x, (int, float)) and not isinstance(x, bool)
+
+
+def integer(x):
+    return isinstance(x, int) and not isinstance(x, bool)
+
+
+def is_rect(r):
+    return isinstance(r, dict) and all(number(r.get(k)) for k in ("x", "y", "w", "h"))
+
+
+def is_size(s):
+    return isinstance(s, dict) and all(number(s.get(k)) for k in ("w", "h"))
+
+
+def edges(r):
+    return (r["x"], r["y"], r["x"] + r["w"], r["y"] + r["h"])
+
+
+def near(a, b, tol=TOL):
+    return is_rect(a) and is_rect(b) and all(abs(p - q) <= tol + 1e-9 for p, q in zip(edges(a), edges(b)))
+
+
+def inflated(r, pad):
+    return {"x": r["x"] - pad, "y": r["y"] - pad, "w": r["w"] + 2 * pad, "h": r["h"] + 2 * pad}
+
+
+def inside(r, size):
+    eps = 0.01
+    return (is_rect(r) and is_size(size) and r["x"] >= -eps and r["y"] >= -eps
+            and r["x"] + r["w"] <= size["w"] + eps and r["y"] + r["h"] <= size["h"] + eps)
+
+
+# Every stop's target in tour order (TourStops.Order), those a context leaves out too.
+ORDER = ["repoMenu", "workspaceMenu", "branchMenu", "profile", "sync", "branchActions", "history", "tabStrip",
+         "verticalTabs", "sidebarRefs", "sidebarStashesWorktrees", "sidebarPRs", "graph", "detail", "wipRow",
+         "staging", "commitBox", "terminal", "search"]
+# The stops Focus leaves out (the sidebar's, the detail panel's and the WIP panel's).
+SIDE = {"sidebarRefs", "sidebarStashesWorktrees", "sidebarPRs", "detail", "staging", "commitBox"}
+
+
+def expected_stops(context):
+    left = context["tabPosition"] == "left"
+    focus = context["layout"] == "focus"
+    out = []
+    for stop in ORDER:
+        if stop == "workspaceMenu" and not context["hasWorkspace"]:
+            continue
+        if stop == "tabStrip" and left or stop == "verticalTabs" and not left:
+            continue
+        if stop in SIDE and focus:
+            continue
+        out.append(stop)
+    return out
+
+
+def index_of(stop_id, stops):
+    """TourStops.IndexOf: the stop the id names or, when the context left it out, the first one after it; 0 for an
+    unknown id or when none follows."""
+    if stop_id not in ORDER:
+        return 0
+    after = set(ORDER[ORDER.index(stop_id):])
+    return next((i for i, s in enumerate(stops) if s in after), 0)
+
+
+name = "onboarding.json"
+if os.path.isfile(target):
+    path = target
+else:
+    path = next((p for p in (os.path.join(target, name), os.path.join(target, "Probes", name),
+                             os.path.join(target, "Probes\\" + name)) if os.path.isfile(p)), None)
+probe = None
+if path is not None:
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            probe = json.load(f)
+    except (OSError, ValueError):
+        probe = None
+if not isinstance(probe, dict):
+    print(f"FAIL  {v(target)} is or holds a readable {name} object (or Probes/{name})")
+    print("check-tour: FAIL")
+    sys.exit(1)
+
+print("INFO  tour run" + (f", --tour-id {tour_id}" if tour_id else ""))
+refused = get(probe, "refused")
+row(refused is False, f"not refused: {show(refused)} {v(probe.get('refusal')) if refused is True else ''}".rstrip())
+if refused is True:
+    end()
+verdict, step = get(probe, "ok"), probe.get("failedStep")
+row(verdict is True and step is None,
+    f"runner verdict ok true, failedStep null: ok {show(verdict)}, failedStep {v(step)}, error {v(probe.get('error'))}")
+row(get(probe, "mode") == "tour", f"mode tour: {show(get(probe, 'mode'))}")
+row(get(probe, "launchFlag") == "tour", f"launchFlag tour: {show(get(probe, 'launchFlag'))}")
+stages = probe.get("stages")
+print("INFO  stages: " + (", ".join(v(s, 30) for s in stages) if isinstance(stages, list) else "missing"))
+tour = get(probe, "tour")
+if not isinstance(tour, dict):
+    row(False, "tour object present")
+    end()
+
+# The context and the stop list it gives.
+pad = get(tour, "holePadding")
+row(number(pad) and pad > 0, f"holePadding > 0: {show(pad)}")
+pad = pad if number(pad) else 0
+context = get(tour, "context")
+context_ok = (isinstance(context, dict) and get(context, "layout") in ("classic", "stacked", "columns", "focus")
+              and get(context, "tabPosition") in ("top", "left")
+              and isinstance(get(context, "showsAI"), bool) and isinstance(get(context, "hasWorkspace"), bool))
+row(context_ok, "context recorded (layout, tabPosition, showsAI, hasWorkspace): "
+    + (", ".join(f"{k} {show(get(context, k))}" for k in ("layout", "tabPosition", "showsAI", "hasWorkspace"))
+       if isinstance(context, dict) else show(context)))
+if not context_ok:
+    end()
+print(f"INFO  scale {show(get(tour, 'scale'))}, start step {show(get(tour, 'startStep'))}, demo "
+      f"{show(get(tour, 'demoStatus'))}, window position "
+      + (f"{tour['windowPosition'].get('x')},{tour['windowPosition'].get('y')}"
+         if isinstance(get(tour, 'windowPosition'), dict) else "missing"))
+stop_list = get(tour, "stopList")
+want_list = expected_stops(context)
+list_ok = isinstance(stop_list, list) and all(isinstance(s, str) for s in stop_list)
+row(list_ok and stop_list == want_list,
+    f"stop list matches the context rules: {', '.join(stop_list) if list_ok else show(stop_list)}"
+    + ("" if list_ok and stop_list == want_list else f" (expected {', '.join(want_list)})"))
+if not list_ok:
+    end()
+left = context["tabPosition"] == "left"
+row(("verticalTabs" in stop_list) == left and ("tabStrip" in stop_list) == (not left),
+    f"tabStrip XOR verticalTabs by tab position {context['tabPosition']}: tabStrip "
+    f"{'in' if 'tabStrip' in stop_list else 'out'}, verticalTabs {'in' if 'verticalTabs' in stop_list else 'out'}")
+side_in = [s for s in stop_list if s in SIDE]
+if context["layout"] == "focus":
+    row(not side_in, f"focus: no sidebar / detail / staging / commitBox stop: {', '.join(side_in) or 'none'}")
+else:
+    row(len(side_in) == len(SIDE), f"{context['layout']}: the sidebar / detail / staging / commitBox stops in: "
+        f"{', '.join(side_in) or 'none'}")
+
+# The first stop.
+launch_stop = tour.get("launchStop")
+start = 0
+if tour_id is not None:
+    start = index_of(tour_id, stop_list)
+    want_launch = tour_id if tour_id in ORDER else "unknown"
+    row(launch_stop == want_launch, f"launchStop {want_launch}: {show(launch_stop)}")
+else:
+    row(launch_stop is None, f"a plain tour launch (launchStop null; pass --tour-id for a tour:<id> run): "
+        f"{show(launch_stop)}")
+want_first = stop_list[start] if stop_list else None
+row(get(tour, "firstStop") == want_first and get(tour, "firstIndex") == start,
+    f"first stop {want_first} at {start}: {show(get(tour, 'firstStop'))} at {show(get(tour, 'firstIndex'))}")
+
+
+def stop_checks(stop, label, window_ctx=True):
+    sid = get(stop, "stopId")
+    t, hole, again = get(stop, "targetRect"), get(stop, "holeRect"), get(stop, "rectAgain")
+    pop, pop_actual, size = get(stop, "popoverRect"), get(stop, "popoverActual"), get(stop, "windowSize")
+    row(is_rect(t) and t["w"] > 0 and t["h"] > 0, f"{label}: target rect non-empty: {show(t)}")
+    if is_rect(t):
+        row(is_rect(hole) and near(hole, inflated(t, pad)),
+            f"{label}: hole = target + {pad} (±{TOL}): {show(hole)}")
+        row(is_rect(again) and near(again, t), f"{label}: target = a fresh read of it (±{TOL}): {show(again)}")
+        element = get(stop, "elementRect")
+        if element is MISSING or element is None:
+            print(f"INFO  {label}: no single element ({show(get(stop, 'elementParts'))} parts shown)")
+        else:
+            row(near(element, t), f"{label}: target = its element's TransformToVisual (±{TOL}): {show(element)}")
+    row(is_size(size) and size["w"] > 0 and size["h"] > 0, f"{label}: window size: {show(size)}")
+    row(inside(pop, size), f"{label}: popover inside the window: {show(pop)}")
+    if pop_actual is MISSING or pop_actual is None:
+        row(False, f"{label}: the popover's own bounds recorded")
+    else:
+        row(inside(pop_actual, size) and near(pop_actual, pop),
+            f"{label}: the popover's own bounds inside the window and = its rect (±{TOL}): {show(pop_actual)}")
+    if window_ctx:
+        row(get(stop, "contextLayout") == context["layout"]
+            and get(stop, "contextTabPosition") == context["tabPosition"],
+            f"{label}: context {context['layout']} / {context['tabPosition']}: {show(get(stop, 'contextLayout'))} / "
+            f"{show(get(stop, 'contextTabPosition'))}")
+    print(f"INFO  {label}: settled {show(get(stop, 'settled'))} in {show(get(stop, 'settleFrames'))} frames, "
+          f"{show(get(stop, 'settleMs'))} ms; Next {show(get(stop, 'nextMs'))} ms")
+    return sid
+
+
+# Every stop from the first, in order, none skipped.
+stops = get(tour, "stops")
+if not isinstance(stops, list) or not all(isinstance(s, dict) for s in stops):
+    row(False, "stops recorded")
+    end()
+walked = [get(s, "stopId") for s in stops]
+want_walked = stop_list[start:]
+row(walked == want_walked, f"stops shown, in order, none skipped: {', '.join(show(s) for s in walked)}"
+    + ("" if walked == want_walked else f" (expected {', '.join(want_walked)})"))
+for position, stop in enumerate(stops):
+    sid = get(stop, "stopId")
+    label = f"stop {show(sid)}"
+    want_index = start + position
+    row(get(stop, "index") == want_index and get(stop, "count") == len(stop_list),
+        f"{label}: index {want_index} of {len(stop_list)}: {show(get(stop, 'index'))} of {show(get(stop, 'count'))}")
+    stop_checks(stop, label)
+
+# The mid-tour resize.
+resize = get(tour, "resize")
+if not isinstance(resize, dict):
+    row(False, "mid-tour resize recorded")
+else:
+    want_at = "graph" if "graph" in walked else (walked[-1] if walked else None)
+    row(get(resize, "stopId") == want_at, f"resize on stop {want_at}: {show(get(resize, 'stopId'))}")
+    original = get(resize, "original")
+    smaller, restored = get(resize, "smaller"), get(resize, "restored")
+    print(f"INFO  resize: maximized at start {show(get(resize, 'maximizedAtStart'))}, original {show(original)}")
+    for part, label in ((smaller, "resize smaller"), (restored, "resize restored")):
+        if not isinstance(part, dict):
+            row(False, f"{label} recorded")
+            continue
+        row(get(part, "stopId") == want_at, f"{label}: still on {want_at}: {show(get(part, 'stopId'))}")
+        stop_checks(part, label)
+    if is_size(original) and isinstance(smaller, dict) and is_size(get(smaller, "windowSize")):
+        s = smaller["windowSize"]
+        row(s["w"] <= original["w"] + TOL and s["h"] <= original["h"] + TOL
+            and (s["w"] < original["w"] - TOL or s["h"] < original["h"] - TOL),
+            f"resize smaller: the window got smaller: {show(s)} from {show(original)}")
+    else:
+        row(False, f"resize smaller: window sizes recorded: {show(original)}")
+    if is_size(original) and isinstance(restored, dict) and is_size(get(restored, "windowSize")):
+        r = restored["windowSize"]
+        row(abs(r["w"] - original["w"]) <= TOL and abs(r["h"] - original["h"]) <= TOL,
+            f"resize restored: the window's size back: {show(r)}")
+    if get(resize, "maximizedAtStart") is True:
+        row(get(resize, "remaximized") is True, f"resize: maximized again: {show(get(resize, 'remaximized'))}")
+
+# No git change: HEAD, refs and index.
+before, after = get(tour, "gitBefore"), get(tour, "gitAfter")
+if not isinstance(before, dict) or not isinstance(after, dict):
+    row(False, f"git read before the first stop and after the last: {show(before)} / {show(after)}")
+else:
+    row(get(before, "error") is MISSING and get(after, "error") is MISSING,
+        f"git read without error: {show(get(before, 'error'))} / {show(get(after, 'error'))}")
+    for key in ("head", "refsDigest", "refCount", "indexExists", "indexSize", "indexMtimeTicks", "indexDigest"):
+        b, a = get(before, key), get(after, key)
+        row(b is not MISSING and b is not None and b == a,
+            f"git {key} unchanged by the tour: " + ("same" if b == a and b is not MISSING else
+                                                     f"{show(b)} -> {show(a)}"))
+
+# Done on the last stop: the finish step.
+row(get(tour, "leftBy") == "Done", f"the tour left by Done on the last stop: {show(get(tour, 'leftBy'))} "
+    f"({show(get(tour, 'leftMs'))} ms)")
+finish = get(tour, "finish")
+row(isinstance(finish, dict) and get(finish, "reached") is True and get(finish, "step") == "finish",
+    f"finish step reached: {show(get(finish, 'step'))}")
+for key, text in (("layerHidden", "the spotlight down"), ("cardTitleOk", "the card shows the finish step"),
+                  ("demoTabGone", "the demo tab closed")):
+    row(get(finish, key) is True, f"finish: {text}: {show(get(finish, key))}")
+
+# Back on a fresh tour's first stop: the step before the tour, the demo gone.
+back = get(tour, "backFromFirst")
+if not isinstance(back, dict):
+    row(False, "Back from the first stop recorded")
+    end()
+row(get(back, "restartStep") == "tour", f"back: the card's Back from finish starts the tour again: "
+    f"{show(get(back, 'restartStep'))}")
+row(get(back, "firstIndex") == 0 and get(back, "firstStop") == (stop_list[0] if stop_list else None),
+    f"back: the fresh tour on its first stop {stop_list[0] if stop_list else None}: {show(get(back, 'firstStop'))} at "
+    f"{show(get(back, 'firstIndex'))}")
+folders_before = get(back, "demoFoldersBefore")
+row(integer(folders_before) and folders_before >= 1 and get(back, "demoTabBefore") is True,
+    f"back: a demo folder and tab before Back: {show(folders_before)} folder(s), tab {show(get(back, 'demoTabBefore'))}")
+expected_step = get(back, "expectedStep")
+row(expected_step == "fadeWorktrees", f"back: the step before the tour is fadeWorktrees: {show(expected_step)}")
+row(get(back, "stepAfter") == expected_step and expected_step not in (MISSING, None),
+    f"back: Back on the first stop goes to it: {show(get(back, 'stepAfter'))} ({show(get(back, 'leftMs'))} ms)")
+row(get(back, "stepAtHide") == expected_step and expected_step not in (MISSING, None),
+    f"back: on that step as the spotlight went down: {show(get(back, 'stepAtHide'))}")
+for key, text in (("layerHidden", "the spotlight down"), ("cardShown", "the card shown"),
+                  ("cardTitleOk", "the card shows that step"), ("demoTabGone", "the demo tab closed")):
+    row(get(back, key) is True, f"back: {text}: {show(get(back, key))}")
+left_folders = get(back, "demoFoldersLeft")
+row(left_folders == 0 and integer(left_folders),
+    f"back: the demo folder gone (polled <= 10 s): {show(left_folders)} left, {show(get(back, 'foldersGoneMs'))} ms")
+end()
+PY
+}
+
+check_welcome() {
+  [ $# -eq 1 ] || usage
+  [ -e "$1" ] || die "no such file or folder: $1"
+  python3 -I - "$1" <<'PY'
+import json
+import os
+import re
+import sys
+
+target = sys.argv[1]
+MISSING = object()
+failed = False
+
+
+def v(value, limit=300):
+    """A VM value as printed (null for none): control characters blanked, at most <limit> characters."""
+    text = "null" if value is None else re.sub(r"[\x00-\x1f\x7f]", " ", str(value))
+    return text if len(text) <= limit else text[:limit] + "..."
+
+
+def show(value):
+    if value is MISSING:
+        return "missing"
+    if value is None or isinstance(value, (bool, int, float)):
+        return json.dumps(value)
+    return v(value, 80) if isinstance(value, str) else type(value).__name__
+
+
+def row(ok, text):
+    global failed
+    print(f"{'PASS' if ok else 'FAIL'}  {text}")
+    failed |= not ok
+
+
+def info(text):
+    print(f"INFO  {text}")
+
+
+def end():
+    print("check-welcome: FAIL" if failed else "check-welcome: PASS")
+    sys.exit(1 if failed else 0)
+
+
+def get(obj, key):
+    return obj.get(key, MISSING) if isinstance(obj, dict) else MISSING
+
+
+def integer(x):
+    return isinstance(x, int) and not isinstance(x, bool)
+
+
+def number(x):
+    return isinstance(x, (int, float)) and not isinstance(x, bool)
+
+
+def equals(obj, key, want, label):
+    got = get(obj, key)
+    ok = got is want if isinstance(want, bool) or want is None else (got == want and not isinstance(got, bool))
+    row(ok, f"{label}: {key} {json.dumps(want)}: {show(got)}")
+
+
+def at_least(obj, key, low, label):
+    got = get(obj, key)
+    row(integer(got) and got >= low, f"{label}: {key} >= {low}: {show(got)}")
+
+
+name = "welcome.json"
+if os.path.isfile(target):
+    path = target
+else:
+    path = next((p for p in (os.path.join(target, name), os.path.join(target, "Probes", name),
+                             os.path.join(target, "Probes\\" + name)) if os.path.isfile(p)), None)
+probe = None
+if path is not None:
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            probe = json.load(f)
+    except (OSError, ValueError):
+        probe = None
+if not isinstance(probe, dict):
+    print(f"FAIL  {v(target)} is or holds a readable {name} object (or Probes/{name})")
+    print("check-welcome: FAIL")
+    sys.exit(1)
+
+refused = get(probe, "refused")
+row(refused is False, f"not refused: {show(refused)} {v(probe.get('refusal')) if refused is True else ''}".rstrip())
+if refused is True:
+    end()
+equals(probe, "mode", "all", "run")
+steps = get(probe, "failedSteps")
+row(get(probe, "ok") is True and get(probe, "exit") == 0 and steps == [],
+    f"run: ok true, exit 0, no failed step: ok {show(get(probe, 'ok'))}, exit {show(get(probe, 'exit'))},"
+    f" failedSteps {v(json.dumps(steps)) if steps is not MISSING else 'missing'},"
+    f" errors {v(json.dumps(probe.get('errors')))}")
+launch = get(probe, "launch")
+folder = get(launch, "folderName")
+folder = folder if isinstance(folder, str) and folder else "w1-clone"
+info(f"launch: urlScheme {show(get(launch, 'urlScheme'))}, folderName {show(get(launch, 'folderName'))},"
+     f" sourceFlag {show(get(launch, 'sourceFlag'))}, repoQueryGiven {show(get(launch, 'repoQueryGiven'))},"
+     f" gitHubStub {show(get(launch, 'gitHubStub'))}")
+
+# Options.
+options = get(probe, "options")
+if not isinstance(options, list):
+    row(False, f"options: a list: {show(options)}")
+else:
+    ids = [get(o, "option") for o in options]
+    row(ids == ["open", "clone", "init"], f"options: open, clone and init picked in turn: {v(json.dumps(ids))}")
+    for o in options:
+        label = f"option {show(get(o, 'option'))}"
+        equals(o, "shownInCall", True, label)
+        equals(o, "othersHidden", True, label)
+        equals(o, "shownAtFrame", True, label)
+        frame = get(o, "frameMs")
+        row(number(frame), f"{label}: a frame came after the call: frameMs {show(frame)}")
+        equals(o, "laidOut", True, label)
+        info(f"{label}: changed {show(get(o, 'changed'))}, callMs {show(get(o, 'callMs'))}, frameMs {show(frame)}")
+
+
+def clone_rows(obj, label, repo):
+    equals(obj, "started", True, label)
+    equals(obj, "outcome", "Cloned", label)
+    equals(obj, "tabHoldsRepo", True, label)
+    equals(obj, "repo", repo, label)
+    equals(obj, "headBranch", "main", label)
+
+
+# URL clone.
+url = get(probe, "url")
+if not isinstance(url, dict):
+    row(False, f"url: an object: {show(url)}")
+else:
+    equals(url, "urlFromFlag", True, "url")
+    equals(url, "urlScheme", "file", "url")
+    clone_rows(url, "url", f"welcome/{folder}")
+    equals(url, "commitCount", 3, "url")
+    info(f"url: canStartMs {show(get(url, 'canStartMs'))}, elapsedMs {show(get(url, 'elapsedMs'))},"
+         f" factsError {show(get(url, 'factsError'))}")
+
+# A clone across a tab switch.
+switch = get(probe, "switch")
+if not isinstance(switch, dict):
+    row(False, f"switch: an object: {show(switch)}")
+else:
+    equals(switch, "switchedAway", True, "switch")
+    equals(switch, "keptRunning", True, "switch")
+    equals(switch, "switchedBack", True, "switch")
+    clone_rows(switch, "switch", f"welcome/{folder}-switch")
+    equals(switch, "commitCount", 3, "switch")
+    equals(switch, "otherTabKept", True, "switch")
+    info(f"switch: cloningAtPress {show(get(switch, 'cloningAtPress'))}, pageUnmounted"
+         f" {show(get(switch, 'pageUnmounted'))}, cloningAfterSwitch {show(get(switch, 'cloningAfterSwitch'))},"
+         f" outcomeBeforeBack {show(get(switch, 'outcomeBeforeBack'))}, cloningAway {show(get(switch, 'cloningAway'))},"
+         f" cloningAfterBack {show(get(switch, 'cloningAfterBack'))}, pageRemounted {show(get(switch, 'pageRemounted'))},"
+         f" sameFormShown {show(get(switch, 'sameFormShown'))}, elapsedMs {show(get(switch, 'elapsedMs'))}")
+
+# The stub account's clone.
+stub = get(probe, "stub")
+if not isinstance(stub, dict):
+    row(False, f"stub: an object: {show(stub)}")
+else:
+    equals(stub, "enabled", True, "stub (-HistqGitHubStub YES)")
+    if get(stub, "enabled") is True:
+        equals(stub, "sourceGitHub", True, "stub")
+        equals(stub, "listLoaded", True, "stub")
+        at_least(stub, "listed", 1, "stub")
+        equals(stub, "pickedIsHosted", True, "stub")
+        equals(stub, "pickTaken", True, "stub")
+        equals(stub, "started", True, "stub")
+        equals(stub, "outcome", "Cloned", "stub")
+        equals(stub, "tabHoldsRepo", True, "stub")
+        equals(stub, "repo", f"welcome/{folder}-stub", "stub")
+        non_https = get(stub, "listedNonHttps")
+        if integer(non_https) and non_https > 0:
+            equals(stub, "nonHttpsPickRefused", True, "stub: a listed non-https link")
+        else:
+            info(f"stub: the stub lists no non-https link (listedNonHttps {show(non_https)}): its refusal is not"
+                 f" exercised by the list; the https rule refuses an http link: {show(get(stub, 'ruleRefusesNonHttps'))}")
+        info(f"stub: picked {show(get(stub, 'picked'))}, listed {show(get(stub, 'listed'))}, shown"
+             f" {show(get(stub, 'shown'))}, listMs {show(get(stub, 'listMs'))}, elapsedMs {show(get(stub, 'elapsedMs'))},"
+             f" headBranch {show(get(stub, 'headBranch'))}, commitCount {show(get(stub, 'commitCount'))}")
+
+# Init.
+init = get(probe, "init")
+if not isinstance(init, list):
+    row(False, f"init: a list: {show(init)}")
+else:
+    cases = {get(c, "case"): c for c in init if isinstance(c, dict)}
+    row(sorted(k for k in cases if isinstance(k, str)) == ["driveRoot", "empty", "unc", "withFile"],
+        f"init: the cases unc, driveRoot, empty and withFile: {v(json.dumps(list(cases)))}")
+    for key, reason in (("unc", "network"), ("driveRoot", "driveRoot")):
+        c = cases.get(key, {})
+        label = f"init {key}"
+        equals(c, "ran", True, label)
+        equals(c, "refused", True, label)
+        equals(c, "reason", reason, label)
+        equals(c, "refusedBeforeGit", True, label)
+        equals(c, "tabKeptWelcome", True, label)
+        equals(c, "messageHasPath", False, label)
+        info(f"{label}: ms {show(get(c, 'ms'))}")
+    for key, repo in (("empty", "welcome-init/empty-repo"), ("withFile", "welcome-init/with-file")):
+        c = cases.get(key, {})
+        label = f"init {key}"
+        equals(c, "ran", True, label)
+        equals(c, "refused", False, label)
+        equals(c, "created", True, label)
+        equals(c, "opened", True, label)
+        equals(c, "repo", repo, label)
+        info(f"{label}: ms {show(get(c, 'ms'))}, headBranch {show(get(c, 'headBranch'))},"
+             f" factsError {show(get(c, 'factsError'))}")
+    c = cases.get("withFile", {})
+    equals(c, "fileKept", True, "init withFile: keep.txt byte for byte")
+    equals(c, "entries", 2, "init withFile: only keep.txt and .git")
+info("the Clone dialog regression (M11's clonedialog row over sshd) is W1's separate row")
+end()
 PY
 }
 
@@ -16457,6 +17684,965 @@ exit_m11() {
   [ -z "$failures" ]
 }
 
+# The M12 exit run's folders and copies. Reused rows keep their own runners, names and folders: m11-run.ps1
+# (C:\HistqQA\m11 and its out folder), m10-run.ps1 (C:\HistqQA\m10) and exit-m9's lines (rerooted here to
+# C:\HistqQA\m12, as exit-m11 reroots them).
+m12_root='C:\HistqQA\m12'
+m12_out='C:\HistqQA\m12\out'
+m12_data="\$HOME/Downloads/HistqQA-data/m12-exit"
+# The files Setup copies into C:\HistqQA\data (made on the Mac in one go). M9's canary file is never copied: no M12 row
+# reads it (m9-12-canary.ps1 runs on fx-ai-canary.zip, paired with it in S4).
+m12_copies='fx-ops.zip fx-conflicts.zip fx-avatars.zip fx-m12-w1.zip fx-big-1m.zip fx-deep-file.zip fx-big-file.zip terminal-5mb.txt terminal-dsr.txt terminal-osc52.txt terminal-osc8.txt fx-ai-canary.zip m9-12-canary.ps1 m8-pr-stub.ps1 m10-run.ps1 m11-run.ps1 m12-run.ps1'
+
+# The M12 exit run's rows in VM order, fields split at "|" as exit_m11_runs: the name (its entry
+# <results-dir>/<name>/), the block (release: vm-build.sh -Configuration Release, first, while no other Windows guest
+# runs; debug: vm-build.sh -Arch both -Test, last; input: the real-input sessions on the Debug build; cleanup: Cleanup's
+# graded lines), the kind, the setup, the probe file, the check, the planned fields (a session's preferences.json; -
+# none) and the flags as flag|value pairs (- none). Kinds run by m12-run.ps1: perf (setup <fixture> or
+# stacked:<fixture>), onboarding (gate O1 a: setup nogit, the env-stripped launch; the walk: setup pr-stub-hosted),
+# gate (O1 f: setup empty or recents), kill (O1 f's kill row), welcome (gate W1: setup w1), tour (gate T1: setup
+# tour-top, tour-left or tour-focus) and shortcuts (the K1 rerun: setup ops). Reused: term (m10-run.ps1), m9 (exit-m9's
+# line), settings, graph and clonedialog (m11-run.ps1; SSHD IN and OUT around the last). Written by the orchestrator
+# and graded from the row's folder: vmbuild (D1's log), input (a session's result.txt) and crash, cmdkey, sshd
+# (Cleanup C1-C3's output.txt). Checks: onboarding:<rows>, f:<decision>, welcome, tour[:<id>], shortcuts, tool:<ms>,
+# warm:<ms> (check-tool --warm), recolour:<ms> and the reused rows' own.
+exit_m12_runs() {
+  local name setup probe check fields rest layout block kind shell runs
+  # Release: exit-m9's M4 perf runs (bubble shown, no chat, real avatars on the stub) on classic and stacked, the blame
+  # with 8 runs graded on its warm median; gate B1 twice per preset with phase 1's walk (stacked: preferences.json
+  # {"layoutPreset":"stacked"}, as the stacked perf runs; -HistqLayoutPreset is read only with -HistqLayoutProbe);
+  # M10's cat5mb case.
+  for layout in "" stacked; do
+    while IFS='|' read -r name setup probe check fields rest; do
+      case "$name" in
+        m9-14-perf-*)
+          if [ "$check" = tool:100 ]; then
+            check=warm:100
+            rest="${rest/blame:src\/Engine.swift,3|/blame:src/Engine.swift,8,warm|}"
+            case "$rest" in
+              -HistqToolWalk\|blame:src/Engine.swift,8,warm\|*) ;;
+              *) die "exit-m12: exit-m9's blame row is not the planned one: $rest" ;;
+            esac
+          fi
+          echo "m12-perf-${layout:+$layout-}${name#m9-14-perf-}|release|perf|${layout:+$layout:}${setup#zip:}|$probe|$check|$fields|$rest" ;;
+      esac
+    done < <(exit_m9_runs)
+  done
+  for name in classic-1 classic-2 stacked-1 stacked-2; do
+    setup=deep-file
+    case "$name" in stacked-*) setup=stacked:deep-file ;; esac
+    echo "m12-b1-$name|release|perf|$setup|tool-walk.json|warm:100|-|-HistqToolWalk|blame:src/Engine.swift,8,warm"
+  done
+  runs="$(exit_m10_runs)"
+  while IFS='|' read -r name block kind setup shell probe check fields rest; do
+    if [ "$kind" = case ] && [ "$block" = release ]; then echo "$name|release|term|$shell|$probe|$check|-|-"; fi
+  done <<<"$runs"
+  # Debug: D1's build log, gate O1 (a: no git; b-e: one walk on the stubs; f: the real gate on an empty state, with a
+  # seeded recent folder and after a kill), gate W1 and its Clone dialog regression (M11's row over sshd), gate T1 in
+  # its three contexts and from tour:graph, the K1 rerun, every M10 terminal case (buttons: the Start placeholder's
+  # toggle starts the shell, Mac parity), M11's drop menus and Settings reveal-all, then the AI rows: the Settings > AI
+  # key store the onboarding's AI step shares, the models popup (phase 4.4) and a General setting card with the canary.
+  echo "m12-vmbuild|debug|vmbuild|-|vm-build.log|vmbuild|-|-"
+  echo "m12-o1-a|debug|onboarding|nogit|onboarding.json|onboarding:a|-|-HistqGitSearch|none|-HistqOnboarding|welcome|-HistqOnboardingProbe|walk"
+  echo "m12-o1-walk|debug|onboarding|pr-stub-hosted|onboarding.json|onboarding:b,c,d,e|-|-HistqOnboarding|welcome|-HistqOnboardingProbe|walk|-HistqGitHubStub|YES|-HistqAIStub|YES|-HistqKeychain|memory"
+  echo "m12-o1-f-show|debug|gate|empty|onboarding.json|f:show|-|-HistqOnboarding|auto|-HistqOnboardingProbe|gate"
+  echo "m12-o1-f-markdone|debug|gate|recents|onboarding.json|f:markDone|-|-HistqOnboarding|auto|-HistqOnboardingProbe|gate"
+  echo "m12-o1-f-kill|debug|kill|empty|onboarding.json|f:show|-|-HistqOnboarding|auto|-HistqOnboardingProbe|gate"
+  echo "m12-w1|debug|welcome|w1|welcome.json|welcome|-|-HistqGitHubStub|YES|-HistqWelcomeCloneURL|file:///C:/HistqQA/data/m12-w1/remote.git|-HistqWelcomeFolderName|w1-clone|-HistqWelcomeProbe|all"
+  runs="$(exit_m11_runs)"
+  while IFS='|' read -r name rest; do
+    if [ "$name" = m11-clonedialog ]; then echo "$name|$rest"; fi
+  done <<<"$runs"
+  echo "m12-t1-classic|debug|tour|tour-top|onboarding.json|tour|-|-HistqOnboarding|tour|-HistqOnboardingProbe|tour"
+  echo "m12-t1-left|debug|tour|tour-left|onboarding.json|tour|-|-HistqOnboarding|tour|-HistqOnboardingProbe|tour"
+  echo "m12-t1-focus|debug|tour|tour-focus|onboarding.json|tour|-|-HistqOnboarding|tour|-HistqOnboardingProbe|tour"
+  echo "m12-t1-graph|debug|tour|tour-top|onboarding.json|tour:graph|-|-HistqOnboarding|tour:graph|-HistqOnboardingProbe|tour"
+  echo "m12-k1|debug|shortcuts|ops|shortcuts.json|shortcuts|-|-HistqShortcutProbe|YES"
+  runs="$(exit_m10_runs)"
+  while IFS='|' read -r name block kind setup shell probe check fields rest; do
+    if [ "$kind" = case ] && [ "$block" = debug ]; then echo "$name|debug|term|$shell|$probe|$check|-|-"; fi
+  done <<<"$runs"
+  runs="$(exit_m11_runs)"
+  while IFS='|' read -r name rest; do
+    case "$name" in m11-graph-drop | m11-graph-drop-worktree | m11-settings) echo "$name|$rest" ;; esac
+  done <<<"$runs"
+  while IFS='|' read -r name setup kind check fields rest; do
+    case "$name" in
+      m9-6-save-key | m9-6-load-models | m9-12-general-apply) echo "$name|debug|m9|$setup|-|$check|$fields|$rest" ;;
+    esac
+  done < <(exit_m9_runs)
+  while IFS='|' read -r name setup fields rest; do
+    echo "$name|input|input|$setup|result.txt|input|$fields|$rest"
+  done < <(exit_m12_clicks)
+  echo "m12-crash|cleanup|crash|-|output.txt|crash|-|-"
+  echo "m12-cmdkey|cleanup|cmdkey|-|output.txt|cmdkey|-|-"
+  echo "m12-sshd|cleanup|sshd|-|output.txt|sshd|-|-"
+}
+
+# exit_m12_own <kind>: the kinds m12-run.ps1 runs.
+exit_m12_own() {
+  case "$1" in perf | onboarding | gate | kill | welcome | tour | shortcuts) return 0 ;; esac
+  return 1
+}
+
+# exit-m12-script: the runner, a PowerShell 5 script (ASCII), copied to C:\HistqQA\data\m12-run.ps1 and run in the VM as
+#   powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\HistqQA\data\m12-run.ps1 -Name <run>
+# for every exit_m12_runs row of the kinds perf, onboarding, gate, kill, welcome, tour and shortcuts. It empties the
+# run's root C:\HistqQA\m12\<name>, state folder C:\HistqQA\state\<name> and zip, makes the setup (a fixture copy with
+# its index refreshed; pr-stub-repo's fixture with -State on the run's folder; fx-m12-w1.zip expanded in
+# C:\HistqQA\data), seeds preferences.json without a BOM ({"autoFetchMinutes":0} by default; the tour contexts' tab
+# position or layout; the recents row's one recent folder; none for the empty gate rows, the no-git row and a classic
+# perf run; {"layoutPreset":"stacked"} for a stacked perf run), runs the installed C:\HistqQA\builds\arm64\Histq.exe
+# with -Wait (nogit: PATH, ProgramFiles, ProgramFiles(x86), LOCALAPPDATA and USERPROFILE pointed at an empty folder;
+# kill: -HistqOnboarding tour until a demo-* folder shows, killed by its PID, then the run's own launch on the same
+# state folder, Probes\kill.txt written), zips Probes, Logs and preferences.json to C:\HistqQA\m12\out\<name>.zip,
+# removes the run's root and exits with Histq's code. Every recursive delete goes through Remove-QaTree.
+exit_m12_script() {
+  [ $# -eq 0 ] || usage
+  local name block kind setup probe check fields rest names="" flags flag value first
+  while IFS='|' read -r name block kind setup probe check fields rest; do
+    exit_m12_own "$kind" || continue
+    names="${names:+$names, }$(ps_quote "$name")"
+  done < <(exit_m12_runs)
+  cat <<HEAD
+# Generated by windows/scripts/qa-data.sh exit-m12-script: the M12 exit run's runner (exit-m12-plan). Run with
+# powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\\HistqQA\\data\\m12-run.ps1 -Name <run>
+param([Parameter(Mandatory = \$true)][ValidateSet($names)][string]\$Name)
+HEAD
+  cat <<'HEAD'
+$ErrorActionPreference = 'Stop'
+$g = 'C:\Program Files\Git\cmd\git.exe'
+$exe = 'C:\HistqQA\builds\arm64\Histq.exe'
+$data = 'C:\HistqQA\data'
+$out = 'C:\HistqQA\m12\out'
+# Windows PowerShell 5.1's Remove-Item -Recurse can follow a junction inside the tree: a directory goes with rd /s /q,
+# a link itself with rmdir, a file with Remove-Item; a missing path is skipped.
+function Remove-QaTree([string[]]$Path) {
+    foreach ($i in @(Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue)) {
+        if (-not $i.PSIsContainer) { Remove-Item -LiteralPath $i.FullName -Force }
+        elseif ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) { cmd /c rmdir "$($i.FullName)" }
+        else { cmd /c rd /s /q "$($i.FullName)" }
+    }
+}
+# fx-<Fixture>.zip expanded into $root (its folder <Fixture>), the index refreshed; the repo's path.
+function Expand-Fixture([string]$Fixture) {
+    Expand-Archive -Path (Join-Path $data "fx-$Fixture.zip") -DestinationPath $root
+    $repo = Join-Path $root $Fixture
+    if (-not (Test-Path (Join-Path $repo '.git'))) { throw "no repo at $repo (fx-$Fixture.zip)" }
+    & $g -C $repo update-index -q --refresh | Out-Null
+    return $repo
+}
+$runs = @{
+HEAD
+  while IFS='|' read -r name block kind setup probe check fields rest <&3; do
+    exit_m12_own "$kind" || continue
+    printf '    %s = @{ Kind = %s; Setup = %s; Args = @(' "$(ps_quote "$name")" "$(ps_quote "$kind")" "$(ps_quote "$setup")"
+    flags="$rest" first=1
+    [ "$flags" != - ] || flags=""
+    while [ -n "$flags" ]; do
+      flag="${flags%%|*}"
+      flags="${flags#*|}"
+      value="${flags%%|*}"
+      if [ "$value" = "$flags" ]; then flags=""; else flags="${flags#*|}"; fi
+      case "$value" in *'"'*) die "exit-m12: a flag value holds a double quote: $flag" ;; esac
+      [ "$first" = 1 ] || printf ', '
+      # PowerShell 5's Start-Process joins its arguments with spaces: each value is quoted for Histq's command line.
+      printf '%s, %s' "$(ps_quote "$flag")" "$(ps_quote "\"$value\"")"
+      first=0
+    done
+    printf ') }\n'
+  done 3< <(exit_m12_runs)
+  cat <<'BODY'
+}
+$run = $runs[$Name]
+$root = Join-Path 'C:\HistqQA\m12' $Name
+$state = Join-Path 'C:\HistqQA\state' $Name
+$zip = Join-Path $out ($Name + '.zip')
+Remove-QaTree @($root, $state, $zip)
+New-Item -ItemType Directory -Force $root, $state, $out | Out-Null
+$setup = $run.Setup
+$prefs = '{"autoFetchMinutes":0}'
+$repo = ''
+if ($setup -eq 'empty' -or $setup -eq 'nogit') {
+    # The first-run gate's empty state: no preferences at all.
+    $prefs = ''
+} elseif ($setup -eq 'recents') {
+    # One recent folder (not a repo: the gate only counts it), so the real gate marks the onboarding done.
+    $recent = New-Item -ItemType Directory -Force (Join-Path $root 'recent')
+    $prefs = '{"autoFetchMinutes":0,"recentRepos":["' + ($recent.FullName -replace '\\', '\\') + '"]}'
+} elseif ($setup -eq 'pr-stub-hosted' -or $setup -eq 'w1') {
+    if ($setup -eq 'w1') {
+        # The clone URL's remote, file:///C:/HistqQA/data/m12-w1/remote.git (qa-data.sh m12-w1).
+        Remove-QaTree @((Join-Path $data 'm12-w1'))
+        Expand-Archive -Path (Join-Path $data 'fx-m12-w1.zip') -DestinationPath $data
+        if (-not (Test-Path (Join-Path $data 'm12-w1\remote.git\HEAD'))) { throw 'no m12-w1\remote.git (fx-m12-w1.zip)' }
+    }
+    # pr-stub-repo's hosted bare repositories (the GitHub stub's clone list); the script empties and seeds the state
+    # folder itself (auto-fetch off).
+    & (Join-Path $data 'm8-pr-stub.ps1') -Force -State $state | Select-Object -Last 1
+    $prefs = ''
+} elseif ($setup.StartsWith('tour-')) {
+    switch ($setup) {
+        'tour-top' { $prefs = '{"autoFetchMinutes":0}' }
+        'tour-left' { $prefs = '{"autoFetchMinutes":0,"tabPosition":"left"}' }
+        'tour-focus' { $prefs = '{"autoFetchMinutes":0,"layoutPreset":"focus"}' }
+        default { throw "unknown tour context $setup" }
+    }
+} elseif ($run.Kind -eq 'perf') {
+    # exit-m9's perf runs seed no preferences; the stacked ones only the preset.
+    $stacked = $setup.StartsWith('stacked:')
+    $prefs = ''
+    if ($stacked) { $setup = $setup.Substring(8); $prefs = '{"layoutPreset":"stacked"}' }
+    $repo = Expand-Fixture $setup
+} elseif ($setup -ne 'none') {
+    $repo = Expand-Fixture $setup
+}
+if ($prefs) { [IO.File]::WriteAllText((Join-Path $state 'preferences.json'), $prefs) }
+$a = @('-HistqStateDir', $state)
+if ($repo) { $a += @('-HistqOpen', $repo) }
+$a += $run.Args
+if ($setup -eq 'nogit') {
+    # O1 a: PATH and every folder variable the git search reads point at an empty folder (Windows resets ProgramFiles
+    # for each process, so -HistqGitSearch none in the flags makes the NotFound).
+    $empty = New-Item -ItemType Directory -Force (Join-Path $root 'empty')
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $exe
+    $psi.Arguments = $a -join ' '
+    $psi.UseShellExecute = $false
+    foreach ($v in 'PATH', 'ProgramFiles', 'ProgramFiles(x86)', 'LOCALAPPDATA', 'USERPROFILE') { $psi.EnvironmentVariables[$v] = $empty.FullName }
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $p.WaitForExit()
+    $code = $p.ExitCode
+} elseif ($run.Kind -eq 'kill') {
+    # O1 f's kill row: the tour step makes the demo, Histq is killed by its PID, then the real gate runs again on the
+    # same state folder; kill.txt records the demo folders before the kill and after the relaunch.
+    $p = Start-Process -FilePath $exe -ArgumentList @('-HistqStateDir', $state, '-HistqOnboarding', 'tour') -PassThru
+    $demo = $null
+    for ($i = 0; $i -lt 60 -and -not $demo; $i++) {
+        Start-Sleep -Seconds 1
+        $demo = Get-ChildItem (Join-Path $state 'Onboarding') -Directory -Filter 'demo-*' -ErrorAction SilentlyContinue | Select-Object -First 1
+    }
+    Start-Sleep -Seconds 3
+    Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+    Wait-Process -Id $p.Id -Timeout 30 -ErrorAction SilentlyContinue
+    $code = (Start-Process -FilePath $exe -ArgumentList $a -Wait -PassThru).ExitCode
+    $left = @(Get-ChildItem (Join-Path $state 'Onboarding') -Directory -Filter 'demo-*' -ErrorAction SilentlyContinue).Count
+    New-Item -ItemType Directory -Force (Join-Path $state 'Probes') | Out-Null
+    [IO.File]::WriteAllLines((Join-Path $state 'Probes\kill.txt'), [string[]]@("demoBeforeKill: $([bool]$demo)", "demoFoldersAfterRelaunch: $left"))
+} else {
+    $code = (Start-Process -FilePath $exe -ArgumentList $a -Wait -PassThru).ExitCode
+}
+$items = @(@('Probes', 'Logs', 'preferences.json') | ForEach-Object { Join-Path $state $_ } | Where-Object { Test-Path $_ })
+if ($items.Count -gt 0) { Compress-Archive -Force -Path $items -DestinationPath $zip }
+# The fixture copies go once zipped (disk); the state folder stays until Cleanup C3.
+Remove-QaTree @($root)
+"$Name exit $code"
+if (Test-Path (Join-Path $state 'Logs\crash.log')) { "$Name crash.log present" }
+exit $code
+BODY
+}
+
+# exit_m12_grader <kind> <path> <probe> <check>: the stand-alone grader line of a run (see exit_m12_runs).
+exit_m12_grader() {
+  local kind="$1" path="$2" probe="$3" check="$4" one line=""
+  case "$kind" in
+    term | m9 | settings | graph) exit_m11_grader "$kind" "$path" "$probe" "$check" - ;;
+    clonedialog) echo "(graded only by exit-m12, as exit-m11 grades it: exit-m6's clonedialog checks with M11 phase 12's form-kept-open check on Probes/$probe)" ;;
+    onboarding)
+      for one in $(printf '%s' "${check#onboarding:}" | tr ',' ' '); do
+        line="${line:+$line && }windows/scripts/qa-data.sh check-onboarding '$path' $one"
+      done
+      printf '%s\n' "$line" ;;
+    gate) printf "windows/scripts/qa-data.sh check-onboarding '%s' f %s\n" "$path" "${check#f:}" ;;
+    kill) printf "windows/scripts/qa-data.sh check-onboarding '%s' f %s (and exit-m12's kill.txt: a demo folder before the kill, 0 after the relaunch)\n" "$path" "${check#f:}" ;;
+    welcome) printf "windows/scripts/qa-data.sh check-welcome '%s'\n" "$path" ;;
+    tour)
+      case "$check" in
+        tour:*) printf "windows/scripts/qa-data.sh check-tour '%s' --tour-id %s\n" "$path" "${check#tour:}" ;;
+        *) printf "windows/scripts/qa-data.sh check-tour '%s'\n" "$path" ;;
+      esac ;;
+    shortcuts) printf "windows/scripts/qa-data.sh check-shortcuts '%s'\n" "$path" ;;
+    perf)
+      case "$check" in
+        warm:*) printf "windows/scripts/qa-data.sh check-tool '%s/Probes/%s' %s --warm\n" "$path" "$probe" "${check#warm:}" ;;
+        tool:*) printf "windows/scripts/qa-data.sh check-tool '%s/Probes/%s' %s\n" "$path" "$probe" "${check#tool:}" ;;
+        *) printf '(graded only by exit-m12: the recolour median <= %s ms, as exit-m4 grades it)\n' "${check#recolour:}" ;;
+      esac ;;
+  esac
+}
+
+# exit_m12_needs <name> <kind> <setup>: what a run does, beyond Setup.
+exit_m12_needs() {
+  case "$2" in
+    term | settings | graph | clonedialog) exit_m11_needs "$1" "$2" "$3" ;;
+    m9)
+      exit_m9_needs "$1" "$3"
+      [ "$1" != m9-6-load-models ] || echo "         (M12 phase 4.4: the Loaded models popup in vmpal_tree: \"Filter models\" and one named row per model)" ;;
+    perf)
+      case "$1:$3" in
+        m12-b1-*:stacked:*) echo "a fresh fx-${3#stacked:} copy (index refreshed); preferences.json {\"layoutPreset\":\"stacked\"}; gate B1's walk alone (8 runs, the first cold)" ;;
+        m12-b1-*) echo "a fresh fx-$3 copy (index refreshed), no preferences; gate B1's walk alone (8 runs, the first cold)" ;;
+        *:stacked:*) echo "a fresh fx-${3#stacked:} copy; preferences.json {\"layoutPreset\":\"stacked\"}; exit-m9's perf flags (bubble shown, no chat, real avatars on the stub)" ;;
+        *) echo "a fresh fx-$3 copy; no preferences; exit-m9's perf flags (bubble shown, no chat, real avatars on the stub)" ;;
+      esac
+      case "$1" in *-blame) echo "         (the blame walk with 8 runs and warm: graded on the warm median of runs 2-8, the cold run INFO)" ;; esac ;;
+    onboarding)
+      case "$3" in
+        nogit) echo "a fresh state folder, no preferences; Histq started with PATH, ProgramFiles, ProgramFiles(x86), LOCALAPPDATA and USERPROFILE pointed at an empty folder (Windows resets ProgramFiles per process: -HistqGitSearch none makes the NotFound, phase 2's Results)" ;;
+        *) echo "pr-stub-repo's fixture made again with -State on this run's folder (the stub's hosted repositories for the Clone step; auto-fetch off); the GitHub and AI stubs, memory keys" ;;
+      esac ;;
+    gate)
+      case "$3" in
+        recents) echo "a fresh state folder whose preferences.json lists one recent folder: the real gate marks the onboarding done" ;;
+        *) echo "an empty state folder (no preferences at all): the real gate shows the card" ;;
+      esac ;;
+    kill) echo "an empty state folder; Histq with -HistqOnboarding tour until a demo-* folder shows (<= 60 s), killed by its PID, then this run's gate launch on the same folder (Probes\\kill.txt records the demo folders)" ;;
+    welcome) echo "fx-m12-w1.zip expanded in C:\\HistqQA\\data (the clone URL's remote) and pr-stub-repo's fixture made again with -State on this run's folder (the stub's hosted repositories)" ;;
+    tour)
+      case "$3" in
+        tour-left) echo "a fresh state folder with preferences.json {\"autoFetchMinutes\":0,\"tabPosition\":\"left\"}; the display at 1512x897@1x" ;;
+        tour-focus) echo "a fresh state folder with preferences.json {\"autoFetchMinutes\":0,\"layoutPreset\":\"focus\"}; the display at 1512x897@1x" ;;
+        *) echo "a fresh state folder with preferences.json {\"autoFetchMinutes\":0} (classic, tabs on top); the display at 1512x897@1x" ;;
+      esac ;;
+    shortcuts) echo "a fresh fx-ops copy opened, auto-fetch off; an unlocked desktop with Histq's window in front (the altChord step sends real keys): touch nothing in the VM while it runs" ;;
+  esac
+}
+
+# The real-input sessions on the Debug build (no probe; each window stays up until it is closed; never fetched: none
+# holds the canary), fields name|setup|preferences|flags: setup onboarding (no repo), welcome (no repo; fx-m12-w1.zip
+# expanded in C:\HistqQA\data and a folder holding keep.txt for Init), conflicts, ops (a fresh fx-ops copy with a stash,
+# a linked worktree ops-w2 on a new branch qa-wt at ff-target and an untracked file, as exit-m8's click-menus), avatars
+# or pr-stub (the pr-stub-repo fixture, as exit-m8's click sessions); the flags as flag|value pairs (- none).
+exit_m12_clicks() {
+  cat <<'CLICKS'
+m12-click-onboarding|onboarding|{"autoFetchMinutes":0}|-HistqOnboarding|welcome|-HistqGitHubStub|YES|-HistqAIStub|YES|-HistqKeychain|memory
+m12-click-welcome|welcome|{"autoFetchMinutes":0}|-HistqGitHubStub|YES
+m12-click-conflicts|conflicts|{"autoFetchMinutes":0}|-
+m12-click-terminal|ops|{"autoFetchMinutes":0,"terminalOpenWithNewTab":true}|-
+m12-click-menus|ops|{"autoFetchMinutes":0}|-
+m12-click-github|pr-stub|-|-HistqGitHubStub|YES
+m12-click-gitlab|pr-stub|-|-HistqGitHubStub|YES|-HistqHostingStubKind|gitlab|-HistqStubPageSeed|YES
+m12-click-bitbucket|pr-stub|-|-HistqGitHubStub|YES|-HistqHostingStubKind|bitbucket
+m12-click-avatars|avatars|-|-HistqGitHubStub|YES
+CLICKS
+}
+
+# exit_m12_click_line <name> <setup> <preferences> <flags>: the session's PowerShell line (one argument for -Command).
+exit_m12_click_line() {
+  local name="$1" setup="$2" prefs="$3" flags="$4" state="C:\\HistqQA\\state\\$1" root="$m12_root\\$1" open=""
+  [ "$flags" != - ] || flags=""
+  if [ "$setup" = pr-stub ]; then
+    printf '& C:\\HistqQA\\data\\m8-pr-stub.ps1 -Force -State %s | Select-Object -Last 1; ' "$state"
+    printf '%s%s; "exit=$LASTEXITCODE"\n' "$m8_launch" "$(exit_m9_args "$state" "$m8_demo" "$flags")"
+    return
+  fi
+  printf '%s' "${m9_rm}\$g='C:\\Program Files\\Git\\cmd\\git.exe'; \$r='$root'; Remove-QaTree \$r, $state; New-Item -ItemType Directory -Force \$r, $state | Out-Null; "
+  case "$setup" in
+    onboarding) ;;
+    welcome)
+      printf '%s' "Remove-QaTree C:\\HistqQA\\data\\m12-w1; Expand-Archive -Force C:\\HistqQA\\data\\fx-m12-w1.zip C:\\HistqQA\\data; "
+      printf '%s' "New-Item -ItemType Directory -Force \"\$r\\with-file\" | Out-Null; [IO.File]::WriteAllText(\"\$r\\with-file\\keep.txt\", \"keep\`n\"); " ;;
+    *)
+      printf '%s' "Expand-Archive -Force C:\\HistqQA\\data\\fx-$setup.zip \$r; \$o=\"\$r\\$setup\"; "
+      if [ "$setup" = ops ]; then
+        printf '%s' "& \$g -C \$o stash -q; & \$g -C \$o worktree add -q \"\$r\\ops-w2\" -b qa-wt ff-target 2>&1 | Out-Null; "
+        printf '%s' "[IO.File]::WriteAllText(\"\$o\\qa-untracked.txt\", \"qa\`n\"); "
+      fi
+      printf '%s' "& \$g -C \$o update-index -q --refresh; "
+      open="$root\\$setup" ;;
+  esac
+  [ "$prefs" = - ] || printf '%s' "[IO.File]::WriteAllText('$state\\preferences.json', '$prefs'); "
+  printf '%s%s; "exit=$LASTEXITCODE"\n' "$m8_launch" "$(exit_m9_args "$state" "$open" "$flags")"
+}
+
+# exit_m12_m8_items <session>: exit-m8's click list for that session (its Phase verify (4) paragraph) as one item.
+exit_m12_m8_items() {
+  local list
+  list="$(exit_m8_manual | awk -v s="    $1 (" '
+    index($0, s) == 1 { on = 1; sub(/^    /, "- "); print; next }
+    on && (/^    [^ ]/ || /^  [^ ]/) { exit }
+    on { sub(/^    /, ""); print }')"
+  [ -n "$list" ] || die "exit-m12: exit-m8's $1 list was not found"
+  printf '%s\n' "$list"
+}
+
+# exit_m12_click_items <session>: the session's items, each "- <text>" with "  " continuation lines; exit-m12-plan
+# numbers them 1..n and exit-m12 needs one "PASS <n>: <evidence>" line for each in the session's result.txt.
+exit_m12_click_items() {
+  case "$1" in
+    m12-click-onboarding)
+      cat <<'ITEMS'
+- the card's keys (phase 2): Enter on Welcome -> the Git step; Right -> the next step; Left -> back; Esc -> the step
+  skipped (the next one); with the Profile step's Email box focused, Left / Right / Enter only move the caret or type
+  (the step stays)
+- under the card (phase 3): a click and a middle-click on the title-bar tab and a click on New Tab do nothing; Ctrl+W,
+  Ctrl+T, Ctrl+K and Ctrl+Z do nothing; F10 opens the app menu with the refused items greyed (Esc closes it)
+- the account steps: GitHub and AI left with Skip this step (no sign-in, no key: the stub rows grade them); no Clone
+  step follows GitHub (not connected)
+- the tour by real clicks (phase 7): Skip this step up to the tour step: the demo tab opens and the first stop shows;
+  only the popover is live: a click and a middle-click on a tab and a click inside the hole do nothing (no tab or
+  selection change)
+- Next on the popover through every stop and Back once; Esc on a later stop ends the tour on the finish step; Start
+  using: the card and the demo tab gone, and the Onboarding folder holds 0 demo-* folders:
+  (Get-ChildItem C:\HistqQA\state\m12-click-onboarding\Onboarding -Directory -Filter demo-* -ErrorAction
+  SilentlyContinue).Count -> 0
+- Help > Show Onboarding... opens the card on its first step; Skip onboarding (confirm, accept) ends it
+- the palette's row (phase 3): Ctrl+K, type onboarding, Enter on "Show Onboarding..." -> the card; Skip onboarding
+  ends it
+- a second Show Onboarding (phase 3): File > New Window; Help > Show Onboarding... in the first window, then Help >
+  Show Onboarding... in the second -> the first window comes forward on its current step, no card in the second;
+  Skip onboarding, then close the second window
+- Settings > General > Show Onboarding... (phase 6): Settings closes and the card shows on the main window
+- the caption close (X) with the card on the tour step (Skip this step up to it, the demo tab open): the window closes
+  (the session line ends) and the count line above prints 0
+ITEMS
+      ;;
+    m12-click-welcome)
+      cat <<'ITEMS'
+- the option cards Open, Clone and Init each switch at once on a click (vmpal_tree right after the click shows the
+  picked card, the other two collapsed)
+- Clone from a URL (Source URL): file:///C:/HistqQA/data/m12-w1/remote.git, the folder name w1-real, the location
+  C:\HistqQA\m12\m12-click-welcome, Clone -> the repo opens in this Welcome tab (main, 3 commits)
+- a clone kept across a tab switch: New Tab, Clone the same URL as w1-switch, switch to the first tab right after
+  Clone and back: the progress or the result is still shown and the repo opens in its own tab
+- Init in a new folder: Init -> the folder picker -> New folder (init-new) under C:\HistqQA\m12\m12-click-welcome ->
+  Select Folder -> a repository made and opened
+- Init on C:\HistqQA\m12\m12-click-welcome\with-file (holds keep.txt) -> opened as a repository, keep.txt unchanged
+  (Get-Content prints keep)
+ITEMS
+      ;;
+    m12-click-conflicts)
+      cat <<'ITEMS'
+- Shift+F10 in the conflict editor (phase 4.3; lf.txt open): Shift+F10 in pane A, the Menu (Apps) key in pane B and
+  Shift+F10 on an Output row each open the conflicted file's row menu (Mark as Resolved (Stage File), File History,
+  Blame, Copy ..., Reveal in Explorer); Esc closes it; nothing staged
+- typing in Output after those menus: an Output row's edit box still edits (its text changes as typed, no stray key);
+  Shift+F10 inside the edit box shows the text box's own menu
+ITEMS
+      ;;
+    m12-click-terminal)
+      exit_m10_clicks | sed 's/^    //'
+      cat <<'ITEMS'
+- Win+M with the graph focused (a row clicked, Down moved the selection), restore from the taskbar: Down moves the
+  selection again and xyz typed never reaches the shell; again with the caption Minimize button (phase 4.1)
+- Win+M with the terminal focused, restore from the taskbar: typing reaches the shell; again with the caption
+  Minimize button (phase 4.1)
+- one real Open in Terminal (phase 3.2): Ctrl+Alt+T with the graph focused -> Windows Terminal (or PowerShell) opens in
+  the repo folder (its prompt names ...\m12-click-terminal\ops); close it (alt+F4 on its window, focus checked) and
+  Get-Process WindowsTerminal, OpenConsole -ErrorAction SilentlyContinue lists none left from it
+ITEMS
+      ;;
+    m12-click-menus)
+      exit_m12_m8_items click-menus
+      cat <<'ITEMS'
+- a drag over a "+1" row (phase 7.4): ff-target and qa-wt share a row (ops-w2 holds qa-wt); narrow the refs column
+  until that row shows "+1"; drag the feature badge over the row: its badge stack opens (no "+1" drawn under it); a
+  drop on the badge that was hidden gives the drop menu ("Merge feature into ..."); Esc closes it and nothing runs
+ITEMS
+      ;;
+    m12-click-github | m12-click-gitlab | m12-click-bitbucket | m12-click-avatars) exit_m12_m8_items "${1#m12-}" ;;
+    *) die "exit-m12: no real-input list for $1" ;;
+  esac
+}
+
+# exit_m12_click_count <session>: its number of items.
+exit_m12_click_count() {
+  exit_m12_click_items "$1" | grep -c '^- '
+}
+
+# The real-input block's head (printed before the first session): the result file's form and the helper lines.
+exit_m12_real_input() {
+  echo "Real input (after the debug rows, on the Debug build; US keyboard layout; vmpal_tree before every click, mask on"
+  echo "  for clicks and typing; one session at a time: vm-install stops every running Histq, so close a session's window"
+  echo "  before the next line). Each session line starts in the background (timeoutSeconds 10800; it ends when the"
+  echo "  window closes); then its crash line (expect no output). Its graded result: <results-dir>/<session>/result.txt,"
+  echo "  written on the Mac by the orchestrator (ASCII; mkdir the folder first), one line each:"
+  echo "    session: <session>"
+  echo "    layout: <the keyboard layout, e.g. US>"
+  echo "    crash: none                (its crash line printed nothing)"
+  echo "    PASS <n>: <evidence>       (one per numbered item, n = 1..count; the evidence, at least 10 characters, is what"
+  echo "                                vmpal_tree, the screen or a helper line showed)"
+  echo "  An item that fails or deviates is written FAIL <n>: <evidence> (the row FAILs; record it in phase 8's Results"
+  echo "  as M11's 82/83). No token, key, canary or path outside C:\\HistqQA goes into it. The sessions are never fetched"
+  echo "  (none holds the canary); the pr-stub sessions run no -Canary. GitHub and AI are never signed in to (the stubs"
+  echo "  are on as a safety net only)."
+  echo "  Helper lines for m12-click-terminal (M10's real-key list):"
+  echo "  children: (Histq's descendants, written to $m12_out\\click-children.txt for the \"left\" line)"
+  printf '            %s\n' "\$all=@(Get-CimInstance Win32_Process); \$ids=@(Get-Process Histq -ErrorAction SilentlyContinue | ForEach-Object { \$_.Id }); \$found=@(); do { \$next=@(\$all | Where-Object { (\$ids -contains \$_.ParentProcessId) -and (\$found -notcontains \$_.ProcessId) }); \$found += @(\$next | ForEach-Object { \$_.ProcessId }); \$ids=@(\$next | ForEach-Object { \$_.ProcessId }) } while (\$next.Count -gt 0); \$all | Where-Object { \$found -contains \$_.ProcessId } | ForEach-Object { \"child \$(\$_.Name) \$(\$_.ProcessId) parent \$(\$_.ParentProcessId)\" }; New-Item -ItemType Directory -Force $m12_out | Out-Null; [IO.File]::WriteAllLines('$m12_out\\click-children.txt', [string[]]@(\$found | ForEach-Object { [string]\$_ }))"
+  echo "  left:     (after File > Exit; expect \"none left of n\", n >= 2: the shell and its ping)"
+  printf '            %s\n' "\$ids=@(Get-Content $m12_out\\click-children.txt -ErrorAction Stop | Where-Object { \$_ }); \$left=@(\$ids | Where-Object { Get-Process -Id \$_ -ErrorAction SilentlyContinue }); if (\$left.Count -gt 0) { \"left: \$(\$left -join ', ')\"; exit 1 }; \"none left of \$(\$ids.Count)\"; exit 0"
+  echo "  clipboard: (prints only True or False, never the clipboard; clear it after with cmd /c \"echo off| clip\")"
+  echo "            \"clipboard holds histq-copy-1: \$((Get-Clipboard -Raw) -match 'histq-copy-1')\""
+}
+
+# exit_m12_cleanup_ps <kind>: Cleanup's graded lines (crash: C1, cmdkey: C2, sshd: C3).
+exit_m12_cleanup_ps() {
+  local states="C:\\HistqQA\\state\\m12-*, C:\\HistqQA\\state\\m11-*, C:\\HistqQA\\state\\m10-*, C:\\HistqQA\\state\\m9-*"
+  case "$1" in
+    crash)
+      printf '%s' "Get-ChildItem C:\\HistqQA\\state\\m12-*\\Logs\\crash.log, C:\\HistqQA\\state\\m11-*\\Logs\\crash.log, C:\\HistqQA\\state\\m10-*\\Logs\\crash.log, C:\\HistqQA\\state\\m9-*\\Logs\\crash.log, (Join-Path \$env:APPDATA 'Histq\\Logs\\crash.log') -ErrorAction SilentlyContinue | ForEach-Object { \"crash.log left: \$(\$_.FullName)\" }; "
+      printf '%s' "Get-Process Histq, git, ssh, histq-askpass, git-credential-manager -ErrorAction SilentlyContinue | ForEach-Object { \"process left: \$(\$_.ProcessName) \$(\$_.Id)\" }; "
+      printf '%s' "Get-CimInstance Win32_Process -Filter \"Name='msedgewebview2.exe'\" | Where-Object { \$_.CommandLine -like '*C:\\HistqQA\\*' } | ForEach-Object { \"process left: msedgewebview2 \$(\$_.ProcessId)\" }; "
+      printf '%s' "\$p='(?i:gh[opusr]_[A-Za-z0-9]{8,})|(?i:github_pat_)|(?i:glpat-)|(?i:x-access-token)|\\bBearer\\s+[A-Za-z0-9._~+/=-]|(?i:refresh_token)|histq_stub_fake_token|eyJ[A-Za-z0-9_-]{10,}\\.|ATBB[A-Za-z0-9_=-]{8,}|(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{16,}|sk-ant-|(?<![A-Za-z0-9])xai-[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{30,}|histq_ai_stub_fake_key'; "
+      printf '%s' "Get-ChildItem -Recurse -File -Force $states -Include *.json, *.log -ErrorAction SilentlyContinue | "
+      printf '%s\n' "Where-Object { \$_.FullName -notlike '*\\EBWebView\\*' -and \$_.FullName -notlike '*\\WebView2-Terminal\\*' } | Select-String -CaseSensitive -List -Pattern \$p | ForEach-Object { \"key or token pattern in: \$(\$_.Path)\" }; 'scanned'" ;;
+    cmdkey)
+      printf '%s' "\$all=@(cmdkey.exe /list); \$ckExit=\$LASTEXITCODE; if (\$ckExit -ne 0 -or -not (\$all -match 'Currently stored credentials')) { \"cmdkey failed: exit \$ckExit, \$(\$all.Count) line(s)\"; exit 1 }; "
+      printf '%s\n' "\"cmdkey: \$(\$all.Count) line(s)\"; \$left=@(\$all | Select-String -SimpleMatch 'Histq/'); if (\$left.Count -gt 0) { \"not clean: \$(\$left.Count) Histq/ line(s) left\"; \$left | ForEach-Object { \$_.Line.Trim() }; exit 1 }; 'no Histq/ target'; exit 0" ;;
+    sshd)
+      printf '%s' "Get-Process Histq -ErrorAction SilentlyContinue | Where-Object { \$_.Path -like 'C:\\HistqQA\\builds\\*' } | Stop-Process -Force -PassThru -ErrorAction SilentlyContinue | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue; "
+      printf '%s' "if (Test-Path $m11_ssh_marks) { 'not clean: $m11_ssh_marks is left (SSHD OUT not run): run SSHD OUT first'; exit 1 }; "
+      printf '%s' "\$targets=@('$m12_root', '$m11_root', '$m10_root', 'C:\\HistqQA\\state\\m12-*', 'C:\\HistqQA\\state\\m11-*', 'C:\\HistqQA\\state\\m10-*', 'C:\\HistqQA\\state\\m9-*', 'C:\\HistqQA\\data\\m9-*', 'C:\\HistqQA\\data\\canary.txt', 'C:\\HistqQA\\data\\m8-pr-stub', 'C:\\HistqQA\\data\\m12-w1', "
+      printf '%s' "$(for f in $m12_copies; do printf "'C:\\\\HistqQA\\\\data\\\\%s', " "$f"; done)'C:\\HistqQA\\builds\\arm64'); "
+      printf '%s' "${m9_rm}Remove-QaTree \$targets; "
+      printf '%s' "\$sv=Get-Service sshd -ErrorAction SilentlyContinue; \$sshdBad=\$false; if (\$sv) { \"sshd: \$(\$sv.Status), \$(\$sv.StartType)\"; \$sshdBad=(\$sv.Status -ne 'Stopped' -or \$sv.StartType -ne 'Manual') } else { 'sshd: absent (expected installed, Stopped, Manual)'; \$sshdBad=\$true }; $m8_du; $m9_build_du; "
+      printf '%s\n' "\$left=@(\$targets | Where-Object { Test-Path \$_ } | ForEach-Object { Get-Item \$_ -Force -ErrorAction SilentlyContinue } | ForEach-Object { \$_.FullName }); if (\$left.Count -gt 0) { \"not clean: \$(\$left -join ', ')\"; exit 1 }; if (\$sshdBad) { 'not clean: sshd is not Stopped, Manual'; exit 1 }; 'clean'; exit 0" ;;
+  esac
+}
+
+# exit_m12_print_run <index> <count> <dir> <name> <kind> <setup> <probe> <check> <fields> <flags>: one row's lines.
+exit_m12_print_run() {
+  local index="$1" count="$2" dir="$3" name="$4" kind="$5" setup="$6" probe="$7" check="$8" fields="$9" flags="${10}"
+  local shown="$fields"
+  [ "$shown" != - ] || shown=none
+  echo
+  case "$kind" in
+    vmbuild)
+      echo "[$index/$count] $name  (D1: the Debug build of both apps and the tests, check $check)"
+      echo "  needs: VMBUILD only when no other session builds or measures in $m8_vm (vm-build.ps1 deletes out\\<arch>\\app)"
+      echo "  run:   (Mac, any shell) rm -rf '$dir/$name' && mkdir '$dir/$name' && bash -c 'set -o pipefail; bash windows/scripts/vm-build.sh -Arch both -Test 2>&1 | tee \"$dir/$name/vm-build.log\"'; echo \"exit=\$?\""
+      echo "  check: (graded only by exit-m12: \"==> arm64 app OK\" and \"==> x64 app OK\", Histq.Core.Tests and Histq.Platform.Tests \"Passed!\" with Failed 0; record the counts)"
+      return ;;
+    input)
+      echo "[$index/$count] $name  (real input, $setup, $(exit_m12_click_count "$name") item(s), preferences $shown)"
+      printf '  session: '
+      exit_m12_click_line "$name" "$setup" "$fields" "$flags"
+      printf '  crash: "Get-Content C:\\HistqQA\\state\\%s\\Logs\\crash.log -ErrorAction SilentlyContinue"\n' "$name"
+      echo "  result: '$dir/$name/result.txt'"
+      echo "  items:"
+      exit_m12_click_items "$name" | awk '/^- / { n++; sub(/^- /, ""); printf "    [%d] %s\n", n, $0; next } { sub(/^  /, ""); print "        " $0 }'
+      echo "  check: (graded only by exit-m12: session $name, a layout line, crash: none, PASS 1..$(exit_m12_click_count "$name") with evidence, no FAIL line)"
+      return ;;
+    crash | cmdkey | sshd)
+      case "$kind" in
+        crash) echo "[$index/$count] $name  (C1: crash.log, processes and a key and token grep of the runs' logs and probes; prints file names only; expect only \"scanned\")" ;;
+        cmdkey) echo "[$index/$count] $name  (C2: Credential Manager holds no Histq/ target at all: no AI key, no stub token; expect \"cmdkey: n line(s)\", then \"no Histq/ target\", exit 0; never delete a target without asking)" ;;
+        sshd) echo "[$index/$count] $name  (C3: the Histq runs of C:\\HistqQA\\builds stopped; every run's and session's folders, fixtures, runners, the pr-stub and m12-w1 fixtures and the installed build removed; sshd's state and du after; expect \"sshd: Stopped, Manual\", both du lines, then \"clean\", exit 0; exit 1 first, nothing removed, while SSHD IN's $m11_ssh_marks is left)" ;;
+      esac
+      printf '  ps:    '
+      exit_m12_cleanup_ps "$kind"
+      echo "  save:  the output as printed into '$dir/$name/output.txt' (rm -rf '$dir/$name' && mkdir '$dir/$name' first)"
+      echo "  check: (graded only by exit-m12 from that file)"
+      return ;;
+  esac
+  echo "[$index/$count] $name  ($kind, $setup, check $check, fields $shown)"
+  echo "  needs: $(exit_m12_needs "$name" "$kind" "$setup")"
+  printf '  ps:    '
+  case "$kind" in
+    term) exit_m10_ps "$name" case "$setup" ;;
+    m9)
+      # exit-m9's line, its copies under C:\HistqQA\m12 and its zip in the M12 out folder.
+      [ "$flags" != - ] || flags=""
+      (m9_root="$m12_root" m9_out="$m12_out"; exit_m9_ps "$name" "$setup" dir "$flags") ;;
+    settings | graph | clonedialog)
+      printf 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\\HistqQA\\data\\m11-run.ps1 -Name %s; "exit=$LASTEXITCODE"\n' "$name" ;;
+    *) printf 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\\HistqQA\\data\\m12-run.ps1 -Name %s; "exit=$LASTEXITCODE"\n' "$name" ;;
+  esac
+  printf '  fetch: '
+  case "$kind" in
+    term) exit_m10_fetch "$dir" "$name" ;;
+    settings | graph | clonedialog) exit_m11_fetch "$dir" "$name" "$m11_out" ;;
+    *) exit_m11_fetch "$dir" "$name" "$m12_out" ;;
+  esac
+  printf '  crash: "$VMPAL" --cli exec "%s" --timeout 1m -- powershell.exe -NoProfile -Command ' "$m8_vm"
+  printf '"Get-Content C:\\HistqQA\\state\\%s\\Logs\\crash.log -ErrorAction SilentlyContinue"\n' "$name"
+  echo "  check: $(exit_m12_grader "$kind" "$dir/$name" "$probe" "$check")"
+}
+
+# The checks exit-m12 does not do: the Mac chains, the VM-side numbers and the user-run list.
+exit_m12_manual() {
+  cat <<'NOTE'
+Not checked here (phase 8 task 8.2; record each in its ## Results):
+  (1) The MAC and STUB chains on the Mac (the Debug VMBUILD's counts are the m12-vmbuild row; record them).
+  (2) VM cleaned: du of C:\HistqQA and C:\Build\Histq before (S3) and after (m12-sshd, C4); the bin / obj build output
+    removed with the VM's diskUsedGB before and after (C4); the lock released and the VM stopped if this session
+    started it (C5).
+  (3) Any row that failed and is accepted as a deviation: its evidence in the Results (as M11's 82/83).
+  (4) User-run, not part of this run (windows/README.md, M12): a Bitbucket sign-in; the loopback checks with real
+    Bitbucket and Microsoft accounts; a clone from a real signed-in GitHub account; a real first launch on an empty
+    %APPDATA%\Histq (and a truly git-less machine); the tour's rects and every other check at 200 %; the conflict
+    Output's dead-key and IME input; M11's user-run items.
+NOTE
+}
+
+exit_m12_plan() {
+  [ $# -le 1 ] || usage
+  local dir="${1-$HOME/Downloads/HistqQA-probes/m12/exit}" count index=0 block="" b
+  while [ "${dir%/}" != "$dir" ]; do dir="${dir%/}"; done
+  case "$dir" in
+    "" | "${HOME%/}" | *"'"*)
+      echo "qa-data: refused results folder '${1-}': empty, /, \$HOME or holding a single quote (its rm lines are run as printed)" >&2
+      exit 2 ;;
+  esac
+  local name kind setup probe check fields rest entries="" zips="" prev=""
+  count="$(exit_m12_runs | grep -c .)"
+  while IFS='|' read -r name rest; do
+    entries="$entries $name"
+    zips="$zips $name.zip"
+  done < <(exit_m12_runs)
+  echo "\$WINVM: the Windows VM's VMPal name or id (export it first)."
+  echo "M12 exit run: $count rows in $m8_vm (plan README: VM chain and Gates; phase 8 task 8.2), then:"
+  echo "  windows/scripts/qa-data.sh exit-m12 $dir"
+  echo "  (canary $m9_canary, fixtures $m12_data; --canary <file> / --fixtures <dir> for others). The canary is"
+  echo "  M9's, never made again and never copied into the VM: S4's ai-fixture --canary --keep-canary pairs fx-ai-canary.zip"
+  echo "  (m9-12-canary.ps1's fixture) with it."
+  echo "Order (plan README): Setup; the Release block first, only while vmpal_list_vms shows no other Windows guest"
+  echo "  running (perf rule; otherwise wait and re-check); the Debug block last (the -Arch both -Test build replaces the"
+  echo "  Release one, then every debug row and the real-input sessions); then Cleanup, whose C1-C3 outputs are rows too."
+  echo "Each run: its \"ps\" line is one PowerShell argument, given as is (no Mac shell quoting) to $m8_vm's vmpal_exec:"
+  echo "  command powershell.exe, args -NoProfile -ExecutionPolicy Bypass -Command <ps>, timeoutSeconds 1800 (10800 for an"
+  echo "  interactive run; or saved as an ASCII .ps1 in C:\\HistqQA\\data and run with -File). It runs the runner"
+  echo "  (m12-run.ps1; m11-run.ps1 and m10-run.ps1 for the rows they already run, under their M11 and M10 names and"
+  echo "  folders; exit-m9's line for the AI rows) on a fresh fixture copy and state folder C:\\HistqQA\\state\\<name>, prints"
+  echo "  exit=<Histq's code> (0 expected) and leaves <out>\\<name>.zip. Then its \"fetch\" line (<results-dir>/<name>/), its"
+  echo "  \"crash\" line (expect no output) and its \"check\" line, which grades it alone. Interactive runs (needs: ...) start"
+  echo "  in the background. \"admin\" lines (SSHD IN and OUT) go to vmpal_exec_admin the same way."
+  echo "  First: mkdir -p '$dir' '$dir-incoming' && (cd '$dir' && rm -rf$entries) && (cd '$dir-incoming' && rm -f$zips m12-hashes.txt)"
+  echo
+  echo "Setup, in this order:"
+  echo "  S1 lock (Mac; fails when it is held: wait and re-check about every 20 minutes, never take it over; add"
+  echo "     started_vm=$m8_vm when this session starts the VM; vm= its current name):"
+  echo "     ( set -C; mkdir -p ~/.vmpal-locks; printf 'project=Histq\\nsession=%s\\nstarted=%s\\npurpose=M12 exit\\nvm=%s\\n' \"<this session>\" \"\$(date -u +%Y-%m-%dT%H:%M:%SZ)\" \"<the VM's current name>\" > ~/.vmpal-locks/windows.lock )"
+  echo "  S2 status: \"\$VMPAL\" --cli status \"$m8_vm\" -> running and free (stopped: vmpal_start_vm, then wait for VMPal"
+  echo "     Tools; busy: wait, never take it); the display at 1512x897@1x (vmpal_get_vm; never changed)."
+  echo "  S3 du before, the Histq runs of C:\\HistqQA\\builds stopped (no other Histq in the VM), and the VM emptied of"
+  echo "     earlier M12, M11, M10 and M9 runs, copies and runners:"
+  printf '     ps:    %s; %s; ' "$m8_du" "$m9_build_du"
+  printf '%s' "Get-Process Histq -ErrorAction SilentlyContinue | Where-Object { \$_.Path -like 'C:\\HistqQA\\builds\\*' } | Stop-Process -Force -PassThru -ErrorAction SilentlyContinue | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue; "
+  printf '%s' "${m9_rm}Remove-QaTree $m12_root, $m11_root, $m10_root, C:\\HistqQA\\state\\m12-*, C:\\HistqQA\\state\\m11-*, C:\\HistqQA\\state\\m10-*, C:\\HistqQA\\state\\m9-*, C:\\HistqQA\\data\\m9-*, C:\\HistqQA\\data\\canary.txt, C:\\HistqQA\\data\\m8-pr-stub, C:\\HistqQA\\data\\m12-w1, "
+  printf '%s' "$(for f in $m12_copies; do printf 'C:\\HistqQA\\data\\%s, ' "$f"; done)(Join-Path \$env:APPDATA 'Histq\\Logs\\crash.log'); "
+  printf '%s\n' "New-Item -ItemType Directory -Force C:\\HistqQA\\data, C:\\HistqQA\\state | Out-Null; 'emptied'"
+  echo "  S4 fixtures and the runners (Mac), in one go. ai-fixture --keep-canary reads $m9_canary"
+  echo "     (never made again) and pairs fx-ai-canary.zip and m9-12-canary.ps1 with it; perf-fixtures keeps a perf zip"
+  echo "     already there (copied first from ~/Downloads/HistqQA-data when it holds one: their contents are fixed):"
+  echo "     mkdir -p \"$m12_data\" && (for z in $m11_perf_zips; do [ -e \"$m12_data/\$z\" ] || [ ! -e \"\$HOME/Downloads/HistqQA-data/\$z\" ] || cp \"\$HOME/Downloads/HistqQA-data/\$z\" \"$m12_data/\" || exit 1; done) &&"
+  echo "     windows/scripts/qa-data.sh fixtures \"$m12_data\" ops conflicts avatars && windows/scripts/qa-data.sh m12-w1 \"$m12_data\" &&"
+  echo "     windows/scripts/qa-data.sh ai-fixture --canary --keep-canary \"$m12_data\" && windows/scripts/qa-data.sh perf-fixtures \"$m12_data\" &&"
+  echo "     windows/scripts/qa-data.sh pr-stub-repo > \"$m12_data/m8-pr-stub.ps1\" && windows/scripts/qa-data.sh exit-m10-script > \"$m12_data/m10-run.ps1\" &&"
+  echo "     windows/scripts/qa-data.sh exit-m11-script > \"$m12_data/m11-run.ps1\" && windows/scripts/qa-data.sh exit-m12-script > \"$m12_data/m12-run.ps1\""
+  echo "     Paired (expect \"paired fx-ai-canary\"; the canary is never printed; exit-m12's canary-pairing row checks it"
+  echo "     again):"
+  echo "     c=\"$m9_canary\"; if [ -s \"\$c\" ] && [ \"\$(grep -cxE 'HISTQ_CANARY_[0-9a-f]{32}' \"\$c\")\" = 1 ] && ! grep -qvxE 'HISTQ_CANARY_[0-9a-f]{32}' \"\$c\"; then unzip -p \"$m12_data/fx-ai-canary.zip\" ai-canary/canary-private.txt | grep -qF -f \"\$c\" && echo 'paired fx-ai-canary' || echo 'NOT paired fx-ai-canary'; else echo \"NOT paired: \$c is not one HISTQ_CANARY_<32 hex> line\"; fi"
+  echo "  S5 copy (Mac -> VM): for f in $m12_copies; do \"\$VMPAL\" --cli cp \"$m12_data/\$f\" \"$m8_vm\"':C:\\HistqQA\\data' || break; done"
+  echo "  S6 the copies and git checked, the Histq/ credentials listed (expect \"cmdkey: n line(s)\" and no \"credential:\""
+  echo "     line; a cmdkey failure or a list without its \"Currently stored credentials\" header throws), sshd Stopped and"
+  echo "     Manual, the copies' SHA-256 (also written to $m12_out\\m12-hashes.txt for S7), then setup: ready:"
+  printf '     ps:    %s' "\$g='C:\\Program Files\\Git\\cmd\\git.exe'; \$f=@('$(printf '%s' "$m12_copies" | sed "s/ /', '/g")'); "
+  printf '%s' "foreach (\$z in \$f) { if (-not (Test-Path \"C:\\HistqQA\\data\\\$z\")) { throw \"missing C:\\HistqQA\\data\\\$z (S4, S5)\" } }; "
+  printf '%s' "if (-not (Test-Path \$g)) { throw \"no git at \$g\" }; "
+  printf '%s' "\$ck=@(cmdkey.exe /list); \$ckExit=\$LASTEXITCODE; if (\$ckExit -ne 0 -or -not (\$ck -match 'Currently stored credentials')) { throw \"cmdkey /list failed or printed no credential list (exit \$ckExit, \$(\$ck.Count) line(s))\" }; "
+  printf '%s' "\"cmdkey: \$(\$ck.Count) line(s)\"; \$ck | Select-String -SimpleMatch 'Histq/' | ForEach-Object { 'credential: ' + \$_.Line.Trim() }; "
+  printf '%s' "\$sv=Get-Service sshd; \"sshd: \$(\$sv.Status), \$(\$sv.StartType)\"; "
+  printf '%s' "\$h=@(foreach (\$z in \$f) { (Get-FileHash -Algorithm SHA256 \"C:\\HistqQA\\data\\\$z\").Hash.ToLower() + '  ' + \$z }); \$h; "
+  printf '%s\n' "New-Item -ItemType Directory -Force $m12_out | Out-Null; [IO.File]::WriteAllLines('$m12_out\\m12-hashes.txt', [string[]]\$h); 'setup: ready'"
+  echo "  S7 (Mac) the VM's hashes fetched and compared with the Mac's (expect \"hashes: same\"; diff prints any other line):"
+  echo "     rm -f '$dir-incoming/m12-hashes.txt' && \"\$VMPAL\" --cli cp \"$m8_vm\"':$m12_out\\m12-hashes.txt' '$dir-incoming/' &&"
+  echo "     diff <(cd \"$m12_data\" && shasum -a 256 $m12_copies) <(tr -d '\\r' < '$dir-incoming/m12-hashes.txt') && echo 'hashes: same'"
+  local install="\$b='C:\\Build\\Histq\\out\\arm64'; if (-not (Test-Path \"\$b\\vm-install.ps1\") -or -not (Test-Path \"\$b\\app\\Histq.exe\")) { throw \"no build at \$b (vm-build.sh)\" }; & \$b\\vm-install.ps1 -Folder \$b | Select-Object -Last 1; if (-not (Test-Path C:\\HistqQA\\builds\\arm64\\Histq.exe)) { throw 'not installed in C:\\HistqQA\\builds\\arm64' }"
+  while IFS='|' read -r name b kind setup probe check fields rest <&3; do
+    [ -n "$name" ] || continue
+    if [ "$b" != "$block" ]; then
+      block="$b"
+      echo
+      case "$block" in
+        release)
+          echo "Release block (first: perf rows run only while vmpal_list_vms shows no other Windows guest running; the M4 perf"
+          echo "  gates with the blame on its warm median, gate B1 twice per preset and M10's cat5mb on a Release build):"
+          echo "  R1 build (Mac; VMBUILD, only when no other session builds or measures in $m8_vm): bash windows/scripts/vm-build.sh"
+          echo "     -Configuration Release -> C:\\Build\\Histq\\out\\arm64 (Release with the QA flags)."
+          echo "  R2 install (the runners start C:\\HistqQA\\builds\\arm64\\Histq.exe): ps: $install; 'installed: Release'" ;;
+        debug)
+          echo "Debug block (last: its build replaces the Release one in C:\\HistqQA\\builds\\arm64; D1 is the m12-vmbuild row,"
+          echo "  then D2, every debug row and the real-input sessions):" ;;
+        input) exit_m12_real_input ;;
+        cleanup)
+          echo "Cleanup (VM), after every fetch and session, in this order; C1-C3 are graded rows (their output saved as"
+          echo "  printed, exit-m12 reads it):" ;;
+      esac
+    fi
+    if [ "$kind" = clonedialog ] && [ "$prev" != clonedialog ]; then
+      exit_m11_sshd_in
+    elif [ "$kind" != clonedialog ] && [ "$prev" = clonedialog ]; then
+      exit_m11_sshd_out
+    fi
+    prev="$kind"
+    index=$((index + 1))
+    exit_m12_print_run "$index" "$count" "$dir" "$name" "$kind" "$setup" "$probe" "$check" "$fields" "$rest"
+    if [ "$kind" = vmbuild ]; then
+      echo
+      echo "  D2 install (the runners start C:\\HistqQA\\builds\\arm64\\Histq.exe): ps: $install; 'installed: Debug'"
+    fi
+  done 3< <(exit_m12_runs)
+  echo
+  echo "  Grade (Mac, after m12-sshd's output is saved): windows/scripts/qa-data.sh exit-m12 $dir"
+  echo "  C4 the build output (only after exit-m12 passed and its results are recorded, and only when no other session"
+  echo "     builds in $m8_vm): the VM's diskUsedGB (vmpal_get_vm) before and after; the package caches under"
+  echo "     C:\\Build\\Histq (nuget and the others) stay:"
+  printf '     ps:    %s\n' "${m9_rm}Remove-QaTree @(Get-ChildItem -Directory -Recurse -Force C:\\Build\\Histq\\src\\windows -Include bin, obj -ErrorAction SilentlyContinue | ForEach-Object { \$_.FullName }); Remove-QaTree C:\\Build\\Histq\\out; $m9_build_du; (Get-ChildItem -Directory C:\\Build\\Histq | ForEach-Object { \$_.Name }) -join ', '"
+  echo "  C5 (Mac) the lock released (rm ~/.vmpal-locks/windows.lock) and the VM stopped (vmpal_stop_vm, not force) if"
+  echo "     this session started it; rm -rf '$dir-incoming'; once the numbers are recorded, the captures and the Mac's"
+  echo "     fixture folder go too (they never leave the QA machines for good; the canary file stays):"
+  echo "     find '$dir' -maxdepth 2 -name 'ai-bodies*' -prune -exec rm -rf {} + && rm -rf \"$m12_data\""
+  echo
+  exit_m12_manual
+}
+
+# exit_m12_probe <kind> <row-folder> [<session> <count>]: the M12 rows exit-m12 grades itself, from a file in the row's
+# folder. kill: Probes/kill.txt says a demo folder was there before the kill and 0 after the relaunch. vmbuild:
+# vm-build.log holds "==> arm64 app OK" and "==> x64 app OK", at least one "Passed!" summary for Histq.Core.Tests.dll and
+# for Histq.Platform.Tests.dll, each with Failed 0 and Passed > 0, and no "Failed!" summary (the counts INFO). input:
+# result.txt names the session, a keyboard layout and "crash: none", has exactly one "PASS <n>: <evidence>" (evidence
+# >= 10 characters) for each n in 1..<count>, and no FAIL, DEVIATION or other PASS line. crash: output.txt holds
+# "scanned" and no "crash.log left:", "process left:" or "key or token pattern in:" line. cmdkey: "cmdkey: <n> line(s)"
+# and "no Histq/ target", no "not clean" or "cmdkey failed" line. sshd: "sshd: Stopped, Manual" and "clean", no "not
+# clean" line. Exits 1 on a FAIL.
+exit_m12_probe() {
+  python3 -I - "$@" <<'PY'
+import os
+import re
+import sys
+
+kind, folder = sys.argv[1], sys.argv[2]
+args = sys.argv[3:]
+failed = False
+
+
+def v(value, limit=160):
+    text = re.sub(r"[\x00-\x1f\x7f]", " ", str(value))
+    return text if len(text) <= limit else text[:limit] + "..."
+
+
+def check(ok, text):
+    global failed
+    print(f"{'PASS' if ok else 'FAIL'}  {text}")
+    failed = failed or not ok
+
+
+def lines_of(*names):
+    for name in names:
+        path = os.path.join(folder, *name.split("/"))
+        for candidate in (path, os.path.join(folder, name.replace("/", "\\"))):
+            if os.path.isfile(candidate) and not os.path.islink(candidate):
+                with open(candidate, "rb") as f:
+                    text = f.read().decode("utf-8-sig", errors="replace")
+                return [line.rstrip("\r").strip() for line in text.split("\n")]
+    check(False, f"{names[0]} in the row's folder")
+    return None
+
+
+if kind == "kill":
+    lines = lines_of("Probes/kill.txt", "kill.txt")
+    if lines is not None:
+        check("demoBeforeKill: True" in lines, "a demo-* folder was there before the kill (demoBeforeKill: True)")
+        check("demoFoldersAfterRelaunch: 0" in lines, "0 demo-* folders after the relaunch (demoFoldersAfterRelaunch: 0)")
+elif kind == "vmbuild":
+    lines = lines_of("vm-build.log")
+    if lines is not None:
+        for arch in ("arm64", "x64"):
+            check(any(line.startswith(f"==> {arch} app OK") for line in lines), f"==> {arch} app OK")
+        summary = re.compile(r"(Passed|Failed)!\s+-\s+Failed:\s+(\d+),\s+Passed:\s+(\d+),\s+Skipped:\s+(\d+),"
+                             r"\s+Total:\s+(\d+).*\s-\s(\S+\.dll)")
+        found = [m for m in (summary.search(line) for line in lines) if m]
+        for dll in ("Histq.Core.Tests.dll", "Histq.Platform.Tests.dll"):
+            rows = [m for m in found if m.group(6) == dll]
+            ok = bool(rows) and all(m.group(1) == "Passed" and m.group(2) == "0" and int(m.group(3)) > 0 for m in rows)
+            check(ok, f"{dll}: {len(rows)} summary line(s), each Passed! with Failed 0 and Passed > 0")
+            for m in rows:
+                print(f"INFO  {dll}: failed {m.group(2)}, passed {m.group(3)}, skipped {m.group(4)}, total {m.group(5)}")
+        check(not any(m.group(1) == "Failed" for m in found), "no Failed! test summary")
+elif kind == "input":
+    session, count = args[0], int(args[1])
+    lines = lines_of("result.txt")
+    if lines is not None:
+        check(f"session: {session}" in lines, f"session: {session}")
+        layouts = [line[len("layout:"):].strip() for line in lines if line.startswith("layout:")]
+        check(len(layouts) == 1 and bool(layouts[0]), f"one keyboard layout line: {v(layouts)}")
+        check("crash: none" in lines, "crash: none (the session's crash line printed nothing)")
+        passes = {}
+        other = []
+        for line in lines:
+            m = re.fullmatch(r"PASS (\d+): (.*)", line)
+            if m and 1 <= int(m.group(1)) <= count:
+                passes.setdefault(int(m.group(1)), []).append(m.group(2).strip())
+            elif re.match(r"(?i)(PASS|FAIL|DEVIATION)\b", line):
+                other.append(line)
+        for n in range(1, count + 1):
+            got = passes.get(n, [])
+            check(len(got) == 1 and len(got[0]) >= 10,
+                  f"item {n}: one PASS line with evidence" + (f": {v(got[0])}" if len(got) == 1 else f" ({len(got)} found)"))
+        check(not other, f"no FAIL, DEVIATION or other PASS line: {len(other)}"
+              + "".join(f"\n      {v(line)}" for line in other))
+elif kind in ("crash", "cmdkey", "sshd"):
+    lines = lines_of("output.txt")
+    if lines is not None:
+        if kind == "crash":
+            check("scanned" in lines, "scanned (the grep ran to its end)")
+            bad = [line for line in lines if line.startswith(("crash.log left:", "process left:", "key or token pattern in:"))]
+            check(not bad, f"no crash.log, process or key and token line: {len(bad)}"
+                  + "".join(f"\n      {v(line)}" for line in bad))
+        elif kind == "cmdkey":
+            check(any(re.fullmatch(r"cmdkey: \d+ line\(s\)", line) for line in lines), "cmdkey: <n> line(s) (its list read)")
+            check("no Histq/ target" in lines, "no Histq/ target")
+            check(not any(line.startswith(("not clean", "cmdkey failed")) for line in lines), "no \"not clean\" or \"cmdkey failed\" line")
+        else:
+            check("sshd: Stopped, Manual" in lines, "sshd: Stopped, Manual")
+            check("clean" in lines and not any(line.startswith("not clean") for line in lines),
+                  "clean (every run folder, fixture and the installed build removed)")
+else:
+    print(f"qa-data: unknown exit-m12 probe kind {kind}", file=sys.stderr)
+    sys.exit(2)
+sys.exit(1 if failed else 0)
+PY
+}
+
+# exit_m12_check <kind> <path> <setup> <probe> <check> <fields> <spec> <canary> <name>: one row's check (see
+# exit_m12_runs); exits 1 on a FAIL. A reused row is graded as exit-m11 grades it; a recorded row from its file; every
+# other row: no crash.log, its probe file there, then its graders, each in its own subshell (a die ends only that one).
+exit_m12_check() {
+  local kind="$1" path="$2" setup="$3" probe="$4" check="$5" fields="$6" spec="$7" canary="$8" name="$9" rc=0 file one
+  case "$kind" in
+    term | m9 | settings | graph | clonedialog)
+      exit_m11_check "$kind" "$path" "$setup" "$probe" "$check" "$fields" "$spec" "$canary"
+      return ;;
+    vmbuild | crash | cmdkey | sshd)
+      exit_m12_probe "$kind" "$path"
+      return ;;
+    input)
+      exit_m12_probe input "$path" "$name" "$(exit_m12_click_count "$name")"
+      return ;;
+  esac
+  if [ -e "$path/Logs/crash.log" ] || [ -e "$path/Logs\\crash.log" ]; then
+    echo "FAIL  the run folder holds Logs/crash.log"
+    rc=1
+  else
+    echo "PASS  no Logs/crash.log in the run folder"
+  fi
+  file="$(exit_m10_file "$path" "$probe")"
+  if [ ! -f "$file" ]; then
+    echo "FAIL  $probe in the run folder (Probes/$probe)"
+    return 1
+  fi
+  case "$kind" in
+    onboarding)
+      for one in $(printf '%s' "${check#onboarding:}" | tr ',' ' '); do
+        (check_onboarding "$file" "$one") || rc=1
+      done ;;
+    gate) (check_onboarding "$file" f "${check#f:}") || rc=1 ;;
+    kill)
+      (check_onboarding "$file" f "${check#f:}") || rc=1
+      (exit_m12_probe kill "$path") || rc=1 ;;
+    welcome) (check_welcome "$file") || rc=1 ;;
+    tour)
+      case "$check" in
+        tour:*) (check_tour "$file" --tour-id "${check#tour:}") || rc=1 ;;
+        *) (check_tour "$file") || rc=1 ;;
+      esac ;;
+    shortcuts) (check_shortcuts "$path") || rc=1 ;;
+    perf)
+      [ "$fields" = - ] || (exit_m8_probe ident "$file" "$fields") || rc=1
+      case "$check" in
+        warm:*) (exit_m4_probe spec "$file" "$spec" && check_tool "$file" "${check#warm:}" --warm) || rc=1 ;;
+        *) (exit_m4_check "$check" "$file" "$spec") || rc=1 ;;
+      esac
+      case "$setup" in stacked:*) (exit_m11_probe layout "$path" stacked) || true ;; esac ;;
+    *) die "unknown exit-m12 kind '$kind'" ;;
+  esac
+  return "$rc"
+}
+
+exit_m12() {
+  local dir="" canary="$HOME/Downloads/HistqQA-probes/m9/canary.txt" fixtures="$HOME/Downloads/HistqQA-data/m12-exit"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --canary | --fixtures | --baseline)
+        [ $# -ge 2 ] || usage
+        case "$1" in
+          --canary) canary="$2" ;;
+          --fixtures) fixtures="$2" ;;
+          # exit-m11's call shape: M12 has no layout gate, so no baseline is read.
+          *) ;;
+        esac
+        shift 2
+        ;;
+      -*) usage ;;
+      *)
+        [ -z "$dir" ] || usage
+        dir="$1"
+        shift
+        ;;
+    esac
+  done
+  [ -n "$dir" ] || usage
+  [ -d "$dir" ] || { echo "qa-data: no such folder: $dir" >&2; exit 2; }
+  local expected="" ai=() entry base unknown="" passed=0 failures="" total=0
+  local name block kind setup probe check fields rest spec path
+  while IFS='|' read -r name block kind setup rest; do
+    [ -n "$name" ] || continue
+    expected="$expected $name"
+    [ "$kind" != m9 ] || ai+=("$name")
+  done < <(exit_m12_runs)
+  # Only this plan's entries, each a folder (not a link): a stale or misnamed one is never graded, so the folder is
+  # refused.
+  while IFS= read -r entry; do
+    base="${entry##*/}"
+    if [ "$base" = .DS_Store ]; then
+      echo "WARN  ignored: $base"
+    elif ! has_word "$base" "$expected" || [ -L "$entry" ] || [ ! -d "$entry" ]; then
+      unknown="$unknown $base"
+    fi
+  done < <(find "$dir" -mindepth 1 -maxdepth 1)
+  if [ -n "$unknown" ]; then
+    echo "FAIL  not from exit-m12-plan's list (stale or misnamed, never graded):$unknown"
+    echo "exit-m12: FAIL, $dir refused: empty it and copy the run's files again"
+    exit 1
+  fi
+  echo "== canary-pairing ($canary with $fixtures/fx-ai-canary.zip)"
+  exit_m9_row canary-pairing exit_m9_pairing "$fixtures" "$canary" fx-ai-canary.zip:ai-canary
+  while IFS='|' read -r name block kind setup probe check fields rest <&3; do
+    [ -n "$name" ] || continue
+    spec=""
+    if [ "$rest" != - ]; then
+      spec="${rest#*|}"
+      spec="${spec%%|*}"
+    fi
+    path="$dir/$name"
+    echo "== $name ($block, $kind, $setup, check $check)"
+    if [ ! -d "$path" ]; then
+      total=$((total + 1))
+      echo "FAIL  $name: missing $path"
+      failures="$failures $name"
+      continue
+    fi
+    # A subshell: a FAIL (exit 1, or die in a checker) ends only this row's check.
+    exit_m9_row "$name" eval '(exit_m12_check "$kind" "$path" "$setup" "$probe" "$check" "$fields" "$spec" "$canary" "$name")'
+  done 3< <(exit_m12_runs)
+  # The standing canary over the whole run: every file of every row, each AI row's folder with its one probe, nonStub 0
+  # and its captures numbered 1..stubAnswered (the other rows' folders hold no AI probe: not named).
+  echo "== canary-whole-run (check-ai-canary --whole-run over every file in $dir, the ${#ai[@]} AI runs' folders named)"
+  exit_m9_row canary-whole-run eval '(check_ai_canary --whole-run "$dir" "$canary" ${ai[@]+"${ai[@]}"})'
+  # Every file of the folder once more: no key or token text anywhere.
+  echo "== leak-grep (every file in $dir)"
+  exit_m9_row leak-grep eval '(leak_grep "$dir")'
+  echo
+  if [ -n "$failures" ]; then
+    echo "exit-m12: FAIL, $passed of $total passed; failed:$failures"
+  else
+    echo "exit-m12: PASS, $passed of $total passed"
+  fi
+  exit_m12_manual
+  [ -z "$failures" ]
+}
+
 [ $# -ge 1 ] || usage
 command="$1"
 shift
@@ -16500,6 +18686,10 @@ case "$command" in
   check-palette) check_palette "$@" ;;
   check-diff) check_diff "$@" ;;
   check-graph) check_graph "$@" ;;
+  check-onboarding) check_onboarding "$@" ;;
+  check-tour) check_tour "$@" ;;
+  m12-w1) m12_w1 "$@" ;;
+  check-welcome) check_welcome "$@" ;;
   check-rows) check_rows "$@" ;;
   check-scroll) check_scroll "$@" ;;
   dump) dump "$@" ;;
@@ -16523,5 +18713,8 @@ case "$command" in
   exit-m11) exit_m11 "$@" ;;
   exit-m11-plan) exit_m11_plan "$@" ;;
   exit-m11-script) exit_m11_script "$@" ;;
+  exit-m12) exit_m12 "$@" ;;
+  exit-m12-plan) exit_m12_plan "$@" ;;
+  exit-m12-script) exit_m12_script "$@" ;;
   *) usage ;;
 esac

@@ -1,9 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-    The page of a tab with no repository (ported from WelcomeView.swift at 6fa6d40, its open and recent parts): cards on
-    the page sheet, at most WelcomeMaxWidth wide and centered. Left: why git cannot run (only when it cannot) and Open;
-    right: the recent repositories. Clone and Init come in a later phase (absent until then). Events are wired in
-    WelcomePage.xaml.cs; the recent rows are built there too.
+    The page of a tab with no repository (ported from WelcomeView.swift at dc864cb: WelcomeView 655, OptionsCard 689,
+    OpenCard 801, InitCard 820, CloneCard 846, RecentCard 1301): three panels of cards on the page sheet, at most
+    WelcomeMaxWidth wide and centered. Left: the options (Open, Clone, Init; the sidebar's minimum width, set in code);
+    middle: why git cannot run (only when it cannot), then the selected option's card; right: the recent repositories.
+    Events are wired in WelcomePage.xaml.cs; the clone form (CloneFormView) and the recent rows are put in there too.
 -->
 <UserControl
     x:Class="Histq.App.Welcome.WelcomePage"
@@ -40,11 +41,98 @@
         MaxWidth="{StaticResource WelcomeMaxWidth}"
         ColumnSpacing="{StaticResource PanelGap}">
         <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="Auto" />
             <ColumnDefinition Width="*" />
             <ColumnDefinition Width="Auto" />
         </Grid.ColumnDefinitions>
 
-        <ScrollViewer VerticalScrollBarVisibility="Auto">
+        <!-- The options as sidebar rows (OptionsCard): a click shows the option's card in the same frame; Up/Down move
+             the selection while the list has the focus. The header's trailing spinner says git is being checked. -->
+        <Border x:Name="OptionsCard" Style="{StaticResource CardStyle}">
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
+                <Grid Style="{StaticResource CardHeaderStyle}">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <FontIcon
+                        VerticalAlignment="Center"
+                        FontSize="{StaticResource CommandIconSize}"
+                        Glyph="&#xE80F;" />
+                    <TextBlock
+                        Grid.Column="1"
+                        Style="{StaticResource CardTitleStyle}"
+                        Text="Welcome" />
+                    <!-- Checking git: its spinner fades in after SpinnerDelay (code-behind). -->
+                    <StackPanel
+                        x:Name="GitCheckingRow"
+                        Grid.Column="2"
+                        VerticalAlignment="Center"
+                        AutomationProperties.Name="Checking git"
+                        ToolTipService.ToolTip="Checking git…"
+                        Visibility="Collapsed">
+                        <ProgressRing
+                            x:Name="GitCheckingRing"
+                            Width="{StaticResource SpinnerSize}"
+                            Height="{StaticResource SpinnerSize}"
+                            MinWidth="0"
+                            MinHeight="0"
+                            IsActive="False"
+                            Opacity="0" />
+                    </StackPanel>
+                </Grid>
+                <ListView
+                    x:Name="OptionsList"
+                    Grid.Row="1"
+                    Padding="{StaticResource CardRowsPadding}"
+                    AutomationProperties.Name="Welcome options"
+                    SelectionMode="Single">
+                    <ListViewItem x:Name="OpenOption" AutomationProperties.Name="Open">
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <FontIcon
+                                VerticalAlignment="Center"
+                                FontSize="{StaticResource CommandIconSize}"
+                                Glyph="&#xE8B7;" />
+                            <TextBlock
+                                VerticalAlignment="Center"
+                                FontSize="13"
+                                Text="Open" />
+                        </StackPanel>
+                    </ListViewItem>
+                    <ListViewItem x:Name="CloneOption" AutomationProperties.Name="Clone">
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <FontIcon
+                                VerticalAlignment="Center"
+                                FontSize="{StaticResource CommandIconSize}"
+                                Glyph="&#xE896;" />
+                            <TextBlock
+                                VerticalAlignment="Center"
+                                FontSize="13"
+                                Text="Clone" />
+                        </StackPanel>
+                    </ListViewItem>
+                    <ListViewItem x:Name="InitOption" AutomationProperties.Name="Init">
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <FontIcon
+                                VerticalAlignment="Center"
+                                FontSize="{StaticResource CommandIconSize}"
+                                Glyph="&#xE8F4;" />
+                            <TextBlock
+                                VerticalAlignment="Center"
+                                FontSize="13"
+                                Text="Init" />
+                        </StackPanel>
+                    </ListViewItem>
+                </ListView>
+            </Grid>
+        </Border>
+
+        <ScrollViewer Grid.Column="1" VerticalScrollBarVisibility="Auto">
             <StackPanel Spacing="{StaticResource CardSpacing}">
 
                 <!-- Why git cannot run, and the ways out (GitProblemCard): collapsed unless the check found a problem. -->
@@ -88,14 +176,17 @@
                     </StackPanel>
                 </Border>
 
-                <!-- Opens a folder in this tab (OpenCard). The header's trailing edge says git is being checked. -->
-                <Border Style="{StaticResource CardStyle}">
+                <!-- Opens a folder in this tab (OpenCard). -->
+                <Border
+                    x:Name="OpenCard"
+                    AutomationProperties.Name="Open"
+                    Style="{StaticResource CardStyle}"
+                    Visibility="Collapsed">
                     <StackPanel>
                         <Grid Style="{StaticResource CardHeaderStyle}">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="Auto" />
                                 <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="Auto" />
                             </Grid.ColumnDefinitions>
                             <FontIcon
                                 VerticalAlignment="Center"
@@ -105,28 +196,6 @@
                                 Grid.Column="1"
                                 Style="{StaticResource CardTitleStyle}"
                                 Text="Open" />
-                            <!-- Checking git: shown at once; its spinner fades in after SpinnerDelay (code-behind). -->
-                            <StackPanel
-                                x:Name="GitCheckingRow"
-                                Grid.Column="2"
-                                VerticalAlignment="Center"
-                                Orientation="Horizontal"
-                                Spacing="6"
-                                Visibility="Collapsed">
-                                <ProgressRing
-                                    x:Name="GitCheckingRing"
-                                    Width="{StaticResource SpinnerSize}"
-                                    Height="{StaticResource SpinnerSize}"
-                                    MinWidth="0"
-                                    MinHeight="0"
-                                    IsActive="False"
-                                    Opacity="0" />
-                                <TextBlock
-                                    VerticalAlignment="Center"
-                                    FontSize="12"
-                                    Opacity="0.6"
-                                    Text="Checking git…" />
-                            </StackPanel>
                         </Grid>
                         <Grid Padding="{StaticResource CardPadding}" ColumnSpacing="12">
                             <Grid.ColumnDefinitions>
@@ -146,13 +215,114 @@
                         </Grid>
                     </StackPanel>
                 </Border>
+
+                <!-- The clone form (CloneCard): the form itself (CloneFormView, the tab's WelcomeState's) goes in
+                     CloneFormHost; Clone under it (accent style set in code), or Cancel while the clone runs. -->
+                <Border
+                    x:Name="CloneCard"
+                    AutomationProperties.Name="Clone"
+                    Style="{StaticResource CardStyle}">
+                    <StackPanel>
+                        <Grid Style="{StaticResource CardHeaderStyle}">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <FontIcon
+                                VerticalAlignment="Center"
+                                FontSize="{StaticResource CommandIconSize}"
+                                Glyph="&#xE896;" />
+                            <TextBlock
+                                Grid.Column="1"
+                                Style="{StaticResource CardTitleStyle}"
+                                Text="Clone" />
+                        </Grid>
+                        <StackPanel Padding="12,0,12,12" Spacing="12">
+                            <Border x:Name="CloneFormHost" />
+                            <StackPanel
+                                HorizontalAlignment="Right"
+                                Orientation="Horizontal"
+                                Spacing="8">
+                                <Button
+                                    x:Name="CloneCancelButton"
+                                    AutomationProperties.Name="Cancel the clone"
+                                    Content="Cancel"
+                                    Visibility="Collapsed" />
+                                <Button
+                                    x:Name="CloneButton"
+                                    AutomationProperties.Name="Clone"
+                                    Content="Clone"
+                                    IsEnabled="False" />
+                            </StackPanel>
+                        </StackPanel>
+                    </StackPanel>
+                </Border>
+
+                <!-- Creates a repository with git init and opens it in this tab (InitCard): Init opens a folder picker
+                     (its New folder makes one); why an Init failed shows in place of the caption. -->
+                <Border
+                    x:Name="InitCard"
+                    AutomationProperties.Name="Init"
+                    Style="{StaticResource CardStyle}"
+                    Visibility="Collapsed">
+                    <StackPanel>
+                        <Grid Style="{StaticResource CardHeaderStyle}">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <FontIcon
+                                VerticalAlignment="Center"
+                                FontSize="{StaticResource CommandIconSize}"
+                                Glyph="&#xE8F4;" />
+                            <TextBlock
+                                Grid.Column="1"
+                                Style="{StaticResource CardTitleStyle}"
+                                Text="Init" />
+                        </Grid>
+                        <Grid Padding="{StaticResource CardPadding}" ColumnSpacing="12">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <StackPanel VerticalAlignment="Center" Spacing="2">
+                                <TextBlock FontSize="13" Text="Create a repository" />
+                                <TextBlock
+                                    x:Name="InitCaption"
+                                    Style="{StaticResource CaptionStyle}"
+                                    Text="Runs git init in a folder you choose." />
+                            </StackPanel>
+                            <StackPanel
+                                Grid.Column="1"
+                                VerticalAlignment="Center"
+                                Orientation="Horizontal"
+                                Spacing="8">
+                                <!-- An Init that runs: its spinner fades in after SpinnerDelay (code-behind). -->
+                                <ProgressRing
+                                    x:Name="InitRing"
+                                    Width="{StaticResource SpinnerSize}"
+                                    Height="{StaticResource SpinnerSize}"
+                                    MinWidth="0"
+                                    MinHeight="0"
+                                    VerticalAlignment="Center"
+                                    AutomationProperties.Name="Creating the repository"
+                                    IsActive="False"
+                                    Opacity="0" />
+                                <Button
+                                    x:Name="InitButton"
+                                    AutomationProperties.Name="Init"
+                                    Content="Init" />
+                            </StackPanel>
+                        </Grid>
+                    </StackPanel>
+                </Border>
             </StackPanel>
         </ScrollViewer>
 
         <!-- The repositories opened lately (RecentCard): a click opens one in this tab. The list stays in the tree when
              it is empty, with the empty text over it. -->
         <Border
-            Grid.Column="1"
+            Grid.Column="2"
             Width="{StaticResource DetailPanelMinWidth}"
             Style="{StaticResource CardStyle}">
             <Grid>

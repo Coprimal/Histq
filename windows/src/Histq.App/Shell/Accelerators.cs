@@ -57,14 +57,17 @@ internal enum KeyFocus
 /// and F10 (the app menu; only without modifiers, so Shift+F10 reaches the focused control). Windows: Ctrl+9 selects the
 /// last tab (Windows' convention; the Mac's Cmd+9 the ninth). The Commit group (Commit, Stage All & Commit, Stage All,
 /// Unstage All, Focus Commit Message) is never run here: the WIP panel runs it while it shows
-/// (<see cref="Detail.WipPanel"/>). The commands with no Windows action yet (Create Branch, Open in Terminal) resolve
-/// but leave the key to the focused control. Keyboard Shortcuts opens Settings › Keyboard Shortcuts. Command
+/// (<see cref="Detail.WipPanel"/>). Create Branch runs the command bar's action (<see cref="CommandBar.CreateBranch"/>),
+/// Open in Terminal opens the repo's folder in an external terminal (<see cref="ExternalTerminal"/>); with the focus in
+/// a terminal page Ctrl+B stays the shell's, with it in text Ctrl+Alt+T stays the typing's (the rules below). Keyboard
+/// Shortcuts opens Settings › Keyboard Shortcuts. Command
 /// Palette toggles the palette (<see cref="CommandPalette"/>), File History opens the file search
 /// (<see cref="FileSearchModal"/>); while one of them shows, its popup takes the keys typed in it.
 /// <para>
 /// Ctrl+Alt chords are left alone while a text control has the focus (AltGr is Ctrl+Alt: typing wins). A dialog up in
-/// the window takes the key and nothing runs (the tabs behind an unsaved-edit prompt never switch). A held key repeats
-/// only the tab and zoom commands.
+/// the window takes the key and nothing runs (the tabs behind an unsaved-edit prompt never switch); so does a command
+/// the window's onboarding refuses (<see cref="Refused(ShortcutCommand, MainWindow)"/>, checked in each run, whatever
+/// called it). A held key repeats only the tab and zoom commands.
 /// </para>
 /// <para>
 /// While a terminal page has the focus (<see cref="TerminalWebView.HasFocus"/>) none of these run, whether or not the
@@ -128,9 +131,53 @@ internal static class Accelerators
         _ => "",
     };
 
-    /// <summary>Runs <paramref name="command"/> in <paramref name="window"/> (a menu click or its key).</summary>
+    /// <summary>
+    /// The global commands a window's onboarding refuses, its card and its tour alike (HistqApp.swift
+    /// refusedWhileOnboarding 1727-1763 at dc864cb, checked in each action and in validateMenuItem): the tabs and their
+    /// switches, New Window, Open…, Clone…, Apply Patch…, the palette, the workspace items, Settings…, Keyboard
+    /// Shortcuts, Find, the terminal, the tab position, the sidebar and detail toggles, the layout presets, Reset Layout,
+    /// the code font zoom, the Repository menu (Create Branch is its performRepoAction too), File History…, Open in
+    /// Terminal and Show in Explorer. Close Window (it ends the onboarding, <see cref="WindowManager.TryCloseWindowAsync"/>),
+    /// Save and Show Onboarding… stay live, as do Exit and F10 (<see cref="Refused(AppCommand, MainWindow)"/>).
+    /// </summary>
+    private static readonly IReadOnlySet<ShortcutCommand> RefusedWhileOnboarding = new HashSet<ShortcutCommand>
+    {
+        ShortcutCommand.Settings, ShortcutCommand.KeyboardShortcuts, ShortcutCommand.CommandPalette,
+        ShortcutCommand.NewWindow, ShortcutCommand.NewTab, ShortcutCommand.Open, ShortcutCommand.Clone,
+        ShortcutCommand.ApplyPatch, ShortcutCommand.ApplyClipboardPatch, ShortcutCommand.NewWorkspace,
+        ShortcutCommand.OpenWorkspace, ShortcutCommand.SaveWorkspaceAs, ShortcutCommand.CloseWorkspace,
+        ShortcutCommand.CloseTab, ShortcutCommand.ReopenClosedTab, ShortcutCommand.Find, ShortcutCommand.ToggleTerminal,
+        ShortcutCommand.ToggleSidebar, ShortcutCommand.ToggleDetail, ShortcutCommand.ToggleTabPosition,
+        ShortcutCommand.LayoutClassic, ShortcutCommand.LayoutStacked, ShortcutCommand.LayoutColumns,
+        ShortcutCommand.LayoutFocus, ShortcutCommand.ResetLayout, ShortcutCommand.ZoomIn, ShortcutCommand.ZoomOut,
+        ShortcutCommand.ActualSize, ShortcutCommand.NextTab, ShortcutCommand.PreviousTab, ShortcutCommand.Tab1,
+        ShortcutCommand.Tab2, ShortcutCommand.Tab3, ShortcutCommand.Tab4, ShortcutCommand.Tab5, ShortcutCommand.Tab6,
+        ShortcutCommand.Tab7, ShortcutCommand.Tab8, ShortcutCommand.Tab9, ShortcutCommand.FetchAll, ShortcutCommand.Pull,
+        ShortcutCommand.Push, ShortcutCommand.CreateBranch, ShortcutCommand.Stash, ShortcutCommand.PopStash,
+        ShortcutCommand.FileHistory, ShortcutCommand.OpenInTerminal, ShortcutCommand.ShowInFinder,
+    };
+
+    /// <summary>The onboarding runs over <paramref name="window"/>, its card or its tour (the Mac's
+    /// WindowModel.isOnboarding).</summary>
+    internal static bool IsOnboarding(MainWindow window) => window.Onboarding is not null;
+
+    /// <summary>Whether <paramref name="window"/>'s onboarding refuses <paramref name="command"/> now
+    /// (<see cref="RefusedWhileOnboarding"/>): its key, menu item, button and palette row do nothing.</summary>
+    internal static bool Refused(ShortcutCommand command, MainWindow window) =>
+        RefusedWhileOnboarding.Contains(command) && IsOnboarding(window);
+
+    /// <summary>Whether <paramref name="window"/>'s onboarding refuses <paramref name="command"/> now: Undo and Redo
+    /// (an undo of a real operation in a repo tab when it started from Help; GraphView.swift 425-433 at dc864cb) and
+    /// the terminal; Exit stays live.</summary>
+    internal static bool Refused(AppCommand command, MainWindow window) =>
+        command != AppCommand.Exit && IsOnboarding(window);
+
+    /// <summary>Runs <paramref name="command"/> in <paramref name="window"/> (a menu click or its key); nothing when
+    /// the window's onboarding refuses it (<see cref="Refused(AppCommand, MainWindow)"/>).</summary>
     public static void Run(AppCommand command, MainWindow window)
     {
+        if (Refused(command, window))
+            return;
         switch (command)
         {
             case AppCommand.Exit:
@@ -153,11 +200,15 @@ internal static class Accelerators
     /// Runs the global <paramref name="command"/> in <paramref name="window"/> (a menu click or its key), each behind
     /// the same check as its menu item or button: Apply Patch with a repo tab whose rows are in and no operation
     /// running, the side panels' toggles as View's items (<see cref="CanToggleSidebar"/>), the Repository commands as the
-    /// command bar's buttons (<see cref="CommandBar.RunRepoCommand"/>). A pending command (<see cref="IsPending"/>)
-    /// and the Commit group do nothing here.
+    /// command bar's buttons (<see cref="CommandBar.RunRepoCommand"/>), Create Branch as its button
+    /// (<see cref="CommandBar.CreateBranch"/>), Open in Terminal as Show in Explorer (a repo tab). The Commit group does
+    /// nothing here. Nothing runs that the window's onboarding refuses
+    /// (<see cref="Refused(ShortcutCommand, MainWindow)"/>).
     /// </summary>
     public static void Run(ShortcutCommand command, MainWindow window)
     {
+        if (Refused(command, window))
+            return;
         WindowManager manager = window.Manager;
         RepoTabSession? session = window.SelectedSession;
         switch (command)
@@ -167,6 +218,20 @@ internal static class Accelerators
                 break;
             case ShortcutCommand.KeyboardShortcuts:
                 manager.OpenSettings("shortcuts");
+                break;
+            case ShortcutCommand.ShowOnboarding:
+                // App-wide (HistqApp.swift showOnboarding 1252-1260 at dc864cb): a window that runs it already only
+                // comes forward, on its current step, never a second one; else it starts at Welcome on this window.
+                if (manager.Windows.FirstOrDefault(other => other.Onboarding is not null) is { } running)
+                {
+                    manager.Show(running);
+                }
+                else
+                {
+                    manager.StartOnboarding(window);
+                    manager.Show(window);
+                }
+
                 break;
             case ShortcutCommand.NewWindow:
                 manager.NewWindow(window);
@@ -278,6 +343,13 @@ internal static class Accelerators
                 && window.Tabs.Tabs[index].Path is { } path:
                 ExplorerReveal.Show(window, "Show in Explorer", path, "The repository's folder is gone.");
                 break;
+            case ShortcutCommand.CreateBranch:
+                window.CommandBar.CreateBranch();
+                break;
+            case ShortcutCommand.OpenInTerminal when session is not null:
+                // The tab's worktree folder (RepoSession.url on the Mac), as its terminal drawer's.
+                ExternalTerminal.Open(window, session.TerminalFolder);
+                break;
             case ShortcutCommand.CommandPalette:
                 // Opens the palette over the window, or closes it (HistqApp.swift togglePalette at d4ecc67).
                 CommandPalette.Toggle(window);
@@ -288,11 +360,6 @@ internal static class Accelerators
                 break;
         }
     }
-
-    /// <summary>The commands that resolve but have no Windows action in this build: their key goes on to the focused
-    /// control and their menu item, if any, is greyed.</summary>
-    internal static bool IsPending(ShortcutCommand command) =>
-        command is ShortcutCommand.CreateBranch or ShortcutCommand.OpenInTerminal;
 
     /// <summary>Apply Patch…'s check (RepoMenus.repository at 888c259): a repo tab with its rows and no operation
     /// running.</summary>
@@ -360,7 +427,7 @@ internal static class Accelerators
     /// <summary>
     /// QA (the shortcut probe): the id of what <paramref name="combo"/> would run, nothing run. <paramref name="context"/>
     /// is "root", "text", "terminal" or "wip" (the WIP panel shown: its Commit group first, then the root's). A fixed
-    /// key answers "undo", "redo", "exit" or "appMenu"; a global command its Mac id (a pending one too); else null.
+    /// key answers "undo", "redo", "exit" or "appMenu"; a global command its Mac id; else null.
     /// </summary>
     internal static string? QaResolve(ShortcutBindings bindings, KeyCombo combo, string context)
     {
@@ -375,6 +442,26 @@ internal static class Accelerators
         };
         return Fixed(combo, focus) ?? Resolve(bindings, combo, focus)?.Id;
     }
+
+    /// <summary>
+    /// QA (the onboarding probe's refusals): <paramref name="combo"/> as the root handler takes it with the focus
+    /// outside text (<see cref="Press"/>, no key event): what it resolves to (a fixed key's "undo", "redo", "exit" or
+    /// "appMenu", else the command's id; null for none) and whether <paramref name="window"/>'s onboarding refuses it.
+    /// With <paramref name="press"/> the key is pressed through that path too (F10's menu not opened).
+    /// </summary>
+    internal static (string? Id, bool Refused) QaPress(MainWindow window, KeyCombo combo, bool press)
+    {
+        string? fixedKey = Fixed(combo, KeyFocus.Root);
+        ShortcutCommand? command = fixedKey is null
+            ? Resolve(window.Manager.Shortcuts.Bindings, combo, KeyFocus.Root)
+            : null;
+        bool refused = command is { } bound
+            ? Refused(bound, window)
+            : FixedCommand(fixedKey) is { } app && Refused(app, window);
+        if (press && window.Content?.XamlRoot is { } root)
+            Press(window, root, combo, KeyFocus.Root, repeat: false, openAppMenu: () => { });
+        return (fixedKey ?? command?.Id, refused);
+    }
 #endif
 
     /// <summary>
@@ -387,8 +474,7 @@ internal static class Accelerators
     internal static void RunTerminalShortcut(MainWindow window, string name)
     {
         if (TerminalNames.TryGetValue(name, out KeyCombo combo)
-            && Resolve(window.Manager.Shortcuts.Bindings, combo, KeyFocus.Terminal) is { } command
-            && !IsPending(command))
+            && Resolve(window.Manager.Shortcuts.Bindings, combo, KeyFocus.Terminal) is { } command)
             Run(command, window);
     }
 
@@ -405,44 +491,57 @@ internal static class Accelerators
 #endif
             if (!MayBeShortcut(e.Key) || scope.XamlRoot is not { } root || TerminalWebView.HasFocus(root) || ComboOf(e.Key) is not { } combo)
                 return;
-            KeyFocus focus = HasTextFocus(root) ? KeyFocus.Text : KeyFocus.Root;
-            string? fixedKey = Fixed(combo, focus);
-            ShortcutCommand? command = fixedKey is null ? Resolve(window.Manager.Shortcuts.Bindings, combo, focus) : null;
-            if (fixedKey is null && (command is not { } found || IsPending(found)))
-                return;
-            e.Handled = true;
-            // A dialog up in this window (an unsaved-edit prompt) keeps them: the tabs behind it never switch.
-            if (DialogUp(root))
-                return;
-            bool repeat = e.KeyStatus.WasKeyDown;
-            if (command is { } bound)
-            {
-                if (!repeat || bound is ShortcutCommand.NextTab or ShortcutCommand.PreviousTab
-                        or ShortcutCommand.ZoomIn or ShortcutCommand.ZoomOut
-                        or (>= ShortcutCommand.Tab1 and <= ShortcutCommand.Tab9))
-                    Run(bound, window);
-            }
-            else if (!repeat)
-            {
-                // A held key repeats nothing: one press, one step.
-                switch (fixedKey)
-                {
-                    case "undo":
-                        Run(AppCommand.Undo, window);
-                        break;
-                    case "redo":
-                        Run(AppCommand.Redo, window);
-                        break;
-                    case "exit":
-                        Run(AppCommand.Exit, window);
-                        break;
-                    default:
-                        openAppMenu();
-                        break;
-                }
-            }
+            if (Press(window, root, combo, HasTextFocus(root) ? KeyFocus.Text : KeyFocus.Root, e.KeyStatus.WasKeyDown,
+                    openAppMenu))
+                e.Handled = true;
         };
     }
+
+    /// <summary>
+    /// <paramref name="combo"/> pressed in <paramref name="window"/> with the focus at <paramref name="focus"/>: its
+    /// fixed key or global command runs (<paramref name="repeat"/>: a held key, which repeats only the tab and zoom
+    /// commands). True when the key is taken: a key with nothing bound is not, so typing (Ctrl+A/C/V/X/Z in a text box,
+    /// the onboarding card's too) reaches the focused control. A dialog up in the window, or the window's onboarding
+    /// refusing the command (<see cref="Run(ShortcutCommand, MainWindow)"/> checks it), takes the key and runs nothing.
+    /// </summary>
+    private static bool Press(
+        MainWindow window, XamlRoot root, KeyCombo combo, KeyFocus focus, bool repeat, Action openAppMenu)
+    {
+        string? fixedKey = Fixed(combo, focus);
+        ShortcutCommand? command = fixedKey is null ? Resolve(window.Manager.Shortcuts.Bindings, combo, focus) : null;
+        if (fixedKey is null && command is null)
+            return false;
+        // A dialog up in this window (an unsaved-edit prompt) keeps them: the tabs behind it never switch.
+        if (DialogUp(root))
+            return true;
+        if (command is { } bound)
+        {
+            if (!repeat || bound is ShortcutCommand.NextTab or ShortcutCommand.PreviousTab
+                    or ShortcutCommand.ZoomIn or ShortcutCommand.ZoomOut
+                    or (>= ShortcutCommand.Tab1 and <= ShortcutCommand.Tab9))
+                Run(bound, window);
+        }
+        else if (!repeat)
+        {
+            // A held key repeats nothing: one press, one step. F10 opens the app menu also under the onboarding (its
+            // refused items greyed, TitleBar).
+            if (FixedCommand(fixedKey) is { } app)
+                Run(app, window);
+            else
+                openAppMenu();
+        }
+
+        return true;
+    }
+
+    /// <summary>The command of a fixed key id ("undo", "redo", "exit"); null for "appMenu" or none.</summary>
+    private static AppCommand? FixedCommand(string? fixedKey) => fixedKey switch
+    {
+        "undo" => AppCommand.Undo,
+        "redo" => AppCommand.Redo,
+        "exit" => AppCommand.Exit,
+        _ => null,
+    };
 
     /// <summary>A global key has Ctrl or is an F-key (<see cref="ShortcutBindings.Refusal"/>): anything else is typing,
     /// left alone at once, before any mapping.</summary>

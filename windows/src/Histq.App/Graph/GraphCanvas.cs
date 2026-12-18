@@ -616,6 +616,19 @@ public sealed partial class GraphCanvas : UserControl
     /// </summary>
     public double TopOfRow(long row) => (row - _firstRow) * RowHeight - _pixelInRow;
 
+    /// <summary>Where <paramref name="row"/> is drawn in this control's coordinates (the rows' viewport starts at its
+    /// top left), cut to the viewport: the onboarding tour's WIP row (wipRowFrame in GraphView.swift at dc864cb). Null for
+    /// no such row, or one scrolled out of view.</summary>
+    internal Windows.Foundation.Rect? RowRect(long row)
+    {
+        if (row < 0 || row >= _count || ViewportWidth <= 0)
+            return null;
+        double top = TopOfRow(row);
+        double bottom = Math.Min(top + RowHeight, ViewportHeight);
+        top = Math.Max(top, 0);
+        return bottom > top ? new Windows.Foundation.Rect(0, top, ViewportWidth, bottom - top) : null;
+    }
+
     /// <summary>Selects <paramref name="row"/> alone (-1 for none) and redraws in the same frame.</summary>
     public void Select(long row)
     {
@@ -1515,7 +1528,8 @@ public sealed partial class GraphCanvas : UserControl
             if (hasRefs)
             {
                 _badges.Draw(
-                    ds, r, badges, (float)refs.X, top, (float)refs.Width, row.Color, m, nodeAlpha, _litBranches, boldRefs);
+                    ds, r, badges, (float)refs.X, top, (float)refs.Width, row.Color, m, nodeAlpha, _litBranches, boldRefs,
+                    covered: r == _stackRow);
             }
 
             if (graph.IsShown)

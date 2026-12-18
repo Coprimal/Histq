@@ -3,6 +3,7 @@ using System.ComponentModel;
 using System.Globalization;
 using Histq.App.Graph;
 using Histq.App.Hosting;
+using Histq.App.Onboarding;
 using Histq.App.Repo;
 using Histq.App.Shell;
 using Histq.App.Shell.Dialogs;
@@ -442,6 +443,24 @@ public sealed partial class SidebarView : UserControl
 
     /// <summary>The tab shown now.</summary>
     internal SidebarTab Tab { get; private set; } = SidebarTab.Branches;
+
+    /// <summary>The parts of the onboarding tour's sidebar <paramref name="target"/> (SidebarView.swift at dc864cb): the
+    /// tab picker goes with the shown tab's stop (Pull Requests and Issues on the PRs tab, else Branches and Tags), the
+    /// Local, Remote and Tags cards make Branches and Tags, the Worktrees, Submodules and Stashes cards Stashes and
+    /// Worktrees. A card of a hidden tab or out of its stack is not shown, so <see cref="SpotlightTargets"/>
+    /// leaves it out.</summary>
+    internal IReadOnlyList<FrameworkElement> SpotlightParts(SpotlightTarget target)
+    {
+        FrameworkElement picker = TabButtons.Parent as FrameworkElement ?? TabButtons;
+        bool prs = Tab == SidebarTab.Prs;
+        return target switch
+        {
+            SpotlightTarget.SidebarRefs when !prs => [picker, _local.Root, _remote.Root, _tags.Root],
+            SpotlightTarget.SidebarStashesWorktrees => [_worktrees.Root, _submodules.Root, _stashes.Root],
+            SpotlightTarget.SidebarPRs when prs => [picker, PrsCards],
+            _ => [],
+        };
+    }
 
     /// <summary>
     /// The graph's data came (a first page, the complete log, a reload, a status or worktree change): each card whose

@@ -48,6 +48,8 @@ public sealed partial class TitleBar : UserControl
     private MenuFlyoutItem _zoomOutItem = null!;
     private MenuFlyoutItem _showInExplorerItem = null!;
     private MenuFlyoutItem _fileHistoryItem = null!;
+    private MenuFlyoutItem _openInTerminalItem = null!;
+    private MenuFlyoutItem _customizeItem = null!;
 
     /// <summary>The app menu's items for a command, whose shortcut text follows the live keys
     /// (<see cref="ShowShortcuts"/>).</summary>
@@ -67,6 +69,9 @@ public sealed partial class TitleBar : UserControl
     /// <summary>The tabs show in the vertical panel: the bar holds only the logo, a drag area and the caption buttons.
     /// </summary>
     private bool _tabsOnLeft;
+
+    /// <summary>The bar takes no clicks but the caption buttons' (<see cref="BlocksInput"/>).</summary>
+    private bool _blocksInput;
 
     public TitleBar()
     {
@@ -91,7 +96,7 @@ public sealed partial class TitleBar : UserControl
             BarGrid,
             LeftInsetColumn,
             RightInsetColumn,
-            () => _tabsOnLeft ? [LogoButton] : Strip.InteractiveElements().Prepend(LogoButton),
+            () => _blocksInput ? [] : _tabsOnLeft ? [LogoButton] : Strip.InteractiveElements().Prepend(LogoButton),
             element => ReferenceEquals(element, LogoButton) ? null : Strip.ClipOf(element));
         Strip.Attach(window);
         Strip.GeometryChanged += (_, _) => Regions.Refresh();
@@ -105,7 +110,12 @@ public sealed partial class TitleBar : UserControl
         window.Closed += (_, _) => window.Manager.Shortcuts.Changed -= ShowShortcuts;
         Accelerators.Register(keyScope, window, OpenAppMenu);
         keyScope.KeyboardAcceleratorPlacementMode = KeyboardAcceleratorPlacementMode.Hidden;
-        keyScope.PreviewKeyDown += OnPreviewKeyDown;
+        // The lone-Alt tracker sees every key down, also one Accelerators' root handler (added above) has handled: a
+        // bound Alt chord (a custom Alt+F5) has its second key marked handled there, and a handler added with += is
+        // skipped for a handled routed event (only AddHandler's handledEventsToo runs then; read from the AddHandler
+        // contract, not checked against the WinUI docs here). Missing that key would leave _altAlone set, and the Alt
+        // release would open the app menu. Done here, not in Accelerators, which would have to know the title bar.
+        keyScope.AddHandler(PreviewKeyDownEvent, new KeyEventHandler(OnPreviewKeyDown), true);
         keyScope.PreviewKeyUp += OnPreviewKeyUp;
         keyScope.AddHandler(PointerPressedEvent, new PointerEventHandler((_, _) => _altAlone = false), true);
         window.Activated += (_, _) => _altAlone = false;
@@ -122,6 +132,23 @@ public sealed partial class TitleBar : UserControl
         _tabsOnLeft = left;
         TabStripHost.Visibility = left ? Visibility.Collapsed : Visibility.Visible;
         Regions?.RefreshAll();
+    }
+
+    /// <summary>
+    /// While true (the onboarding's card shows over the window) the bar has no Passthrough rects: the logo and the tab
+    /// strip take no clicks, only the caption buttons and the bar's drag stay live. Set back to false, the rects are
+    /// set again at once.
+    /// </summary>
+    internal bool BlocksInput
+    {
+        get => _blocksInput;
+        set
+        {
+            if (_blocksInput == value)
+                return;
+            _blocksInput = value;
+            Regions?.RefreshAll();
+        }
     }
 
     /// <summary>Opens the app menu under the logo, or closes it when it is open.</summary>
@@ -152,9 +179,12 @@ public sealed partial class TitleBar : UserControl
     /// 1911-1915 and 2014 at ee39bcc), the layout items (Hide / Show Sidebar and Detail, Move Tabs to the Left or Top,
     /// Classic, Stacked, Columns, Focus, Reset Layout), Zoom In, Zoom Out and Actual Size (the code font size) and
     /// Customize Command Bar… (<see cref="CustomizeCommandBarDialog"/>).
+    /// While the window's onboarding runs, what it refuses is greyed (<see cref="GreyRefused"/>).
     /// Repository has Fetch All, Pull, Push, Stash and Pop Stash (as the command bar's buttons), File History… (the file
-    /// search, <see cref="Palette.FileSearchModal"/>; with a repo tab), Open in Terminal (greyed) and Show in Explorer; Window has Maximize / Restore (Zoom) and the open windows;
-    /// Help has Keyboard Shortcuts (Settings › Keyboard Shortcuts) and About Histq (<see cref="AboutDialog"/>). Every
+    /// search, <see cref="Palette.FileSearchModal"/>; with a repo tab), Open in Terminal (<see cref="ExternalTerminal"/>) and
+    /// Show in Explorer (both with a repo tab); Window has Maximize / Restore (Zoom) and the open windows;
+    /// Help has Keyboard Shortcuts (Settings › Keyboard Shortcuts), Show Onboarding… (app-wide,
+    /// <see cref="Accelerators.Run(ShortcutCommand, MainWindow)"/>) and About Histq (<see cref="AboutDialog"/>). Every
     /// item of a command shows its live key (<see cref="ShowShortcuts"/>).
     /// </summary>
     private void BuildAppMenu()
@@ -243,8 +273,9 @@ public sealed partial class TitleBar : UserControl
         view.Items.Add(_zoomOutItem);
         view.Items.Add(Keyed(ShortcutCommand.ActualSize));
         view.Items.Add(new MenuFlyoutSeparator());
-        view.Items.Add(AfterMenu("Customize Command Bar…",
-            () => _ = CustomizeCommandBarDialog.OpenAsync(XamlRoot, _window.Manager)));
+        _customizeItem = AfterMenu("Customize Command Bar…",
+            () => _ = CustomizeCommandBarDialog.OpenAsync(XamlRoot, _window.Manager));
+        view.Items.Add(_customizeItem);
 
         var repository = new MenuFlyoutSubItem { Text = "Repository" };
         foreach (ShortcutCommand command in new[]
@@ -261,7 +292,8 @@ public sealed partial class TitleBar : UserControl
         repository.Items.Add(new MenuFlyoutSeparator());
         _fileHistoryItem = Keyed(ShortcutCommand.FileHistory, afterMenu: true);
         repository.Items.Add(_fileHistoryItem);
-        repository.Items.Add(Pending(ShortcutCommand.OpenInTerminal));
+        _openInTerminalItem = Keyed(ShortcutCommand.OpenInTerminal);
+        repository.Items.Add(_openInTerminalItem);
         repository.Items.Add(new MenuFlyoutSeparator());
         _showInExplorerItem = Keyed(ShortcutCommand.ShowInFinder);
         repository.Items.Add(_showInExplorerItem);
@@ -269,6 +301,7 @@ public sealed partial class TitleBar : UserControl
         _windowMenu = new MenuFlyoutSubItem { Text = "Window" };
         var help = new MenuFlyoutSubItem { Text = "Help" };
         help.Items.Add(Keyed(ShortcutCommand.KeyboardShortcuts, afterMenu: true));
+        help.Items.Add(Keyed(ShortcutCommand.ShowOnboarding, afterMenu: true));
         help.Items.Add(AfterMenu("About Histq", () => _ = AboutDialog.OpenAsync(XamlRoot)));
         AppMenu.Items.Add(file);
         AppMenu.Items.Add(edit);
@@ -279,12 +312,16 @@ public sealed partial class TitleBar : UserControl
         ShowShortcuts();
         AppMenu.Opening += (_, _) =>
         {
+            // Every command's item enabled first: the checks below grey some again, the onboarding's last.
+            foreach ((MenuFlyoutItem item, _) in _keyed)
+                item.IsEnabled = true;
             _reopenItem.IsEnabled = _window.Tabs.CanReopenClosedTab;
             _closeWorkspaceItem.IsEnabled = _window.Workspace is { IsClosing: false };
             _tabPositionItem.Text = TabPositionTitle();
             bool canApply = Accelerators.CanApplyPatch(_window.SelectedSession);
             _applyPatchItem.IsEnabled = _applyClipboardItem.IsEnabled = canApply;
-            _showInExplorerItem.IsEnabled = _fileHistoryItem.IsEnabled = _window.SelectedSession is not null;
+            _showInExplorerItem.IsEnabled = _fileHistoryItem.IsEnabled = _openInTerminalItem.IsEnabled =
+                _window.SelectedSession is not null;
             foreach ((MenuFlyoutItem item, ShortcutCommand command) in _repoItems)
                 item.IsEnabled = _window.CommandBar.CanRunRepoCommand(command);
             // Nothing to zoom past either end of the sizes (HistqApp.swift zoomedCodeFontSize at d4ecc67).
@@ -296,7 +333,30 @@ public sealed partial class TitleBar : UserControl
             UpdateHistoryItems();
             FillRecentWorkspaces();
             FillWindowMenu();
+            GreyRefused();
         };
+    }
+
+    /// <summary>
+    /// What the window's onboarding refuses, greyed as the menu opens, its card and its tour alike (HistqApp.swift
+    /// validateMenuItem with refusedWhileOnboarding at dc864cb): the items of the refused commands
+    /// (<see cref="Accelerators.Refused(ShortcutCommand, MainWindow)"/>; the layout presets among them), Undo and Redo,
+    /// Recent Workspaces and Customize Command Bar…. Close Window (which ends the onboarding), Save, Exit, the Window
+    /// menu, Show Onboarding… and About Histq stay live; F10 and Alt still open the menu.
+    /// </summary>
+    private void GreyRefused()
+    {
+        bool live = !Accelerators.IsOnboarding(_window);
+        _recentWorkspacesMenu.IsEnabled = _customizeItem.IsEnabled = live;
+        if (live)
+            return;
+        foreach ((MenuFlyoutItem item, ShortcutCommand command) in _keyed)
+        {
+            if (Accelerators.Refused(command, _window))
+                item.IsEnabled = false;
+        }
+
+        _undoItem.IsEnabled = _redoItem.IsEnabled = false;
     }
 
     /// <summary>Every command item's shortcut text from the live keys (none when the command has none): at build and
@@ -340,14 +400,6 @@ public sealed partial class TitleBar : UserControl
             else
                 action();
         };
-        return item;
-    }
-
-    /// <summary>A greyed item of a command whose action comes in a later phase; its key shows already.</summary>
-    private MenuFlyoutItem Pending(ShortcutCommand command)
-    {
-        var item = new MenuFlyoutItem { Text = command.Title, IsEnabled = false };
-        _keyed.Add((item, command));
         return item;
     }
 

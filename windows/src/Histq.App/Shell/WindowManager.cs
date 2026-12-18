@@ -3,6 +3,8 @@ using System.Runtime.InteropServices;
 using Histq.App.AI;
 using Histq.App.AI.Chat;
 using Histq.App.Graph;
+using Histq.App.Onboarding;
+using Histq.App.Palette;
 using Histq.App.Repo;
 using Histq.App.Settings;
 using Histq.App.Shell.Dialogs;
@@ -16,6 +18,8 @@ using Histq.Platform.UI;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
 using Windows.Graphics;
 using Windows.Storage;
 using Windows.Storage.Pickers;
@@ -49,6 +53,10 @@ internal sealed partial class WindowManager
 
     /// <summary>How long quitting waits for the queued preference writes.</summary>
     private static readonly TimeSpan WriteFlushTimeout = TimeSpan.FromSeconds(5);
+
+    /// <summary>How long a window closing under the onboarding waits for its demo's removal
+    /// (<see cref="EndOnboardingForCloseAsync"/>).</summary>
+    private static readonly TimeSpan DemoRemovalTimeout = TimeSpan.FromSeconds(5);
 
     private readonly SessionStore _store;
 
@@ -369,8 +377,20 @@ internal sealed partial class WindowManager
         _askingToQuit = true;
         try
         {
-            if (!await AskEveryWindowAsync(() => _windows))
-                return;
+            // A running onboarding ends before the windows close, its demo removed first (bounded): the process exits
+            // after them. Asked again after that wait (text may have been typed meanwhile), so the quit goes on with no
+            // await after the last ask.
+            while (true)
+            {
+                if (!await AskEveryWindowAsync(() => _windows))
+                    return;
+                List<MainWindow> onboarding = [.. _windows.Where(Accelerators.IsOnboarding)];
+                if (onboarding.Count == 0)
+                    break;
+                // Not hidden: a Cancel of the next ask keeps the window.
+                foreach (MainWindow window in onboarding)
+                    await EndOnboardingForCloseAsync(window, hide: false);
+            }
         }
         catch (Exception error)
         {
@@ -507,27 +527,11 @@ internal sealed partial class WindowManager
         {
             if (window.Content?.XamlRoot is not { } root)
                 return;
-            var request = new CloneDialogRequest(
-                DefaultCloneParent(), () => PickFolderAsync(window), context ?? CloneContextAsync, closed.Token,
-                ProfileLibrary, () => OpenSettings("integrations"));
-            CloneOutcome? outcome = await CloneDialog.AskAsync(root, request);
+            CloneOutcome? outcome = await CloneDialog.AskAsync(root, CloneRequest(window, closed.Token, context));
             // The await resumes on the UI thread; the window may have closed meanwhile.
             if (outcome is null || _quitting || !_windows.Contains(window))
                 return;
-            switch (outcome)
-            {
-                case CloneOutcome.Cloned cloned:
-                    OpenRepo(window, cloned.Folder);
-                    if (cloned.SubmoduleWarning is { } warning)
-                        ShowCloneToast(window, ToastKind.Warning, "Cloning submodules failed", warning, null);
-                    break;
-                case CloneOutcome.Failed failed:
-                    ShowCloneToast(window, ToastKind.Failure, "Clone failed", failed.Leftover, failed.Message);
-                    break;
-                case CloneOutcome.Stopped { Leftover: { } leftover }:
-                    ShowCloneToast(window, ToastKind.Warning, "Clone stopped", leftover, null);
-                    break;
-            }
+            FinishClone(window, outcome, folder => OpenRepo(window, folder));
         }
         catch (Exception error)
         {
@@ -538,6 +542,97 @@ internal sealed partial class WindowManager
             window.Closed -= OnClosed;
         }
     }
+
+    /// <summary>What a clone form of <paramref name="window"/> is made with (the Clone dialog, a Welcome tab's Clone card:
+    /// <see cref="Welcome.WelcomeState"/>): the default location, the window's folder picker, what the clone runs as
+    /// (<paramref name="context"/>, else <see cref="CloneContextAsync"/>), <paramref name="closed"/> as the host's close,
+    /// the profiles for the GitHub source and Settings › Integrations. UI thread.</summary>
+    internal CloneDialogRequest CloneRequest(
+        MainWindow window, CancellationToken closed, Func<CancellationToken, Task<CloneContext>>? context = null) =>
+        new(DefaultCloneParent(), () => PickFolderAsync(window), context ?? CloneContextAsync, closed, ProfileLibrary,
+            () => OpenSettings("integrations"));
+
+    /// <summary>How a clone that ended shows in <paramref name="window"/>, for the Clone dialog and a Welcome tab's Clone
+    /// card alike: a clone opens (<paramref name="open"/>) and a failed submodule step shows the "Cloning submodules
+    /// failed" warning; a failed clone shows "Clone failed" with git's words (redacted), a stopped one a warning only
+    /// when its unfinished folder could not be removed. UI thread; the caller checked the window is still open.</summary>
+    private void FinishClone(MainWindow window, CloneOutcome outcome, Action<string> open)
+    {
+        switch (outcome)
+        {
+            case CloneOutcome.Cloned cloned:
+                open(cloned.Folder);
+                if (cloned.SubmoduleWarning is { } warning)
+                    ShowCloneToast(window, ToastKind.Warning, "Cloning submodules failed", warning, null);
+                break;
+            case CloneOutcome.Failed failed:
+                ShowCloneToast(window, ToastKind.Failure, "Clone failed", failed.Leftover, failed.Message);
+                break;
+            case CloneOutcome.Stopped { Leftover: { } leftover }:
+                ShowCloneToast(window, ToastKind.Warning, "Clone stopped", leftover, null);
+                break;
+        }
+    }
+
+    /// <summary>
+    /// A Welcome tab's clone ended (<see cref="Welcome.WelcomeState"/>), handled as the Clone dialog's
+    /// (<see cref="FinishClone"/>): the clone opens in that tab (<see cref="OpenFromWelcome"/>). <paramref name="tabId"/>
+    /// null: the tab closed or took another repo meanwhile, so nothing opens (as the Mac's cancel()) and only a failure
+    /// or a folder left behind shows. Nothing once the window closed. UI thread.
+    /// </summary>
+    internal void FinishWelcomeClone(MainWindow window, Guid? tabId, CloneOutcome outcome)
+    {
+        if (_quitting || !_windows.Contains(window))
+            return;
+        if (tabId is not { } id)
+        {
+            if (outcome is not CloneOutcome.Cloned)
+                FinishClone(window, outcome, _ => { });
+            return;
+        }
+
+        FinishClone(window, outcome, folder => OpenFromWelcome(window, id, folder));
+    }
+
+    /// <summary>
+    /// Opens <paramref name="path"/> from the Welcome tab <paramref name="id"/> (a clone or an Init it ran; the Mac's
+    /// open(_:fromWelcome:), WindowModel.swift 491-502 at dc864cb): while that tab is selected, as
+    /// <see cref="OpenRepo"/> (it fills it); a clone that ended after the user switched away fills that tab without
+    /// selecting it (<see cref="WindowTabs.Locate"/>, then the recent repos), unless the tab is gone or has a repo now,
+    /// or the window already has the repo as a tab or in its archive (then nothing opens). UI thread.
+    /// </summary>
+    internal void OpenFromWelcome(MainWindow window, Guid id, string path)
+    {
+        if (_quitting || !_windows.Contains(window))
+            return;
+        if (window.Tabs.SelectedTabId == id)
+        {
+            OpenRepo(window, path);
+            return;
+        }
+
+        if (window.Tabs.Tabs.FirstOrDefault(tab => tab.Id == id) is not { Path: null } || window.Tabs.HasRepo(path))
+            return;
+        bool located = false;
+        window.Apply(model => located = model.Locate(id, path));
+        if (located)
+            _ = AddRecentAsync(path);
+    }
+
+    /// <summary>
+    /// A Welcome tab's Init (WelcomeView.initRepository at dc864cb): <c>git init</c> in <paramref name="folder"/>
+    /// (<see cref="GitOperations.InitRepositoryAsync"/>: made when missing, its files kept) with git of the gitPath
+    /// preference in the write environment of no profile, off the UI thread (the preference read there too). Throws
+    /// what it throws: <see cref="IOException"/> for a refused folder (its message names the path, raw),
+    /// <see cref="GitError"/>, <see cref="GitExecutableError"/>.
+    /// </summary>
+    internal Task InitRepositoryAsync(string folder) => Task.Run(async () =>
+    {
+        (GitRunner runner, Dictionary<string, string> @base) = await AppGitAsync(CancellationToken.None)
+            .ConfigureAwait(false);
+        await GitOperations.InitRepositoryAsync(
+            folder, runner, GitInvocation.Environment(null, @base, GitInvocation.Access.Write)).ConfigureAwait(false);
+    });
 
     /// <summary>Where the Clone dialog puts a clone at first (the Mac's cloneParent): the folder of the most recent
     /// repo, else the user's profile folder; a UNC or device folder is never proposed (the as-typed check would reach
@@ -560,6 +655,18 @@ internal sealed partial class WindowManager
     /// </summary>
     private async Task<CloneContext> CloneContextAsync(CancellationToken ct)
     {
+        (GitRunner runner, Dictionary<string, string> @base) = await AppGitAsync(ct).ConfigureAwait(false);
+        Profile? profile = (await ProfileLibrary.LoadedAsync().ConfigureAwait(false))?.DefaultProfile;
+        ct.ThrowIfCancellationRequested();
+        IReadOnlyList<GitCredential> credentials =
+            await HostingTokens.CredentialsAsync(profile, ProfileLibrary.Credentials).ConfigureAwait(false);
+        return new CloneContext(runner, profile, @base, credentials);
+    }
+
+    /// <summary>Git of the gitPath preference (<see cref="GitWarmup.GitAsync"/>), run in the app's job as the tabs' git,
+    /// with its base environment: what a clone and an Init run. Off the UI thread.</summary>
+    private async Task<(GitRunner Runner, Dictionary<string, string> Base)> AppGitAsync(CancellationToken ct)
+    {
         GitExecutable git = await GitWarmup.GitAsync(Preferences.Get<string>(PrefKey.GitPath), ct).ConfigureAwait(false);
         Action<Process>? join = null;
         try
@@ -568,16 +675,10 @@ internal sealed partial class WindowManager
         }
         catch (Exception error) when (error is System.ComponentModel.Win32Exception)
         {
-            Trace.WriteLine($"Histq: the clone's git runs outside the app's job: {error.Message}");
+            Trace.WriteLine($"Histq: the clone's or Init's git runs outside the app's job: {error.Message}");
         }
 
-        var runner = new GitRunner(git.ExecutablePath, join);
-        Dictionary<string, string> @base = GitInvocation.BaseEnvironment(gitExecutable: git.ExecutablePath);
-        Profile? profile = (await ProfileLibrary.LoadedAsync().ConfigureAwait(false))?.DefaultProfile;
-        ct.ThrowIfCancellationRequested();
-        IReadOnlyList<GitCredential> credentials =
-            await HostingTokens.CredentialsAsync(profile, ProfileLibrary.Credentials).ConfigureAwait(false);
-        return new CloneContext(runner, profile, @base, credentials);
+        return (new GitRunner(git.ExecutablePath, join), GitInvocation.BaseEnvironment(gitExecutable: git.ExecutablePath));
     }
 
     /// <summary>A toast of the clone in <paramref name="window"/> (QA builds: recorded for the Clone dialog
@@ -1098,20 +1199,62 @@ internal sealed partial class WindowManager
     /// close and Alt+F4 (<see cref="MainWindow"/>'s AppWindow.Closing, the Mac's windowShouldClose): the window comes
     /// forward and each of its tabs with unsaved editor text asks in turn, as <see cref="TryCloseTabsAsync"/> does; a
     /// Cancel keeps the window. Then it closes (<see cref="MainWindow.CloseConfirmed"/>), and <see cref="OnClosed"/>
-    /// runs as before. With no unsaved text it closes in this call. True when it closed. UI thread.
+    /// runs as before. With no unsaved text it closes in this call, unless the onboarding runs over it: that ends first
+    /// and the close waits for its demo's removal (<see cref="CloseNow"/>). True when it closed (under the onboarding:
+    /// once the prompts passed). UI thread.
     /// </summary>
     internal Task<bool> TryCloseWindowAsync(MainWindow window)
     {
         if (_askingToClose.Contains(window) || !_windows.Contains(window))
             return Task.FromResult(false);
         if (Asking(window, null).Count == 0)
+            return CloseNow(window);
+
+        Show(window);
+        // A Cancel keeps the onboarding running too: it ends only once the window closes.
+        return AskThenAsync(window, null, () => _ = CloseNow(window));
+    }
+
+    /// <summary>
+    /// Closes <paramref name="window"/>, nothing left to ask: in this call (<see cref="MainWindow.CloseConfirmed"/>),
+    /// or under the onboarding once it ended (not done) and its demo is removed, waited for at most
+    /// <see cref="DemoRemovalTimeout"/> with the window hidden (the Mac's windowWillClose ends it,
+    /// HistqApp.swift 1064-1066 at dc864cb; on Windows the last window's close ends the process, so the removal goes
+    /// first; one cut short is left to the next launch's sweep). True when it closed. Without the onboarding an
+    /// exception reaches the caller in this call, as before; the onboarding's way never faults. UI thread.
+    /// </summary>
+    private Task<bool> CloseNow(MainWindow window)
+    {
+        if (!Accelerators.IsOnboarding(window))
         {
             window.CloseConfirmed();
             return Task.FromResult(true);
         }
 
-        Show(window);
-        return AskThenAsync(window, null, window.CloseConfirmed);
+        return EndOnboardingThenCloseAsync();
+
+        async Task<bool> EndOnboardingThenCloseAsync()
+        {
+            await EndOnboardingForCloseAsync(window, hide: true);
+            // Never inside the AppWindow.Closing call that was cancelled for this (a card step has no demo to wait
+            // for): the close runs on the next turn.
+            await Task.Yield();
+            // Closed meanwhile (Exit from another window): OnClosed ran.
+            if (!_windows.Contains(window))
+                return false;
+            try
+            {
+                window.CloseConfirmed();
+                return true;
+            }
+            catch (Exception error)
+            {
+                // Not awaited by every caller. The window stays open, shown again: its next close asks again.
+                CrashLog.Recovered("Close (onboarding ended)", error);
+                window.AppWindow.Show();
+                return false;
+            }
+        }
     }
 
     /// <summary>A tab of <paramref name="window"/> has unsaved editor text (or a save running): its close asks first
@@ -1437,6 +1580,200 @@ internal sealed partial class WindowManager
         }
 
         return true;
+    }
+
+    // The onboarding.
+
+    /// <summary>
+    /// The launch's sweep of the demo repositories an earlier run left behind (a quit or crash during the tour), started
+    /// on a worker by <see cref="App"/> before the windows open (the Mac's removeLeftoverDemos); it never faults. The
+    /// onboarding's demo creation waits for it (<see cref="OnboardingModel"/>), so a sweep never deletes this run's
+    /// demo. Completed when none runs.
+    /// </summary>
+    internal Task LeftoverSweep { get; init; } = Task.CompletedTask;
+
+    /// <summary>
+    /// Starts the onboarding over <paramref name="window"/> at <paramref name="step"/> (on the tour, at the stop
+    /// <paramref name="stop"/> names, <see cref="TourStops.IndexOf"/>), as the Mac's WindowModel.startOnboarding (WindowModel.swift 2181-2204 at
+    /// dc864cb): what is open over the window closes first (the palette, the file search, the Settings window, its
+    /// dialogs), then the model is wired to this window: its demo tab (<see cref="OpenDemoTab"/>,
+    /// <see cref="CloseDemoTab"/>), its spotlight and tour stops (<see cref="TourHostOf"/>), the Skip onboarding
+    /// confirmation and its end (<see cref="EndOnboarding"/>). Nothing
+    /// when the window runs one already, is gone, or while quitting. UI thread.
+    /// <para>
+    /// The Mac's openAfterOnboarding (folders opened from outside during the onboarding, opened when it ends) is not
+    /// ported: on Windows a second launch's arguments are ignored (<see cref="App.OnRedirectedActivation"/>) and a first
+    /// launch with paths gets Stay from the gate (<see cref="OnboardingGate"/>), so no folder arrives meanwhile.
+    /// </para>
+    /// <para>
+    /// The card shows at once, also while the launch's <see cref="LeftoverSweep"/> still runs (a start in the launch's
+    /// first moments): only the tour's demo creation waits for it, so the sweep never sees this run's demo.
+    /// </para>
+    /// </summary>
+    internal void StartOnboarding(
+        MainWindow window, OnboardingModel.Step step = OnboardingModel.Step.Welcome, string? stop = null)
+    {
+        if (_quitting || window.Onboarding is not null || !_windows.Contains(window))
+            return;
+
+        CommandPalette.Of(window)?.Close(restoreFocus: false);
+        FileSearchModal.Of(window)?.Close(restoreFocus: false);
+        CloseSettings();
+        HideDialogs(window);
+        // The shown tab's AI cards (result, Suggest All, Catch Up), as the Mac's closeModals.
+        window.SelectedSession?.CloseAI();
+        var onboarding = new OnboardingModel(
+            this, ((App)Application.Current).StatePaths,
+            openDemo: path => OpenDemoTab(window, path),
+            closeDemo: () => CloseDemoTab(window),
+            end: () => _ = EndOnboarding(window),
+            confirmSkipAll: () => ConfirmSkipOnboardingAsync(window),
+            leftoverSweep: LeftoverSweep,
+            cloneRequest: closed => CloneRequest(window, closed),
+            finishClone: (outcome, keep) => FinishOnboardingClone(window, outcome, keep),
+            tour: TourHostOf(window));
+        window.Onboarding = onboarding;
+        onboarding.Start(step, stop);
+    }
+
+    /// <summary>What the onboarding's tour drives in <paramref name="window"/> (the Mac's startOnboarding spotlight and
+    /// stops): its spotlight, the stops for its context read when the tour starts (layout preset, tab position, Show AI
+    /// features, whether it is a workspace's window), the demo tab's layout while it is the selected tab, and where a
+    /// target is now.</summary>
+    private TourHost TourHostOf(MainWindow window) => new(
+        window.Spotlight,
+        () => TourStops.Stops(
+            new TourContext(CurrentLayoutPreset, CurrentTabPosition, AISetup.Shared.ShowFeatures,
+                window.Workspace is not null),
+            Shortcuts),
+        () => window.Tabs.DemoTabId is { } demo && window.Tabs.SelectedTabId == demo
+            ? window.SelectedMenuHost as RepoLayoutView
+            : null,
+        target => SpotlightTargets.RectOf(target, window));
+
+    /// <summary>
+    /// Ends <paramref name="window"/>'s onboarding without marking it done (its Finish and Skip mark it first, then
+    /// call this; WindowModel.endOnboarding, WindowModel.swift 2213 at dc864cb): the demo tab closes, then its
+    /// repository is removed off the UI thread; the clone step's clones open (the Mac's close() opens its
+    /// pendingClones), a clone still running goes on in a Welcome tab (<see cref="MainWindow.AdoptWelcomeClone"/>, the
+    /// Mac's adoptWelcome), and the shown tab takes the keyboard back. Nothing when none runs. Returns the demo's
+    /// removal (completed when none runs). UI thread.
+    /// </summary>
+    internal Task EndOnboarding(MainWindow window) => EndOnboarding(window, closing: false);
+
+    /// <summary><see cref="EndOnboarding(MainWindow)"/>; <paramref name="closing"/>: the window is about to close, so
+    /// no tab takes the keyboard. Returns the demo's removal (<see cref="OnboardingModel.DiscardDemo"/>; completed when
+    /// none runs). Closing, nothing opens and a clone still running in the clone step stops (the Mac's
+    /// endOnboarding(openingQueued: false)).</summary>
+    private Task EndOnboarding(MainWindow window, bool closing)
+    {
+        if (window.Onboarding is not { } onboarding)
+            return Task.CompletedTask;
+        Task removal = onboarding.DiscardDemo();
+        bool open = !closing && !_quitting && _windows.Contains(window);
+        // Before the card goes: the running clone's form leaves the card's tree and the model's handler.
+        (IReadOnlyList<string> clones, CloneFormView? running) = onboarding.Release(handOver: open);
+        window.Onboarding = null;
+        if (!open)
+            return removal;
+        foreach (string folder in clones)
+            OpenRepo(window, folder);
+        // After the clones: one opened in the selected Welcome tab never takes the running clone's tab.
+        if (running is not null)
+            window.AdoptWelcomeClone(running);
+        window.FocusShownTab();
+        return removal;
+    }
+
+    /// <summary>A clone of <paramref name="window"/>'s onboarding ended (its clone step; the Mac's welcome.open
+    /// during the onboarding): handled as the Clone dialog's (<see cref="FinishClone"/>, its toasts), but a clone that
+    /// went through goes into the recent repos at once and to <paramref name="keep"/>, to open when the onboarding
+    /// ends. Nothing once the window closed. UI thread.</summary>
+    internal void FinishOnboardingClone(MainWindow window, CloneOutcome outcome, Action<string> keep)
+    {
+        if (_quitting || !_windows.Contains(window))
+            return;
+        FinishClone(window, outcome, folder =>
+        {
+            keep(folder);
+            _ = AddRecentAsync(folder);
+        });
+    }
+
+    /// <summary>
+    /// Ends <paramref name="window"/>'s onboarding (not done) for its close: the card goes and the demo tab closes, then
+    /// its demo's removal is waited for at most <see cref="DemoRemovalTimeout"/>, the window hidden meanwhile with
+    /// <paramref name="hide"/>. Never faults. UI thread.
+    /// </summary>
+    private async Task EndOnboardingForCloseAsync(MainWindow window, bool hide)
+    {
+        try
+        {
+            Task removal = EndOnboarding(window, closing: true);
+            if (removal.IsCompleted)
+                return;
+            if (hide)
+                window.AppWindow.Hide();
+            await Task.WhenAny(removal, Task.Delay(DemoRemovalTimeout));
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("Onboarding end (window closing)", error);
+        }
+    }
+
+    /// <summary>
+    /// Opens the tour's demo repository <paramref name="path"/> in a new tab of <paramref name="window"/> and selects it
+    /// (<see cref="WindowTabs.OpenDemoTab"/>): never the Welcome tab, never in the recent repos (it does not go through
+    /// <see cref="OpenRepo"/>), no terminal drawer, in no worktree box or group. The session and the workspace file
+    /// never save it (<see cref="WindowTabs.SavedTabs"/>, which <see cref="Builder"/>'s windows are built from), and
+    /// <see cref="MoveTab"/> refuses it (<see cref="WindowTabs.MoveRefusal"/>). False when the window is gone. UI
+    /// thread.
+    /// </summary>
+    internal bool OpenDemoTab(MainWindow window, string path)
+    {
+        if (_quitting || !_windows.Contains(window))
+            return false;
+        window.Apply(model => model.OpenDemoTab(path));
+        return true;
+    }
+
+    /// <summary>Closes <paramref name="window"/>'s demo tab with its session, not onto the reopen stack or the archive
+    /// (<see cref="WindowTabs.CloseDemoTab"/>); nothing when the window is gone or has none. UI thread.</summary>
+    internal void CloseDemoTab(MainWindow window)
+    {
+        if (_windows.Contains(window) && window.Tabs.DemoTabId is not null)
+            window.Apply(model => model.CloseDemoTab());
+    }
+
+    /// <summary>Skip onboarding's confirmation over <paramref name="window"/> (WindowModel.swift 2193-2201 at dc864cb):
+    /// Skip is the default button, as the action is not destructive; the appearance picks not written yet are said to
+    /// be lost. True when confirmed; false when cancelled or another dialog is up.</summary>
+    private static async Task<bool> ConfirmSkipOnboardingAsync(MainWindow window)
+    {
+        if (window.Content?.XamlRoot is not { } root)
+            return false;
+        string lost = window.Onboarding?.HasUnappliedAppearance == true
+            ? " Your appearance choices won't be saved."
+            : "";
+        (ConfirmChoice? choice, _) = await ConfirmDialog.ChooseAsync(
+            root, new DialogText("Skip the onboarding?"),
+            new DialogText("You can run it again from Help › Show Onboarding… or Settings › General." + lost), "Skip",
+            secondary: null, cancel: "Cancel", isDestructive: false, asksAlways: false);
+        return choice == ConfirmChoice.Primary;
+    }
+
+    /// <summary>The dialogs up in <paramref name="window"/> (ContentDialogs: confirmations, forms, the interactive
+    /// rebase sheet) close, as cancelled (the Mac's modal = nil and closeModals).</summary>
+    private static void HideDialogs(MainWindow window)
+    {
+        if (window.Content?.XamlRoot is not { } root)
+            return;
+        foreach (var popup in VisualTreeHelper.GetOpenPopupsForXamlRoot(root))
+        {
+            if (popup.Child is ContentDialog dialog)
+                dialog.Hide();
+        }
     }
 
     // Moving a tab to another window.
@@ -1853,6 +2190,9 @@ internal sealed partial class WindowManager
         };
         window.Closed += (_, _) =>
         {
+            // A close that did not end the onboarding first (TryCloseWindowAsync and Exit do; Close Workspace from
+            // another window of its workspace does not): it ends here, its demo removed without waiting.
+            window.Onboarding?.Abandon();
             // Before the session's own close steps: every tab's AI chat turn stops, so nothing more is sent.
             StopAIChats(window);
             EndTerminals(window);

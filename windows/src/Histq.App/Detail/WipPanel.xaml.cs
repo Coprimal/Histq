@@ -1,9 +1,11 @@
 using System.Globalization;
 using Histq.App.Graph;
+using Histq.App.Onboarding;
 using Histq.App.Repo;
 using Histq.App.Shell;
 using Histq.App.Shell.Dialogs;
 using Histq.App.Shell.Tabs;
+using Histq.App.Sidebar;
 using Histq.App.Support;
 using Histq.App.Terminal;
 using Histq.App.Theme;
@@ -252,6 +254,9 @@ public sealed partial class WipPanel : UserControl
         if (_released || e.Handled || !Accelerators.MayBeShortcut(e.Key) || XamlRoot is not { } root || !IsShown()
             || TerminalWebView.HasFocus(root) || Accelerators.ComboOf(e.Key) is not { } combo)
             return;
+        // The onboarding card blocks the tab behind it (the Mac's refusedWhileOnboarding): no Commit group key runs.
+        if (IsOnboarding())
+            return;
         bool text = Accelerators.HasTextFocus(root);
         if ((text && !HasFocusInside(root))
             || Accelerators.Resolve(_shortcuts.Bindings, combo, text ? KeyFocus.Text : KeyFocus.Root, wip: true)
@@ -280,6 +285,19 @@ public sealed partial class WipPanel : UserControl
                 _commitBox.FocusSummary();
                 break;
         }
+    }
+
+    /// <summary>The window holding this panel's tab runs the onboarding (<see cref="Accelerators.IsOnboarding"/>), found
+    /// through the repo layout above the panel at each key (a tab moves between windows); false when none is found.</summary>
+    private bool IsOnboarding()
+    {
+        for (DependencyObject? node = this; node is not null; node = VisualTreeHelper.GetParent(node))
+        {
+            if (node is IRepoMenuHost host)
+                return host.Manager.TabOf(_session) is { } tab && Accelerators.IsOnboarding(tab.Window);
+        }
+
+        return false;
     }
 
     /// <summary>Stages every unstaged file (none: nothing to stage), then commits or amends the box's message.</summary>
@@ -355,6 +373,16 @@ public sealed partial class WipPanel : UserControl
 
     /// <summary>The status the cards list now (the last data's); null before the first.</summary>
     internal WorkingStatus? Status => _status;
+
+    /// <summary>The parts of the onboarding tour's <paramref name="target"/> (WIPPanel.swift at dc864cb): the Unstaged and
+    /// Staged cards make Unstaged and Staged, the commit box's card Commit; a hidden card is left out by
+    /// <see cref="SpotlightTargets"/>.</summary>
+    internal IReadOnlyList<FrameworkElement> SpotlightParts(SpotlightTarget target) => target switch
+    {
+        SpotlightTarget.Staging => [UnstagedCard, StagedCard],
+        SpotlightTarget.CommitBox => [CommitCard],
+        _ => [],
+    };
 
     /// <summary>New data: the cards list its status when it changed (by value); true then. UI thread.</summary>
     internal bool Refresh(GraphData data)

@@ -258,6 +258,9 @@ internal sealed partial class ConflictEditorView : Grid
         _b.TickRequested += OnTickRequested;
         _output = new ConflictOutputView(fontSize);
         _output.MergeChanged += OnOutputMergeChanged;
+        _a.FileMenuRequested += () => FileMenuRequested?.Invoke();
+        _b.FileMenuRequested += () => FileMenuRequested?.Invoke();
+        _output.FileMenuRequested += () => FileMenuRequested?.Invoke();
         _sync.Register(_a, ThreeWayMerge.Pane.A);
         _sync.Register(_b, ThreeWayMerge.Pane.B);
         _sync.Register(_output, ThreeWayMerge.Pane.Output);
@@ -411,6 +414,10 @@ internal sealed partial class ConflictEditorView : Grid
 
     /// <summary>The close button: the repo layout closes the editor (the graph shows again).</summary>
     internal event Action? CloseRequested;
+
+    /// <summary>Shift+F10 or the Menu key in pane A, pane B or Output's rows: the repo layout opens the conflicted
+    /// file's row menu (the WIP panel's Conflicted card).</summary>
+    internal event Action? FileMenuRequested;
 
     /// <summary>The header's slot after the encoding: Open in external merge tool, Save.</summary>
     internal StackPanel HeaderActions { get; }

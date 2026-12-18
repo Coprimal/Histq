@@ -1,6 +1,7 @@
 using Histq.App.AI;
 using Histq.App.AI.Chat;
 using Histq.App.Graph;
+using Histq.App.Onboarding;
 using Histq.App.Repo;
 using Histq.App.Shell.Dialogs;
 using Histq.App.Shell.Tabs;
@@ -318,6 +319,11 @@ public sealed partial class CommandBar : UserControl
             ui.TryEnqueue(() => ShowItems(items));
         };
         WindowManager.PreferenceChanged += follow;
+        // The window's onboarding greys the whole bar while it runs (its card shows on every step until the tour's
+        // spotlight, phase 7): its buttons and dropdowns run window actions the onboarding refuses
+        // (Accelerators.Refused), several of them not through Accelerators. The card covers the bar too; this keeps an
+        // automation click off it. The buttons' own states come back with it.
+        window.OnboardingChanged += () => IsEnabled = !Accelerators.IsOnboarding(window);
         // The static gate must not keep a closed window's bar (Unloaded may not come then).
         window.Closed += (_, _) =>
         {
@@ -498,12 +504,12 @@ public sealed partial class CommandBar : UserControl
         UpdateAIChat(session);
         UpdateTerminal(session);
 
-        // Create Branch while HEAD is at a commit (ToolbarAction.isEnabled at d4ecc67); no key in its tooltip, as its
-        // shortcut has no Windows action yet (Accelerators.IsPending).
+        // Create Branch while HEAD is at a commit (ToolbarAction.isEnabled at d4ecc67), its live key in the tooltip.
         bool canBranch = session?.ShownRefs?.Head.Commit is not null;
         CreateBranchButton.IsEnabled = canBranch;
         CreateBranchIcon.Opacity = canBranch ? 1 : 0.4;
-        SetTip(CreateBranchButton, CreateBranchTip, "Create a branch at HEAD");
+        SetTip(CreateBranchButton, CreateBranchTip,
+            _window.Manager.Shortcuts.Help("Create a branch at HEAD", ShortcutCommand.CreateBranch));
 
         // Until a stash write's data is handed out, the status and the newest stash may be older than it.
         bool stale = session?.StashesStale == true;
@@ -578,6 +584,14 @@ public sealed partial class CommandBar : UserControl
             else
                 Pop();
         }
+    }
+
+    /// <summary>Create Branch (Ctrl+B, <see cref="Accelerators"/>): the button's action, while the button is
+    /// enabled.</summary>
+    internal void CreateBranch()
+    {
+        if (CreateBranchButton.IsEnabled)
+            _ = CreateBranchAtHeadAsync();
     }
 
     /// <summary>Whether <see cref="RunRepoCommand"/> runs <paramref name="command"/> now (the Repository menu's items
@@ -675,6 +689,23 @@ public sealed partial class CommandBar : UserControl
         ToolTipService.SetToolTip(tip, text);
         AutomationProperties.SetHelpText(button, text);
     }
+
+    /// <summary>The item the onboarding tour's <paramref name="target"/> frames (HeaderToolbar.frame(of:) at dc864cb), a
+    /// whole capsule for History, Sync and Branch Actions; null for a target that is not the command bar's. A hidden
+    /// unit is left out of the row, so <see cref="SpotlightTargets"/> finds it detached.</summary>
+    internal FrameworkElement? SpotlightItem(SpotlightTarget target) => target switch
+    {
+        SpotlightTarget.WorkspaceMenu => WorkspaceLabel,
+        SpotlightTarget.RepoMenu => RepoButton,
+        SpotlightTarget.BranchMenu => BranchTip,
+        SpotlightTarget.Profile => ProfileButton,
+        SpotlightTarget.History => HistoryGroup,
+        SpotlightTarget.Sync => SyncGroup,
+        SpotlightTarget.BranchActions => BranchGroup,
+        SpotlightTarget.Terminal => TerminalTip,
+        SpotlightTarget.Search => PaletteTip,
+        _ => null,
+    };
 
     /// <summary>Brings the repo dropdown in line with the selected tab: its folder's name (never the tab's alias, which
     /// only shortens the tab itself) and its path as tooltip.</summary>

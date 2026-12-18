@@ -117,6 +117,14 @@ namespace Histq.App
     /// <see cref="QaPrRun"/>.</item>
     /// <item><c>-HistqAvatarMode real|generated|initials|colored</c>: the avatars' mode for the run, over the avatarMode
     /// preference, which it never writes (the Mac's DEBUG flag, <see cref="AvatarModeFlag"/>).</item>
+    /// <item><c>-HistqOnboarding off|auto|&lt;step&gt;|tour|tour:&lt;id&gt;</c>: how this launch starts the onboarding
+    /// (the Mac's DEBUG flag, AppState.swift OnboardingLaunch at dc864cb), read by <see cref="App"/> once the launch's
+    /// windows are open and the leftover demos swept: <c>off</c> never shows it, not even on an empty state;
+    /// <c>auto</c> runs the first-run gate as if no state dir were set (so a fresh <c>-HistqStateDir</c> shows it);
+    /// a step id (<c>welcome</c>, <c>git</c>, <c>rowHeight</c>, <c>finish</c>...) opens it there, an id this build
+    /// does not know does nothing; <c>tour</c> or <c>tour:&lt;id&gt;</c> opens the tour step, at the stop the id names
+    /// (phase 7; unknown: the first). An empty or malformed value is ignored (the gate decides). Read once
+    /// (<see cref="OnboardingFlag"/>).</item>
     /// <item><c>-HistqAvatarRun stub</c> (with a hosting stub flag, a fresh <c>-HistqStateDir</c> and a repo tab, alone):
     /// the real avatars on the stub's image routes in the graph, the detail and the multi-selection, a 404's local
     /// avatar, the colored mode, and zero non-stub requests; see <see cref="QaAvatarRun"/>.</item>
@@ -155,7 +163,11 @@ namespace Histq.App
     /// <item><c>-HistqShortcutProbe YES</c> (with <c>-HistqStateDir</c> on a fresh state folder, alone; M11 gate K1):
     /// every default key resolved through the dispatcher's QA seam without running (root, WIP, terminal and text
     /// focus), New Tab rebound and reset, a reserved key and a conflict asked, then Ctrl+Tab, Ctrl+1 and View ›
-    /// Stacked Layout run for real, into <c>Probes\shortcuts.json</c>, then exit; see <see cref="QaShortcutRun"/>.</item>
+    /// Stacked Layout run for real, then (M12 task 3.2, with a repo tab, e.g. <c>-HistqOpen &lt;repo&gt;</c>) Ctrl+B and
+    /// Ctrl+Alt+T with the terminal launch record-only, into <c>Probes\shortcuts.json</c>, then exit; see
+    /// <see cref="QaShortcutRun"/>.</item>
+    /// <item><c>-HistqExternalTerminal record</c> (M12 task 3.2): Open in Terminal records its launch (exe name,
+    /// arguments, working directory) instead of starting a terminal; see <see cref="Shell.ExternalTerminal"/>.</item>
     /// <item><c>-HistqPrefsProbe &lt;key&gt;=&lt;value&gt;[;&lt;key&gt;=&lt;value&gt;...]</c> (with
     /// <c>-HistqStateDir</c> and a repo tab, e.g. <c>-HistqOpen &lt;repo&gt;</c>, alone; M11 task 4.5): each preference
     /// (only keys the probe can observe) set live through the write worker once the log loaded (and the WIP row
@@ -179,6 +191,31 @@ namespace Histq.App
     /// <item><c>-HistqGraphProbe drop</c> (with <c>-HistqStateDir</c> and <c>-HistqOpen &lt;fx-ops&gt;</c>, alone; M11
     /// task 11.3): the drop menu of a branch badge dropped on another built for a fixed list of source and target refs
     /// (nothing runs), its entries into <c>Probes\graph-drop.json</c>, then exit; see <see cref="QaGraphRun"/>.</item>
+    /// <item><c>-HistqOnboardingProbe walk|gate|tour</c> (with <c>-HistqStateDir</c>, alone; M12 gates O1 and T1): walk, with
+    /// <c>-HistqOnboarding welcome</c>, steps through the onboarding (Next, Back and Skip this step on every step with
+    /// their frame times, the git step's state and install guide, the tour's demo facts, Start using's clean-up, Skip
+    /// onboarding confirmed, the global git config unchanged; with <c>-HistqGitHubStub YES -HistqAIStub YES
+    /// -HistqKeychain memory</c> also its accounts section, M12 task 6.2: GitHub connected through the stub, a stub
+    /// repository cloned from the clone step, the fake AI key saved, the stubs' request counts); gate, e.g. with <c>-HistqOnboarding auto</c>, records
+    /// the launch gate's outcome and the leftover sweep; tour (M12 task 7.5), with <c>-HistqOnboarding tour</c> or
+    /// <c>tour:&lt;id&gt;</c> and the context from the launch's preferences (<c>layoutPreset</c>, <c>tabPosition</c> or
+    /// <c>-HistqTabPosition</c>), walks the spotlight's stops with the popover's Next (each stop's target, hole and
+    /// popover rects with a fresh read of the target, a mid-tour resize, the demo's HEAD, refs and index before and
+    /// after, Done to the finish step, then Back on a fresh tour's first stop); into <c>Probes\onboarding.json</c>, then
+    /// exit; see <see cref="QaOnboardingRun"/>.</item>
+    /// <item>The Welcome flags (the Mac's DEBUG flags, WelcomeView.swift 128-135 and 1103 at dc864cb; M12 task 5.2),
+    /// parsed once into <see cref="Welcome.WelcomeState"/>'s QA statics and read as each Welcome tab's clone form is
+    /// made: <c>-HistqWelcomeSource github</c> (<see cref="Welcome.WelcomeState.QaSource"/>: the form starts on the GitHub
+    /// source, with <c>-HistqGitHubStub YES</c>), <c>-HistqWelcomeCloneURL &lt;url&gt;</c>
+    /// (<see cref="Welcome.WelcomeState.QaCloneUrl"/>: the URL source's URL) with <c>-HistqWelcomeFolderName
+    /// &lt;name&gt;</c> (<see cref="Welcome.WelcomeState.QaFolderName"/>), and <c>-HistqWelcomeRepoQuery &lt;text&gt;</c>
+    /// (<see cref="Welcome.WelcomeState.QaRepoQuery"/>: typed into the GitHub list's search box by the Welcome
+    /// probe).</item>
+    /// <item><c>-HistqWelcomeProbe all</c> (with <c>-HistqStateDir</c> and <c>-HistqWelcomeCloneURL</c>, optionally
+    /// <c>-HistqWelcomeFolderName</c>, <c>-HistqWelcomeRepoQuery</c> and <c>-HistqGitHubStub YES</c>, alone; M12 gate
+    /// W1): the Welcome option cards' frame times, a clone from the URL into the Welcome tab, a clone across a tab switch,
+    /// a clone of the GitHub stub's first listed repository and Init's created, kept and refused folders, into
+    /// <c>Probes\welcome.json</c>, then exit; see <see cref="QaWelcomeRun"/>.</item>
     /// </list>
     /// workspace.json reads the saved file back as the app opens one and lists each tab of each window with its stored
     /// <c>path</c> / <c>home</c> strings, the native path they resolved to and whether that folder exists (a UNC or
@@ -192,6 +229,7 @@ namespace Histq.App
         private const string OpenFolderName = "-HistqOpen";
         private const string OpenSettingsFlag = "-HistqOpenSettings";
         private const string AvatarModeName = "-HistqAvatarMode";
+        private const string OnboardingName = "-HistqOnboarding";
 
         /// <summary>How long the save waits for the repo key reads and folder checks.</summary>
         private static readonly TimeSpan SettleLimit = TimeSpan.FromSeconds(10);
@@ -381,6 +419,12 @@ namespace Histq.App
         public static string? AvatarModeFlag { get; } =
             NonEmpty(new LaunchFlags(Environment.GetCommandLineArgs().Skip(1).ToList()).String(AvatarModeName));
 
+        /// <summary>The <c>-HistqOnboarding</c> value of the launch arguments (off, auto, a step id, tour or
+        /// tour:&lt;id&gt;; parsed by <see cref="App"/>), or null without the flag or with an empty value. Read
+        /// once.</summary>
+        public static string? OnboardingFlag { get; } =
+            NonEmpty(new LaunchFlags(Environment.GetCommandLineArgs().Skip(1).ToList()).String(OnboardingName));
+
         /// <summary>The <c>-HistqOpen</c> folder of <paramref name="arguments"/> (the launch arguments, without the
         /// program's path), or null without the flag.</summary>
         public static string? OpenFolder(IReadOnlyList<string> arguments) =>
@@ -438,6 +482,10 @@ namespace Histq.App
             _paletteRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
             _diffRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
             _graphRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
+            QaOnboardingRun.Read([.. Environment.GetCommandLineArgs().Skip(1)])
+                ?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
+            QaWelcomeRun.Read([.. Environment.GetCommandLineArgs().Skip(1)])
+                ?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
             _sshProbe?.Start(paths);
             _netEnvProbe?.Start(paths);
             _credentialProbe?.Start(paths);
@@ -2198,7 +2246,7 @@ namespace Histq.App
     /// added and removed lines of <c>git diff --cached -- &lt;path&gt;</c> afterwards), <c>ok</c> (the write ended
     /// without a failure and the diff reloaded without the line), <c>meetsCriteria</c> (ok and <c>cachedChanges</c> is
     /// exactly <c>+&lt;text&gt;</c>). The probe works in the diff mode shown (Diff, Split or Full file, as last picked).</item>
-    /// <item><c>-HistqToolWalk &lt;tool&gt;[,&lt;runs&gt;]</c> (the Mac's flag, RepoSession.runToolWalk at 52c12c9; the
+    /// <item><c>-HistqToolWalk &lt;tool&gt;[,&lt;runs&gt;][,warm]</c> (the Mac's flag, RepoSession.runToolWalk at 52c12c9; the
     /// tool <c>history:&lt;path&gt;</c>, <c>history-follow:&lt;path&gt;</c> (Follow renames on), <c>blame:&lt;path&gt;</c>
     /// (root-relative, at HEAD for a history, the working tree for a blame) or <c>reflog</c>; runs 3 by default, after
     /// the last comma): once the log is complete, 500 ms later, the tool opens as its menu item opens it
@@ -2212,7 +2260,14 @@ namespace Histq.App
     /// or, for a blame, to the end of its view's first draw with text rows (<see cref="BlameView.FirstRowsDrawn"/>);
     /// <c>doneMs</c> to the state's end (a history, a blame) or to the reflog's first rows; <c>chunksDoneMs</c> (a blame)
     /// to its state's end too, every batch applied; <c>rows</c> the entries (a blame's lines). A failed or refused tool,
-    /// or none with entries, fails the run.</item>
+    /// or none with entries, fails the run. With a trailing <c>,warm</c> (Windows only, gate B1; at least 2 runs, e.g.
+    /// <c>blame:src/Engine.swift,8,warm</c>), each run also has <c>cold</c> (true for run 1) and <c>stages</c> (ms from
+    /// the select, <see cref="QaToolStages"/>: <c>select</c>, <c>sizeCheckStart</c> / <c>sizeCheckEnd</c> around the
+    /// size check's <c>cat-file --batch-check</c>, <c>bytesRead</c>, <c>contentPosted</c> (the file's lines posted to
+    /// the UI thread), <c>contentShown</c> (the view given them), <c>firstDraw</c>, and as INFO <c>porcelainStart</c> /
+    /// <c>porcelainFirstChunk</c> (git blame's start and its first batch in the app); a stage not reached is left out),
+    /// and the file adds <c>coldFirstRowsMs</c> (run 1) and <c>warmMedianFirstRowsMs</c> (runs 2..n), checked by
+    /// <c>qa-data.sh check-tool --warm</c>. Without it the file is as before.</item>
     /// <item><c>-HistqEditorRun &lt;path&gt;:&lt;step&gt;[;&lt;step&gt;…]</c> (the Mac's flag, runLaunchEditor at
     /// 52c12c9, with the steps this phase supports): once the log is complete, the working tree file
     /// <c>&lt;path&gt;</c> (root-relative; split at the first colon) opens in the editor as Edit File opens it
@@ -3511,7 +3566,7 @@ namespace Histq.App
             var result = new ToolWalkResult { Spec = spec };
             try
             {
-                (RepoTool tool, int runs) = ParseToolWalk(spec);
+                (RepoTool tool, int runs, bool warm) = ParseToolWalk(spec);
                 result.Measure = "view";
                 if (!layout.QaSession.HasRows)
                     throw new InvalidOperationException($"{ToolWalkFlag}: the session has no rows");
@@ -3523,7 +3578,10 @@ namespace Histq.App
                 result.TerminalOpen = TerminalStillOpen();
                 for (int run = 0; run < runs; run++)
                 {
-                    result.Runs.Add(await MeasureToolAsync(layout, tool));
+                    ToolRun measured = await MeasureToolAsync(layout, tool, warm);
+                    if (warm)
+                        measured.Cold = run == 0;
+                    result.Runs.Add(measured);
                     layout.QaSession.CloseTool();
                     await QaTabProbes.FramesAsync(QuietFrames);
                     await Task.Delay(300);
@@ -3531,11 +3589,15 @@ namespace Histq.App
 
                 result.TerminalStillOpen = TerminalStillOpen();
 
-                List<double> first = [.. result.Runs.Select(r => r.FirstRowsMs).Order()];
-                int middle = first.Count / 2;
-                result.MedianFirstRowsMs = first.Count % 2 == 1
-                    ? first[middle]
-                    : Math.Round((first[middle - 1] + first[middle]) / 2, 1);
+                result.MedianFirstRowsMs = MedianFirstRows(result.Runs);
+                if (warm)
+                {
+                    // Run 1 is the cold open (INFO); runs 2..n are graded on their median
+                    // (qa-data.sh check-tool --warm).
+                    result.ColdFirstRowsMs = result.Runs[0].FirstRowsMs;
+                    result.WarmMedianFirstRowsMs = MedianFirstRows(result.Runs.Skip(1));
+                }
+
                 result.Ok = true;
             }
             catch (Exception error)
@@ -3628,23 +3690,44 @@ namespace Histq.App
                     && ReferenceEquals(now, opened.Session)
                 : null;
 
-        /// <summary><c>-HistqToolWalk</c>'s tool and run count: <c>&lt;kind&gt;[:&lt;path&gt;][,&lt;runs&gt;]</c>, the runs
-        /// after the last comma.</summary>
-        private static (RepoTool Tool, int Runs) ParseToolWalk(string spec)
+        /// <summary>The median of <paramref name="runs"/>' firstRowsMs (the middle two's mean, to 0.1 ms, for an even
+        /// count).</summary>
+        private static double MedianFirstRows(IEnumerable<ToolRun> runs)
         {
-            string target = spec;
+            List<double> first = [.. runs.Select(r => r.FirstRowsMs).Order()];
+            int middle = first.Count / 2;
+            return first.Count % 2 == 1
+                ? first[middle]
+                : Math.Round((first[middle - 1] + first[middle]) / 2, 1);
+        }
+
+        /// <summary><c>-HistqToolWalk</c>'s tool, run count and warm mode:
+        /// <c>&lt;kind&gt;[:&lt;path&gt;][,&lt;runs&gt;][,warm]</c>, a trailing <c>,warm</c> taken off first, then the
+        /// runs after the last comma. Warm needs at least 2 runs (1 cold, then the warm ones).</summary>
+        private static (RepoTool Tool, int Runs, bool Warm) ParseToolWalk(string spec)
+        {
+            const string WarmSuffix = ",warm";
+            bool warm = spec.EndsWith(WarmSuffix, StringComparison.Ordinal);
+            string rest = warm ? spec[..^WarmSuffix.Length] : spec;
+            string target = rest;
             int runs = DefaultToolRuns;
-            int comma = spec.LastIndexOf(',');
+            int comma = rest.LastIndexOf(',');
             if (comma >= 0)
             {
-                if (!int.TryParse(spec[(comma + 1)..], System.Globalization.NumberStyles.None,
+                if (!int.TryParse(rest[(comma + 1)..], System.Globalization.NumberStyles.None,
                     System.Globalization.CultureInfo.InvariantCulture, out runs) || runs <= 0)
                 {
                     throw new ArgumentException(
                         $"{ToolWalkFlag}: the runs after the last comma must be a positive number, in '{spec}'");
                 }
 
-                target = spec[..comma];
+                target = rest[..comma];
+            }
+
+            if (warm && runs < 2)
+            {
+                throw new ArgumentException(
+                    $"{ToolWalkFlag}: warm needs at least 2 runs (1 cold, then warm), in '{spec}'");
             }
 
             int colon = target.IndexOf(':', StringComparison.Ordinal);
@@ -3660,8 +3743,8 @@ namespace Histq.App
             };
             return (tool ?? throw new ArgumentException(
                 $"{ToolWalkFlag} must be history:<path>, history-follow:<path>, blame:<path> or reflog, then "
-                + $",<runs>; not '{spec}'"),
-                runs);
+                + $",<runs>[,warm]; not '{spec}'"),
+                runs, warm);
         }
 
         /// <summary>
@@ -3669,9 +3752,11 @@ namespace Histq.App
         /// frame (distinct <see cref="RenderingEventArgs.RenderingTime"/>s of CompositionTarget.Rendering, whose handler
         /// only reads) in which the tool's view has its first row laid out with an entry (a blame: to its view's first
         /// draw with text rows), and to the state's end (the reflog: its first rows; a blame: also its chunksDoneMs).
-        /// Throws on a failed or refused tool, none with entries, or no end within the load limit.
+        /// Throws on a failed or refused tool, none with entries, or no end within the load limit. With
+        /// <paramref name="warm"/>, the run's blame path stages are stamped on the same clock
+        /// (<see cref="QaToolStages"/>) and written as its <c>stages</c>.
         /// </summary>
-        private static async Task<ToolRun> MeasureToolAsync(RepoLayoutView layout, RepoTool tool)
+        private static async Task<ToolRun> MeasureToolAsync(RepoLayoutView layout, RepoTool tool, bool warm)
         {
             RepoTabSession session = layout.QaSession;
             var first = new TaskCompletionSource<double>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -3760,6 +3845,7 @@ namespace Histq.App
 
             session.ToolChanged += OnChanged;
             CompositionTarget.Rendering += OnRendering;
+            QaToolStages? stages = warm ? QaToolStages.Arm(clock) : null;
             try
             {
                 clock.Start();
@@ -3776,6 +3862,12 @@ namespace Histq.App
             }
             finally
             {
+                if (stages is not null)
+                {
+                    QaToolStages.Disarm(stages);
+                    run.Stages = stages.Snapshot();
+                }
+
                 if (view is BlameView blame)
                     blame.FirstRowsDrawn -= OnFirstRowsDrawn;
                 CompositionTarget.Rendering -= OnRendering;
@@ -7546,6 +7638,13 @@ namespace Histq.App
             public bool? TerminalStillOpen { get; set; }
             public List<ToolRun> Runs { get; set; } = [];
             public double? MedianFirstRowsMs { get; set; }
+
+            /// <summary>Warm mode only: run 1's firstRowsMs (INFO).</summary>
+            public double? ColdFirstRowsMs { get; set; }
+
+            /// <summary>Warm mode only: the median firstRowsMs of runs 2..n (gate B1).</summary>
+            public double? WarmMedianFirstRowsMs { get; set; }
+
             public string? Error { get; set; }
         }
 
@@ -7563,6 +7662,12 @@ namespace Histq.App
             public double DoneMs { get; set; }
             public double? ChunksDoneMs { get; set; }
             public int Rows { get; set; }
+
+            /// <summary>Warm mode only: true for run 1 (the cold open).</summary>
+            public bool? Cold { get; set; }
+
+            /// <summary>Warm mode only: the blame path's stage stamps (<see cref="QaToolStages"/>).</summary>
+            public QaToolStages.ToolStages? Stages { get; set; }
         }
 
         private sealed class EditorRunResult
@@ -8152,6 +8257,110 @@ namespace Histq.App
             public double? CommitMs { get; set; }
             public double? AppearMs { get; set; }
             public bool MeetsCriteria { get; set; }
+        }
+    }
+
+    /// <summary>A blame path stage <see cref="QaToolStages"/> stamps.</summary>
+    internal enum QaToolStage
+    {
+        SizeCheckStart,
+        SizeCheckEnd,
+        BytesRead,
+        ContentPosted,
+        ContentShown,
+        FirstDraw,
+        PorcelainStart,
+        PorcelainFirstChunk,
+    }
+
+    /// <summary>
+    /// The per-stage stamps of one <c>-HistqToolWalk ...,warm</c> run (QA builds only; gate B1): ms from the run's
+    /// select, on the run's own clock, the first stamp of each stage kept. <see cref="Arm"/> makes the run the armed
+    /// one for its duration. The blame read binds it once at its start (<see cref="BindArmed"/>, an async-local that
+    /// flows into its awaits, so a WIP diff's size check never stamps it); worker stamps go through that binding
+    /// (<see cref="Stamp"/>), the view's UI-thread stamps through the armed run (<see cref="StampArmed"/>).
+    /// Thread-safe.
+    /// </summary>
+    internal sealed class QaToolStages
+    {
+        private static QaToolStages? s_armed;
+        private static readonly AsyncLocal<QaToolStages?> s_bound = new();
+
+        private readonly Stopwatch _clock;
+        private readonly double?[] _stamps = new double?[Enum.GetValues<QaToolStage>().Length];
+        private readonly Lock _gate = new();
+        private bool _frozen;
+
+        private QaToolStages(Stopwatch clock) => _clock = clock;
+
+        /// <summary>A new run on <paramref name="clock"/> (the select's), armed until <see cref="Disarm"/>.</summary>
+        internal static QaToolStages Arm(Stopwatch clock)
+        {
+            var run = new QaToolStages(clock);
+            Volatile.Write(ref s_armed, run);
+            return run;
+        }
+
+        /// <summary>Ends <paramref name="run"/>: no more stamps, and no longer armed.</summary>
+        internal static void Disarm(QaToolStages run)
+        {
+            lock (run._gate)
+                run._frozen = true;
+            Interlocked.CompareExchange(ref s_armed, null, run);
+        }
+
+        /// <summary>The current flow (a blame read, at its start) stamps the armed run, if any.</summary>
+        internal static void BindArmed() => s_bound.Value = Volatile.Read(ref s_armed);
+
+        /// <summary>A stamp on the run this flow bound (none: nothing). Any thread.</summary>
+        internal static void Stamp(QaToolStage stage) => s_bound.Value?.Set(stage);
+
+        /// <summary>A stamp on the armed run (none: nothing). UI thread.</summary>
+        internal static void StampArmed(QaToolStage stage) => Volatile.Read(ref s_armed)?.Set(stage);
+
+        private void Set(QaToolStage stage)
+        {
+            double ms = Math.Round(_clock.Elapsed.TotalMilliseconds, 1);
+            lock (_gate)
+            {
+                if (!_frozen)
+                    _stamps[(int)stage] ??= ms;
+            }
+        }
+
+        /// <summary>The stamps so far (select is 0: the clock's start).</summary>
+        internal ToolStages Snapshot()
+        {
+            lock (_gate)
+            {
+                double? At(QaToolStage stage) => _stamps[(int)stage];
+                return new ToolStages
+                {
+                    Select = 0,
+                    SizeCheckStart = At(QaToolStage.SizeCheckStart),
+                    SizeCheckEnd = At(QaToolStage.SizeCheckEnd),
+                    BytesRead = At(QaToolStage.BytesRead),
+                    ContentPosted = At(QaToolStage.ContentPosted),
+                    ContentShown = At(QaToolStage.ContentShown),
+                    FirstDraw = At(QaToolStage.FirstDraw),
+                    PorcelainStart = At(QaToolStage.PorcelainStart),
+                    PorcelainFirstChunk = At(QaToolStage.PorcelainFirstChunk),
+                };
+            }
+        }
+
+        /// <summary>A run's <c>stages</c> in tool-walk.json (ms from the select; null: not reached).</summary>
+        internal sealed class ToolStages
+        {
+            public double Select { get; set; }
+            public double? SizeCheckStart { get; set; }
+            public double? SizeCheckEnd { get; set; }
+            public double? BytesRead { get; set; }
+            public double? ContentPosted { get; set; }
+            public double? ContentShown { get; set; }
+            public double? FirstDraw { get; set; }
+            public double? PorcelainStart { get; set; }
+            public double? PorcelainFirstChunk { get; set; }
         }
     }
 
@@ -13240,9 +13449,9 @@ namespace Histq.App
     /// without a prompt; the VM passes the key, it does not seed profiles.json.
     /// <para>Each run opens the dialog as the menu item does (<see cref="WindowManager.CloneAsync"/>), fills it as a user
     /// would (the URL, the location and the folder name from the destination, "Clone submodules" on) and presses Clone
-    /// (<see cref="CloneForm"/>'s own start, the button's); its progress lines are read where the dialog shows them (the
-    /// form's only writer of its progress text) and its toasts where the flow raises them (then found on the window's
-    /// toast host).</para>
+    /// (<see cref="CloneFormView"/>'s own start, the button's); its progress lines are read where the dialog shows them
+    /// (the form's only writer of its progress text) and its toasts where the flow raises them (then found on the
+    /// window's toast host).</para>
     /// <list type="number">
     /// <item><c>clone</c>: <c>&lt;url&gt;</c> into <c>&lt;dest&gt;</c>: <c>dialogAtClick</c> (the dialog made in the
     /// call's own turn), <c>cloneEnabled</c>, <c>startingAtSubmit</c> / <c>inputsOffAtSubmit</c> (the press's own turn),
@@ -13431,7 +13640,7 @@ namespace Histq.App
             var clone = new CloneDialogStep { Id = "clone" };
             lock (_resultGate)
                 _result.Steps.Add(clone);
-            (CloneForm form, var toasts) = await DialogRunAsync(clone, windows, window, context, _url!, folder, null);
+            (CloneFormView form, var toasts) = await DialogRunAsync(clone, windows, window, context, _url!, folder, null);
             List<(string Raw, string Shown)> lines = form.QaLines();
             clone.LastLine = lines.Count > 0 ? Shown(lines[^1].Shown) : null;
             clone.Toasts = [.. toasts.Select(toast => new CloneDialogToast
@@ -13517,7 +13726,7 @@ namespace Histq.App
             string failing = Path.Combine(_stateRoot, $"clone-userinfo {_name}");
             if (Directory.Exists(failing) || File.Exists(failing))
                 throw new InvalidOperationException($"{failing} already exists (use a fresh state folder or another name)");
-            (CloneForm failForm, var failToasts) = await DialogRunAsync(userinfo, windows, window, null, url, failing, seed);
+            (CloneFormView failForm, var failToasts) = await DialogRunAsync(userinfo, windows, window, null, url, failing, seed);
             List<(string Raw, string Shown)> failLines = failForm.QaLines();
             userinfo.RawLinesWithUserinfo = failLines.Count(line => HasUserinfo(line.Raw, secret));
             userinfo.ShownLinesWithUserinfo = failLines.Count(line => HasUserinfo(line.Shown, secret));
@@ -13629,11 +13838,11 @@ namespace Histq.App
         /// Cancel then, and the run fails). A form whose Clone is off closes and fails the run with its problem. The
         /// form and the toasts the flow raised.
         /// </summary>
-        private async Task<(CloneForm Form, List<(ToastKind Kind, string Title, string? Detail, string? Message)> Toasts)>
+        private async Task<(CloneFormView Form, List<(ToastKind Kind, string Title, string? Detail, string? Message)> Toasts)>
             DialogRunAsync(
                 CloneDialogStep step, WindowManager windows, MainWindow window,
                 Func<CancellationToken, Task<CloneContext>>? context, string url, string folder, string? seed,
-                Func<CloneForm, Task>? during = null)
+                Func<CloneFormView, Task>? during = null)
         {
             step.FolderBefore = Directory.Exists(folder) || File.Exists(folder);
             step.TabsBefore = window.Tabs.Tabs.Count;
@@ -13654,46 +13863,47 @@ namespace Histq.App
             step.DialogAtClick = form is not null;
             if (form is null)
                 throw new InvalidOperationException("the Clone dialog did not open (another dialog is up?)");
+            CloneFormView view = form.QaView;
             await QaTabProbes.FramesAsync(2);
-            form.QaFill(url, Path.GetDirectoryName(folder)!, Path.GetFileName(folder), submodules: true);
+            view.QaFill(url, Path.GetDirectoryName(folder)!, Path.GetFileName(folder), submodules: true);
             // TextChanged comes after the change: the form settles first.
             await Task.Delay(FillWait);
             await QaTabProbes.FramesAsync(2);
             step.CloneEnabled = form.QaCloneEnabled;
             if (step.CloneEnabled != true)
             {
-                string problem = Shown(form.QaErrorText);
-                form.QaStop();
+                string problem = Shown(view.QaErrorText);
+                view.QaStop();
                 await flow;
                 throw new InvalidOperationException($"{step.Id}: Clone is off: {problem}");
             }
 
             _toasts = toasts;
             var clock = Stopwatch.StartNew();
-            _ = form.QaSubmitAsync();
-            step.StartingAtSubmit = form.QaStatusShown
-                && string.Equals(form.QaLineText, CloneFlow.ShownProgress("Starting…"), StringComparison.Ordinal);
-            step.InputsOffAtSubmit = !form.QaInputsEnabled;
+            _ = view.QaSubmitAsync();
+            step.StartingAtSubmit = view.QaStatusShown
+                && string.Equals(view.QaLineText, CloneFlow.ShownProgress("Starting…"), StringComparison.Ordinal);
+            step.InputsOffAtSubmit = !view.QaInputsEnabled;
             if (seed is not null)
-                form.QaShow(seed);
+                view.QaShow(seed);
             if (during is not null)
-                await during(form);
+                await during(view);
             // A failed clone keeps the form open (M11 task 12.3): once it shows its error, Cancel closes it (no outcome
             // and no toast then).
             var limit = Stopwatch.StartNew();
-            while (!flow.IsCompleted && !form.QaFailedInForm && limit.Elapsed < FlowLimit)
+            while (!flow.IsCompleted && !view.QaFailedInForm && limit.Elapsed < FlowLimit)
                 await Task.WhenAny(flow, Task.Delay(Poll));
-            if (!flow.IsCompleted && form.QaFailedInForm)
+            if (!flow.IsCompleted && view.QaFailedInForm)
             {
                 step.FormKeptOpen = true;
-                step.InlineErrorShown = form.QaErrorText.Length > 0;
-                step.ErrorTextUserinfoShown = _secret is { } secret && HasUserinfo(form.QaErrorText, secret);
-                form.QaStop();
+                step.InlineErrorShown = view.QaErrorText.Length > 0;
+                step.ErrorTextUserinfoShown = _secret is { } secret && HasUserinfo(view.QaErrorText, secret);
+                view.QaStop();
             }
 
             if (await Task.WhenAny(flow, Task.Delay(FlowLimit)) != flow)
             {
-                form.QaStop();
+                view.QaStop();
                 throw new TimeoutException($"{step.Id}: the clone did not end within {FlowLimit.TotalMinutes} minutes");
             }
 
@@ -13701,11 +13911,11 @@ namespace Histq.App
             // A toast raised after the flow's tab open is in this turn already.
             _toasts = null;
             step.Ms = Math.Round(clock.Elapsed.TotalMilliseconds, 1);
-            step.LineCount = form.QaLines().Count;
-            step.Outcome = form.QaOutcome;
+            step.LineCount = view.QaLines().Count;
+            step.Outcome = view.QaOutcome;
             step.FolderAfter = Directory.Exists(folder);
             step.TabsAfter = window.Tabs.Tabs.Count;
-            return (form, toasts);
+            return (view, toasts);
         }
 
         /// <summary>The clone's context with <c>-HistqSshKey</c>: git of the gitPath preference, a QA profile with the
@@ -21395,12 +21605,21 @@ namespace Histq.App.Shell.Dialogs
         }
     }
 
-    /// <summary>What <see cref="QaCloneDialogProbe"/> reads and drives in the Clone dialog.</summary>
+    /// <summary>What <see cref="QaCloneDialogProbe"/> reads and presses in the Clone dialog itself.</summary>
     internal sealed partial class CloneForm
     {
         /// <summary>A Clone dialog's form, as it is made (before it shows). UI thread.</summary>
         internal static Action<CloneForm>? QaOpened;
 
+        /// <summary>The clone form the dialog hosts.</summary>
+        internal CloneFormView QaView => _view;
+
+        internal bool QaCloneEnabled => Dialog.IsPrimaryButtonEnabled;
+    }
+
+    /// <summary>What <see cref="QaCloneDialogProbe"/> reads and drives in the clone form.</summary>
+    internal sealed partial class CloneFormView
+    {
         /// <summary>Each line the progress text showed: the raw line given and the text shown (memory only).</summary>
         private readonly List<(string Raw, string Shown)> _qaLines = [];
 
@@ -21415,8 +21634,6 @@ namespace Histq.App.Shell.Dialogs
         internal bool QaStatusShown => _status.Visibility == Visibility.Visible;
 
         internal bool QaInputsEnabled => _url.IsEnabled && _name.IsEnabled && _choose.IsEnabled && _submodules.IsEnabled;
-
-        internal bool QaCloneEnabled => Dialog.IsPrimaryButtonEnabled;
 
         /// <summary>The last clone's outcome kind, set as it ended (also for a failure the form kept open, whose run it
         /// drops).</summary>
@@ -21453,7 +21670,7 @@ namespace Histq.App.Shell.Dialogs
         /// <summary>A line through the progress text's only writer.</summary>
         internal void QaShow(string raw) => ShowLine(raw);
 
-        /// <summary>Cancel, as the button presses it while the clone runs.</summary>
+        /// <summary>Cancel, as the dialog's button presses it while the clone runs.</summary>
         internal void QaStop() => Stop();
     }
 }

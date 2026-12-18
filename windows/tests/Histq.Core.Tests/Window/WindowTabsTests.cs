@@ -1160,6 +1160,21 @@ public sealed class WindowTabsTests
         Assert.NotEmpty(probed);
     }
 
+    // Regression: a leftover demo tab in the saved session would make the next launch's gate see user state and mark the
+    // onboarding done. The demo tab is never saved, and a selected demo saves the nearest other tab's index.
+    [Fact]
+    public void DemoTabIsNeverSavedAndASelectedDemoSavesTheNearestTab()
+    {
+        var model = Open("/r/a", "/r/b");
+        model.SelectTab(Id(model, "/r/a"));
+
+        model.OpenDemoTab("/s/demo-1/histq-demo");
+
+        Assert.Equal("/s/demo-1/histq-demo", SelectedPath(model));
+        Assert.Equal(["/r/a", "/r/b"], model.SavedTabs.Select(saved => saved.Path));
+        Assert.Equal(1, model.SavedSelectedIndex);
+    }
+
     private static Func<string, T> Record<T>(List<string> probed, T result) => path =>
     {
         probed.Add(path);

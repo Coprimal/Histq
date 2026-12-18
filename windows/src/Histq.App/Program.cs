@@ -67,6 +67,10 @@ public static class Program
 #if HISTQ_QA
         if (QaFlags.OpenFolder(args) is { } openFolder)
             launchPaths.Add(openFolder);
+        // -HistqGitSearch none: git is searched in no folder (a real NotFound when no gitPath is set). Set here, before
+        // the warm-up below resolves git, since that resolution is kept.
+        if (string.Equals(new LaunchFlags(args).String("-HistqGitSearch"), "none", StringComparison.Ordinal))
+            GitWarmup.OverrideSearchDirectories([]);
 #endif
         Task<IReadOnlyList<(string Path, bool IsWorkspace)>> launchEntries =
             Task.Run(() => WindowManager.LaunchEntries(launchPaths));

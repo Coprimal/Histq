@@ -102,7 +102,13 @@ internal sealed partial class BlameView : Grid
         };
         _wrap.Click += (_, _) => SetWraps(!_canvas.Wraps);
         _canvas.CommitClicked += hash => CommitClicked?.Invoke(hash);
-        _canvas.FirstRowsDrawn += () => FirstRowsDrawn?.Invoke();
+        _canvas.FirstRowsDrawn += () =>
+        {
+#if HISTQ_QA
+            QaToolStages.StampArmed(QaToolStage.FirstDraw);
+#endif
+            FirstRowsDrawn?.Invoke();
+        };
         _notice = new TextBlock
         {
             FontSize = 13,
@@ -150,6 +156,10 @@ internal sealed partial class BlameView : Grid
                 ShowNotice("Empty file.");
                 break;
             case ToolContent.Blame blame:
+#if HISTQ_QA
+                if (blame.Map.Text.Count > 0)
+                    QaToolStages.StampArmed(QaToolStage.ContentShown);
+#endif
                 // An unreadable file's empty map shows the skeleton until git ends.
                 ShowLines(blame.Map.Text.Count > 0 ? blame.Map : null);
                 break;

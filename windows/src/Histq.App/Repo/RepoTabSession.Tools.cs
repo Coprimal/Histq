@@ -197,6 +197,10 @@ internal sealed partial class RepoTabSession
         GitRunner runner, string root, Dictionary<string, string> env, RepoTool.Blame blame, int token,
         DispatcherQueue? dispatcher, CancellationToken ct)
     {
+#if HISTQ_QA
+        // Gate B1's stage stamps: this read (and the size check it awaits) stamps the -HistqToolWalk run armed now.
+        QaToolStages.BindArmed();
+#endif
         // A blame at a revision reads no file of the worktree, but its path must be safe all the same.
         if (blame.Revision is null ? !IsReadablePath(root, blame.Path) : !RepoPath.IsSafe(blame.Path))
         {
@@ -223,6 +227,9 @@ internal sealed partial class RepoTabSession
         byte[]? data = blame.Revision is { } at
             ? await BlobAsync(runner, root, env, at, blame.Path, ct).ConfigureAwait(false)
             : WorktreeBytes(root, blame.Path);
+#if HISTQ_QA
+        QaToolStages.Stamp(QaToolStage.BytesRead);
+#endif
         ct.ThrowIfCancellationRequested();
         // git's own test: a NUL in the first 8,000 bytes makes a file binary.
         if (data is not null && Array.IndexOf(data, (byte)0, 0, Math.Min(data.Length, 8000)) >= 0)
@@ -235,10 +242,22 @@ internal sealed partial class RepoTabSession
         var map = new BlameMap(data is null ? [] : BlameReader.Lines(data));
         bool shown = data is not null;
         if (shown)
+        {
+#if HISTQ_QA
+            QaToolStages.Stamp(QaToolStage.ContentPosted);
+#endif
             PostTool(dispatcher, token, new ToolContent.Blame(map, Done: false));
+        }
+
+#if HISTQ_QA
+        QaToolStages.Stamp(QaToolStage.PorcelainStart);
+#endif
         await foreach (IReadOnlyList<BlameChunk> batch in BlameReader.BatchesAsync(
             blame.Path, runner, root, env, blame.Revision, ct: ct).ConfigureAwait(false))
         {
+#if HISTQ_QA
+            QaToolStages.Stamp(QaToolStage.PorcelainFirstChunk);
+#endif
             if (!shown)
                 continue;
             PostTool(dispatcher, token, () =>

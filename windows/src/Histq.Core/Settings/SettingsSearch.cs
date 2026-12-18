@@ -2,8 +2,9 @@
 // finds, and the query's match against them. Core knows the panes by their ids (the App's SettingsPanes.All ids) and the
 // rows by the ids their pane tags them with for a reveal (ISettingsRevealPane.RevealRow); a row without one reveals its
 // group. Windows: the rows of the panes that exist today, in each Windows page's order, with the Mac's titles and
-// keywords (no GitHub CLI row: its import is not ported; no Show onboarding row: M12; no Author emojis and no
-// Sidebar rows: not on the Windows Appearance page yet); later panes add theirs. M11 task 5.2 adds General's new rows
+// keywords (no GitHub CLI row: its import is not ported; no Author emojis and no Sidebar rows: not on the Windows
+// Appearance page yet); later panes add theirs. M12 task 6.3 adds General › Onboarding › Show onboarding (a button,
+// no preference). M11 task 5.2 adds General's new rows
 // and the Appearance pane; M11 task 7.1 the Keyboard Shortcuts pane (SettingsSearch.swift's shortcutItems: one row per
 // shown command, its reveal id the command's id, plus the pane's own row, which holds PrefKey.KeyboardShortcuts).
 // Windows also lists AI › Commit messages › Custom instructions, which the Mac's index leaves out (its page has the box).
@@ -101,6 +102,8 @@ public static class SettingsSearch
             "external_merge_tool", PrefKey.MergeTool),
         new("general", "Git", "Git executable", ["git path", "git.exe", "binary", "version", "Git for Windows"],
             "git_executable", PrefKey.GitPath),
+        new("general", "Onboarding", "Show onboarding", ["onboarding", "tour", "welcome", "getting started"],
+            "show_onboarding"),
 
         // Appearance
         new("appearance", "Tabs", "Tab position", ["top", "left", "tab strip"], "tab_position", PrefKey.TabPosition),
@@ -251,6 +254,7 @@ public static class SettingsSearch
         (PrefKey.AiChatCardWidth, NoRowKind.State, "the AI chat card's width, set by resizing it"),
         (PrefKey.AiChatCardHeight, NoRowKind.State, "the AI chat card's height, set by resizing it"),
         (PrefKey.AiChatBubbleHidden, NoRowKind.State, "the AI chat bubble's Hide item"),
+        (PrefKey.OnboardingDone, NoRowKind.State, "state, shown through Show Onboarding…"),
 
         // Windows only.
         (PrefKey.AiCustomKeyOrigin, NoRowKind.WindowsOnly,
@@ -266,9 +270,6 @@ public static class SettingsSearch
             "the Mac's file history side panel; Windows keeps file history in panel 2"),
         (PrefKey.HiddenRefs, NoRowKind.MacOnly,
             "the refs an older Mac build hid, which the Mac folds into each repository's view; never written here"),
-
-        // Later milestones.
-        (PrefKey.OnboardingDone, NoRowKind.Later, "onboarding comes in M12"),
 
         // Not built on Windows yet.
         (PrefKey.AuthorEmojis, NoRowKind.NotBuilt, "Appearance › Avatars › Author emojis (M13 parity audit)"),

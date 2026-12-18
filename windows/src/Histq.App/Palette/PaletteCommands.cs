@@ -18,8 +18,8 @@
 //   remote menus, a local branch's other items, Pull ▾ / Push ▾, the submodule menus) wait for a data form of those
 //   menus.
 // - Repository rows run the command bar's commands (Fetch, Pull, Push, Stash, Pop), Apply Patch…, Show in Explorer and
-//   Optimize Repository… as their menu items do; Create Branch, Filter by Author… and Show Onboarding… have no Windows
-//   row yet. Show / Hide Terminal is View's item (M10 carry-over).
+//   Optimize Repository… as their menu items do; Create Branch and Filter by Author… have no Windows row yet. Show /
+//   Hide Terminal is View's item (M10 carry-over). Show Onboarding… runs Help's item (app-wide, Accelerators.Run).
 using Histq.App.Repo;
 using Histq.App.Settings;
 using Histq.App.Shell;
@@ -46,6 +46,7 @@ internal static class PaletteCommands
     private const string EyeGlyph = "";
     private const string FileGlyph = "";
     private const string MergeGlyph = "";
+    private const string EducationGlyph = "";
 
     /// <summary>A "Merge X into Y" submenu's choices as the palette names them (mergeChoices' palette titles,
     /// GraphMenus.swift 777-781 at d4ecc67).</summary>
@@ -65,7 +66,7 @@ internal static class PaletteCommands
         ShortcutCommand.OpenWorkspace, ShortcutCommand.SaveWorkspaceAs, ShortcutCommand.CloseWorkspace,
         ShortcutCommand.ToggleTabPosition, ShortcutCommand.LayoutClassic, ShortcutCommand.LayoutStacked,
         ShortcutCommand.LayoutColumns, ShortcutCommand.LayoutFocus, ShortcutCommand.ResetLayout,
-        ShortcutCommand.ToggleTerminal,
+        ShortcutCommand.ToggleTerminal, ShortcutCommand.ShowOnboarding,
     ];
 
     /// <summary>One row before it has its id.</summary>
@@ -121,11 +122,19 @@ internal static class PaletteCommands
     private static List<PaletteItem> Items(Capture capture, int limit)
     {
         var items = new List<PaletteItem>();
+        MainWindow window = capture.Window;
         foreach (Row row in Rows(capture))
         {
             if (items.Count >= limit)
                 break;
-            items.Add(new PaletteItem(items.Count, row.Title, row.Detail, row.Section, row.Glyph, row.Enabled, row.Run));
+            // No row runs while the window's onboarding runs: the palette is one of the commands it refuses
+            // (Accelerators.Refused), and several rows act outside Accelerators.Run (the file search, the settings).
+            Action run = row.Run;
+            items.Add(new PaletteItem(items.Count, row.Title, row.Detail, row.Section, row.Glyph, row.Enabled, () =>
+            {
+                if (!Accelerators.IsOnboarding(window))
+                    run();
+            }));
         }
 
         return items;
@@ -303,7 +312,8 @@ internal static class PaletteCommands
     }
 
     /// <summary>Open Repository…, File's workspace commands (Close Workspace only in a workspace window) and the recent
-    /// workspaces, the Settings pages, the tab position, the layout presets, Reset Layout, then Show / Hide Terminal.</summary>
+    /// workspaces, the Settings pages, the tab position, the layout presets, Reset Layout, Show / Hide Terminal, then
+    /// Show Onboarding….</summary>
     private static IEnumerable<Row> App(Capture c)
     {
         MainWindow window = c.Window;
@@ -364,6 +374,9 @@ internal static class PaletteCommands
         yield return new Row(c.TerminalShown ? "Hide Terminal" : "Show Terminal",
             Menu(c, "View", ShortcutCommand.ToggleTerminal), PaletteSection.App, TerminalGlyph, c.Session is not null,
             () => Accelerators.Run(ShortcutCommand.ToggleTerminal, window));
+        // Help › Show Onboarding… (PaletteCommands.swift 276-280 at dc864cb): the palette closes before the row runs.
+        yield return new Row(ShortcutCommand.ShowOnboarding.Title, Menu(c, "Help", ShortcutCommand.ShowOnboarding),
+            PaletteSection.App, EducationGlyph, true, () => Accelerators.Run(ShortcutCommand.ShowOnboarding, window));
     }
 
     /// <summary>The open file's File History and Blame (none for an untracked file, a submodule or a conflict, no Blame
