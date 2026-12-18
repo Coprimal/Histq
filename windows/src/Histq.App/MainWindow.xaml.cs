@@ -292,11 +292,12 @@ public sealed partial class MainWindow : Window
     }
 
     /// <summary>The title-bar close, Alt+F4 or the taskbar's Close: with unsaved editor text in a tab it is cancelled and
-    /// asks first (<see cref="WindowManager.TryCloseWindowAsync"/>, which closes the window once none cancels); else it
-    /// closes at once, as before.</summary>
+    /// asks first (<see cref="WindowManager.TryCloseWindowAsync"/>, which closes the window once none cancels); under
+    /// the onboarding it is cancelled too, and closes once the onboarding ended and its demo is removed (the same call);
+    /// else it closes at once, as before.</summary>
     private void OnAppWindowClosing(AppWindow sender, AppWindowClosingEventArgs args)
     {
-        if (_closeConfirmed || !Manager.AsksBeforeClosing(this))
+        if (_closeConfirmed || (Onboarding is null && !Manager.AsksBeforeClosing(this)))
             return;
         args.Cancel = true;
         _ = Manager.TryCloseWindowAsync(this);

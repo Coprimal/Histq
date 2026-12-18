@@ -318,6 +318,11 @@ public sealed partial class CommandBar : UserControl
             ui.TryEnqueue(() => ShowItems(items));
         };
         WindowManager.PreferenceChanged += follow;
+        // The window's onboarding greys the whole bar while it runs (its card shows on every step until the tour's
+        // spotlight, phase 7): its buttons and dropdowns run window actions the onboarding refuses
+        // (Accelerators.Refused), several of them not through Accelerators. The card covers the bar too; this keeps an
+        // automation click off it. The buttons' own states come back with it.
+        window.OnboardingChanged += () => IsEnabled = !Accelerators.IsOnboarding(window);
         // The static gate must not keep a closed window's bar (Unloaded may not come then).
         window.Closed += (_, _) =>
         {
@@ -498,12 +503,12 @@ public sealed partial class CommandBar : UserControl
         UpdateAIChat(session);
         UpdateTerminal(session);
 
-        // Create Branch while HEAD is at a commit (ToolbarAction.isEnabled at d4ecc67); no key in its tooltip, as its
-        // shortcut has no Windows action yet (Accelerators.IsPending).
+        // Create Branch while HEAD is at a commit (ToolbarAction.isEnabled at d4ecc67), its live key in the tooltip.
         bool canBranch = session?.ShownRefs?.Head.Commit is not null;
         CreateBranchButton.IsEnabled = canBranch;
         CreateBranchIcon.Opacity = canBranch ? 1 : 0.4;
-        SetTip(CreateBranchButton, CreateBranchTip, "Create a branch at HEAD");
+        SetTip(CreateBranchButton, CreateBranchTip,
+            _window.Manager.Shortcuts.Help("Create a branch at HEAD", ShortcutCommand.CreateBranch));
 
         // Until a stash write's data is handed out, the status and the newest stash may be older than it.
         bool stale = session?.StashesStale == true;
@@ -578,6 +583,14 @@ public sealed partial class CommandBar : UserControl
             else
                 Pop();
         }
+    }
+
+    /// <summary>Create Branch (Ctrl+B, <see cref="Accelerators"/>): the button's action, while the button is
+    /// enabled.</summary>
+    internal void CreateBranch()
+    {
+        if (CreateBranchButton.IsEnabled)
+            _ = CreateBranchAtHeadAsync();
     }
 
     /// <summary>Whether <see cref="RunRepoCommand"/> runs <paramref name="command"/> now (the Repository menu's items

@@ -1,8 +1,8 @@
 #if HISTQ_QA
 // QA builds `-HistqOnboardingProbe walk|gate` (M12 task 2.6, gate O1 rows a-d and f): the onboarding walked through its
 // model with each Next / Back / Skip this step result and its frame time, the git step's state and install guide, the
-// tour's demo facts, Start using's clean-up and Skip onboarding with its confirmation; or the launch gate's outcome and
-// the leftover sweep. Written to `<stateDir>\Probes\onboarding.json` and graded by
+// tour's demo facts, the keys the onboarding refuses (task 3.4) on its card and its tour, Start using's clean-up and
+// Skip onboarding with its confirmation; or the launch gate's outcome and the leftover sweep. Written to `<stateDir>\Probes\onboarding.json` and graded by
 // `windows/scripts/qa-data.sh check-onboarding`.
 using System.ComponentModel;
 using System.Diagnostics;
@@ -11,6 +11,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using Histq.App.Onboarding;
+using Histq.App.Palette;
 using Histq.App.Repo;
 using Histq.App.Shell;
 using Histq.App.Support;
@@ -31,7 +32,8 @@ namespace Histq.App
     /// run opens a browser.
     /// <list type="bullet">
     /// <item><c>walk</c> (with <c>-HistqOnboarding welcome</c>, or <c>auto</c> on an empty state folder): waits for the
-    /// launch's onboarding, rewinds it to its first step, then for every step but the last: Next, Back and Skip this
+    /// launch's onboarding, rewinds it to its first step, presses the refused keys there (below), then for every step
+    /// but the last: Next, Back and Skip this
     /// step, each with the step after it (expected and actual), whether the card's title showed it in the call, the
     /// call's ms and the ms to the next frame. The git step: the card's check result (found, notFound, tooOld,
     /// refused, other) as its body shows it and as <see cref="GitWarmup.GitAsync"/> resolves it, the install guide's
@@ -39,7 +41,13 @@ namespace Histq.App
     /// automation peer (recorded, never launched). The tour step, once its demo is made: the marker, HEAD on
     /// <c>main</c>, the merges on main, tag <c>v1.0</c>, one stash, two worktrees with <c>fix/typo</c>, a dirty status,
     /// <c>src/app.swift</c> as the only staged file (git run with the app's git, its global and system config
-    /// ignored and no optional locks), and the demo tab (a demo, not in the recent repos, not in the saved tabs). Then
+    /// ignored and no optional locks), and the demo tab (a demo, not in the recent repos, not in the saved tabs), then
+    /// the refused keys again. The refused keys (task 3.4, <see cref="Accelerators.Refused(ShortcutCommand,
+    /// MainWindow)"/>): Ctrl+W, Ctrl+T, the palette's first key (Ctrl+K by default; Ctrl+Shift+P is not bound) and
+    /// Ctrl+Z pressed through the root handler's path (<see cref="Accelerators.QaPress"/>, no key event), each with what
+    /// it resolved to, whether it was refused, and the window's state before and after (tab count, selected tab, the
+    /// palette or file search, a dialog, the window count, the onboarding and its step); Ctrl+Q and F10 resolved only
+    /// (never pressed), refused false. Then
     /// Start using: the onboarding ended, its card gone, <see cref="PrefKey.OnboardingDone"/> true, no demo tab, no
     /// <c>demo-*</c> folder left (polled up to 10 s). Then Skip onboarding: OnboardingDone set back to false, the
     /// onboarding started again at the layout step, Skip onboarding asked and cancelled (still running), asked again
@@ -255,6 +263,10 @@ namespace Histq.App
                     throw new StepFailed("the onboarding has fewer than two steps");
                 Step();
 
+                _step = "refusals-card";
+                walk.Refusals.Add(await RefusalsAsync(window, model, windows, "card"));
+                Step();
+
                 _step = "walk";
                 walk.Actions.Add(await ActAsync(window, model, "back", model.Back, steps[0]));
                 await SettleAsync(model);
@@ -268,7 +280,10 @@ namespace Histq.App
                     if (here == OnboardingModel.Step.Git && walk.Git is null)
                         walk.Git = await GitFactsAsync(window, model, windows);
                     if (here == OnboardingModel.Step.Tour && walk.Demo is null)
+                    {
                         walk.Demo = await DemoFactsAsync(window, model, windows);
+                        walk.Refusals.Add(await RefusalsAsync(window, model, windows, "tour"));
+                    }
 
                     walk.Actions.Add(await ActAsync(window, model, "next", model.Next, after));
                     await SettleAsync(model);
@@ -347,6 +362,61 @@ namespace Histq.App
                 && string.Equals(CardTitle(window), OnboardingModel.TitleOf(model.Current), StringComparison.Ordinal);
             double? frameMs = await frame;
             return new ActionProbe(action, from, Id(expected), to, to == Id(expected), titled, callMs, frameMs);
+        }
+
+        /// <summary>
+        /// The keys the onboarding refuses on the step <paramref name="model"/> is on (<paramref name="where"/>: "card"
+        /// or "tour"), pressed through the root handler's path, each with the window's state before and after it; then
+        /// Ctrl+Q and F10, resolved only (Ctrl+Q would quit, F10 open the app menu).
+        /// </summary>
+        private static async Task<RefusalProbe> RefusalsAsync(
+            MainWindow window, OnboardingModel model, WindowManager windows, string where)
+        {
+            var probe = new RefusalProbe { Where = where, Step = Id(model.Current) };
+            IReadOnlyList<KeyCombo> palette = windows.Shortcuts.Bindings.Combos(ShortcutCommand.CommandPalette);
+            (KeyCombo? Combo, string Expected)[] refused =
+            [
+                (KeyCombo.Parse("@w"), ShortcutCommand.CloseTab.Id),
+                (KeyCombo.Parse("@t"), ShortcutCommand.NewTab.Id),
+                (palette.Count > 0 ? palette[0] : null, ShortcutCommand.CommandPalette.Id),
+                (KeyCombo.Parse("@z"), "undo"),
+            ];
+            foreach ((KeyCombo? combo, string expected) in refused)
+            {
+                if (combo is not { } key)
+                {
+                    probe.Keys.Add(new KeyProbe(null, expected, null, false, false));
+                    continue;
+                }
+
+                int windowCount = windows.Windows.Count;
+                int tabs = window.Tabs.Tabs.Count;
+                Guid? selected = window.Tabs.SelectedTabId;
+                OnboardingModel.Step step = model.Current;
+                (string? id, bool isRefused) = Accelerators.QaPress(window, key, press: true);
+                await QaTabProbes.FramesAsync(2);
+                probe.Keys.Add(new KeyProbe(key.Display, expected, id, isRefused, true)
+                {
+                    TabsBefore = tabs,
+                    TabsAfter = window.Tabs.Tabs.Count,
+                    SelectedKept = window.Tabs.SelectedTabId == selected,
+                    PaletteOpen = CommandPalette.Of(window) is not null,
+                    FileSearchOpen = FileSearchModal.Of(window) is not null,
+                    DialogOpen = OpenDialog(window) is not null,
+                    WindowsKept = windows.Windows.Count == windowCount,
+                    OnboardingKept = ReferenceEquals(window.Onboarding, model) && !model.IsEnded,
+                    StepKept = model.Current == step,
+                });
+            }
+
+            foreach ((string stored, string expected) in new[] { ("@q", "exit"), ("f10", "appMenu") })
+            {
+                KeyCombo key = KeyCombo.Parse(stored) ?? throw new StepFailed($"bad key literal {stored}");
+                (string? id, bool isRefused) = Accelerators.QaPress(window, key, press: false);
+                probe.Keys.Add(new KeyProbe(key.Display, expected, id, isRefused, false));
+            }
+
+            return probe;
         }
 
         /// <summary>The git step once the card's check ended: its result as the body shows it and as git resolves,
@@ -906,6 +976,29 @@ namespace Histq.App
             string Action, string From, string Expected, string To, bool AsExpected, bool CardTitled, double CallMs,
             [property: JsonIgnore(Condition = JsonIgnoreCondition.Never)] double? FrameMs);
 
+        /// <summary>The refused keys on one step: where ("card" or "tour") and the step.</summary>
+        private sealed class RefusalProbe
+        {
+            public string? Where { get; set; }
+            public string? Step { get; set; }
+            public List<KeyProbe> Keys { get; set; } = [];
+        }
+
+        /// <summary>One key: its text (null: the command has no key), the id it should resolve to and the one it did,
+        /// whether the onboarding refused it, and when pressed the window's state before and after it.</summary>
+        internal sealed record KeyProbe(string? Key, string Expected, string? Resolved, bool Refused, bool Pressed)
+        {
+            public int? TabsBefore { get; init; }
+            public int? TabsAfter { get; init; }
+            public bool? SelectedKept { get; init; }
+            public bool? PaletteOpen { get; init; }
+            public bool? FileSearchOpen { get; init; }
+            public bool? DialogOpen { get; init; }
+            public bool? WindowsKept { get; init; }
+            public bool? OnboardingKept { get; init; }
+            public bool? StepKept { get; init; }
+        }
+
         /// <summary>The git step.</summary>
         private sealed class GitProbe
         {
@@ -986,6 +1079,7 @@ namespace Histq.App
             public string? StartStep { get; set; }
             public List<string>? StepList { get; set; }
             public List<ActionProbe> Actions { get; set; } = [];
+            public List<RefusalProbe> Refusals { get; set; } = [];
             public GitProbe? Git { get; set; }
             public DemoProbe? Demo { get; set; }
             public FinishProbe? Finish { get; set; }

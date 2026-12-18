@@ -47,7 +47,8 @@ public partial class App : Application
         GitHubStub.InstallIfEnabled();
 #endif
         // Demo repositories an earlier run left behind (a quit or crash during the tour) are removed on a worker, never
-        // following a link (DemoRepository.Remove's checks); every onboarding start waits for it (WindowManager).
+        // following a link (DemoRepository.Remove's checks); only the tour's demo creation waits for it
+        // (OnboardingModel), the onboarding's card shows at once.
         StatePaths paths = StatePaths;
         Task leftoverSweep = Task.Run(() => SweepLeftoverDemos(paths));
 

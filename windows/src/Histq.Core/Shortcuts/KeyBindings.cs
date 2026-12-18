@@ -276,8 +276,9 @@ public static class ShortcutCommands
             }
         }
 
-        /// <summary>The Mac commands with no Windows meaning: kept so their stored ids stay known, never shown.</summary>
-        public bool IsHidden => command is ShortcutCommand.ShowOnboarding or ShortcutCommand.CheckForUpdates;
+        /// <summary>The Mac commands with no Windows meaning (Check for Updates…): kept so their stored ids stay known,
+        /// never shown.</summary>
+        public bool IsHidden => command is ShortcutCommand.CheckForUpdates;
 
         /// <summary>The row and menu title.</summary>
         public string Title => command switch

@@ -54,6 +54,10 @@ internal sealed partial class WindowManager
     /// <summary>How long quitting waits for the queued preference writes.</summary>
     private static readonly TimeSpan WriteFlushTimeout = TimeSpan.FromSeconds(5);
 
+    /// <summary>How long a window closing under the onboarding waits for its demo's removal
+    /// (<see cref="EndOnboardingForCloseAsync"/>).</summary>
+    private static readonly TimeSpan DemoRemovalTimeout = TimeSpan.FromSeconds(5);
+
     private readonly SessionStore _store;
 
     /// <summary>The layouts of the workspaces not open now, at most one per file, each with its own <c>open</c>: read at
@@ -373,8 +377,20 @@ internal sealed partial class WindowManager
         _askingToQuit = true;
         try
         {
-            if (!await AskEveryWindowAsync(() => _windows))
-                return;
+            // A running onboarding ends before the windows close, its demo removed first (bounded): the process exits
+            // after them. Asked again after that wait (text may have been typed meanwhile), so the quit goes on with no
+            // await after the last ask.
+            while (true)
+            {
+                if (!await AskEveryWindowAsync(() => _windows))
+                    return;
+                List<MainWindow> onboarding = [.. _windows.Where(Accelerators.IsOnboarding)];
+                if (onboarding.Count == 0)
+                    break;
+                // Not hidden: a Cancel of the next ask keeps the window.
+                foreach (MainWindow window in onboarding)
+                    await EndOnboardingForCloseAsync(window, hide: false);
+            }
         }
         catch (Exception error)
         {
@@ -1102,20 +1118,62 @@ internal sealed partial class WindowManager
     /// close and Alt+F4 (<see cref="MainWindow"/>'s AppWindow.Closing, the Mac's windowShouldClose): the window comes
     /// forward and each of its tabs with unsaved editor text asks in turn, as <see cref="TryCloseTabsAsync"/> does; a
     /// Cancel keeps the window. Then it closes (<see cref="MainWindow.CloseConfirmed"/>), and <see cref="OnClosed"/>
-    /// runs as before. With no unsaved text it closes in this call. True when it closed. UI thread.
+    /// runs as before. With no unsaved text it closes in this call, unless the onboarding runs over it: that ends first
+    /// and the close waits for its demo's removal (<see cref="CloseNow"/>). True when it closed (under the onboarding:
+    /// once the prompts passed). UI thread.
     /// </summary>
     internal Task<bool> TryCloseWindowAsync(MainWindow window)
     {
         if (_askingToClose.Contains(window) || !_windows.Contains(window))
             return Task.FromResult(false);
         if (Asking(window, null).Count == 0)
+            return CloseNow(window);
+
+        Show(window);
+        // A Cancel keeps the onboarding running too: it ends only once the window closes.
+        return AskThenAsync(window, null, () => _ = CloseNow(window));
+    }
+
+    /// <summary>
+    /// Closes <paramref name="window"/>, nothing left to ask: in this call (<see cref="MainWindow.CloseConfirmed"/>),
+    /// or under the onboarding once it ended (not done) and its demo is removed, waited for at most
+    /// <see cref="DemoRemovalTimeout"/> with the window hidden (the Mac's windowWillClose ends it,
+    /// HistqApp.swift 1064-1066 at dc864cb; on Windows the last window's close ends the process, so the removal goes
+    /// first; one cut short is left to the next launch's sweep). True when it closed. Without the onboarding an
+    /// exception reaches the caller in this call, as before; the onboarding's way never faults. UI thread.
+    /// </summary>
+    private Task<bool> CloseNow(MainWindow window)
+    {
+        if (!Accelerators.IsOnboarding(window))
         {
             window.CloseConfirmed();
             return Task.FromResult(true);
         }
 
-        Show(window);
-        return AskThenAsync(window, null, window.CloseConfirmed);
+        return EndOnboardingThenCloseAsync();
+
+        async Task<bool> EndOnboardingThenCloseAsync()
+        {
+            await EndOnboardingForCloseAsync(window, hide: true);
+            // Never inside the AppWindow.Closing call that was cancelled for this (a card step has no demo to wait
+            // for): the close runs on the next turn.
+            await Task.Yield();
+            // Closed meanwhile (Exit from another window): OnClosed ran.
+            if (!_windows.Contains(window))
+                return false;
+            try
+            {
+                window.CloseConfirmed();
+                return true;
+            }
+            catch (Exception error)
+            {
+                // Not awaited by every caller. The window stays open, shown again: its next close asks again.
+                CrashLog.Recovered("Close (onboarding ended)", error);
+                window.AppWindow.Show();
+                return false;
+            }
+        }
     }
 
     /// <summary>A tab of <paramref name="window"/> has unsaved editor text (or a save running): its close asks first
@@ -1447,8 +1505,9 @@ internal sealed partial class WindowManager
 
     /// <summary>
     /// The launch's sweep of the demo repositories an earlier run left behind (a quit or crash during the tour), started
-    /// on a worker by <see cref="App"/> before the windows open (the Mac's removeLeftoverDemos); it never faults.
-    /// <see cref="StartOnboarding"/> waits for it, so a sweep never deletes this run's demo. Completed when none runs.
+    /// on a worker by <see cref="App"/> before the windows open (the Mac's removeLeftoverDemos); it never faults. The
+    /// onboarding's demo creation waits for it (<see cref="OnboardingModel"/>), so a sweep never deletes this run's
+    /// demo. Completed when none runs.
     /// </summary>
     internal Task LeftoverSweep { get; init; } = Task.CompletedTask;
 
@@ -1465,8 +1524,8 @@ internal sealed partial class WindowManager
     /// launch with paths gets Stay from the gate (<see cref="OnboardingGate"/>), so no folder arrives meanwhile.
     /// </para>
     /// <para>
-    /// While the launch's <see cref="LeftoverSweep"/> still runs (a start in the launch's first moments), the onboarding
-    /// starts once it is done, so the sweep never sees this run's demo; the launch gate starts after it anyway.
+    /// The card shows at once, also while the launch's <see cref="LeftoverSweep"/> still runs (a start in the launch's
+    /// first moments): only the tour's demo creation waits for it, so the sweep never sees this run's demo.
     /// </para>
     /// </summary>
     internal void StartOnboarding(
@@ -1474,11 +1533,6 @@ internal sealed partial class WindowManager
     {
         if (_quitting || window.Onboarding is not null || !_windows.Contains(window))
             return;
-        if (!LeftoverSweep.IsCompleted)
-        {
-            _ = StartOnboardingAfterSweepAsync(window, step, stop);
-            return;
-        }
 
         CommandPalette.Of(window)?.Close(restoreFocus: false);
         FileSearchModal.Of(window)?.Close(restoreFocus: false);
@@ -1490,41 +1544,55 @@ internal sealed partial class WindowManager
             this, ((App)Application.Current).StatePaths,
             openDemo: path => OpenDemoTab(window, path),
             closeDemo: () => CloseDemoTab(window),
-            end: () => EndOnboarding(window),
-            confirmSkipAll: () => ConfirmSkipOnboardingAsync(window));
+            end: () => _ = EndOnboarding(window),
+            confirmSkipAll: () => ConfirmSkipOnboardingAsync(window),
+            leftoverSweep: LeftoverSweep);
         window.Onboarding = onboarding;
         onboarding.Start(step, stop);
-    }
-
-    /// <summary><see cref="StartOnboarding"/> once <see cref="LeftoverSweep"/> is done, which checks the window again.
-    /// UI thread (the await resumes there); never faults.</summary>
-    private async Task StartOnboardingAfterSweepAsync(MainWindow window, OnboardingModel.Step step, string? stop)
-    {
-        try
-        {
-            await LeftoverSweep;
-            StartOnboarding(window, step, stop);
-        }
-        catch (Exception error)
-        {
-            CrashLog.Recovered("StartOnboarding (onboarding not started)", error);
-        }
     }
 
     /// <summary>
     /// Ends <paramref name="window"/>'s onboarding without marking it done (its Finish and Skip mark it first, then
     /// call this; WindowModel.endOnboarding, WindowModel.swift 2213 at dc864cb): the demo tab closes, then its
-    /// repository is removed off the UI thread, and the shown tab takes the keyboard back. Nothing when none runs. UI
-    /// thread.
+    /// repository is removed off the UI thread, and the shown tab takes the keyboard back. Nothing when none runs.
+    /// Returns the demo's removal (completed when none runs). UI thread.
     /// </summary>
-    internal void EndOnboarding(MainWindow window)
+    internal Task EndOnboarding(MainWindow window) => EndOnboarding(window, closing: false);
+
+    /// <summary><see cref="EndOnboarding(MainWindow)"/>; <paramref name="closing"/>: the window is about to close, so
+    /// no tab takes the keyboard. Returns the demo's removal (<see cref="OnboardingModel.DiscardDemo"/>; completed when
+    /// none runs).</summary>
+    private Task EndOnboarding(MainWindow window, bool closing)
     {
         if (window.Onboarding is not { } onboarding)
-            return;
-        onboarding.DiscardDemo();
+            return Task.CompletedTask;
+        Task removal = onboarding.DiscardDemo();
         window.Onboarding = null;
-        if (_windows.Contains(window))
+        if (!closing && _windows.Contains(window))
             window.FocusShownTab();
+        return removal;
+    }
+
+    /// <summary>
+    /// Ends <paramref name="window"/>'s onboarding (not done) for its close: the card goes and the demo tab closes, then
+    /// its demo's removal is waited for at most <see cref="DemoRemovalTimeout"/>, the window hidden meanwhile with
+    /// <paramref name="hide"/>. Never faults. UI thread.
+    /// </summary>
+    private async Task EndOnboardingForCloseAsync(MainWindow window, bool hide)
+    {
+        try
+        {
+            Task removal = EndOnboarding(window, closing: true);
+            if (removal.IsCompleted)
+                return;
+            if (hide)
+                window.AppWindow.Hide();
+            await Task.WhenAny(removal, Task.Delay(DemoRemovalTimeout));
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("Onboarding end (window closing)", error);
+        }
     }
 
     /// <summary>
@@ -1995,6 +2063,9 @@ internal sealed partial class WindowManager
         };
         window.Closed += (_, _) =>
         {
+            // A close that did not end the onboarding first (TryCloseWindowAsync and Exit do; Close Workspace from
+            // another window of its workspace does not): it ends here, its demo removed without waiting.
+            window.Onboarding?.Abandon();
             // Before the session's own close steps: every tab's AI chat turn stops, so nothing more is sent.
             StopAIChats(window);
             EndTerminals(window);

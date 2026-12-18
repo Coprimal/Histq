@@ -1371,16 +1371,14 @@
 #       readable JSON object, not refused, the runner's verdict (ok true, failedStep null), overridesAtStart and
 #       overridesAtEnd 0, and every row below as expected (the expectations live here, not in the probe). commands:
 #       every default key of every shown command (the catalog's defaults in KeyBindings.cs, listed here) exactly once
-#       and no other row: Global keys resolved at the root to their own id (100 %; createBranch and openInTerminal also
-#       carry pending true and are graded INFO-PASS "resolved, handler pending", re-checked as executed at the M11 exit;
-#       commandPalette and fileHistory run since M11 phase 6, keyboardShortcuts since phase 7; pending on any other row
-#       fails),
+#       and no other row: Global keys resolved at the root to their own id (100 %; every one is a live command since
+#       M12 task 3.2, createBranch and openInTerminal included: pending true on any row fails),
 #       the Commit group to its id with the WIP panel shown (wip) and to null at the root, Table and In Context keys to
 #       null at the root.
 #       fixedKeys (root): Ctrl+Z undo, Ctrl+Y and Ctrl+Shift+Z redo, Ctrl+Q exit, F10 appMenu, Shift+F10 null.
 #       terminal: M10's app-kept keys (Ctrl+`, Ctrl+Tab, Ctrl+Shift+Tab, Ctrl+Shift+N/T/W, Ctrl+, and Ctrl+1..9) to
-#       their command, Ctrl+W, Ctrl+C, Ctrl+T, Ctrl+Z and F10 to null. text: Ctrl+Alt+F, Ctrl+Alt+J and Ctrl+Z null,
-#       Ctrl+F find, Ctrl+S save. override: New Tab set to Ctrl+Shift+K (no refusal, no conflict), then Ctrl+Shift+K
+#       their command, Ctrl+W, Ctrl+C, Ctrl+T, Ctrl+Z, F10 and Ctrl+B (the shell's) to null. text: Ctrl+Alt+F,
+#       Ctrl+Alt+J, Ctrl+Alt+T (AltGr: typing wins) and Ctrl+Z null, Ctrl+F find, Ctrl+S save. override: New Tab set to Ctrl+Shift+K (no refusal, no conflict), then Ctrl+Shift+K
 #       newTab, Ctrl+T and Ctrl+N null, the store's and the File menu's text Ctrl+Shift+K; after the reset Ctrl+Shift+K
 #       null, Ctrl+T and Ctrl+N newTab, both texts Ctrl+T. paneOverride (M11 task 7.1): Settings opened on Keyboard
 #       Shortcuts (opened true), Ctrl+Shift+K given to New Tab's first cap through the pane's recorder path (combo
@@ -1388,12 +1386,26 @@
 #       with the reset arrow shown; after the row's reset arrow all three Ctrl+T, no reset arrow.
 #       conflict: Ctrl+C refused with a reason, Ctrl+O reported as
 #       open's. executed (run for real through the dispatcher, no key event): Ctrl+Tab nextTab with the shown tab
-#       0 -> 1, Ctrl+1 tab1 with 1 -> 0, layoutStacked with the preset another -> stacked. A missing or empty section
-#       fails. INFO: unbound (the commands with no default key), steps. Prints every row, then
-#       "check-shortcuts: PASS|FAIL"; exits 1 on any FAIL or a missing or unreadable file, 2 on bad arguments.
-#       The VM run (task 3.4): a QA build; a fresh state folder with preferences.json {"autoFetchMinutes":0}; Histq
-#       launched with -HistqStateDir <state> -HistqShortcutProbe YES (no repo needed: the run opens a second, Welcome
-#       tab). Exit 0 PASS, 1 FAIL, 2 refused, 3 watchdog. Fetch <state>\Probes, grade it here.
+#       0 -> 1, Ctrl+1 tab1 with 1 -> 0, layoutStacked with the preset another -> stacked. live (M12 task 3.2, on the
+#       first tab, a repo): Ctrl+B createBranch with its form shown (createBranchFormShown true), Ctrl+Alt+T
+#       openInTerminal with a record-only launch (launch: fileName "wt.exe" with arguments exactly ["-d", "."], or
+#       "powershell.exe" with exactly ["-NoExit"] as INFO-PASS when Windows Terminal is not found; anything else fails;
+#       workingDirectoryIsRepo true), the same for the folder whose name holds ";" (semicolonLaunch: the folder never
+#       reaches argv), recordOnly true and launchesTried 0. altChord (M12 task 3.3, real keys sent with SendInput, the
+#       window in front): foreground true, keysSent true, releasesSeen true (each chord's Alt and Ctrl read up before
+#       the menu is watched for 0.6 s), logoFocused true (no text, no terminal page); Ctrl+Alt+T (Alt pressed first,
+#       released last) launched (ctrlAltTLaunched true) with no app menu after the Alt release (menuOpenAfterCtrlAltT
+#       false; this row also passes without the M12 task 3.3 fix: Ctrl's own key down clears the lone Alt); Alt+F5 (combo
+#       "Alt+F5", refusal null) given to Next Tab resolves to nextTab, its press moves the shown tab (before != after,
+#       neither "-1") and its Alt release opens no app menu (menuOpenAfterAltF5 false); a lone Alt press and release
+#       opens it (loneAltMenuOpened true). A missing or empty section fails. INFO: unbound (the
+#       commands with no default key), steps. Prints every row, then "check-shortcuts: PASS|FAIL"; exits 1 on any FAIL
+#       or a missing or unreadable file, 2 on bad arguments.
+#       The VM run (task 3.4; M12 task 3.2 adds the repo): a QA build; a fresh state folder with preferences.json
+#       {"autoFetchMinutes":0}; a fresh fx-ops copy; Histq launched with -HistqStateDir <state> -HistqOpen <fx-ops>
+#       -HistqShortcutProbe YES (the run opens a second, Welcome tab; the probe turns the record-only terminal launch on
+#       itself, -HistqExternalTerminal record does it for a hand run). Exit 0 PASS, 1 FAIL, 2 refused, 3 watchdog.
+#       Fetch <state>\Probes, grade it here.
 #   windows/scripts/qa-data.sh check-prefs-live <dir>
 #       Grades a -HistqPrefsProbe <key>=<value>[;...] run (QaPrefsRun in windows/src/Histq.App/Debug/QaFlags.cs, M11
 #       task 4.5; phases 5 and 15 reuse it): prefs-live.json in <dir> or <dir>/Probes (or a file literally named
@@ -1509,8 +1521,13 @@
 #       each step but the last Next (the next step), Back (this step again) and Skip this step (the next step), each
 #       on the expected step with the card's title showing it in the call; then Skip onboarding: OnboardingDone set
 #       back to false, started again, its confirmation shown (title "Skip the onboarding?"), cancelled with the
-#       onboarding still on its step, shown again, accepted, ended, the card gone and OnboardingDone true. INFO: the
-#       call and frame times (never graded), the start step.
+#       onboarding still on its step, shown again, accepted, ended, the card gone and OnboardingDone true. Then the
+#       refusals (task 3.4), on the card (the first step) and on the tour step each: Ctrl+W, Ctrl+T, the palette's
+#       first key and Ctrl+Z pressed through the root handler's path resolve to closeTab, newTab, commandPalette and
+#       undo, are refused, and change nothing (same tab count and selected tab, no palette, file search or dialog, the
+#       same windows, the onboarding still on its step); Ctrl+Q and F10 resolve to exit and appMenu, not refused
+#       (resolved only, never pressed). INFO: the call and frame times (never graded), the start step, each refusal
+#       section's step.
 #       d: Start using on the finish step ended the onboarding, its card gone, OnboardingDone true, no demo tab, no
 #       demo-* folder left, the global git config unchanged (INFO when there was none: then unchanged is vacuous, as
 #       in row a's env-stripped run; INFO when no demo was made).
@@ -10042,7 +10059,6 @@ import sys
 folder = sys.argv[1]
 MISSING = object()
 failed = False
-PENDING = {"createBranch", "openInTerminal"}
 # The default keys (KeyBindings.cs Defaults, Display form): Global commands resolve at the root.
 GLOBAL = {
     "settings": ["Ctrl+,"], "keyboardShortcuts": ["Ctrl+/"], "commandPalette": ["Ctrl+K", "Ctrl+P"],
@@ -10071,8 +10087,9 @@ FIXED = {"Ctrl+Z": "undo", "Ctrl+Y": "redo", "Ctrl+Shift+Z": "redo", "Ctrl+Q": "
 TERMINAL = {"Ctrl+`": "toggleTerminal", "Ctrl+Tab": "nextTab", "Ctrl+Shift+Tab": "previousTab",
             "Ctrl+Shift+N": "newWindow", "Ctrl+Shift+T": "reopenClosedTab", "Ctrl+Shift+W": "closeWindow",
             "Ctrl+,": "settings", **{f"Ctrl+{n}": f"tab{n}" for n in range(1, 10)},
-            "Ctrl+W": None, "Ctrl+C": None, "Ctrl+T": None, "Ctrl+Z": None, "F10": None}
-TEXT = {"Ctrl+Alt+F": None, "Ctrl+Alt+J": None, "Ctrl+Z": None, "Ctrl+F": "find", "Ctrl+S": "save"}
+            "Ctrl+W": None, "Ctrl+C": None, "Ctrl+T": None, "Ctrl+Z": None, "F10": None, "Ctrl+B": None}
+TEXT = {"Ctrl+Alt+F": None, "Ctrl+Alt+J": None, "Ctrl+Alt+T": None, "Ctrl+Z": None, "Ctrl+F": "find",
+        "Ctrl+S": "save"}
 
 
 def v(value, limit=300):
@@ -10154,15 +10171,13 @@ for r in section("commands"):
         continue
     seen.add(key)
     want, got = expected[key], r.get("resolved", MISSING)
+    # Every command is live since M12 task 3.2: a row still marked pending fails.
     pending = r.get("pending", False) is True
-    want_pending = want is not None and want in PENDING
-    ok = got == want and got is not MISSING and pending == want_pending
+    ok = got == want and got is not MISSING and not pending
     graded += 1
     resolved_ok += ok
-    note = "resolved, handler pending" if want_pending else f"expected {show(want)}"
-    if pending != want_pending:
-        note += f", pending {show(r.get('pending', MISSING))}"
-    row(ok, f"{label}: {note}", info=want_pending)
+    note = f"expected {show(want)}" + (", pending true" if pending else "")
+    row(ok, f"{label}: {note}")
 for key in sorted(set(expected) - seen, key=str):
     row(False, f"{key[0]} {key[1]} [{key[2]}]: no row")
 total = len(expected)
@@ -10269,6 +10284,54 @@ row(after == "stacked" and isinstance(before, str) and before != "stacked",
     f"executed layoutStacked: preset {show(before)} -> {show(after)}; expected another -> stacked")
 for extra in runs:
     row(False, f"executed {v(extra, 40)}: an unexpected row")
+
+# live (M12 task 3.2): Ctrl+B and Ctrl+Alt+T run on a repo tab, the terminal launch record-only.
+live = probe.get("live", MISSING)
+LAUNCHES = {"wt.exe": ["-d", "."], "powershell.exe": ["-NoExit"]}
+
+
+def launch(name, read):
+    """A record-only launch: a known exe with exactly its fixed arguments (never a path) in the expected folder."""
+    if not isinstance(read, dict):
+        row(False, f"live {name}: an object: {show(read)}")
+        return
+    exe, args = read.get("fileName", MISSING), read.get("arguments", MISSING)
+    fixed = isinstance(exe, str) and isinstance(args, list) and LAUNCHES.get(exe) == args \
+        and all(isinstance(a, str) for a in args)
+    shown = json.dumps([v(a, 60) for a in args]) if isinstance(args, list) else show(args)
+    row(fixed, f"live {name}: {show(exe)} {shown}; expected \"wt.exe\" [\"-d\", \".\"]"
+        + (" (Windows Terminal not found: PowerShell fallback)" if fixed and exe == "powershell.exe" else ""),
+        info=fixed and exe == "powershell.exe")
+    here = read.get("workingDirectoryIsRepo", MISSING)
+    row(here is True, f"live {name} workingDirectoryIsRepo: {show(here)}, expected true")
+
+
+if not isinstance(live, dict):
+    row(False, f"live: an object: {show(live)}")
+else:
+    for key, want in (("createBranchResolved", "createBranch"), ("createBranchFormShown", True),
+                      ("openInTerminalResolved", "openInTerminal"), ("recordOnly", True), ("launchesTried", 0)):
+        got = live.get(key, MISSING)
+        row(got == want and got is not MISSING and type(got) is type(want),
+            f"live {key}: {show(got)}, expected {show(want)}")
+    launch("launch", live.get("launch", MISSING))
+    launch("semicolonLaunch", live.get("semicolonLaunch", MISSING))
+
+# altChord (M12 task 3.3): real Alt chords; their Alt release opens no app menu, a lone Alt's does.
+alt = probe.get("altChord", MISSING)
+if not isinstance(alt, dict):
+    row(False, f"altChord: an object: {show(alt)}")
+else:
+    for key, want in (("foreground", True), ("keysSent", True), ("releasesSeen", True), ("logoFocused", True),
+                      ("ctrlAltTLaunched", True),
+                      ("menuOpenAfterCtrlAltT", False), ("combo", "Alt+F5"), ("refusal", None),
+                      ("resolved", "nextTab"), ("menuOpenAfterAltF5", False), ("loneAltMenuOpened", True)):
+        got = alt.get(key, MISSING)
+        row(got == want and got is not MISSING and type(got) is type(want),
+            f"altChord {key}: {show(got)}, expected {show(want)}")
+    before, after = alt.get("before", MISSING), alt.get("after", MISSING)
+    row(isinstance(before, str) and isinstance(after, str) and "-1" not in (before, after) and before != after,
+        f"altChord Alt+F5 ran nextTab: tab {show(before)} -> {show(after)}; expected another tab")
 
 steps = probe.get("steps")
 print("INFO  steps: " + (", ".join(v(s, 30) for s in steps) if isinstance(steps, list) else "missing"))
@@ -10648,6 +10711,33 @@ elif which == "c":
                 "accepted", "ended", "cardGone", "onboardingDone"):
         equals(skip, key, True, f"skip onboarding {key}")
     print(f"INFO  skip onboarding startStep: {show(get(skip, 'startStep'))}")
+    refusals = get(walk, "refusals")
+    refusals = refusals if isinstance(refusals, list) else []
+    for where in ("card", "tour"):
+        section = next((r for r in refusals if isinstance(r, dict) and r.get("where") == where), None)
+        row(section is not None, f"refusals on the {where} recorded")
+        if section is None:
+            continue
+        print(f"INFO  refusals on the {where}: step {show(get(section, 'step'))}")
+        keys = get(section, "keys")
+        keys = [k for k in keys if isinstance(k, dict)] if isinstance(keys, list) else []
+        for expected in ("closeTab", "newTab", "commandPalette", "undo"):
+            k = next((k for k in keys if k.get("expected") == expected), {})
+            before, after = get(k, "tabsBefore"), get(k, "tabsAfter")
+            kept = {key: get(k, key) for key in ("selectedKept", "windowsKept", "onboardingKept", "stepKept")}
+            shown = {key: get(k, key) for key in ("paletteOpen", "fileSearchOpen", "dialogOpen")}
+            ok = (get(k, "resolved") == expected and get(k, "refused") is True and get(k, "pressed") is True
+                  and integer(before) and before == after and all(x is True for x in kept.values())
+                  and all(x is False for x in shown.values()))
+            row(ok, f"{where}: {show(get(k, 'key'))} resolves to {expected}, refused, nothing changed: resolved "
+                    f"{show(get(k, 'resolved'))}, refused {show(get(k, 'refused'))}, pressed {show(get(k, 'pressed'))}, "
+                    f"tabs {show(before)} -> {show(after)}, "
+                    + ", ".join(f"{key} {show(x)}" for key, x in {**kept, **shown}.items()))
+        for expected in ("exit", "appMenu"):
+            k = next((k for k in keys if k.get("expected") == expected), {})
+            ok = get(k, "resolved") == expected and get(k, "refused") is False and get(k, "pressed") is False
+            row(ok, f"{where}: {show(get(k, 'key'))} resolves to {expected}, not refused (resolved only): resolved "
+                    f"{show(get(k, 'resolved'))}, refused {show(get(k, 'refused'))}, pressed {show(get(k, 'pressed'))}")
 elif which == "d":
     fin = get(walk, "finish")
     row(isinstance(fin, dict), "Start using recorded")

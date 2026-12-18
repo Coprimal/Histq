@@ -2,12 +2,18 @@
 // QA builds `-HistqShortcutProbe YES` (M11 task 3.4, gate K1): every default key resolved through the dispatcher's QA
 // seam, written to `<stateDir>\Probes\shortcuts.json` and graded by `windows/scripts/qa-data.sh check-shortcuts`.
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Histq.App.Settings;
 using Histq.App.Shell;
 using Histq.Core;
+using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
+using Windows.System;
+using Windows.UI.Core;
 
 namespace Histq.App
 {
@@ -16,11 +22,10 @@ namespace Histq.App
     /// <c>-HistqStateDir</c>. Waits for the stored keys (<see cref="ShortcutStore.Loaded"/>; a state with overrides
     /// fails: the run needs the defaults), then, record-only through <see cref="Accelerators.QaResolve"/> (nothing
     /// runs): <c>commands</c>, one row per default key of every shown command (Global: context root; the Commit group:
-    /// wip and root; Table and In Context keys: root, where they must not resolve), with <c>pending</c> on the commands
-    /// whose action comes later (<see cref="Accelerators.IsPending"/>) and <c>unbound</c> the commands with no default
-    /// key; <c>fixedKeys</c> (Undo, Redo, Exit, F10, Shift+F10 at root); <c>terminal</c> (M10's app-kept keys and a few
-    /// plain Ctrl keys with a terminal page focused); <c>text</c> (Ctrl+Alt chords, Undo, Find and Save with text
-    /// focused). <c>override</c>: New Tab set to Ctrl+Shift+K through the store (its key, the old keys and the File
+    /// wip and root; Table and In Context keys: root, where they must not resolve), and <c>unbound</c> the commands with
+    /// no default key; <c>fixedKeys</c> (Undo, Redo, Exit, F10, Shift+F10 at root); <c>terminal</c> (M10's app-kept keys
+    /// and a few plain Ctrl keys, Ctrl+B among them, with a terminal page focused); <c>text</c> (Ctrl+Alt chords, Ctrl+Alt+T
+    /// among them, Undo, Find and Save with text focused). <c>override</c>: New Tab set to Ctrl+Shift+K through the store (its key, the old keys and the File
     /// menu's New Tab text, read from the title bar), then reset. <c>paneOverride</c> (M11 task 7.1): the same key given
     /// to New Tab's first cap in Settings › Keyboard Shortcuts through the pane's own path
     /// (<see cref="ShortcutsPane.QaRecord"/>: the cap records, then takes the key as a typed one), read back (store,
@@ -29,9 +34,18 @@ namespace Histq.App
     /// command Ctrl+O collides with, for New Tab (asked, never set). <c>executed</c>: Ctrl+Tab and Ctrl+1 resolved and
     /// run (<see cref="Accelerators.Run(ShortcutCommand, MainWindow)"/>, no key event) on the front window after a
     /// second tab is opened and the first selected, then View › Stacked Layout run as its menu item does (it has no
-    /// default key); each with its before and after (shown tab index, preset). At the end every override is reset
-    /// (waited for in the stored preferences) and the preset put back. Never a path or an environment value: an
-    /// unexpected failure records its type only. Exit 0 when every step ran, 1 otherwise, 3 on the watchdog.
+    /// default key); each with its before and after (shown tab index, preset). <c>live</c> (M12 task 3.2; needs a
+    /// repo tab, <c>-HistqOpen &lt;repo&gt;</c>): with the first one selected and HEAD read, Ctrl+B resolved
+    /// and run (Create Branch's form shows, then is dismissed: nothing created) and Ctrl+Alt+T resolved and run, the
+    /// launch record-only (<see cref="ExternalTerminal.RecordOnly"/>, set when the run starts, so no terminal window
+    /// opens): the exe's file name, its argument list and whether its working directory is the tab's folder; then the
+    /// same launch for a folder made under the state folder whose name holds <c>;</c> (removed after), and the count of
+    /// real starts tried (0). <c>altChord</c> (M12 task 3.3; the window must be in front: the keys are real, sent with
+    /// SendInput): Ctrl+Alt+T and an Alt+F5 given to Next Tab pressed through the root key path, each recorded with
+    /// what it ran and whether the app menu opened on the Alt release, then a lone Alt (which must open it; see
+    /// <see cref="AltChordAsync"/>). At the end every override is reset (waited for in the stored preferences) and the preset
+    /// put back. Never a path or an environment value: an unexpected failure records its type only. Exit 0 when every
+    /// step ran, 1 otherwise, 3 on the watchdog.
     /// </summary>
     internal sealed class QaShortcutRun
     {
@@ -42,23 +56,40 @@ namespace Histq.App
         private static readonly TimeSpan WaitLimit = TimeSpan.FromSeconds(30);
         private static readonly TimeSpan Poll = TimeSpan.FromMilliseconds(50);
 
+        /// <summary>How long an injected key's effect (a launch, a tab switch, the menu) is waited for.</summary>
+        private static readonly TimeSpan KeyLimit = TimeSpan.FromSeconds(5);
+
+        /// <summary>The pause after each injected key event, so the UI thread handles it before the next.</summary>
+        private static readonly TimeSpan KeyGap = TimeSpan.FromMilliseconds(40);
+
+        /// <summary>How long an Alt chord's release is watched for an app menu that must not open.</summary>
+        private static readonly TimeSpan MenuWatch = TimeSpan.FromMilliseconds(600);
+
         /// <summary>M10's app-kept keys (the only ones that leave a focused terminal page), then plain Ctrl keys that
         /// stay the shell's.</summary>
         private static readonly string[] TerminalKeys =
         [
             "@`", "@tab", "$@tab", "$@n", "$@t", "$@w", "@,", "@1", "@2", "@3", "@4", "@5", "@6", "@7", "@8", "@9",
-            "@w", "@c", "@t", "@z", "f10",
+            "@w", "@c", "@t", "@z", "f10", "@b",
         ];
 
         private static readonly string[] FixedKeys = ["@z", "@y", "$@z", "@q", "f10", "$f10"];
 
-        private static readonly string[] TextKeys = ["~@f", "~@j", "@z", "@f", "@s"];
+        private static readonly string[] TextKeys = ["~@f", "~@j", "~@t", "@z", "@f", "@s"];
+
+        /// <summary>The <c>;</c> fixture folder's name (under the state folder): a wt.exe subcommand if it ever reached
+        /// argv.</summary>
+        private const string SemicolonFolder = "fx;new-tab";
 
         private static readonly KeyCombo OverrideKey = Key("$@k");
+
+        /// <summary>The Alt chord given to Next Tab by the altChord step (an F-key: no Ctrl needed).</summary>
+        private static readonly KeyCombo AltF5 = Key("~f5");
 
         private readonly ShortcutProbe _result = new();
         private readonly Lock _gate = new();
         private string _file = string.Empty;
+        private string _stateRoot = string.Empty;
         private string _step = "load";
         private int _finished;
 
@@ -70,6 +101,9 @@ namespace Histq.App
         public void Start(WindowManager windows, Task ready, StatePaths paths)
         {
             _file = Path.Combine(paths.Root, "Probes", "shortcuts.json");
+            _stateRoot = paths.Root;
+            // Before anything can run Open in Terminal: no terminal window on the shared VM screen.
+            ExternalTerminal.RecordOnly = true;
             if (!paths.IsStateDirMode)
             {
                 _ = RefuseAsync(ready, $"refused: {StatePaths.StateDirFlag} <dir> is required: the shortcut probe runs "
@@ -152,6 +186,14 @@ namespace Histq.App
                 _step = "executed";
                 await ExecutedAsync(windows, window, store);
                 Step();
+
+                _step = "live";
+                await LiveAsync(window, store);
+                Step();
+
+                _step = "altChord";
+                await AltChordAsync(window, store);
+                Step();
             }
             catch (Exception error)
             {
@@ -204,17 +246,11 @@ namespace Histq.App
                     ShortcutScope.Context => "context",
                     _ => command.Group == ShortcutGroup.Commit ? "commit" : "global",
                 };
-                bool? pending = Accelerators.IsPending(command) ? true : null;
                 foreach (KeyCombo combo in command.Defaults)
                 {
                     if (scope == "commit")
                         rows.Add(Row(bindings, combo, "wip") with { Id = command.Id, Scope = scope });
-                    rows.Add(Row(bindings, combo, "root") with
-                    {
-                        Id = command.Id,
-                        Scope = scope,
-                        Pending = scope == "global" ? pending : null,
-                    });
+                    rows.Add(Row(bindings, combo, "root") with { Id = command.Id, Scope = scope });
                 }
             }
 
@@ -319,6 +355,239 @@ namespace Histq.App
                 _result.Executed = rows;
         }
 
+        /// <summary>
+        /// Create Branch (Ctrl+B) and Open in Terminal (Ctrl+Alt+T) resolved and run on the first repo tab, once its
+        /// HEAD is read: the form's dialog shown, then dismissed; the terminal's launch recorded. Then the same launch for
+        /// the <see cref="SemicolonFolder"/> fixture, removed after.
+        /// </summary>
+        private async Task LiveAsync(MainWindow window, ShortcutStore store)
+        {
+            if (window.Tabs.Tabs.FirstOrDefault(tab => tab.Path is not null) is not { } repo)
+                throw new StepFailed("no repo tab (launch with -HistqOpen <repo>)");
+            window.Apply(model => model.SelectTab(repo.Id));
+            Repo.RepoTabSession? session = null;
+            await WaitAsync(() => window.Tabs.SelectedTabId == repo.Id && (session = window.SelectedSession) is not null
+                && window.CommandBar.QaCanCreateBranch, "the repo tab's HEAD was not read (Create Branch stays off)");
+            XamlRoot root = window.Content?.XamlRoot ?? throw new StepFailed("the window has no content");
+            var probe = new LiveProbe();
+
+            string? branch = Accelerators.QaResolve(store.Bindings, Key("@b"), "root");
+            probe.CreateBranchResolved = branch;
+            if (branch is not null && ShortcutCommands.FromId(branch) is { } create)
+                Accelerators.Run(create, window);
+            ContentDialog? form = null;
+            try
+            {
+                await WaitAsync(() => (form = OpenDialog(root)) is not null, "Create Branch's form did not show");
+                probe.CreateBranchFormShown = true;
+            }
+            catch (TimeoutException)
+            {
+                probe.CreateBranchFormShown = false;
+            }
+
+            form?.Hide();
+            await WaitAsync(() => OpenDialog(root) is null, "Create Branch's form did not close");
+
+            string? terminal = Accelerators.QaResolve(store.Bindings, Key("~@t"), "root");
+            probe.OpenInTerminalResolved = terminal;
+            int count = ExternalTerminal.Recorded.Count;
+            if (terminal is not null && ShortcutCommands.FromId(terminal) is { } open)
+                Accelerators.Run(open, window);
+            await WaitAsync(() => ExternalTerminal.Recorded.Count > count, "Open in Terminal recorded no launch");
+            probe.Launch = LaunchRow(ExternalTerminal.Recorded[^1], session!.TerminalFolder);
+
+            string folder = Path.Combine(_stateRoot, "QaTerminal", SemicolonFolder);
+            Directory.CreateDirectory(folder);
+            try
+            {
+                count = ExternalTerminal.Recorded.Count;
+                await ExternalTerminal.OpenAsync(window, folder);
+                probe.SemicolonLaunch = ExternalTerminal.Recorded.Count > count
+                    ? LaunchRow(ExternalTerminal.Recorded[^1], folder)
+                    : null;
+            }
+            finally
+            {
+                Directory.Delete(Path.GetDirectoryName(folder)!, recursive: true);
+            }
+
+            probe.RecordOnly = ExternalTerminal.RecordOnly;
+            probe.LaunchesTried = ExternalTerminal.LaunchCount;
+            lock (_gate)
+                _result.Live = probe;
+        }
+
+        /// <summary>
+        /// M12 task 3.3: Alt chords pressed as real keys (SendInput: the handlers read the modifiers from the thread's key
+        /// state, so only real input goes through the root key path), only with the window in front (else the keys would
+        /// reach another app) and the logo focused (no text, no terminal page). Ctrl+Alt+T on the repo tab, Alt pressed
+        /// first and released last: the launch recorded, no app menu. Alt+F5 given to Next Tab in the store, then Alt
+        /// down, F5 down and up, Alt up: the tab moved on, no app menu; Next Tab reset after. Last a lone Alt press and
+        /// release, which must open the menu (closed after), so the two "no menu" reads mean something.
+        /// </summary>
+        private async Task AltChordAsync(MainWindow window, ShortcutStore store)
+        {
+            Shell.TitleBar bar = window.QaTitleBar;
+            var probe = new AltChordProbe { Combo = AltF5.Display };
+            window.Activate();
+            probe.Foreground = await UntilAsync(() => GetForegroundWindow() == window.Handle);
+            if (!probe.Foreground)
+                throw new StepFailed("the window is not in front: the keys would reach another app");
+            bool focused = bar.QaFocusLogo();
+            await QaTabProbes.FramesAsync(2);
+
+            int count = ExternalTerminal.Recorded.Count;
+            bool sent = await KeysAsync((VirtualKey.Menu, false), (VirtualKey.Control, false), (VirtualKey.T, false),
+                (VirtualKey.T, true), (VirtualKey.Control, true), (VirtualKey.Menu, true));
+            probe.CtrlAltTLaunched = await UntilAsync(() => ExternalTerminal.Recorded.Count > count);
+            (bool released, probe.MenuOpenAfterCtrlAltT) = await MenuAfterReleaseAsync(bar);
+
+            probe.Refusal = store.Bindings.Refusal(AltF5, ShortcutCommand.NextTab);
+            store.Set(ShortcutCommand.NextTab, [AltF5]);
+            try
+            {
+                probe.Resolved = Accelerators.QaResolve(store.Bindings, AltF5, "root");
+                focused &= bar.QaFocusLogo();
+                await QaTabProbes.FramesAsync(2);
+                probe.Before = ShownIndex(window);
+                sent &= await KeysAsync((VirtualKey.Menu, false), (VirtualKey.F5, false), (VirtualKey.F5, true),
+                    (VirtualKey.Menu, true));
+                await UntilAsync(() => ShownIndex(window) != probe.Before);
+                probe.After = ShownIndex(window);
+                (bool seen, probe.MenuOpenAfterAltF5) = await MenuAfterReleaseAsync(bar);
+                released &= seen;
+            }
+            finally
+            {
+                store.Reset(ShortcutCommand.NextTab);
+            }
+
+            focused &= bar.QaFocusLogo();
+            await QaTabProbes.FramesAsync(2);
+            sent &= await KeysAsync((VirtualKey.Menu, false), (VirtualKey.Menu, true));
+            probe.LoneAltMenuOpened = await UntilAsync(() => bar.QaAppMenuOpen);
+            await CloseMenuAsync(bar);
+            probe.KeysSent = sent;
+            probe.ReleasesSeen = released;
+            probe.LogoFocused = focused;
+            lock (_gate)
+                _result.AltChord = probe;
+        }
+
+        /// <summary>Whether Alt and Ctrl read up on this thread (their releases handled), and whether the app menu
+        /// opened at any time in the <see cref="MenuWatch"/> after that; an open menu is closed so the next keys reach the
+        /// window.</summary>
+        private static async Task<(bool Released, bool Opened)> MenuAfterReleaseAsync(Shell.TitleBar bar)
+        {
+            bool released = await UntilAsync(() => !IsDown(VirtualKey.Menu) && !IsDown(VirtualKey.Control));
+            bool opened = await UntilAsync(() => bar.QaAppMenuOpen, MenuWatch);
+            await CloseMenuAsync(bar);
+            return (released, opened);
+        }
+
+        private static async Task CloseMenuAsync(Shell.TitleBar bar)
+        {
+            if (!bar.QaAppMenuOpen)
+                return;
+            bar.QaCloseAppMenu();
+            await UntilAsync(() => !bar.QaAppMenuOpen);
+        }
+
+        /// <summary>Sends <paramref name="events"/> (key, up) one by one, the UI thread pumping between them; a key still
+        /// down at the end (a failed send, an exception) is released. False when any send failed.</summary>
+        private static async Task<bool> KeysAsync(params (VirtualKey Key, bool Up)[] events)
+        {
+            var held = new List<VirtualKey>();
+            bool sent = true;
+            try
+            {
+                foreach ((VirtualKey key, bool up) in events)
+                {
+                    bool ok = Send(key, up);
+                    sent &= ok;
+                    if (ok && up)
+                        held.Remove(key);
+                    else if (ok)
+                        held.Add(key);
+                    await Task.Delay(KeyGap);
+                }
+            }
+            finally
+            {
+                foreach (VirtualKey key in held)
+                    Send(key, up: true);
+            }
+
+            return sent;
+        }
+
+        private static bool Send(VirtualKey key, bool up)
+        {
+            KeyInput[] input =
+            [
+                new KeyInput
+                {
+                    Type = InputKeyboard, Key = (ushort)key, Scan = (ushort)MapVirtualKeyW((uint)key, 0),
+                    Flags = up ? KeyEventKeyUp : 0,
+                },
+            ];
+            return SendInput(1, input, Marshal.SizeOf<KeyInput>()) == 1;
+        }
+
+        /// <summary>Polls <paramref name="done"/> on the UI thread for at most <paramref name="limit"/> (else
+        /// <see cref="KeyLimit"/>); whether it held.</summary>
+        private static async Task<bool> UntilAsync(Func<bool> done, TimeSpan? limit = null)
+        {
+            var clock = Stopwatch.StartNew();
+            while (!done())
+            {
+                if (clock.Elapsed > (limit ?? KeyLimit))
+                    return false;
+                await Task.Delay(Poll);
+            }
+
+            return true;
+        }
+
+        private static bool IsDown(VirtualKey key) =>
+            InputKeyboardSource.GetKeyStateForCurrentThread(key).HasFlag(CoreVirtualKeyStates.Down);
+
+        private const uint InputKeyboard = 1;
+        private const uint KeyEventKeyUp = 2;
+
+        /// <summary>A keyboard INPUT as SendInput reads it on 64-bit Windows (the app ships x64 and arm64 only): the type
+        /// at 0, the KEYBDINPUT at 8 (its union is 8-aligned), 40 bytes in all; time and extra info stay 0. A wrong size
+        /// makes SendInput send nothing, recorded as keysSent false.</summary>
+        [StructLayout(LayoutKind.Explicit, Size = 40)]
+        private struct KeyInput
+        {
+            [FieldOffset(0)] public uint Type;
+            [FieldOffset(8)] public ushort Key;
+            [FieldOffset(10)] public ushort Scan;
+            [FieldOffset(12)] public uint Flags;
+        }
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern uint SendInput(uint count, [In] KeyInput[] inputs, int size);
+
+        [DllImport("user32.dll")]
+        private static extern nint GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        private static extern uint MapVirtualKeyW(uint code, uint mapType);
+
+        /// <summary>A recorded launch as written: no path, only whether it starts in <paramref name="folder"/>.</summary>
+        private static LaunchRead LaunchRow(ExternalTerminal.Launched launched, string folder) => new(
+            launched.FileName, [.. launched.Arguments],
+            string.Equals(launched.WorkingDirectory, Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder)),
+                StringComparison.OrdinalIgnoreCase));
+
+        /// <summary>The ContentDialog open in <paramref name="root"/>'s window, or null.</summary>
+        private static ContentDialog? OpenDialog(XamlRoot root) =>
+            VisualTreeHelper.GetOpenPopupsForXamlRoot(root).Select(popup => popup.Child).OfType<ContentDialog>()
+                .FirstOrDefault();
+
         /// <summary>The selected tab's index among the shown tabs ("-1": none).</summary>
         private static string ShownIndex(MainWindow window)
         {
@@ -409,7 +678,47 @@ namespace Histq.App
         {
             public string? Id { get; init; }
             public string? Scope { get; init; }
-            public bool? Pending { get; init; }
+        }
+
+        /// <summary>A record-only terminal launch: the exe's file name, its arguments and whether it starts in the
+        /// expected folder.</summary>
+        internal sealed record LaunchRead(string FileName, List<string> Arguments, bool WorkingDirectoryIsRepo);
+
+        /// <summary>Ctrl+B and Ctrl+Alt+T run for real (M12 task 3.2); null values are written.</summary>
+        internal sealed class LiveProbe
+        {
+            [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
+            public string? CreateBranchResolved { get; set; }
+            public bool CreateBranchFormShown { get; set; }
+            [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
+            public string? OpenInTerminalResolved { get; set; }
+            [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
+            public LaunchRead? Launch { get; set; }
+            [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
+            public LaunchRead? SemicolonLaunch { get; set; }
+            public bool RecordOnly { get; set; }
+            public int LaunchesTried { get; set; }
+        }
+
+        /// <summary>Alt chords pressed as real keys (M12 task 3.3): what each ran and whether the app menu opened on the
+        /// Alt release; the lone Alt press last, which must open it. Null values are written.</summary>
+        internal sealed class AltChordProbe
+        {
+            public bool Foreground { get; set; }
+            public bool KeysSent { get; set; }
+            public bool ReleasesSeen { get; set; }
+            public bool LogoFocused { get; set; }
+            public bool CtrlAltTLaunched { get; set; }
+            public bool MenuOpenAfterCtrlAltT { get; set; }
+            public string Combo { get; set; } = string.Empty;
+            [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
+            public string? Refusal { get; set; }
+            [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
+            public string? Resolved { get; set; }
+            public string Before { get; set; } = "-1";
+            public string After { get; set; } = "-1";
+            public bool MenuOpenAfterAltF5 { get; set; }
+            public bool LoneAltMenuOpened { get; set; }
         }
 
         /// <summary>New Tab's keys as read: what the override key, Ctrl+T and Ctrl+N resolve to, the store's text and
@@ -483,6 +792,8 @@ namespace Histq.App
             public PaneOverrideProbe? PaneOverride { get; set; }
             public ConflictProbe? Conflict { get; set; }
             public List<ExecutedRow>? Executed { get; set; }
+            public LiveProbe? Live { get; set; }
+            public AltChordProbe? AltChord { get; set; }
             public List<string> Steps { get; set; } = [];
         }
     }
@@ -490,6 +801,13 @@ namespace Histq.App
 
 namespace Histq.App.Shell
 {
+    /// <summary>What the shortcut probe reads of the command bar (<see cref="QaShortcutRun"/>).</summary>
+    public sealed partial class CommandBar
+    {
+        /// <summary>Create Branch's button is on (HEAD read at a commit): Ctrl+B runs it.</summary>
+        internal bool QaCanCreateBranch => CreateBranchButton.IsEnabled;
+    }
+
     /// <summary>What the shortcut probe reads of the app menu (<see cref="QaShortcutRun"/>).</summary>
     public sealed partial class TitleBar
     {
@@ -505,6 +823,14 @@ namespace Histq.App.Shell
 
             return null;
         }
+
+        /// <summary>The app menu is open (the altChord step).</summary>
+        internal bool QaAppMenuOpen => AppMenu.IsOpen;
+
+        internal void QaCloseAppMenu() => AppMenu.Hide();
+
+        /// <summary>The keyboard focus on the logo: no text control, no terminal page (the altChord step).</summary>
+        internal bool QaFocusLogo() => LogoButton.Focus(FocusState.Programmatic);
     }
 }
 #endif

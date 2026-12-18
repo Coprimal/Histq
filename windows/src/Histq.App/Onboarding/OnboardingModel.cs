@@ -96,8 +96,16 @@ internal sealed class OnboardingModel
     /// <summary>Asks before Skip onboarding with the window's dialog; true when confirmed.</summary>
     private readonly Func<Task<bool>> _confirmSkipAll;
 
+    /// <summary>The launch's sweep of earlier runs' demos (<see cref="WindowManager.LeftoverSweep"/>): the demo is made
+    /// only once it is done, so the sweep never deletes it.</summary>
+    private readonly Task _leftoverSweep;
+
     /// <summary>Stops the demo's creation in flight; null when none runs.</summary>
     private CancellationTokenSource? _demoCreation;
+
+    /// <summary>The worker making the demo (it removes a half-built one itself once cancelled); null when none
+    /// ran.</summary>
+    private Task? _making;
 
     /// <summary>The demo made and opened, with the parent it was made in; null when none.</summary>
     private MadeDemo? _demo;
@@ -117,9 +125,10 @@ internal sealed class OnboardingModel
     /// <param name="closeDemo">Closes the window's demo tab.</param>
     /// <param name="end">Hands the window back once the onboarding ended.</param>
     /// <param name="confirmSkipAll">The Skip onboarding confirmation; true when confirmed.</param>
+    /// <param name="leftoverSweep">The launch's demo sweep, awaited before the demo is made; it never faults.</param>
     internal OnboardingModel(
         WindowManager manager, StatePaths paths, Func<string, bool> openDemo, Action closeDemo, Action end,
-        Func<Task<bool>> confirmSkipAll)
+        Func<Task<bool>> confirmSkipAll, Task leftoverSweep)
     {
         _manager = manager;
         _paths = paths;
@@ -127,6 +136,7 @@ internal sealed class OnboardingModel
         _closeDemo = closeDemo;
         _end = end;
         _confirmSkipAll = confirmSkipAll;
+        _leftoverSweep = leftoverSweep;
         _appearance = OnboardingAppearance.Live(manager);
         _appliedBase = _appearance;
     }
@@ -332,25 +342,54 @@ internal sealed class OnboardingModel
     /// <summary>
     /// Closes the demo tab and removes the demo repository off the UI thread (a creation in flight is cancelled and
     /// cleans up after itself). Also for ending the onboarding without marking it done
-    /// (<see cref="WindowManager.EndOnboarding"/>).
+    /// (<see cref="WindowManager.EndOnboarding"/>). Returns the removal together with the cancelled creation's worker,
+    /// which a closing window waits for, bounded; completed when there is none. The worker may end cancelled: wait
+    /// through <see cref="Task.WhenAny(Task[])"/>, never await it directly.
     /// </summary>
-    internal void DiscardDemo()
+    internal Task DiscardDemo()
     {
-        _demoCreation?.Cancel();
-        _demoCreation = null;
+        Task pending = StopCreation();
         if (_demo is { } made)
         {
             _demo = null;
             // The tab first, so its session lets go of the folder before it is deleted.
             _closeDemo();
-            Remove(made);
+            pending = Task.WhenAll(pending, Remove(made));
         }
 
         if (Demo == DemoStatus.Idle && DemoFailure is null)
-            return;
+            return pending;
         Demo = DemoStatus.Idle;
         DemoFailure = null;
         RaiseChanged();
+        return pending;
+    }
+
+    /// <summary>
+    /// The window closed with the onboarding still on it (a close that did not end it first, such as Close Workspace
+    /// from another window of its workspace): it ends, nothing shown or marked done, the demo's creation stops and its
+    /// folder is removed off the UI thread; no tab is closed (the window is gone). A removal cut short by the process
+    /// exiting is left to the next launch's sweep.
+    /// </summary>
+    internal void Abandon()
+    {
+        _ended = true;
+        _ = StopCreation();
+        if (_demo is { } made)
+        {
+            _demo = null;
+            _ = Remove(made);
+        }
+    }
+
+    /// <summary>Cancels the demo's creation in flight; its worker (completed when none runs).</summary>
+    private Task StopCreation()
+    {
+        _demoCreation?.Cancel();
+        _demoCreation = null;
+        Task making = _making ?? Task.CompletedTask;
+        _making = null;
+        return making;
     }
 
     private void Advance()
@@ -366,7 +405,7 @@ internal sealed class OnboardingModel
         if (_ended)
             return;
         if (Current == Step.Tour && step != Step.Tour)
-            DiscardDemo();
+            _ = DiscardDemo();
         Current = step;
         if (step == Step.Tour)
             CreateDemo();
@@ -390,7 +429,7 @@ internal sealed class OnboardingModel
             return;
         _ended = true;
         _ = _manager.SetPreference(PrefKey.OnboardingDone, true);
-        DiscardDemo();
+        _ = DiscardDemo();
         _end();
     }
 
@@ -449,25 +488,32 @@ internal sealed class OnboardingModel
         _ = CreateDemoAsync(creation);
     }
 
-    /// <summary>Makes the demo on a worker, then (back on the UI thread) opens it in the demo tab, or drops it when the
-    /// tour was left meanwhile.</summary>
+    /// <summary>Makes the demo on a worker once the launch's <see cref="_leftoverSweep"/> is done (the card shows
+    /// "creating" meanwhile), then (back on the UI thread) opens it in the demo tab, or drops it when the tour was left
+    /// meanwhile.</summary>
     private async Task CreateDemoAsync(CancellationTokenSource creation)
     {
         try
         {
+            // Resumed on the UI thread. Left the tour while the sweep ran: nothing is made.
+            await _leftoverSweep;
+            creation.Token.ThrowIfCancellationRequested();
             Preferences preferences = _manager.Preferences;
             StatePaths paths = _paths;
-            Outcome outcome = await Task.Run(() => MakeDemoAsync(paths, preferences, creation.Token));
+            Task<Outcome> making = Task.Run(() => MakeDemoAsync(paths, preferences, creation.Token));
+            _making = making;
+            Outcome outcome = await making;
             // Resumed on the UI thread. Left the tour while git ran: drop what it made.
             if (creation.IsCancellationRequested || _ended || Current != Step.Tour
                 || !ReferenceEquals(_demoCreation, creation))
             {
                 if (outcome.Made is { } left)
-                    Remove(left);
+                    _ = Remove(left);
                 return;
             }
 
             _demoCreation = null;
+            _making = null;
             if (outcome.Made is { } made)
             {
                 // Kept before anything else runs, so a failure from here on still closes and removes it on leave.
@@ -481,7 +527,7 @@ internal sealed class OnboardingModel
                 else
                 {
                     _demo = null;
-                    Remove(made);
+                    _ = Remove(made);
                     Demo = DemoStatus.Idle;
                 }
             }
@@ -586,8 +632,8 @@ internal sealed class OnboardingModel
 
     /// <summary>Deletes a demo base folder off the UI thread; <see cref="DemoRepository.Remove"/> refuses anything but a
     /// marked folder directly inside its parent. A refusal or failure is logged (its kind only, no path); the launch
-    /// sweep tries again.</summary>
-    private static void Remove(MadeDemo made) => _ = Task.Run(() =>
+    /// sweep tries again. The task never faults.</summary>
+    private static Task Remove(MadeDemo made) => Task.Run(() =>
     {
         try
         {

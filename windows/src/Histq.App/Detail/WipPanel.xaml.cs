@@ -4,6 +4,7 @@ using Histq.App.Repo;
 using Histq.App.Shell;
 using Histq.App.Shell.Dialogs;
 using Histq.App.Shell.Tabs;
+using Histq.App.Sidebar;
 using Histq.App.Support;
 using Histq.App.Terminal;
 using Histq.App.Theme;
@@ -252,6 +253,9 @@ public sealed partial class WipPanel : UserControl
         if (_released || e.Handled || !Accelerators.MayBeShortcut(e.Key) || XamlRoot is not { } root || !IsShown()
             || TerminalWebView.HasFocus(root) || Accelerators.ComboOf(e.Key) is not { } combo)
             return;
+        // The onboarding card blocks the tab behind it (the Mac's refusedWhileOnboarding): no Commit group key runs.
+        if (IsOnboarding())
+            return;
         bool text = Accelerators.HasTextFocus(root);
         if ((text && !HasFocusInside(root))
             || Accelerators.Resolve(_shortcuts.Bindings, combo, text ? KeyFocus.Text : KeyFocus.Root, wip: true)
@@ -280,6 +284,19 @@ public sealed partial class WipPanel : UserControl
                 _commitBox.FocusSummary();
                 break;
         }
+    }
+
+    /// <summary>The window holding this panel's tab runs the onboarding (<see cref="Accelerators.IsOnboarding"/>), found
+    /// through the repo layout above the panel at each key (a tab moves between windows); false when none is found.</summary>
+    private bool IsOnboarding()
+    {
+        for (DependencyObject? node = this; node is not null; node = VisualTreeHelper.GetParent(node))
+        {
+            if (node is IRepoMenuHost host)
+                return host.Manager.TabOf(_session) is { } tab && Accelerators.IsOnboarding(tab.Window);
+        }
+
+        return false;
     }
 
     /// <summary>Stages every unstaged file (none: nothing to stage), then commits or amends the box's message.</summary>

@@ -163,7 +163,11 @@ namespace Histq.App
     /// <item><c>-HistqShortcutProbe YES</c> (with <c>-HistqStateDir</c> on a fresh state folder, alone; M11 gate K1):
     /// every default key resolved through the dispatcher's QA seam without running (root, WIP, terminal and text
     /// focus), New Tab rebound and reset, a reserved key and a conflict asked, then Ctrl+Tab, Ctrl+1 and View ›
-    /// Stacked Layout run for real, into <c>Probes\shortcuts.json</c>, then exit; see <see cref="QaShortcutRun"/>.</item>
+    /// Stacked Layout run for real, then (M12 task 3.2, with a repo tab, e.g. <c>-HistqOpen &lt;repo&gt;</c>) Ctrl+B and
+    /// Ctrl+Alt+T with the terminal launch record-only, into <c>Probes\shortcuts.json</c>, then exit; see
+    /// <see cref="QaShortcutRun"/>.</item>
+    /// <item><c>-HistqExternalTerminal record</c> (M12 task 3.2): Open in Terminal records its launch (exe name,
+    /// arguments, working directory) instead of starting a terminal; see <see cref="Shell.ExternalTerminal"/>.</item>
     /// <item><c>-HistqPrefsProbe &lt;key&gt;=&lt;value&gt;[;&lt;key&gt;=&lt;value&gt;...]</c> (with
     /// <c>-HistqStateDir</c> and a repo tab, e.g. <c>-HistqOpen &lt;repo&gt;</c>, alone; M11 task 4.5): each preference
     /// (only keys the probe can observe) set live through the write worker once the log loaded (and the WIP row
