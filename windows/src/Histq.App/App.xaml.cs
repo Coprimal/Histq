@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using Histq.App.Onboarding;
 using Histq.App.Shell;
 using Histq.Core;
 using Microsoft.UI.Dispatching;
@@ -45,6 +46,11 @@ public partial class App : Application
         // -HistqGitHubStub YES: every hosting request is answered in process, from before the first window opens.
         GitHubStub.InstallIfEnabled();
 #endif
+        // Demo repositories an earlier run left behind (a quit or crash during the tour) are removed on a worker, never
+        // following a link (DemoRepository.Remove's checks); every onboarding start waits for it (WindowManager).
+        StatePaths paths = StatePaths;
+        Task leftoverSweep = Task.Run(() => SweepLeftoverDemos(paths));
+
         // Program started the reads before XAML; by now they have (nearly always) finished, and no window exists yet.
         // Awaited, never waited on: a slow disk holds back the first window, not the UI thread. The awaits resume on the
         // UI thread (its SynchronizationContext, set by Program).
@@ -65,8 +71,13 @@ public partial class App : Application
         };
 
         Preferences preferences = await PreferencesLoad;
+        // Read here, before any preference write is queued (a write holds the preferences' lock while it saves).
+        bool onboardingDone = preferences.Get<bool>(PrefKey.OnboardingDone);
         var recentRepos = new RecentRepos(preferences, PrefKey.RecentRepos);
-        _windows = new WindowManager(sessionStore, LoadedSession?.Session.Workspaces, preferences, recentRepos);
+        _windows = new WindowManager(sessionStore, LoadedSession?.Session.Workspaces, preferences, recentRepos)
+        {
+            LeftoverSweep = leftoverSweep,
+        };
         Task restored = _windows.Restore(LoadedSession);
         // A folder or workspace file given on the command line (all builds, as on the Mac) opens once the restored
         // windows are open, in this call when they already are (a QA build's -HistqOpen folder too).
@@ -75,9 +86,99 @@ public partial class App : Application
         // The QA flags (Debug/QaFlags.cs) start once the restored windows are open; the tab probes once the launch's
         // folders are open too.
         QaFlags.Read([.. Environment.GetCommandLineArgs().Skip(1)]).Start(_windows, restored, launched, StatePaths);
-#else
-        _ = launched;
 #endif
+        _ = StartLaunchOnboardingAsync(_windows, launched, onboardingDone);
+    }
+
+    /// <summary>The launch's sweep of leftover <c>demo-*</c> folders in the state folder's <c>Onboarding</c> folder.
+    /// Worker thread; never throws.</summary>
+    private static void SweepLeftoverDemos(StatePaths paths)
+    {
+        try
+        {
+            DemoRepository.RemoveLeftovers(paths.Directory("Onboarding"));
+        }
+        catch (Exception error)
+        {
+            Trace.WriteLine($"Histq: leftover demos not swept ({error.GetType().Name})");
+        }
+    }
+
+    /// <summary>
+    /// The launch's onboarding (the Mac's startLaunchOnboarding, HistqApp.swift at dc864cb), once the restored windows
+    /// and the launch's folders are open (<paramref name="launched"/>) and the leftover demos are swept. Without a QA
+    /// <c>-HistqOnboarding</c> flag (always in other builds) the first-run gate decides (<see cref="OnboardingGate"/>):
+    /// it shows at Welcome on a truly empty state, marks an existing user done without any UI, and stays off for a
+    /// state-dir run or a launch with folders. The flag: <c>off</c> does nothing, a step or the tour opens there,
+    /// <c>auto</c> runs the gate as if no state dir were set. It starts on the front window, never when a window runs
+    /// one already. Its inputs were read at launch (<paramref name="done"/>, the session) or are UI-thread state (the
+    /// recent lists): no file read here. UI thread (the awaits resume there); never faults.
+    /// </summary>
+    private async Task StartLaunchOnboardingAsync(WindowManager windows, Task launched, bool done)
+    {
+        try
+        {
+            await launched;
+            await windows.LeftoverSweep;
+            OnboardingModel.Step step = OnboardingModel.Step.Welcome;
+            string? stop = null;
+            bool requested = false;
+            bool auto = false;
+#if HISTQ_QA
+            switch (QaFlags.OnboardingFlag)
+            {
+                case null:
+                    break;
+                case "off":
+                    return;
+                case "auto":
+                    auto = true;
+                    break;
+                case "tour":
+                    (step, requested) = (OnboardingModel.Step.Tour, true);
+                    break;
+                case string tour when tour.StartsWith("tour:", StringComparison.Ordinal) && tour.Length > 5:
+                    (step, stop, requested) = (OnboardingModel.Step.Tour, tour[5..], true);
+                    break;
+                case string id when id.All(char.IsAsciiLetterOrDigit):
+                    // A step this build does not know does nothing (Mac parity).
+                    if (OnboardingModel.FromLaunchId(id) is not { } named)
+                        return;
+                    (step, requested) = (named, true);
+                    break;
+                default:
+                    Trace.WriteLine("Histq: -HistqOnboarding: unknown value, ignored");
+                    break;
+            }
+#endif
+            if (!requested)
+            {
+                OnboardingGate.Decision decision = OnboardingGate.Decide(
+                    done: done,
+                    recentRepos: windows.RecentRepos.Paths.Count,
+                    recentWorkspaces: windows.RecentWorkspaces.Paths.Count,
+                    session: LoadedSession?.Session,
+                    stateDirMode: !auto && StatePaths.IsStateDirMode,
+                    launchedWithPaths: LaunchEntries is { IsCompletedSuccessfully: true, Result.Count: > 0 },
+                    forced: false);
+                switch (decision)
+                {
+                    case OnboardingGate.Decision.MarkDone:
+                        _ = windows.SetPreference(PrefKey.OnboardingDone, true);
+                        return;
+                    case OnboardingGate.Decision.Stay:
+                        return;
+                }
+            }
+
+            if (windows.Windows.Any(window => window.Onboarding is not null) || windows.Windows is not [var first, ..])
+                return;
+            windows.StartOnboarding(first, step, stop);
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("Launch onboarding (not started)", error);
+        }
     }
 
     /// <summary>

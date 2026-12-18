@@ -3,6 +3,8 @@ using System.Runtime.InteropServices;
 using Histq.App.AI;
 using Histq.App.AI.Chat;
 using Histq.App.Graph;
+using Histq.App.Onboarding;
+using Histq.App.Palette;
 using Histq.App.Repo;
 using Histq.App.Settings;
 using Histq.App.Shell.Dialogs;
@@ -16,6 +18,8 @@ using Histq.Platform.UI;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
 using Windows.Graphics;
 using Windows.Storage;
 using Windows.Storage.Pickers;
@@ -1437,6 +1441,144 @@ internal sealed partial class WindowManager
         }
 
         return true;
+    }
+
+    // The onboarding.
+
+    /// <summary>
+    /// The launch's sweep of the demo repositories an earlier run left behind (a quit or crash during the tour), started
+    /// on a worker by <see cref="App"/> before the windows open (the Mac's removeLeftoverDemos); it never faults.
+    /// <see cref="StartOnboarding"/> waits for it, so a sweep never deletes this run's demo. Completed when none runs.
+    /// </summary>
+    internal Task LeftoverSweep { get; init; } = Task.CompletedTask;
+
+    /// <summary>
+    /// Starts the onboarding over <paramref name="window"/> at <paramref name="step"/> (on the tour, at the stop
+    /// <paramref name="stop"/> names; phase 7), as the Mac's WindowModel.startOnboarding (WindowModel.swift 2181-2204 at
+    /// dc864cb): what is open over the window closes first (the palette, the file search, the Settings window, its
+    /// dialogs), then the model is wired to this window: its demo tab (<see cref="OpenDemoTab"/>,
+    /// <see cref="CloseDemoTab"/>), the Skip onboarding confirmation and its end (<see cref="EndOnboarding"/>). Nothing
+    /// when the window runs one already, is gone, or while quitting. UI thread.
+    /// <para>
+    /// The Mac's openAfterOnboarding (folders opened from outside during the onboarding, opened when it ends) is not
+    /// ported: on Windows a second launch's arguments are ignored (<see cref="App.OnRedirectedActivation"/>) and a first
+    /// launch with paths gets Stay from the gate (<see cref="OnboardingGate"/>), so no folder arrives meanwhile.
+    /// </para>
+    /// <para>
+    /// While the launch's <see cref="LeftoverSweep"/> still runs (a start in the launch's first moments), the onboarding
+    /// starts once it is done, so the sweep never sees this run's demo; the launch gate starts after it anyway.
+    /// </para>
+    /// </summary>
+    internal void StartOnboarding(
+        MainWindow window, OnboardingModel.Step step = OnboardingModel.Step.Welcome, string? stop = null)
+    {
+        if (_quitting || window.Onboarding is not null || !_windows.Contains(window))
+            return;
+        if (!LeftoverSweep.IsCompleted)
+        {
+            _ = StartOnboardingAfterSweepAsync(window, step, stop);
+            return;
+        }
+
+        CommandPalette.Of(window)?.Close(restoreFocus: false);
+        FileSearchModal.Of(window)?.Close(restoreFocus: false);
+        CloseSettings();
+        HideDialogs(window);
+        // The shown tab's AI cards (result, Suggest All, Catch Up), as the Mac's closeModals.
+        window.SelectedSession?.CloseAI();
+        var onboarding = new OnboardingModel(
+            this, ((App)Application.Current).StatePaths,
+            openDemo: path => OpenDemoTab(window, path),
+            closeDemo: () => CloseDemoTab(window),
+            end: () => EndOnboarding(window),
+            confirmSkipAll: () => ConfirmSkipOnboardingAsync(window));
+        window.Onboarding = onboarding;
+        onboarding.Start(step, stop);
+    }
+
+    /// <summary><see cref="StartOnboarding"/> once <see cref="LeftoverSweep"/> is done, which checks the window again.
+    /// UI thread (the await resumes there); never faults.</summary>
+    private async Task StartOnboardingAfterSweepAsync(MainWindow window, OnboardingModel.Step step, string? stop)
+    {
+        try
+        {
+            await LeftoverSweep;
+            StartOnboarding(window, step, stop);
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("StartOnboarding (onboarding not started)", error);
+        }
+    }
+
+    /// <summary>
+    /// Ends <paramref name="window"/>'s onboarding without marking it done (its Finish and Skip mark it first, then
+    /// call this; WindowModel.endOnboarding, WindowModel.swift 2213 at dc864cb): the demo tab closes, then its
+    /// repository is removed off the UI thread, and the shown tab takes the keyboard back. Nothing when none runs. UI
+    /// thread.
+    /// </summary>
+    internal void EndOnboarding(MainWindow window)
+    {
+        if (window.Onboarding is not { } onboarding)
+            return;
+        onboarding.DiscardDemo();
+        window.Onboarding = null;
+        if (_windows.Contains(window))
+            window.FocusShownTab();
+    }
+
+    /// <summary>
+    /// Opens the tour's demo repository <paramref name="path"/> in a new tab of <paramref name="window"/> and selects it
+    /// (<see cref="WindowTabs.OpenDemoTab"/>): never the Welcome tab, never in the recent repos (it does not go through
+    /// <see cref="OpenRepo"/>), no terminal drawer, in no worktree box or group. The session and the workspace file
+    /// never save it (<see cref="WindowTabs.SavedTabs"/>, which <see cref="Builder"/>'s windows are built from), and
+    /// <see cref="MoveTab"/> refuses it (<see cref="WindowTabs.MoveRefusal"/>). False when the window is gone. UI
+    /// thread.
+    /// </summary>
+    internal bool OpenDemoTab(MainWindow window, string path)
+    {
+        if (_quitting || !_windows.Contains(window))
+            return false;
+        window.Apply(model => model.OpenDemoTab(path));
+        return true;
+    }
+
+    /// <summary>Closes <paramref name="window"/>'s demo tab with its session, not onto the reopen stack or the archive
+    /// (<see cref="WindowTabs.CloseDemoTab"/>); nothing when the window is gone or has none. UI thread.</summary>
+    internal void CloseDemoTab(MainWindow window)
+    {
+        if (_windows.Contains(window) && window.Tabs.DemoTabId is not null)
+            window.Apply(model => model.CloseDemoTab());
+    }
+
+    /// <summary>Skip onboarding's confirmation over <paramref name="window"/> (WindowModel.swift 2193-2201 at dc864cb):
+    /// Skip is the default button, as the action is not destructive; the appearance picks not written yet are said to
+    /// be lost. True when confirmed; false when cancelled or another dialog is up.</summary>
+    private static async Task<bool> ConfirmSkipOnboardingAsync(MainWindow window)
+    {
+        if (window.Content?.XamlRoot is not { } root)
+            return false;
+        string lost = window.Onboarding?.HasUnappliedAppearance == true
+            ? " Your appearance choices won't be saved."
+            : "";
+        (ConfirmChoice? choice, _) = await ConfirmDialog.ChooseAsync(
+            root, new DialogText("Skip the onboarding?"),
+            new DialogText("You can run it again from Help › Show Onboarding… or Settings › General." + lost), "Skip",
+            secondary: null, cancel: "Cancel", isDestructive: false, asksAlways: false);
+        return choice == ConfirmChoice.Primary;
+    }
+
+    /// <summary>The dialogs up in <paramref name="window"/> (ContentDialogs: confirmations, forms, the interactive
+    /// rebase sheet) close, as cancelled (the Mac's modal = nil and closeModals).</summary>
+    private static void HideDialogs(MainWindow window)
+    {
+        if (window.Content?.XamlRoot is not { } root)
+            return;
+        foreach (var popup in VisualTreeHelper.GetOpenPopupsForXamlRoot(root))
+        {
+            if (popup.Child is ContentDialog dialog)
+                dialog.Hide();
+        }
     }
 
     // Moving a tab to another window.

@@ -26,6 +26,25 @@ internal static class GitWarmup
     /// <summary>The last resolution and the gitPath preference it was for.</summary>
     private static (string Override, Task<GitExecutable> Task)? _git;
 
+#if HISTQ_QA
+    /// <summary>QA builds: the folders searched for git in place of <see cref="GitExecutable.DefaultDirectories"/>
+    /// when no gitPath is set; null searches as usual. <c>-HistqGitSearch none</c> sets it empty (Program.Main, before
+    /// the launch's warm-up resolves git), so the search finds nothing and a real
+    /// <see cref="GitExecutableErrorKind.NotFound"/> results.</summary>
+    private static IReadOnlyList<string>? s_searchDirectories;
+
+    /// <summary>QA builds: replaces the search list (<c>-HistqGitSearch none</c>); set before the first
+    /// <see cref="GitAsync"/>, so the kept resolution honours it.</summary>
+    public static void OverrideSearchDirectories(IReadOnlyList<string> directories)
+    {
+        lock (Gate)
+        {
+            s_searchDirectories = directories;
+            _git = null;
+        }
+    }
+#endif
+
     /// <summary>
     /// Whether the gitPath preference <paramref name="overridePath"/> is a UNC or device path (<c>\\server\share\git.exe</c>):
     /// never run, nor checked on disk (the Welcome page says so, and Choose git… does not save one).
@@ -55,7 +74,19 @@ internal static class GitWarmup
                 || known.Task.IsFaulted || known.Task.IsCanceled
                 || (known.Task.IsCompletedSuccessfully && !File.Exists(known.Task.Result.ExecutablePath)))
             {
-                _git = (key, Task.Run(() => GitExecutable.ResolveAsync(overridePath)));
+#if HISTQ_QA
+                IReadOnlyList<string>? directories = s_searchDirectories;
+                Task<GitExecutable> resolution = Task.Run(() => GitExecutable.ResolveAsync(overridePath, directories));
+#else
+                Task<GitExecutable> resolution = Task.Run(() => GitExecutable.ResolveAsync(overridePath));
+#endif
+                // A failure is marked observed (callers still get it): the launch's warm-up drops its task, and with no
+                // git found nobody else may wait on this one before the next call replaces it, so its fault would be
+                // logged to crash.log.
+                _ = resolution.ContinueWith(static task => _ = task.Exception, CancellationToken.None,
+                    TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+                _git = (key, resolution);
             }
 
             return _git.Value.Task.WaitAsync(ct);

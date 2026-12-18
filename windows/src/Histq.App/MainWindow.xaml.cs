@@ -4,6 +4,7 @@ using System.Runtime.InteropServices;
 #if HISTQ_QA
 using Histq.App.Graph;
 #endif
+using Histq.App.Onboarding;
 using Histq.App.Repo;
 using Histq.App.Shell;
 using Histq.App.Shell.Dialogs;
@@ -103,6 +104,29 @@ public sealed partial class MainWindow : Window
 
     /// <summary>The tabs or the frame changed: the session is saved (<see cref="WindowManager"/>).</summary>
     internal event EventHandler? StateChanged;
+
+    /// <summary>The onboarding running over this window (the Mac's WindowModel.onboarding); null when none. Set only by
+    /// <see cref="WindowManager.StartOnboarding"/> and <see cref="WindowManager.EndOnboarding"/>; the window hosts its
+    /// card over the content (task 2.2) while it is set. UI thread.</summary>
+    internal OnboardingModel? Onboarding
+    {
+        get => _onboarding;
+        set
+        {
+            if (ReferenceEquals(_onboarding, value))
+                return;
+            _onboarding = value;
+            OnboardingChanged?.Invoke();
+        }
+    }
+
+    /// <summary><see cref="Onboarding"/> started or ended. UI thread.</summary>
+    internal event Action? OnboardingChanged;
+
+    private OnboardingModel? _onboarding;
+
+    /// <summary>The onboarding's card over the window while <see cref="Onboarding"/> is set; null otherwise.</summary>
+    private OnboardingCard? _onboardingCard;
 
     /// <summary>Where the tabs show: the app's position as the window opens (<see cref="WindowManager.CurrentTabPosition"/>),
     /// then each switch (<see cref="SetTabPosition"/>). Only the view it names is synced.</summary>
@@ -233,6 +257,7 @@ public sealed partial class MainWindow : Window
         VersionText.Text = $"v{Version}";
         AttachRunningStatus();
         AttachActivityLog();
+        OnboardingChanged += ShowOnboardingCard;
         // The Mac's didBecomeActive (6830fd9): the shown tab reloads its stale code host lists, so a pull request opened
         // in the browser gets its graph chip, also with the PRs tab hidden. The store's StaleAfter bounds it (a switch
         // between Histq's own windows activates one too); its reads run off the UI thread.
@@ -393,6 +418,65 @@ public sealed partial class MainWindow : Window
 
     /// <summary>Shows a success toast titled <paramref name="title"/> (<c>Undo Commit "Fix login"</c>), no detail.</summary>
     internal void ShowSuccess(string title) => Toasts.ShowSuccess(title);
+
+    /// <summary>
+    /// Shows the onboarding's card over the whole window while <see cref="Onboarding"/> is set, in this call (the
+    /// click's frame), and removes it once cleared: the card spans RootGrid's three rows above the toasts and takes
+    /// every click, and the title bar's tab strip and logo take none meanwhile (<see cref="Shell.TitleBar.BlocksInput"/>), so
+    /// only the caption buttons stay live. The card takes the keyboard as it shows; <see cref="FocusShownTab"/> gives it
+    /// back when the onboarding ends (<see cref="WindowManager.EndOnboarding"/>). UI thread.
+    /// </summary>
+    private void ShowOnboardingCard()
+    {
+        if (_onboardingCard is { } shown)
+        {
+            _onboardingCard = null;
+            shown.Detach();
+            RootGrid.Children.Remove(shown);
+        }
+
+        AppTitleBar.BlocksInput = Onboarding is not null;
+        if (Onboarding is not { } onboarding)
+            return;
+        _onboardingCard = new OnboardingCard(this, onboarding);
+        RootGrid.Children.Add(_onboardingCard);
+    }
+
+    /// <summary>
+    /// Gives the keyboard back to the shown tab once the onboarding's card is gone (the Mac's focusShownTab): its graph
+    /// when it shows one, else the first control of its content that takes the focus. On the next turn, once the card
+    /// has left the tree. UI thread.
+    /// </summary>
+    internal void FocusShownTab() => DispatcherQueue.TryEnqueue(() =>
+    {
+        if (Onboarding is not null || Content?.XamlRoot is null)
+            return;
+        UIElement? target = SelectedMenuHost is DependencyObject layout
+            ? FirstVisible<Histq.App.Graph.GraphCanvas>(layout)
+            : null;
+        target ??= Microsoft.UI.Xaml.Input.FocusManager.FindFirstFocusableElement(ContentHost) as UIElement;
+        target?.Focus(FocusState.Programmatic);
+    });
+
+    /// <summary>The first <typeparamref name="T"/> under <paramref name="root"/> (depth first) not inside a collapsed
+    /// element; null when none.</summary>
+    private static T? FirstVisible<T>(DependencyObject root)
+        where T : UIElement
+    {
+        int count = VisualTreeHelper.GetChildrenCount(root);
+        for (int index = 0; index < count; index++)
+        {
+            DependencyObject child = VisualTreeHelper.GetChild(root, index);
+            if (child is UIElement { Visibility: Visibility.Collapsed })
+                continue;
+            if (child is T found)
+                return found;
+            if (FirstVisible<T>(child) is { } deeper)
+                return deeper;
+        }
+
+        return null;
+    }
 
     /// <summary>The recent repos changed (saved after an open): its Welcome page lists them again.</summary>
     internal void ShowRecentRepos() => ContentHost.ShowRecentRepos();

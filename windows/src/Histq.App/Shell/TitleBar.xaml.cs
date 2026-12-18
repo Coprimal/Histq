@@ -68,6 +68,9 @@ public sealed partial class TitleBar : UserControl
     /// </summary>
     private bool _tabsOnLeft;
 
+    /// <summary>The bar takes no clicks but the caption buttons' (<see cref="BlocksInput"/>).</summary>
+    private bool _blocksInput;
+
     public TitleBar()
     {
         InitializeComponent();
@@ -91,7 +94,7 @@ public sealed partial class TitleBar : UserControl
             BarGrid,
             LeftInsetColumn,
             RightInsetColumn,
-            () => _tabsOnLeft ? [LogoButton] : Strip.InteractiveElements().Prepend(LogoButton),
+            () => _blocksInput ? [] : _tabsOnLeft ? [LogoButton] : Strip.InteractiveElements().Prepend(LogoButton),
             element => ReferenceEquals(element, LogoButton) ? null : Strip.ClipOf(element));
         Strip.Attach(window);
         Strip.GeometryChanged += (_, _) => Regions.Refresh();
@@ -122,6 +125,23 @@ public sealed partial class TitleBar : UserControl
         _tabsOnLeft = left;
         TabStripHost.Visibility = left ? Visibility.Collapsed : Visibility.Visible;
         Regions?.RefreshAll();
+    }
+
+    /// <summary>
+    /// While true (the onboarding's card shows over the window) the bar has no Passthrough rects: the logo and the tab
+    /// strip take no clicks, only the caption buttons and the bar's drag stay live. Set back to false, the rects are
+    /// set again at once.
+    /// </summary>
+    internal bool BlocksInput
+    {
+        get => _blocksInput;
+        set
+        {
+            if (_blocksInput == value)
+                return;
+            _blocksInput = value;
+            Regions?.RefreshAll();
+        }
     }
 
     /// <summary>Opens the app menu under the logo, or closes it when it is open.</summary>

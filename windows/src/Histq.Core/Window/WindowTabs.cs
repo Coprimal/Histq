@@ -2,9 +2,10 @@
 // popped-out tab, pins, worktree boxes, manual groups (collapse, closed groups), the multi-selection, the stack that
 // Ctrl+Shift+T reopens and the tabs whose layouts stay mounted. The app holds the repo sessions, the unsaved-edits
 // prompts and the pages, and reads the tabs back after each call. Ported from WindowModel.swift at 6fa6d40 (its tab
-// parts and the tab side of a move between windows; sessions, Settings, toasts and the onboarding demo tab stay in the
-// app); its archive range (the popped-out archived tab with the other tabs of its repo) and the forgetting of a removed
-// worktree (ForgetWorktree) ported from WindowModel.swift at 888c259.
+// parts and the tab side of a move between windows; sessions, Settings and toasts stay in the app); its archive range
+// (the popped-out archived tab with the other tabs of its repo) and the forgetting of a removed worktree
+// (ForgetWorktree) ported from WindowModel.swift at 888c259; the onboarding tour's demo tab (OpenDemoTab, Tab.IsDemo
+// and its guards) from WindowModel.swift at dc864cb.
 using System.Globalization;
 
 namespace Histq.Core;
@@ -29,6 +30,10 @@ public sealed class WindowTabs
     private readonly HashSet<Guid> multiSelection = [];
     private List<Guid> recentlyShown;
     private Guid? selectedTabId;
+
+    /// <summary>The tab selected when the demo tab opened (<see cref="OpenDemoTab"/>), selected again when it
+    /// closes.</summary>
+    private Guid? selectedBeforeDemo;
 
     /// <summary>One Welcome tab, selected, for a window holding tabs read from a received <c>.histqws</c>: folders are
     /// checked on this OS, never under a UNC or device path, and a tab whose check is deferred is not shown as a repo
@@ -98,6 +103,12 @@ public sealed class WindowTabs
         /// <see cref="RepoKey"/> (<see cref="ApplyRepoKeys"/>), never saved. Ported from WindowModel.swift at
         /// b290725.</summary>
         public bool IsLinkedWorktree { get; init; }
+
+        /// <summary>The onboarding tour's demo repository (<see cref="OpenDemoTab"/>): never saved
+        /// (<see cref="SavedTabs"/>, the workspace file), never on the reopen stack or in the archive, never moved to
+        /// another window, put in a group or a worktree box; its close goes through <see cref="CloseDemoTab"/>.
+        /// Ported from WindowModel.swift at dc864cb (Tab.isDemo).</summary>
+        public bool IsDemo { get; init; }
 
         /// <summary>The alias, else the repo folder's name, or "New Tab" for a Welcome tab.</summary>
         public string Title => Alias ?? (Path is null ? "New Tab" : PathFlavor.Host.LastComponent(Path));
@@ -284,6 +295,62 @@ public sealed class WindowTabs
         }
     }
 
+    /// <summary>
+    /// Opens the onboarding tour's demo repository <paramref name="path"/> in a new tab at the end of the normal tabs and
+    /// selects it: never the Welcome tab, in no worktree box or group (its repo key is never read). Replaces a demo tab
+    /// already open. The tab selected now is selected again when it closes. Ported from WindowModel.openDemoTab,
+    /// WindowModel.swift at dc864cb.
+    /// </summary>
+    public void OpenDemoTab(string path)
+    {
+        CloseDemoTab();
+        selectedBeforeDemo = selectedTabId;
+        var tab = new Tab(flavor.Standardized(path)) { IsDemo = true };
+        tabs.Insert(NormalEnd, tab);
+        Select(tab.Id);
+    }
+
+    /// <summary>
+    /// Closes the demo tab, not onto the reopen stack or the archive. When it was selected, the tab selected before it
+    /// opened shows again, else its neighbor; when it was the last tab a Welcome tab takes its place (the window stays).
+    /// Nothing when no demo tab is open. Ported from WindowModel.closeDemoTab, WindowModel.swift at dc864cb.
+    /// </summary>
+    public void CloseDemoTab()
+    {
+        var index = tabs.FindIndex(tab => tab.IsDemo);
+        if (index < 0)
+        {
+            return;
+        }
+
+        var id = tabs[index].Id;
+        var before = selectedBeforeDemo;
+        selectedBeforeDemo = null;
+        Remove(index, remembering: false);
+        if (tabs.Count == 0)
+        {
+            AddWelcome();
+            return;
+        }
+
+        if (selectedTabId != id)
+        {
+            return;
+        }
+
+        if (before is { } previous && IndexOf(previous) is not null)
+        {
+            Select(previous);
+        }
+        else
+        {
+            SelectNeighbor(index);
+        }
+    }
+
+    /// <summary>The demo tab's id (<see cref="OpenDemoTab"/>); null when none is open.</summary>
+    public Guid? DemoTabId => tabs.Find(tab => tab.IsDemo)?.Id;
+
     /// <summary>The profile the app's session of the tab uses, kept for <see cref="SavedTabs"/>.</summary>
     public void SetProfile(Guid id, SavedProfile? profile) => Update(id, tab => tab with { Profile = profile });
 
@@ -452,6 +519,7 @@ public sealed class WindowTabs
     /// closes; Ctrl+Shift+T does not reopen it. The window never closes: its last tab gives way to a Welcome tab.</summary>
     public void ArchiveTab(Guid id)
     {
+        // The demo tab closes instead (CloseTab, WindowModel.swift at dc864cb closeTabNow): never archived.
         if (tabs.Find(tab => tab.Id == id) is { Path: not null })
         {
             CloseTab(id, archiving: true);
@@ -1037,7 +1105,7 @@ public sealed class WindowTabs
             return null;
         }
 
-        var members = tabs.Where(tab => tab.GroupId == id && !tab.Pinned && !tab.Archived).ToList();
+        var members = tabs.Where(tab => tab.GroupId == id && !tab.Pinned && !tab.Archived && !tab.IsDemo).ToList();
         if (members.Count == 0)
         {
             return null;
@@ -1092,7 +1160,7 @@ public sealed class WindowTabs
             return;
         }
 
-        var members = tabs.Where(tab => tab.GroupId == id && !tab.Pinned && !tab.Archived).ToList();
+        var members = tabs.Where(tab => tab.GroupId == id && !tab.Pinned && !tab.Archived && !tab.IsDemo).ToList();
         if (members.Count == 0)
         {
             return;
@@ -1288,6 +1356,12 @@ public sealed class WindowTabs
             return "Unarchive the tab to move it.";
         }
 
+        // AppDelegate.moveRefusal, HistqApp.swift at dc864cb.
+        if (tab.IsDemo)
+        {
+            return "The demo tab stays in its window.";
+        }
+
         if (tab.IsChecking)
         {
             return "The folder is still being checked";
@@ -1316,7 +1390,7 @@ public sealed class WindowTabs
     /// </summary>
     public MovedTab? DetachTab(Guid id)
     {
-        if (IndexOf(id) is not { } index || tabs[index].Archived)
+        if (IndexOf(id) is not { } index || tabs[index].Archived || tabs[index].IsDemo)
         {
             return null;
         }
@@ -1399,9 +1473,10 @@ public sealed class WindowTabs
     {
         var collapsed = groups.Where(entry => entry.Collapsed && tabs.Exists(tab => tab.GroupId == entry.Id))
             .Select(entry => entry.Id).ToList();
+        // A selected demo tab saves the nearest tab that is not one (WindowModel.swift at dc864cb, savedSelectedPath).
         return new WorkspaceLayout.Window(
             id, x, y, width, height, group, TabIndex: 0, IsSelectedInGroup: true,
-            SelectedIndex is { } index ? tabs[index].Path : null, collapsed.Count == 0 ? null : collapsed);
+            SavedSelection is { } selected ? tabs[selected.Index].Path : null, collapsed.Count == 0 ? null : collapsed);
     }
 
     // Multi-selection.
@@ -1537,11 +1612,37 @@ public sealed class WindowTabs
         RequestRepoKeys(tabs.Where(tab => !tab.IsMissing).Select(tab => tab.Id));
     }
 
-    /// <summary>The tabs as the session saves them, in order, then the stowed archived tabs.</summary>
-    public IReadOnlyList<SavedTab> SavedTabs => [.. tabs.Select(Saved), .. archivedTabs];
+    /// <summary>The tabs as the session saves them, in order, then the stowed archived tabs. The demo tab is never
+    /// saved (WindowModel.swift at dc864cb, savedTabs): neither here nor in the workspace file, which
+    /// <see cref="LiveWindow"/> builds from this list.</summary>
+    public IReadOnlyList<SavedTab> SavedTabs => [.. tabs.Where(tab => !tab.IsDemo).Select(Saved), .. archivedTabs];
 
-    /// <summary>The selected tab's index in <see cref="SavedTabs"/>.</summary>
-    public int? SavedSelectedIndex => SelectedIndex;
+    /// <summary>The selected tab's index in <see cref="SavedTabs"/>: a selected demo tab saves the nearest tab that is not
+    /// one (the one before on a tie); null when no tab is selected or none is left.</summary>
+    public int? SavedSelectedIndex => SavedSelection?.Offset;
+
+    /// <summary>The tab the session saves as selected: its index in the tabs and its offset among the tabs that are not
+    /// demo tabs (WindowModel.swift at dc864cb, savedSelection).</summary>
+    private (int Index, int Offset)? SavedSelection
+    {
+        get
+        {
+            if (SelectedIndex is not { } selected)
+            {
+                return null;
+            }
+
+            var kept = Enumerable.Range(0, tabs.Count).Where(index => !tabs[index].IsDemo).ToList();
+            if (kept.Count == 0)
+            {
+                return null;
+            }
+
+            // MinBy keeps the first of equal distances: the tab before.
+            var nearest = kept.MinBy(index => Math.Abs(index - selected));
+            return (nearest, kept.IndexOf(nearest));
+        }
+    }
 
     /// <summary>The manual groups as the session saves them, those with a tab only; null when there is none.</summary>
     public IReadOnlyList<SavedTabGroup>? SavedTabGroups
@@ -1592,6 +1693,14 @@ public sealed class WindowTabs
         if (IndexOf(id) is not { } index)
         {
             return tabs.Count > 0;
+        }
+
+        // The demo tab (its close button, Ctrl+W) never reaches the reopen stack or the archive, and never closes the
+        // window (WindowModel.swift at dc864cb, closeTabNow).
+        if (tabs[index].IsDemo)
+        {
+            CloseDemoTab();
+            return true;
         }
 
         var wasWelcome = tabs[index].Path is null;
@@ -1716,9 +1825,9 @@ public sealed class WindowTabs
     private void Remove(int index, bool archiving = false, Guid? batch = null, bool remembering = true)
     {
         var tab = tabs[index];
-        if (!remembering)
+        if (!remembering || tab.IsDemo)
         {
-            // Saved by the caller.
+            // Saved by the caller. The demo tab is never remembered (WindowModel.swift at dc864cb, remove).
         }
         else if (tab.Archived || archiving)
         {
@@ -1816,11 +1925,12 @@ public sealed class WindowTabs
     }
 
     /// <summary>The tabs a manual group can hold among <paramref name="ids"/>, each with its whole worktree box: pinned
-    /// tabs and the archive's tabs are skipped. Ported from WindowModel.swift at 888c259.</summary>
+    /// tabs, the demo tab and the archive's tabs are skipped. Ported from WindowModel.swift at 888c259 (the demo tab at
+    /// dc864cb).</summary>
     private HashSet<Guid> Groupable(IEnumerable<Guid> ids)
     {
         var picked = ids.ToHashSet();
-        var eligible = tabs.Take(NormalEnd).Where(tab => !tab.Pinned).ToList();
+        var eligible = tabs.Take(NormalEnd).Where(tab => !tab.Pinned && !tab.IsDemo).ToList();
         var keys = eligible.Where(tab => picked.Contains(tab.Id)).Select(tab => tab.RepoKey).OfType<string>()
             .ToHashSet(StringComparer.Ordinal);
         return eligible.Where(tab => picked.Contains(tab.Id) || (tab.RepoKey is { } key && keys.Contains(key)))

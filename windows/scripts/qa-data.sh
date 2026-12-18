@@ -1492,6 +1492,43 @@
 #       worktree run first & $g -C <copy> worktree add -q <copy>-wt ff-target, then the same launch, graded with
 #       --worktree <leaf of <copy>-wt>. Exit 0 when every pair was built, 1 otherwise, 2 refused, 3 watchdog. Fetch
 #       <state>\Probes, grade it here.
+#   windows/scripts/qa-data.sh check-onboarding <json|dir> <a|b|c|d|f> [show|markDone|stay]
+#       Grades a -HistqOnboardingProbe run (QaOnboardingRun in windows/src/Histq.App/Debug/QaOnboardingRun.cs, M12 gate
+#       O1 rows a-d and f): the onboarding.json given, or in <dir> or <dir>/Probes (or a file literally named
+#       "Probes\onboarding.json"). Every row needs a readable JSON object, not refused, ok true with failedStep null;
+#       rows a-d a walk run, row f a gate run. A missing key FAILs. Rows:
+#       a (no git): the git step's state notFound as resolved and as its body shows it, the install guide shown
+#       (Download Git for Windows, the winget line), Choose git… and Check again shown, RecordOnly on, the Download
+#       click recorded, and no browser launched (the step's and the run's counts 0). INFO: the tour's demo (unavailable
+#       without git).
+#       b (with git, walked to the tour): git found, the demo made (available, status ready), its folder a demo-*
+#       folder with the marker, HEAD main, merges >= 1, tag v1.0, stash count 1, worktree count 2 with fix/typo in
+#       histq-demo-fix-typo, status dirty, src/app.swift the only staged file, no facts error; the demo tab there and a
+#       demo, not in the recent repos, not in the saved tabs. INFO: the demo tab selected.
+#       c: the step list (>= 2 ids) and exactly the actions it implies: Back on the first step stays there, then for
+#       each step but the last Next (the next step), Back (this step again) and Skip this step (the next step), each
+#       on the expected step with the card's title showing it in the call; then Skip onboarding: OnboardingDone set
+#       back to false, started again, its confirmation shown (title "Skip the onboarding?"), cancelled with the
+#       onboarding still on its step, shown again, accepted, ended, the card gone and OnboardingDone true. INFO: the
+#       call and frame times (never graded), the start step.
+#       d: Start using on the finish step ended the onboarding, its card gone, OnboardingDone true, no demo tab, no
+#       demo-* folder left, the global git config unchanged (INFO when there was none: then unchanged is vacuous, as
+#       in row a's env-stripped run; INFO when no demo was made).
+#       f <expected>: the gate run's observed decision equals <expected> (show, markDone or stay; required), the sweep
+#       done with 0 demo-* folders left and no demo tab; show also needs the card shown and an onboarding running,
+#       markDone OnboardingDone false at launch and true now with no card. INFO: the recomputed gate decision, the
+#       recent counts, the launch flag kind.
+#       Prints each check, then "check-onboarding: PASS|FAIL"; exits 1 on any FAIL or a missing or unreadable file, 2
+#       on bad arguments. The VM runs (a fresh state folder each, Histq launched with -HistqStateDir <state> and):
+#       a: -HistqOnboarding welcome -HistqOnboardingProbe walk from a launch whose PATH, ProgramFiles,
+#       ProgramFiles(x86), LOCALAPPDATA and USERPROFILE point at an empty folder (-HistqGitSearch none, which empties
+#       the search list whatever the environment, only as a fallback when the app does not start that way); b, c, d:
+#       one run with -HistqOnboarding welcome -HistqOnboardingProbe walk (every walk ends with the Skip onboarding
+#       part; there is no separate skipall mode); f show: -HistqOnboarding auto -HistqOnboardingProbe gate on
+#       an empty state folder; f markDone: the same with preferences.json {"recentRepos":["<a repo folder>"]} seeded;
+#       the kill row: -HistqOnboarding tour, a demo-* folder seen in <state>\Onboarding, Stop-Process, then the f show
+#       launch again on the same state folder. Exit 0 when every step ran, 1 otherwise, 2 refused, 3 watchdog. Fetch
+#       <state>\Probes, grade it here.
 #   windows/scripts/qa-data.sh exit-m10-plan [results-dir]
 #       Prints the M10 exit run for the Windows VM (default results-dir ~/Downloads/HistqQA-probes/m10/exit): the First
 #       line, Setup (S1 the lock, S2 the VM's status, S3 du of C:\HistqQA and C:\Build\Histq, the Histq processes
@@ -1641,7 +1678,7 @@ usage() {
     "| check-sync <sync.json> <name> | check-toasts <toasts.json> | check-html <html-run.json> [--interactive]" \
     "| check-terminal-gate <dir> | check-terminal <dir> --case <case> | check-layout <dir> [--baseline <dir>] [--matrix]" \
     "| check-shortcuts <dir> | check-prefs-live <dir> | check-settings <dir> | check-palette <dir> | check-diff <dir>" \
-    "| check-graph <dir> [--worktree <folder>]" \
+    "| check-graph <dir> [--worktree <folder>] | check-onboarding <json|dir> <a|b|c|d|f> [show|markDone|stay]" \
     "| check-rows <fixture> <rows.json> | check-scroll <scroll.json|diffscroll.json> | dump <n> [out]" \
     "| check <spike.json> [n] | exit-m4 <results-dir> | exit-m4-plan [results-dir]" \
     "| exit-m5 <results-dir> | exit-m5-plan [results-dir] | exit-m6 <results-dir> | exit-m6-plan [results-dir]" \
@@ -10433,6 +10470,226 @@ sys.exit(1 if failed else 0)
 PY
 }
 
+check_onboarding() {
+  [ $# -ge 2 ] && [ $# -le 3 ] || usage
+  case "$2" in
+    a|b|c|d) [ $# -eq 2 ] || usage ;;
+    f) [ $# -eq 3 ] || usage
+       case "$3" in show|markDone|stay) ;; *) usage ;; esac ;;
+    *) usage ;;
+  esac
+  [ -e "$1" ] || die "no such file or folder: $1"
+  python3 -I - "$@" <<'PY'
+import json
+import os
+import re
+import sys
+
+target, which = sys.argv[1], sys.argv[2]
+expected = sys.argv[3] if len(sys.argv) > 3 else None
+MISSING = object()
+failed = False
+
+
+def v(value, limit=300):
+    """A VM value as printed (null for none): control characters blanked, at most <limit> characters."""
+    text = "null" if value is None else re.sub(r"[\x00-\x1f\x7f]", " ", str(value))
+    return text if len(text) <= limit else text[:limit] + "..."
+
+
+def show(value):
+    if value is MISSING:
+        return "missing"
+    if value is None or isinstance(value, (bool, int, float)):
+        return json.dumps(value)
+    return v(value, 80) if isinstance(value, str) else type(value).__name__
+
+
+def row(ok, text):
+    global failed
+    print(f"{'PASS' if ok else 'FAIL'}  {text}")
+    failed |= not ok
+
+
+def end():
+    print("check-onboarding: FAIL" if failed else "check-onboarding: PASS")
+    sys.exit(1 if failed else 0)
+
+
+def get(obj, key):
+    return obj.get(key, MISSING) if isinstance(obj, dict) else MISSING
+
+
+def integer(x):
+    return isinstance(x, int) and not isinstance(x, bool)
+
+
+def number(x):
+    return isinstance(x, (int, float)) and not isinstance(x, bool)
+
+
+def equals(obj, key, want, label=None):
+    got = get(obj, key)
+    row(got is want if isinstance(want, bool) or want is None else (got == want and not isinstance(got, bool)),
+        f"{label or key} {json.dumps(want)}: {show(got)}")
+
+
+name = "onboarding.json"
+if os.path.isfile(target):
+    path = target
+else:
+    path = next((p for p in (os.path.join(target, name), os.path.join(target, "Probes", name),
+                             os.path.join(target, "Probes\\" + name)) if os.path.isfile(p)), None)
+probe = None
+if path is not None:
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            probe = json.load(f)
+    except (OSError, ValueError):
+        probe = None
+if not isinstance(probe, dict):
+    print(f"FAIL  {v(target)} is or holds a readable {name} object (or Probes/{name})")
+    print("check-onboarding: FAIL")
+    sys.exit(1)
+
+print(f"INFO  row {which}" + (f", expected {expected}" if expected else ""))
+refused = get(probe, "refused")
+row(refused is False, f"not refused: {show(refused)} {v(probe.get('refusal')) if refused is True else ''}".rstrip())
+if refused is True:
+    end()
+verdict, step = get(probe, "ok"), probe.get("failedStep")
+row(verdict is True and step is None,
+    f"runner verdict ok true, failedStep null: ok {show(verdict)}, failedStep {v(step)}, error {v(probe.get('error'))}")
+mode = get(probe, "mode")
+want_mode = "gate" if which == "f" else "walk"
+row(mode == want_mode, f"mode {want_mode}: {show(mode)}")
+stages = probe.get("stages")
+print("INFO  stages: " + (", ".join(v(s, 30) for s in stages) if isinstance(stages, list) else "missing"))
+print(f"INFO  launchFlag: {show(get(probe, 'launchFlag'))}")
+walk = get(probe, "walk")
+gate = get(probe, "gate")
+if which != "f" and not isinstance(walk, dict):
+    row(False, "walk object present")
+    end()
+if which == "f" and not isinstance(gate, dict):
+    row(False, "gate object present")
+    end()
+
+if which == "a":
+    git = get(walk, "git")
+    row(isinstance(git, dict), "git step recorded")
+    git = git if isinstance(git, dict) else {}
+    equals(git, "checkEnded", True)
+    equals(git, "state", "notFound", "git state (resolved)")
+    equals(git, "uiState", "notFound", "git state (shown)")
+    equals(git, "installGuideShown", True)
+    equals(git, "downloadVisible", True, "Download Git for Windows shown")
+    equals(git, "wingetShown", True, "winget line shown")
+    equals(git, "chooseGitShown", True, "Choose git… shown")
+    equals(git, "checkAgainShown", True, "Check again shown")
+    equals(git, "recordOnly", True)
+    equals(git, "downloadClicked", True)
+    equals(git, "downloadRecorded", True, "Download click recorded (git-scm.com)")
+    equals(git, "browserLaunched", 0, "no browser launched (git step)")
+    equals(walk, "browserLaunched", 0, "no browser launched (whole run)")
+    print(f"INFO  gitMissing: {show(get(git, 'gitMissing'))}, checkMs: {show(get(git, 'checkMs'))}")
+    demo = get(walk, "demo")
+    print(f"INFO  demo: available {show(get(demo, 'available'))}, status {show(get(demo, 'status'))}")
+elif which == "b":
+    git = get(walk, "git")
+    equals(git, "state", "found", "git state (resolved)")
+    equals(git, "uiState", "found", "git state (shown)")
+    demo = get(walk, "demo")
+    row(isinstance(demo, dict), "demo recorded")
+    equals(demo, "available", True)
+    equals(demo, "status", "ready")
+    for key in ("baseIsDemoFolder", "markerPresent", "headMain", "tagV1", "worktreeFixTypo", "statusDirty",
+                "stagedIsAppSwift", "tabExists", "tabIsDemo"):
+        equals(demo, key, True)
+    merges = get(demo, "merges")
+    row(integer(merges) and merges >= 1, f"merges on main >= 1: {show(merges)}")
+    equals(demo, "stashCount", 1)
+    equals(demo, "worktreeCount", 2)
+    equals(demo, "stagedCount", 1)
+    equals(demo, "inRecents", False, "demo tab in the recent repos")
+    equals(demo, "inSavedTabs", False, "demo tab in the saved tabs")
+    # The probe leaves null fields out: a missing factsError is none.
+    fe = demo.get("factsError") if isinstance(demo, dict) else MISSING
+    row(fe is None, f"factsError null: {show(fe)}")
+    print(f"INFO  tabSelected: {show(get(demo, 'tabSelected'))}")
+elif which == "c":
+    steps = get(walk, "stepList")
+    ok_steps = isinstance(steps, list) and len(steps) >= 2 and all(isinstance(s, str) for s in steps)
+    row(ok_steps, f"step list of >= 2 ids: {', '.join(v(s, 20) for s in steps) if isinstance(steps, list) else show(steps)}")
+    print(f"INFO  startStep: {show(get(walk, 'startStep'))}")
+    want = []
+    if ok_steps:
+        want.append(("back", steps[0], steps[0]))
+        for i in range(len(steps) - 1):
+            want.append(("next", steps[i], steps[i + 1]))
+            want.append(("back", steps[i + 1], steps[i]))
+            want.append(("skip", steps[i], steps[i + 1]))
+    actions = get(walk, "actions")
+    actions = actions if isinstance(actions, list) else []
+    row(len(actions) == len(want), f"actions: {len(actions)} recorded, {len(want)} expected")
+    for index, (action, start, to) in enumerate(want):
+        got = actions[index] if index < len(actions) and isinstance(actions[index], dict) else {}
+        ok = (get(got, "action") == action and get(got, "from") == start and get(got, "expected") == to
+              and get(got, "to") == to and get(got, "asExpected") is True and get(got, "cardTitled") is True)
+        row(ok, f"{action} on {v(start, 20)} -> {v(to, 20)}: action {show(get(got, 'action'))}, from "
+                f"{show(get(got, 'from'))}, to {show(get(got, 'to'))}, cardTitled {show(get(got, 'cardTitled'))}")
+    calls = [a.get("callMs") for a in actions if isinstance(a, dict) and number(a.get("callMs"))]
+    frames = [a.get("frameMs") for a in actions if isinstance(a, dict) and number(a.get("frameMs"))]
+    print(f"INFO  callMs max {max(calls) if calls else 'n/a'}, frameMs max {max(frames) if frames else 'n/a'}, "
+          f"frames missed {sum(1 for a in actions if isinstance(a, dict) and a.get('frameMs') is None)}")
+    skip = get(walk, "skipAll")
+    row(isinstance(skip, dict), "skip onboarding recorded")
+    for key in ("doneReset", "started", "confirmShown", "confirmTitleOk", "cancelKept", "confirmShownAgain",
+                "accepted", "ended", "cardGone", "onboardingDone"):
+        equals(skip, key, True, f"skip onboarding {key}")
+    print(f"INFO  skip onboarding startStep: {show(get(skip, 'startStep'))}")
+elif which == "d":
+    fin = get(walk, "finish")
+    row(isinstance(fin, dict), "Start using recorded")
+    equals(fin, "onStep", "finish")
+    for key in ("ended", "cardGone", "onboardingDone", "demoTabGone"):
+        equals(fin, key, True)
+    equals(fin, "demoFoldersLeft", 0, "demo-* folders left")
+    equals(walk, "globalConfigUnchanged", True, "global git config unchanged")
+    present = get(walk, "globalConfigPresent")
+    if present is not True:
+        print(f"INFO  globalConfigPresent {show(present)}: no global git config, so unchanged is vacuous")
+    demo = get(walk, "demo")
+    if get(demo, "status") != "ready":
+        print(f"INFO  no demo was made (status {show(get(demo, 'status'))}): the folder check is vacuous")
+    print(f"INFO  callMs {show(get(fin, 'callMs'))}, frameMs {show(get(fin, 'frameMs'))}, endedMs "
+          f"{show(get(fin, 'endedMs'))}, foldersGoneMs {show(get(fin, 'foldersGoneMs'))}")
+else:
+    decision = get(gate, "decision")
+    row(decision == expected, f"gate decision {expected}: {show(decision)}")
+    equals(gate, "sweepDone", True)
+    equals(gate, "demoFoldersLeft", 0, "demo-* folders left after the sweep")
+    equals(gate, "demoTabs", 0, "demo tabs")
+    if expected == "show":
+        equals(gate, "cardShown", True)
+        equals(gate, "onboardingRunning", True)
+    elif expected == "markDone":
+        equals(gate, "doneAtLaunch", False)
+        equals(gate, "onboardingDone", True)
+        equals(gate, "cardShown", False)
+        equals(gate, "onboardingRunning", False)
+    else:
+        equals(gate, "cardShown", False)
+        equals(gate, "onboardingRunning", False)
+    computed = get(gate, "computed")
+    print(f"INFO  computed {show(computed)} ({'agrees' if computed == decision else 'differs'}), doneAtLaunch "
+          f"{show(get(gate, 'doneAtLaunch'))}, onboardingDone {show(get(gate, 'onboardingDone'))}, recentRepos "
+          f"{show(get(gate, 'recentRepos'))}, recentWorkspaces {show(get(gate, 'recentWorkspaces'))}, decisionMs "
+          f"{show(get(gate, 'decisionMs'))}")
+end()
+PY
+}
+
 check_palette() {
   [ $# -eq 1 ] || usage
   [ -d "$1" ] || die "no such folder: $1"
@@ -16512,6 +16769,7 @@ case "$command" in
   check-palette) check_palette "$@" ;;
   check-diff) check_diff "$@" ;;
   check-graph) check_graph "$@" ;;
+  check-onboarding) check_onboarding "$@" ;;
   check-rows) check_rows "$@" ;;
   check-scroll) check_scroll "$@" ;;
   dump) dump "$@" ;;

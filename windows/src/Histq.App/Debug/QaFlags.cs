@@ -117,6 +117,14 @@ namespace Histq.App
     /// <see cref="QaPrRun"/>.</item>
     /// <item><c>-HistqAvatarMode real|generated|initials|colored</c>: the avatars' mode for the run, over the avatarMode
     /// preference, which it never writes (the Mac's DEBUG flag, <see cref="AvatarModeFlag"/>).</item>
+    /// <item><c>-HistqOnboarding off|auto|&lt;step&gt;|tour|tour:&lt;id&gt;</c>: how this launch starts the onboarding
+    /// (the Mac's DEBUG flag, AppState.swift OnboardingLaunch at dc864cb), read by <see cref="App"/> once the launch's
+    /// windows are open and the leftover demos swept: <c>off</c> never shows it, not even on an empty state;
+    /// <c>auto</c> runs the first-run gate as if no state dir were set (so a fresh <c>-HistqStateDir</c> shows it);
+    /// a step id (<c>welcome</c>, <c>git</c>, <c>rowHeight</c>, <c>finish</c>...) opens it there, an id this build
+    /// does not know does nothing; <c>tour</c> or <c>tour:&lt;id&gt;</c> opens the tour step, at the stop the id names
+    /// (phase 7; unknown: the first). An empty or malformed value is ignored (the gate decides). Read once
+    /// (<see cref="OnboardingFlag"/>).</item>
     /// <item><c>-HistqAvatarRun stub</c> (with a hosting stub flag, a fresh <c>-HistqStateDir</c> and a repo tab, alone):
     /// the real avatars on the stub's image routes in the graph, the detail and the multi-selection, a 404's local
     /// avatar, the colored mode, and zero non-stub requests; see <see cref="QaAvatarRun"/>.</item>
@@ -179,6 +187,12 @@ namespace Histq.App
     /// <item><c>-HistqGraphProbe drop</c> (with <c>-HistqStateDir</c> and <c>-HistqOpen &lt;fx-ops&gt;</c>, alone; M11
     /// task 11.3): the drop menu of a branch badge dropped on another built for a fixed list of source and target refs
     /// (nothing runs), its entries into <c>Probes\graph-drop.json</c>, then exit; see <see cref="QaGraphRun"/>.</item>
+    /// <item><c>-HistqOnboardingProbe walk|gate</c> (with <c>-HistqStateDir</c>, alone; M12 gate O1): walk, with
+    /// <c>-HistqOnboarding welcome</c>, steps through the onboarding (Next, Back and Skip this step on every step with
+    /// their frame times, the git step's state and install guide, the tour's demo facts, Start using's clean-up, Skip
+    /// onboarding confirmed, the global git config unchanged); gate, e.g. with <c>-HistqOnboarding auto</c>, records
+    /// the launch gate's outcome and the leftover sweep; into <c>Probes\onboarding.json</c>, then exit; see
+    /// <see cref="QaOnboardingRun"/>.</item>
     /// </list>
     /// workspace.json reads the saved file back as the app opens one and lists each tab of each window with its stored
     /// <c>path</c> / <c>home</c> strings, the native path they resolved to and whether that folder exists (a UNC or
@@ -192,6 +206,7 @@ namespace Histq.App
         private const string OpenFolderName = "-HistqOpen";
         private const string OpenSettingsFlag = "-HistqOpenSettings";
         private const string AvatarModeName = "-HistqAvatarMode";
+        private const string OnboardingName = "-HistqOnboarding";
 
         /// <summary>How long the save waits for the repo key reads and folder checks.</summary>
         private static readonly TimeSpan SettleLimit = TimeSpan.FromSeconds(10);
@@ -381,6 +396,12 @@ namespace Histq.App
         public static string? AvatarModeFlag { get; } =
             NonEmpty(new LaunchFlags(Environment.GetCommandLineArgs().Skip(1).ToList()).String(AvatarModeName));
 
+        /// <summary>The <c>-HistqOnboarding</c> value of the launch arguments (off, auto, a step id, tour or
+        /// tour:&lt;id&gt;; parsed by <see cref="App"/>), or null without the flag or with an empty value. Read
+        /// once.</summary>
+        public static string? OnboardingFlag { get; } =
+            NonEmpty(new LaunchFlags(Environment.GetCommandLineArgs().Skip(1).ToList()).String(OnboardingName));
+
         /// <summary>The <c>-HistqOpen</c> folder of <paramref name="arguments"/> (the launch arguments, without the
         /// program's path), or null without the flag.</summary>
         public static string? OpenFolder(IReadOnlyList<string> arguments) =>
@@ -438,6 +459,8 @@ namespace Histq.App
             _paletteRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
             _diffRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
             _graphRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
+            QaOnboardingRun.Read([.. Environment.GetCommandLineArgs().Skip(1)])
+                ?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
             _sshProbe?.Start(paths);
             _netEnvProbe?.Start(paths);
             _credentialProbe?.Start(paths);
