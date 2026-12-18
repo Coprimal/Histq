@@ -159,6 +159,68 @@ public sealed class InitRepositoryTests
         Assert.Equal(expected, GitOperations.InitDestinationRefusal(path, "/home/me", PathFlavor.Posix).ToString());
     }
 
+    private static readonly (IReadOnlyList<string> Roots, IReadOnlyList<string> Exact) Protected =
+        ([@"C:\Windows", @"C:\Program Files", @"C:\Program Files (x86)"],
+            [@"C:\ProgramData", @"C:\Users\me\AppData\Roaming", @"C:\Users\me\AppData\Local"]);
+
+    [Theory]
+    [InlineData(@"C:\Windows", "ProtectedFolder")]
+    [InlineData(@"c:\windows\System32", "ProtectedFolder")]
+    [InlineData(@"C:\Windows\..\Windows\Temp", "ProtectedFolder")]
+    [InlineData(@"C:\Program Files", "ProtectedFolder")]
+    [InlineData(@"C:\Program Files (x86)\Tool", "ProtectedFolder")]
+    [InlineData(@"C:\ProgramData", "ProtectedFolder")]
+    [InlineData(@"C:\Users\me\AppData\Roaming", "ProtectedFolder")]
+    [InlineData(@"C:\Users\me\AppData\Local\", "ProtectedFolder")]
+    [InlineData(@"C:\Users\me", "UserProfile")]
+    [InlineData(@"C:\ProgramData\app", "None")]
+    [InlineData(@"C:\Users\me\AppData\Local\app", "None")]
+    [InlineData(@"C:\Windows2", "None")]
+    [InlineData(@"C:\Users\me\Projects\app", "None")]
+    public void InitDestinationRuleRefusesProtectedWindowsFolders(string path, string expected)
+    {
+        Assert.Equal(
+            expected, GitOperations.InitDestinationRefusal(path, @"C:\Users\me", PathFlavor.Windows, Protected).ToString());
+    }
+
+    [Fact]
+    public async Task InitRepositoryRefusesTheWindowsAndProfileFoldersBeforeGitRuns()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return; // The environment's folders are read on Windows only; the rule is checked above on any host.
+        }
+
+        var windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+        var profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        foreach (var path in new[] { windows, Path.Combine(windows, "Temp"), profile })
+        {
+            await Assert.ThrowsAsync<IOException>(
+                () => GitOperations.InitRepositoryAsync(path, NoGit(), new Dictionary<string, string>(), Token));
+        }
+    }
+
+    [Fact]
+    public async Task InitRepositoryRefusesTheAppDataRootsAndProgramDataBeforeGitRuns()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        foreach (var folder in new[]
+                 {
+                     Environment.SpecialFolder.ApplicationData, Environment.SpecialFolder.LocalApplicationData,
+                     Environment.SpecialFolder.CommonApplicationData, Environment.SpecialFolder.ProgramFiles,
+                 })
+        {
+            var error = await Assert.ThrowsAsync<IOException>(
+                () => GitOperations.InitRepositoryAsync(
+                    Environment.GetFolderPath(folder), NoGit(), new Dictionary<string, string>(), Token));
+            Assert.Contains("protected system folder", error.Message, StringComparison.Ordinal);
+        }
+    }
+
     /// <summary>A runner and a hermetic environment (HOME in <paramref name="temp"/>).</summary>
     private static async Task<(GitRunner Runner, Dictionary<string, string> Env)> GitIn(string temp)
     {

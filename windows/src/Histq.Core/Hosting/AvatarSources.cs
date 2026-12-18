@@ -22,6 +22,12 @@
 //   v6), `localhost`, a single label, or a name ending in `.localhost`, `.local` or `.internal` (stricter than the
 //   Mac's HTTPSOnly; a public name resolving to a private address is not caught). A first URL there loads: it is the
 //   account's own self-managed host, the only private host HostedIdentity accepts.
+// - Accepted residual (M13 phase 9, audit.md): the redirect check is by name, never by resolved address, so a public
+//   name that resolves (or is rebound by DNS between a check and the connect) to a private address is not caught. There
+//   is no seam for a by-address check: the robust fix is a SocketsHttpHandler.ConnectCallback on a dedicated avatar
+//   handler, which would bypass HostingHttp.Client, the seam the QA hosting stub answers through. Not fixed in M13.
+// - Bitbucket Cloud accounts have no unique login (the nickname, else the display name, which two users may share), so
+//   a remembered hosted picture URL is keyed by the account id there (HostedAccountKey), never by the login.
 using System.Globalization;
 using System.Net;
 using System.Security.Cryptography;
@@ -154,6 +160,20 @@ public static class AvatarSources
         // Bitbucket Cloud's accounts: their avatars are on Atlassian's avatar service.
         bool atlassian = lowered == "bitbucket.org" && avatarHost.EndsWith(".atl-paas.net", StringComparison.Ordinal);
         return gravatar || atlassian ? "avatar:" + url : null;
+    }
+
+    /// <summary>
+    /// The key a hosted account's picture URL is remembered and looked up by (<paramref name="host"/> lowercased).
+    /// Bitbucket Cloud (bitbucket.org): <c>host|id:&lt;id&gt;</c>, and null without an id, because a login there (the
+    /// nickname, else the display name) is not unique, so an account known only by it keeps its drawn avatar. Any other
+    /// host (its logins are unique): <c>host|login:&lt;login lowercased&gt;</c>, null for an empty login.
+    /// </summary>
+    public static string? HostedAccountKey(string host, string login, long? id)
+    {
+        string lowered = host.ToLowerInvariant();
+        if (lowered == "bitbucket.org")
+            return id is > 0 ? lowered + "|id:" + id.Value.ToString(CultureInfo.InvariantCulture) : null;
+        return login.Length == 0 ? null : lowered + "|login:" + login.ToLowerInvariant();
     }
 
     /// <summary>The lowercase hex SHA-256 of <paramref name="identity"/>: Gravatar's key and the cache files' name.</summary>

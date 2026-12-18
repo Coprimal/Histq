@@ -103,8 +103,9 @@ internal sealed class AvatarStore
     private int _sinceTrim;
     private bool _trimming;
 
-    /// <summary>Windows: the picture URLs code hosts gave, by <c>host|login</c> (logins lowercased): an account known
-    /// only by its login gets its picture from them (<see cref="HostedUrl"/>). UI thread.</summary>
+    /// <summary>Windows: the picture URLs code hosts gave, by <see cref="AvatarSources.HostedAccountKey"/> (the lowercased login; Bitbucket Cloud's
+    /// account id): an account known only by its login gets its picture from them
+    /// (<see cref="HostedUrl"/>). UI thread.</summary>
     private readonly Dictionary<string, string> _hostedUrls = new(StringComparer.Ordinal);
 
     internal AvatarStore(DispatcherQueue dispatcher, string directory)
@@ -233,11 +234,11 @@ internal sealed class AvatarStore
     /// <summary>Windows: keeps <paramref name="url"/>, the picture URL <paramref name="host"/>'s API gave for
     /// <paramref name="login"/>, when <see cref="AvatarSources.HostedIdentity"/> accepts it for that host, so the same
     /// login shown elsewhere without one gets it (<see cref="HostedUrl"/>). UI thread.</summary>
-    internal void RememberHosted(string host, string login, string? url)
+    internal void RememberHosted(string host, string login, long? id, string? url)
     {
-        if (url is null || login.Length == 0 || AvatarSources.HostedIdentity(url, host) is null)
+        if (url is null || AvatarSources.HostedIdentity(url, host) is null
+            || AvatarSources.HostedAccountKey(host, login, id) is not { } key)
             return;
-        string key = HostedKey(host, login);
         if (_hostedUrls.TryGetValue(key, out string? known) && string.Equals(known, url, StringComparison.Ordinal))
             return;
         if (_hostedUrls.Count >= HostedUrlLimit && !_hostedUrls.ContainsKey(key))
@@ -247,11 +248,10 @@ internal sealed class AvatarStore
 
     /// <summary>Windows: the picture URL <paramref name="host"/> gave for <paramref name="login"/> elsewhere
     /// (<see cref="RememberHosted"/>); null when none was seen. UI thread.</summary>
-    internal string? HostedUrl(string host, string login) =>
-        login.Length > 0 && _hostedUrls.TryGetValue(HostedKey(host, login), out string? url) ? url : null;
-
-    private static string HostedKey(string host, string login) =>
-        host.ToLowerInvariant() + "|" + login.ToLowerInvariant();
+    internal string? HostedUrl(string host, string login, long? id) =>
+        AvatarSources.HostedAccountKey(host, login, id) is { } key && _hostedUrls.TryGetValue(key, out string? url)
+            ? url
+            : null;
 
     private DecodedImage? Picture(string identity, int pixels)
     {

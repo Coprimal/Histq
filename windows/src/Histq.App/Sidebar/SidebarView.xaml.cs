@@ -2232,13 +2232,13 @@ public sealed partial class SidebarView : UserControl
     }
 
     /// <summary>Push Mirror to &lt;name&gt;…: "Push a mirror to &lt;name&gt;?" (destructive), then the push. Of the URL
-    /// only its scheme and host show (<see cref="ConfirmDialog.RemoteShown"/>), none when it gives no host.</summary>
+    /// only its scheme and host show (<see cref="RemoteDisplay.Shown"/>), none when it gives no host.</summary>
     private static async Task PushMirrorAsync(IRepoMenuHost host, string name, string? url)
     {
         try
         {
             DialogText message = new DialogText("Every branch and tag of ").Code(name);
-            if (ConfirmDialog.RemoteShown(url) is { } shown)
+            if (RemoteDisplay.Shown(url) is { } shown)
                 message.Text(" (").Code(shown).Text(")");
             message.Text(" is replaced by this repository's: refs that do not exist here are deleted on ").Code(name).Text(".");
             if (host.XamlRoot is { } root
@@ -2255,14 +2255,14 @@ public sealed partial class SidebarView : UserControl
     }
 
     /// <summary>Remove &lt;name&gt;…: "Remove the remote &lt;name&gt;?" (destructive), then the removal. Of the URL
-    /// only its scheme and host show (<see cref="ConfirmDialog.RemoteShown"/>), "its URL" when it gives no
+    /// only its scheme and host show (<see cref="RemoteDisplay.Shown"/>), "its URL" when it gives no
     /// host.</summary>
     private static async Task RemoveRemoteAsync(IRepoMenuHost host, string name, string? url)
     {
         try
         {
             DialogText message = new DialogText("Its remote-tracking branches are deleted here; the repository at ");
-            if (ConfirmDialog.RemoteShown(url) is { } shown)
+            if (RemoteDisplay.Shown(url) is { } shown)
                 message.Code(shown);
             else
                 message.Text("its URL");

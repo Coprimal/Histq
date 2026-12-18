@@ -181,7 +181,7 @@ public static class DemoRepository
             catch (Exception error) when (error is RemoveError or IOException or UnauthorizedAccessException
                                               or ArgumentException or NotSupportedException)
             {
-                Trace.WriteLine($"Histq: leftover demo not removed: {error.Message}");
+                Trace.WriteLine($"Histq: leftover demo not removed: {error.GetType().Name}");
             }
         }
     }
@@ -278,7 +278,7 @@ public static class DemoRepository
 
                 if (!IsRealDirectory(folder))
                 {
-                    throw new IOException($"The demo folder became a link: {folder}");
+                    throw new IOException("The demo folder became a link.");
                 }
 
                 DeleteTree(folder, keep);
@@ -298,6 +298,12 @@ public static class DemoRepository
     /// </summary>
     private static void DeleteTree(string folder, string? keep)
     {
+        // Checked again here, just before the folder is entered: it may have been swapped for a link since it was listed.
+        if (File.GetAttributes(folder).HasFlag(FileAttributes.ReparsePoint))
+        {
+            throw new IOException("A demo folder became a link.");
+        }
+
         var options = new EnumerationOptions
         {
             AttributesToSkip = 0,
@@ -307,6 +313,8 @@ public static class DemoRepository
         };
         foreach (var entry in new DirectoryInfo(folder).EnumerateFileSystemInfos("*", options))
         {
+            // Read again just before the delete: a link put in the entry's place since the listing is unlinked, not entered.
+            entry.Refresh();
             var attributes = entry.Attributes;
             if (attributes.HasFlag(FileAttributes.ReparsePoint))
             {

@@ -200,6 +200,31 @@ public sealed class AvatarSourcesTests
     }
 
     [Fact]
+    public void BitbucketAccountsSharingADisplayNameGetDistinctKeys()
+    {
+        // Two users without a nickname both have the display name "Alex Smith" as their login.
+        string? first = AvatarSources.HostedAccountKey("bitbucket.org", "Alex Smith", 11);
+        string? second = AvatarSources.HostedAccountKey("Bitbucket.org", "alex smith", 22);
+
+        Assert.NotNull(first);
+        Assert.NotNull(second);
+        Assert.NotEqual(first, second);
+        Assert.Equal(first, AvatarSources.HostedAccountKey("BITBUCKET.ORG", "Another Name", 11));
+    }
+
+    [Fact]
+    public void ABitbucketAccountWithoutAnIdHasNoKeyAndOtherHostsKeyByLogin()
+    {
+        Assert.Null(AvatarSources.HostedAccountKey("bitbucket.org", "Alex Smith", null));
+        Assert.Null(AvatarSources.HostedAccountKey("bitbucket.org", "Alex Smith", 0));
+        Assert.Equal(
+            AvatarSources.HostedAccountKey("gitlab.com", "Octo", 5), AvatarSources.HostedAccountKey("gitlab.com", "octo", null));
+        Assert.NotEqual(
+            AvatarSources.HostedAccountKey("gitlab.com", "octo", null), AvatarSources.HostedAccountKey("gitlab.com", "cat", null));
+        Assert.Null(AvatarSources.HostedAccountKey("gitlab.com", "", null));
+    }
+
+    [Fact]
     public async Task RedirectsAreFollowedToHttpsOnly()
     {
         using var stub = new StubHandler(request => request.Url.Host switch
