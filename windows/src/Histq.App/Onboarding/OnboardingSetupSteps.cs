@@ -13,7 +13,7 @@
 // - The git check and the profile draft outlive their bodies (fields of the card), so Back keeps the typed values and
 //   the check's result, as the Mac's models do. A check still running when its body unloads is dropped (it runs again
 //   when the step shows again); the draft's read runs on, as on the Mac, and only its body's refresh stops.
-// - The GitHub, Clone and AI steps come in phase 6: add their bodies to SetupStepBody's switch.
+// - The GitHub, Clone and AI steps' bodies are in OnboardingAccountSteps.cs; SetupStepBody's switch routes them there.
 using System.Diagnostics;
 using Histq.App.Hosting;
 using Histq.App.Repo;
@@ -59,14 +59,17 @@ internal sealed partial class OnboardingCard
     /// <summary>The profile step's draft, read once and kept across Back / Next; null until the step first shows.</summary>
     private ProfileDraft? _profileDraft;
 
-    /// <summary>The git and profile steps' bodies; null for the others (GitHub, Clone and AI: phase 6 adds their
-    /// cases here).</summary>
+    /// <summary>The git and profile steps' bodies, and the GitHub, clone and AI steps' (OnboardingAccountSteps.cs);
+    /// null for the others.</summary>
     partial void SetupStepBody(OnboardingModel.Step step, ref UIElement? body)
     {
         body = step switch
         {
             OnboardingModel.Step.Git => GitStepBody(),
             OnboardingModel.Step.Profile => ProfileStepBody(),
+            OnboardingModel.Step.GitHub => GitHubStepBody(),
+            OnboardingModel.Step.Clone => CloneStepBody(),
+            OnboardingModel.Step.AI => AIStepBody(),
             _ => null,
         };
     }

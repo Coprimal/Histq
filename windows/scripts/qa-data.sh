@@ -1504,11 +1504,11 @@
 #       worktree run first & $g -C <copy> worktree add -q <copy>-wt ff-target, then the same launch, graded with
 #       --worktree <leaf of <copy>-wt>. Exit 0 when every pair was built, 1 otherwise, 2 refused, 3 watchdog. Fetch
 #       <state>\Probes, grade it here.
-#   windows/scripts/qa-data.sh check-onboarding <json|dir> <a|b|c|d|f> [show|markDone|stay]
+#   windows/scripts/qa-data.sh check-onboarding <json|dir> <a|b|c|d|e|f> [show|markDone|stay]
 #       Grades a -HistqOnboardingProbe run (QaOnboardingRun in windows/src/Histq.App/Debug/QaOnboardingRun.cs, M12 gate
-#       O1 rows a-d and f): the onboarding.json given, or in <dir> or <dir>/Probes (or a file literally named
+#       O1 rows a-f): the onboarding.json given, or in <dir> or <dir>/Probes (or a file literally named
 #       "Probes\onboarding.json"). Every row needs a readable JSON object, not refused, ok true with failedStep null;
-#       rows a-d a walk run, row f a gate run. A missing key FAILs. Rows:
+#       rows a-e a walk run, row f a gate run. A missing key FAILs. Rows:
 #       a (no git): the git step's state notFound as resolved and as its body shows it, the install guide shown
 #       (Download Git for Windows, the winget line), Choose git… and Check again shown, RecordOnly on, the Download
 #       click recorded, and no browser launched (the step's and the run's counts 0). INFO: the tour's demo (unavailable
@@ -1517,9 +1517,13 @@
 #       folder with the marker, HEAD main, merges >= 1, tag v1.0, stash count 1, worktree count 2 with fix/typo in
 #       histq-demo-fix-typo, status dirty, src/app.swift the only staged file, no facts error; the demo tab there and a
 #       demo, not in the recent repos, not in the saved tabs. INFO: the demo tab selected.
-#       c: the step list (>= 2 ids) and exactly the actions it implies: Back on the first step stays there, then for
-#       each step but the last Next (the next step), Back (this step again) and Skip this step (the next step), each
-#       on the expected step with the card's title showing it in the call; then Skip onboarding: OnboardingDone set
+#       c: the step list as walked (stepList, >= 2 ids, in the onboarding's step order, github and ai always in it,
+#       clone in it exactly when the walk read GitHub connected before Start using, gitHubConnectedAtEnd; clone in
+#       stepListAtStart exactly when it read it connected as it began, gitHubConnectedAtStart; both required booleans)
+#       and exactly the actions it implies:
+#       Back on the first step stays there, then for each step but the last Next (the next step), Back (this step
+#       again) and Skip this step (the next step), each on the expected step with the card's title showing it in the
+#       call (the expectations come from the recorded list, never a fixed one); then Skip onboarding: OnboardingDone set
 #       back to false, started again, its confirmation shown (title "Skip the onboarding?"), cancelled with the
 #       onboarding still on its step, shown again, accepted, ended, the card gone and OnboardingDone true. Then the
 #       refusals (task 3.4), on the card (the first step) and on the tour step each: Ctrl+W, Ctrl+T, the palette's
@@ -1531,6 +1535,20 @@
 #       d: Start using on the finish step ended the onboarding, its card gone, OnboardingDone true, no demo tab, no
 #       demo-* folder left, the global git config unchanged (INFO when there was none: then unchanged is vacuous, as
 #       in row a's env-stripped run; INFO when no demo was made).
+#       e (task 6.2; the walk's accounts section, run with the GitHub and AI stubs and the memory keychain): the section
+#       enabled with no failed part; (1) the step list at the start without clone and not connected before; (2) Add
+#       GitHub Account clicked, the dialog opened, the device code shown, Open recorded, the dialog closed, the
+#       account on the profile and listed on the step, GitHub connected, the clone step shown right after github (also
+#       in stepList); (3) the clone step's GitHub list loaded with >= 1 repository, the first one (a stub hosted
+#       repository) picked, Clone enabled and started; then either it went through (outcome Cloned, waiting at the end
+#       of the onboarding, opened in a tab after Start using) or it still ran at the end and a Welcome tab adopted it
+#       and opened it once done (openedAfterAdoption; or, not adopted, it ended just before Start using and opened in
+#       a tab);
+#       (4) the AI key: memory keychain, keys read, the seeded key gone before the save, the key box shown, Save enabled
+#       and clicked, the box emptied, the key saved and read back from the memory keychain as the fake key (a boolean);
+#       the requests: AI non-stub 0, hosting non-stub 0, foreign token 0, browser launches 0, the AI stub answered >= 1
+#       and the hosting stub >= 1; the profile's Credential Manager records left after the clean-up 0. INFO: why the
+#       section was skipped, the profile seeded, times, the "API key saved" line, the provider, the counters.
 #       f <expected>: the gate run's observed decision equals <expected> (show, markDone or stay; required), the sweep
 #       done with 0 demo-* folders left and no demo tab; show also needs the card shown and an onboarding running,
 #       markDone OnboardingDone false at launch and true now with no card. INFO: the recomputed gate decision, the
@@ -1541,7 +1559,10 @@
 #       ProgramFiles(x86), LOCALAPPDATA and USERPROFILE point at an empty folder (-HistqGitSearch none, which empties
 #       the search list whatever the environment, only as a fallback when the app does not start that way); b, c, d:
 #       one run with -HistqOnboarding welcome -HistqOnboardingProbe walk (every walk ends with the Skip onboarding
-#       part; there is no separate skipall mode); f show: -HistqOnboarding auto -HistqOnboardingProbe gate on
+#       part; there is no separate skipall mode); e: a walk run with -HistqGitHubStub YES -HistqAIStub YES
+#       -HistqKeychain memory added, on a fresh state folder, with the pr-stub-repo fixture's hosted repositories in
+#       C:\HistqQA\data\m8-pr-stub\hosted (the same run grades b, c and d too; without the three flags the section is
+#       skipped and e FAILs); f show: -HistqOnboarding auto -HistqOnboardingProbe gate on
 #       an empty state folder; f markDone: the same with preferences.json {"recentRepos":["<a repo folder>"]} seeded;
 #       the kill row: -HistqOnboarding tour, a demo-* folder seen in <state>\Onboarding, Stop-Process, then the f show
 #       launch again on the same state folder. Exit 0 when every step ran, 1 otherwise, 2 refused, 3 watchdog. Fetch
@@ -1731,7 +1752,7 @@ usage() {
     "| check-sync <sync.json> <name> | check-toasts <toasts.json> | check-html <html-run.json> [--interactive]" \
     "| check-terminal-gate <dir> | check-terminal <dir> --case <case> | check-layout <dir> [--baseline <dir>] [--matrix]" \
     "| check-shortcuts <dir> | check-prefs-live <dir> | check-settings <dir> | check-palette <dir> | check-diff <dir>" \
-    "| check-graph <dir> [--worktree <folder>] | check-onboarding <json|dir> <a|b|c|d|f> [show|markDone|stay]" \
+    "| check-graph <dir> [--worktree <folder>] | check-onboarding <json|dir> <a|b|c|d|e|f> [show|markDone|stay]" \
     "| m12-w1 <out> | check-welcome <json|dir>" \
     "| check-rows <fixture> <rows.json> | check-scroll <scroll.json|diffscroll.json> | dump <n> [out]" \
     "| check <spike.json> [n] | exit-m4 <results-dir> | exit-m4-plan [results-dir]" \
@@ -10573,7 +10594,7 @@ PY
 check_onboarding() {
   [ $# -ge 2 ] && [ $# -le 3 ] || usage
   case "$2" in
-    a|b|c|d) [ $# -eq 2 ] || usage ;;
+    a|b|c|d|e) [ $# -eq 2 ] || usage ;;
     f) [ $# -eq 3 ] || usage
        case "$3" in show|markDone|stay) ;; *) usage ;; esac ;;
     *) usage ;;
@@ -10634,6 +10655,9 @@ def equals(obj, key, want, label=None):
         f"{label or key} {json.dumps(want)}: {show(got)}")
 
 
+# The onboarding's step ids in the order the card walks them (OnboardingModel.Step), for the order check only.
+ORDER = ["welcome", "git", "profile", "github", "clone", "ai", "tabPosition", "layout", "avatars", "rowHeight",
+         "laneColors", "fadeWorktrees", "tour", "finish"]
 name = "onboarding.json"
 if os.path.isfile(target):
     path = target
@@ -10722,6 +10746,23 @@ elif which == "c":
     ok_steps = isinstance(steps, list) and len(steps) >= 2 and all(isinstance(s, str) for s in steps)
     row(ok_steps, f"step list of >= 2 ids: {', '.join(v(s, 20) for s in steps) if isinstance(steps, list) else show(steps)}")
     print(f"INFO  startStep: {show(get(walk, 'startStep'))}")
+    at_start = get(walk, "stepListAtStart")
+    print("INFO  stepListAtStart: " + (", ".join(v(s, 20) for s in at_start) if isinstance(at_start, list) else show(at_start)))
+    if ok_steps:
+        positions = [ORDER.index(s) if s in ORDER else -1 for s in steps]
+        row(all(p >= 0 for p in positions) and positions == sorted(set(positions)),
+            "step list in the onboarding's step order, each step once")
+        row("github" in steps and "ai" in steps, "github and ai in the step list (always shown)")
+        # Graded against the walk's own reads of GitHubConnected (recorded whether or not the accounts section ran).
+        at_end = get(walk, "gitHubConnectedAtEnd")
+        row(isinstance(at_end, bool) and ("clone" in steps) == at_end,
+            f"clone in the step list as walked exactly when GitHub was connected at the end: clone "
+            f"{'in' if 'clone' in steps else 'not in'} the list, gitHubConnectedAtEnd {show(at_end)}")
+        connected_start = get(walk, "gitHubConnectedAtStart")
+        listed_start = isinstance(at_start, list) and "clone" in at_start
+        row(isinstance(connected_start, bool) and isinstance(at_start, list) and listed_start == connected_start,
+            f"clone in the step list at the start exactly when GitHub was connected at the start: clone "
+            f"{'in' if listed_start else 'not in'} the list, gitHubConnectedAtStart {show(connected_start)}")
     want = []
     if ok_steps:
         want.append(("back", steps[0], steps[0]))
@@ -10791,6 +10832,87 @@ elif which == "d":
         print(f"INFO  no demo was made (status {show(get(demo, 'status'))}): the folder check is vacuous")
     print(f"INFO  callMs {show(get(fin, 'callMs'))}, frameMs {show(get(fin, 'frameMs'))}, endedMs "
           f"{show(get(fin, 'endedMs'))}, foldersGoneMs {show(get(fin, 'foldersGoneMs'))}")
+elif which == "e":
+    acc = get(walk, "accounts")
+    row(isinstance(acc, dict), "accounts section recorded")
+    acc = acc if isinstance(acc, dict) else {}
+    equals(acc, "enabled", True, "accounts section ran (-HistqGitHubStub YES -HistqAIStub YES -HistqKeychain memory)")
+    if acc.get("skipped") is not None:
+        print(f"INFO  skipped: {show(acc.get('skipped'))}")
+    failed_part = acc.get("failedPart")
+    row(failed_part is None and acc.get("error") is None,
+        f"no failed part: failedPart {show(failed_part)}, error {v(acc.get('error'))}")
+    # (1) Before an account.
+    at_start = get(walk, "stepListAtStart")
+    row(isinstance(at_start, list) and "github" in at_start and "ai" in at_start and "clone" not in at_start,
+        "step list at the start: github and ai, no clone: "
+        + (", ".join(v(s, 20) for s in at_start) if isinstance(at_start, list) else show(at_start)))
+    equals(acc, "cloneHiddenBefore", True, "clone step hidden before the account")
+    equals(acc, "connectedBefore", False, "GitHub connected before the sign-in")
+    # (2) Add GitHub Account through the stub's device flow.
+    for key in ("addClicked", "dialogOpened", "userCodeShown", "openRecorded", "dialogClosed", "signedIn",
+                "accountListed", "gitHubConnected", "cloneShownAfter", "cloneAfterGitHub"):
+        equals(acc, key, True)
+    steps = get(walk, "stepList")
+    row(isinstance(steps, list) and "github" in steps and "clone" in steps
+        and steps.index("clone") == steps.index("github") + 1,
+        "clone right after github in the step list as walked: "
+        + (", ".join(v(s, 20) for s in steps) if isinstance(steps, list) else show(steps)))
+    # (3) The clone step.
+    clone = get(acc, "clone")
+    row(isinstance(clone, dict), "clone step recorded")
+    clone = clone if isinstance(clone, dict) else {}
+    for key in ("sourceGitHub", "listLoaded", "pickedIsHosted", "pickTaken", "cloneEnabled", "started"):
+        equals(clone, key, True, f"clone {key}")
+    listed = get(clone, "listed")
+    row(integer(listed) and listed >= 1, f"clone list has >= 1 repository: {show(listed)}")
+    pending, running = get(clone, "pendingAtEnd"), get(clone, "runningAtEnd")
+    if pending is True:
+        equals(clone, "outcome", "Cloned", "clone outcome")
+        equals(clone, "openedInTab", True, "the clone opened in a tab after Start using")
+        print(f"INFO  inRecents {show(get(clone, 'inRecents'))}, openMs {show(get(clone, 'openMs'))}")
+    elif running is True:
+        adopted, opened = get(clone, "adoptedByWelcome"), get(clone, "openedInTab")
+        after = get(clone, "openedAfterAdoption")
+        row((adopted is True and after is True) or (adopted is False and opened is True),
+            f"the running clone adopted by a Welcome tab and opened there once done (or, ended just before Start "
+            f"using, opened in a tab): adoptedByWelcome {show(adopted)}, openedAfterAdoption {show(after)}, "
+            f"openedInTab {show(opened)}")
+        print(f"INFO  openMs {show(get(clone, 'openMs'))}")
+    else:
+        row(False, f"the clone went through or still ran at the end: pendingAtEnd {show(pending)}, runningAtEnd "
+                   f"{show(running)}, outcome {show(get(clone, 'outcome'))}")
+    print(f"INFO  clone: outcome {show(get(clone, 'outcome'))}, elapsedMs {show(get(clone, 'elapsedMs'))}, listMs "
+          f"{show(get(clone, 'listMs'))}, shown {show(get(clone, 'shown'))}, pendingAtStep "
+          f"{show(get(clone, 'pendingAtStep'))}, runningAtStep {show(get(clone, 'runningAtStep'))}")
+    # (4) The AI key.
+    key = get(acc, "aiKey")
+    row(isinstance(key, dict), "AI key step recorded")
+    key = key if isinstance(key, dict) else {}
+    for k in ("memoryKeychain", "keysLoaded", "keyGoneBeforeSave", "keyBoxShown", "saveEnabled", "saveClicked",
+              "keyBoxEmptied", "saved", "keyStoredInMemoryKeychain"):
+        equals(key, k, True, f"AI key {k}")
+    print(f"INFO  AI key: provider {show(get(key, 'provider'))}, providerSet {show(get(key, 'providerSet'))}, "
+          f"showFeatures {show(get(key, 'showFeatures'))}, savedShown {show(get(key, 'savedShown'))}, saveMs "
+          f"{show(get(key, 'saveMs'))}")
+    # Requests.
+    req = get(acc, "requests")
+    row(isinstance(req, dict), "request counts recorded")
+    req = req if isinstance(req, dict) else {}
+    equals(req, "aiNonStub", 0, "AI non-stub requests")
+    equals(req, "hostingNonStub", 0, "hosting non-stub requests")
+    equals(req, "foreignToken", 0, "hosting requests with a foreign token")
+    equals(req, "browserLaunched", 0, "browser launches")
+    for k in ("aiAnswered", "hostingAnswered"):
+        n = get(req, k)
+        row(integer(n) and n >= 1, f"{k} >= 1: {show(n)}")
+    print(f"INFO  requests: hostingRefused {show(get(req, 'hostingRefused'))}, hostingBypassed "
+          f"{show(get(req, 'hostingBypassed'))}")
+    # The sign-in's token left nothing in Credential Manager.
+    equals(acc, "credentialsLeft", 0, "the profile's Credential Manager records left")
+    print(f"INFO  profileSeeded {show(get(acc, 'profileSeeded'))}, signInMs {show(get(acc, 'signInMs'))}, "
+          f"credentialsDeleted {show(get(acc, 'credentialsDeleted'))}, cleanupWin32Error "
+          f"{show(acc.get('cleanupWin32Error'))}")
 else:
     decision = get(gate, "decision")
     row(decision == expected, f"gate decision {expected}: {show(decision)}")

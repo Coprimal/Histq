@@ -7,7 +7,9 @@
 // and the git in use). Each change is saved at once (WindowManager.SetPreference; the default profile through
 // ProfileLibrary.UpdateAsync): every open tab follows the interval and every window's toasts the level; the other
 // values are read where they are used (a pull, a checkout, an operation's submodule update, a new tab's profile, a new
-// tab's git). "Commit avatars" moved to Appearance (AppearancePane). Not ported: Show onboarding (M12).
+// tab's git). "Commit avatars" moved to Appearance (AppearancePane). M12 task 6.3 adds the "Onboarding" group's "Show
+// onboarding" button (GeneralSettings.swift onboardingGroup at dc864cb): Settings closes, then the onboarding starts on
+// the front main window as Help › Show Onboarding… does.
 // Windows: its rows are tagged with the AI chat's catalog ids for SettingsWindow.Reveal (M9 task 12.3), and the rows a
 // chat's Apply or a prompt's "Always do this" can change follow their preference while the window is open. A custom git
 // is an absolute path to a git.exe on this computer: one on a network share or a device path is refused before
@@ -178,11 +180,19 @@ internal sealed class GeneralFetchPane : StackPanel, ISettingsRevealPane
         gitRows.Children.Add(SettingsRows.Divider());
         gitRows.Children.Add(SettingsRows.Row(SettingsRows.Label("In use", " ", out _inUseCaption), _inUse));
 
+        Button showOnboarding = SettingsRows.Button("Show Onboarding…");
+        showOnboarding.Click += (_, _) => ShowOnboarding();
+        StackPanel onboarding = SettingsRows.Group("Onboarding", null, out StackPanel onboardingRows);
+        onboardingRows.Children.Add(Tagged("show_onboarding", SettingsRows.Row("Show onboarding",
+            "The setup steps and the tour of the main window on a small demo repository. Every step can be skipped.",
+            showOnboarding)));
+
         _revealGroups["New tabs"] = newTabs;
         _revealGroups["Pull and fetch"] = pullAndFetch;
         _revealGroups["Notifications"] = notifications;
         _revealGroups["Merge tool"] = mergeTool;
         _revealGroups["Git"] = git;
+        _revealGroups["Onboarding"] = onboarding;
         AssertTagged();
 
         // Values written elsewhere (the AI chat's Apply, "Always do this"), followed until the window closes.
@@ -200,7 +210,7 @@ internal sealed class GeneralFetchPane : StackPanel, ISettingsRevealPane
         _skeletons.Children.Add(SettingsRows.SkeletonCard(1));
         _skeletons.Children.Add(SettingsRows.SkeletonCard(5));
         _skeletons.Children.Add(SettingsRows.SkeletonCard(1));
-        foreach (StackPanel group in (StackPanel[])[newTabs, pullAndFetch, notifications, mergeTool, git])
+        foreach (StackPanel group in (StackPanel[])[newTabs, pullAndFetch, notifications, mergeTool, git, onboarding])
             _content.Children.Add(group);
         Children.Add(_skeletons);
         Children.Add(_content);
@@ -304,6 +314,20 @@ internal sealed class GeneralFetchPane : StackPanel, ISettingsRevealPane
             if (AISettingsCatalog.LocationOf(id) is { PaneId: "general", RowId: { } rowId })
                 Debug.Assert(_revealRows.ContainsKey(rowId), $"GeneralFetchPane: no row tagged {rowId}");
         }
+    }
+
+    // MARK: Onboarding
+
+    /// <summary>Show Onboarding…: Settings closes first, then Help › Show Onboarding… runs on the front main window (the
+    /// one Settings opened over, unless another was used since): a running onboarding's window comes forward instead.
+    /// </summary>
+    private void ShowOnboarding()
+    {
+        if (_manager.Windows.Count == 0)
+            return;
+        MainWindow target = _manager.Windows[0];
+        _window.Close();
+        Accelerators.Run(ShortcutCommand.ShowOnboarding, target);
     }
 
     // MARK: Default profile

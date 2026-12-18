@@ -194,7 +194,9 @@ namespace Histq.App
     /// <item><c>-HistqOnboardingProbe walk|gate</c> (with <c>-HistqStateDir</c>, alone; M12 gate O1): walk, with
     /// <c>-HistqOnboarding welcome</c>, steps through the onboarding (Next, Back and Skip this step on every step with
     /// their frame times, the git step's state and install guide, the tour's demo facts, Start using's clean-up, Skip
-    /// onboarding confirmed, the global git config unchanged); gate, e.g. with <c>-HistqOnboarding auto</c>, records
+    /// onboarding confirmed, the global git config unchanged; with <c>-HistqGitHubStub YES -HistqAIStub YES
+    /// -HistqKeychain memory</c> also its accounts section, M12 task 6.2: GitHub connected through the stub, a stub
+    /// repository cloned from the clone step, the fake AI key saved, the stubs' request counts); gate, e.g. with <c>-HistqOnboarding auto</c>, records
     /// the launch gate's outcome and the leftover sweep; into <c>Probes\onboarding.json</c>, then exit; see
     /// <see cref="QaOnboardingRun"/>.</item>
     /// <item>The Welcome flags (the Mac's DEBUG flags, WelcomeView.swift 128-135 and 1103 at dc864cb; M12 task 5.2),

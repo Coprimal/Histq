@@ -3,17 +3,22 @@
 // model with each Next / Back / Skip this step result and its frame time, the git step's state and install guide, the
 // tour's demo facts, the keys the onboarding refuses (task 3.4) on its card and its tour, Start using's clean-up and
 // Skip onboarding with its confirmation; or the launch gate's outcome and the leftover sweep. Written to `<stateDir>\Probes\onboarding.json` and graded by
-// `windows/scripts/qa-data.sh check-onboarding`.
+// `windows/scripts/qa-data.sh check-onboarding`. M12 task 6.2 (gate O1 row e): with the GitHub and AI stubs and the
+// memory keychain, the walk's accounts section connects GitHub through the stub's device flow, clones the stub's first
+// listed repository from the clone step and saves the fake AI key from the AI step.
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
+using Histq.App.AI;
 using Histq.App.Onboarding;
 using Histq.App.Palette;
 using Histq.App.Repo;
+using Histq.App.Settings;
 using Histq.App.Shell;
+using Histq.App.Shell.Dialogs;
 using Histq.App.Support;
 using Histq.Core;
 using Histq.Platform.SystemServices;
@@ -32,10 +37,12 @@ namespace Histq.App
     /// run opens a browser.
     /// <list type="bullet">
     /// <item><c>walk</c> (with <c>-HistqOnboarding welcome</c>, or <c>auto</c> on an empty state folder): waits for the
-    /// launch's onboarding, rewinds it to its first step, presses the refused keys there (below), then for every step
-    /// but the last: Next, Back and Skip this
-    /// step, each with the step after it (expected and actual), whether the card's title showed it in the call, the
-    /// call's ms and the ms to the next frame. The git step: the card's check result (found, notFound, tooOld,
+    /// launch's onboarding, rewinds it to its first step, records the steps it shows (<c>stepListAtStart</c>), presses
+    /// the refused keys there (below), then for every step but the last: Next, Back and Skip this
+    /// step, each with the step after it (expected from the model's step list as it is then, actual), whether the
+    /// card's title showed it in the call, the call's ms and the ms to the next frame; <c>stepList</c> is the list as
+    /// walked (the clone step joins it once the accounts section connected GitHub), with
+    /// <see cref="OnboardingModel.GitHubConnected"/> as the walk began and before Start using. The git step: the card's check result (found, notFound, tooOld,
     /// refused, other) as its body shows it and as <see cref="GitWarmup.GitAsync"/> resolves it, the install guide's
     /// Download Git for Windows, winget line, Choose git… and Check again shown, Download clicked through its
     /// automation peer (recorded, never launched). The tour step, once its demo is made: the marker, HEAD on
@@ -53,7 +60,28 @@ namespace Histq.App
     /// onboarding started again at the layout step, Skip onboarding asked and cancelled (still running), asked again
     /// and confirmed through the dialog's primary button: ended, card gone, OnboardingDone true. Last, whether the
     /// global git config (<c>%USERPROFILE%\.gitconfig</c>, <c>%HOME%\.gitconfig</c>, the XDG one) changed since the
-    /// start: booleans only.</item>
+    /// start: booleans only.
+    /// <para>
+    /// The accounts section (task 6.2, gate O1 row e): only with <c>-HistqGitHubStub YES</c> (its GitHub kind),
+    /// <c>-HistqAIStub YES</c> and <c>-HistqKeychain memory</c>; otherwise recorded as skipped with the reason, and
+    /// nothing of it runs (no sign-in, no key saved). On the GitHub step: whether the clone step showed before an
+    /// account, a probe profile added through the profile library when the step has none; refused (a failed part, no
+    /// sign-in, nothing deleted, the clone and AI parts not run) when GitHub was connected before or the step's profile
+    /// was there before the run (only a profile the probe seeded or the profile step's Next added in this run); then
+    /// Add GitHub Account clicked through its automation peer and the stub's device flow driven as the M8 sign-in run
+    /// does (<see cref="SignInDialog.QaOpened"/>: Sign In, the code shown, Open recorded, the dialog closed): the account on
+    /// the profile and listed on the step, <see cref="OnboardingModel.GitHubConnected"/>, the clone step shown right
+    /// after GitHub. On the clone step: the form's GitHub list loaded, its first listed repository picked (the stub's
+    /// local bare repositories under <see cref="GitHubStub.HostedClones"/>), the location <c>&lt;stateDir&gt;\onboarding-clone</c>
+    /// with the folder <c>o1e-clone</c>, the step's Clone clicked, and the outcome (waited for up to
+    /// <see cref="CloneLimit"/>); after Start using, the clone opened in a tab (pending), or the running clone adopted by
+    /// a Welcome tab. On the AI step (the provider's key the stub seeded removed first, in the memory store only): the
+    /// fake key typed into the key box and Save clicked: the box emptied, the key stored, and the memory keychain read
+    /// back and compared in memory (booleans only). At the end, the AI stub's and the hosting stub's request counters,
+    /// and the GitHub step's profile's Credential Manager records deleted (the sign-in stores the stub's token there;
+    /// also on the watchdog and crash paths, and once more when the sign-in dialog closes after those), with the count
+    /// left. Never a key, a token, a code or a path.
+    /// </para></item>
     /// <item><c>gate</c> (e.g. with <c>-HistqOnboarding auto</c>): once the launch's windows are open and the leftover
     /// sweep is done, what the launch gate did (show: an onboarding runs; markDone: OnboardingDone went from false to
     /// true; stay: neither within 3 s), whether a card shows, the demo tabs, the <c>demo-*</c> folders left in the
@@ -61,7 +89,9 @@ namespace Histq.App
     /// (INFO).</item>
     /// </list>
     /// Records ids, booleans, counts and timings only (no path, no git output). Exit 0 when every step ran, 1 otherwise,
-    /// 3 on the watchdog.
+    /// 3 on the watchdog. A part of the accounts section that could not run is recorded in it (<c>failedPart</c>,
+    /// <c>error</c>) and does not stop the walk or change the exit code, so the run's rows a-d stay graded; row e
+    /// grades it.
     /// </summary>
     internal sealed class QaOnboardingRun
     {
@@ -70,8 +100,16 @@ namespace Histq.App
         private const string Gate = "gate";
         private const string DownloadName = "Download Git for Windows";
         private const string SkipTitle = "Skip the onboarding?";
+        private const string AddAccountName = "Add GitHub Account";
+        private const string CloneParent = "onboarding-clone";
+        private const string CloneName = "o1e-clone";
 
-        private static readonly TimeSpan Watchdog = TimeSpan.FromMinutes(6);
+        private static readonly TimeSpan Watchdog = TimeSpan.FromMinutes(9);
+        private static readonly TimeSpan StepLimit = TimeSpan.FromSeconds(30);
+        private static readonly TimeSpan ListLimit = TimeSpan.FromSeconds(30);
+        private static readonly TimeSpan CloneLimit = TimeSpan.FromSeconds(60);
+        private static readonly TimeSpan OpenLimit = TimeSpan.FromSeconds(15);
+        private static readonly TimeSpan ShortLimit = TimeSpan.FromSeconds(5);
         private static readonly TimeSpan StartLimit = TimeSpan.FromSeconds(10);
         private static readonly TimeSpan GateLimit = TimeSpan.FromSeconds(3);
         private static readonly TimeSpan GitCheckLimit = TimeSpan.FromSeconds(30);
@@ -85,9 +123,32 @@ namespace Histq.App
         private readonly string _mode;
         private string _file = string.Empty;
         private string _onboardingFolder = string.Empty;
+        private string _stateRoot = string.Empty;
         private string _step = "load";
         private bool _doneAtLaunch;
         private int _finished;
+
+        /// <summary>The accounts section's record (null before the walk starts it).</summary>
+        private AccountsProbe? _accounts;
+
+        /// <summary>The clone step's form the section started its clone in, and the folder it clones to.</summary>
+        private CloneFormView? _cloneForm;
+
+        private string? _cloneFolder;
+
+        /// <summary>The GitHub step's profile the sign-in added its account to, and the store its token went to: its
+        /// records are deleted once (any thread; the id first, then the volatile store).</summary>
+        private Guid _signedProfile;
+
+        private volatile ICredentialStore? _signedCredentials;
+        private int _cleaned;
+
+        /// <summary>The profile ids as the walk began (null: the store was not read), and the profile the section
+        /// seeded: the sign-in runs only on a profile made during this run, so the clean-up never deletes the records
+        /// of a profile that was there before.</summary>
+        private HashSet<Guid>? _profilesAtStart;
+
+        private Guid? _seededProfile;
 
         private QaOnboardingRun(string mode) => _mode = mode;
 
@@ -103,6 +164,7 @@ namespace Histq.App
             BrowserLaunch.RecordOnly = true;
             _file = Path.Combine(paths.Root, "Probes", "onboarding.json");
             _onboardingFolder = Path.Combine(paths.Root, "Onboarding");
+            _stateRoot = paths.Root;
             _result.Mode = _mode is Walk or Gate ? _mode : null;
             _result.LaunchFlag = LaunchFlagKind(QaFlags.OnboardingFlag);
             if (!paths.IsStateDirMode)
@@ -257,10 +319,27 @@ namespace Histq.App
                 while (model.CanGoBack)
                     model.Back();
                 await SettleAsync(model);
+                // The steps the model shows now; the walk takes each expectation from it, and reads it again once the
+                // accounts section connected GitHub (the clone step joins right after it).
                 IReadOnlyList<OnboardingModel.Step> steps = model.Steps;
-                walk.StepList = [.. steps.Select(Id)];
+                walk.StepListAtStart = [.. steps.Select(Id)];
+                walk.StepList = walk.StepListAtStart;
+                walk.GitHubConnectedAtStart = model.GitHubConnected;
                 if (steps.Count < 2)
                     throw new StepFailed("the onboarding has fewer than two steps");
+                AccountsProbe accounts = AccountsFor();
+                lock (_gate)
+                {
+                    _accounts = accounts;
+                    walk.Accounts = accounts;
+                }
+
+                // Before any Next: the profile step's Next may add one. The store as it is now (LoadedAsync gives the
+                // first read's).
+                if (accounts.Enabled && await windows.ProfileLibrary.LoadedAsync() is not null
+                    && windows.ProfileLibrary.Store is { } before)
+                    _profilesAtStart = [.. before.Profiles.Select(profile => profile.Id)];
+
                 Step();
 
                 _step = "refusals-card";
@@ -273,7 +352,6 @@ namespace Histq.App
                 for (int i = 0; i < steps.Count - 1; i++)
                 {
                     OnboardingModel.Step here = steps[i];
-                    OnboardingModel.Step after = steps[i + 1];
                     if (model.IsEnded || model.Current != here)
                         throw new StepFailed($"the walk is not on {Id(here)}");
                     await SettleAsync(model);
@@ -285,6 +363,34 @@ namespace Histq.App
                         walk.Refusals.Add(await RefusalsAsync(window, model, windows, "tour"));
                     }
 
+                    if (accounts.Enabled)
+                    {
+                        if (here == OnboardingModel.Step.GitHub && !accounts.ConnectRan)
+                        {
+                            accounts.ConnectRan = true;
+                            await PartAsync(accounts, "github", () => ConnectAsync(window, model, windows, accounts));
+                            await SettleAsync(model);
+                            steps = StepsAfter(model, steps, i);
+                            walk.StepList = [.. steps.Select(Id)];
+                        }
+                        else if (here == OnboardingModel.Step.Clone && accounts.Clone is null
+                                 && !accounts.ConnectRefused)
+                        {
+                            accounts.Clone = new CloneProbe();
+                            await PartAsync(accounts, "clone", () => CloneAsync(window, model, accounts.Clone));
+                        }
+                        else if (here == OnboardingModel.Step.AI && accounts.AiKey is null && !accounts.ConnectRefused)
+                        {
+                            accounts.AiKey = new AIKeyProbe();
+                            await PartAsync(accounts, "ai", () => SaveKeyAsync(window, accounts.AiKey));
+                        }
+
+                        if (model.IsEnded || model.Current != here)
+                            throw new StepFailed($"the accounts section left {Id(here)}");
+                        await SettleAsync(model);
+                    }
+
+                    OnboardingModel.Step after = steps[i + 1];
                     walk.Actions.Add(await ActAsync(window, model, "next", model.Next, after));
                     await SettleAsync(model);
                     walk.Actions.Add(await ActAsync(window, model, "back", model.Back, here));
@@ -296,7 +402,17 @@ namespace Histq.App
                 Step();
 
                 _step = "finish";
+                walk.GitHubConnectedAtEnd = model.GitHubConnected;
+                // Where the section's clone is as the onboarding ends: waiting to open, or still running.
+                if (accounts.Clone is { } clone && _cloneForm is { } form && _cloneFolder is { } folder)
+                {
+                    clone.PendingAtEnd = model.PendingClones.Any(pending => SameFolder(pending, folder));
+                    clone.RunningAtEnd = form.IsBusy;
+                }
+
                 walk.Finish = await FinishAsync(window, model, windows);
+                if (accounts.Clone is { } cloned)
+                    await PartAsync(accounts, "opened", () => ClonedOpenedAsync(window, windows, cloned));
                 Step();
 
                 _step = "skipall";
@@ -308,6 +424,8 @@ namespace Histq.App
                 walk.GlobalConfigUnchanged = configBefore.present == configAfter.present
                     && string.Equals(configBefore.digest, configAfter.digest, StringComparison.Ordinal);
                 walk.BrowserLaunched = BrowserLaunch.Launched;
+                if (accounts.Enabled)
+                    accounts.Requests = Requests();
                 Step();
             }
             catch (Exception error)
@@ -315,6 +433,7 @@ namespace Histq.App
                 failure = Failure(error);
             }
 
+            await Task.Run(CleanupCredentials);
             windows.QaQuit();
             await Task.Run(() => Finish(failure, failure is null ? 0 : 1, "finished"));
         }
@@ -729,6 +848,439 @@ namespace Histq.App
                     .FirstOrDefault()
                 : null;
 
+        // The accounts section (task 6.2, O1 row e).
+
+        /// <summary>The section's record: enabled only with the GitHub stub (its GitHub kind), the AI stub and the
+        /// memory keychain, so no part of it can reach a real host, a provider or a stored key; else why not.</summary>
+        private static AccountsProbe AccountsFor()
+        {
+            string? skipped = !GitHubStub.IsEnabled
+                ? $"no {GitHubStub.Flag} YES"
+                : GitHubStub.Kind != HostingKind.GitHub
+                    ? "the hosting stub serves another host than GitHub"
+                    : !AIStub.IsEnabled
+                        ? "no -HistqAIStub YES"
+                        : !AIKeys.IsInMemory
+                            ? "no -HistqKeychain memory"
+                            : null;
+            return new AccountsProbe { Enabled = skipped is null, Skipped = skipped };
+        }
+
+        /// <summary>Runs one part of the section; a failure is recorded in the section (<c>failedPart</c> and its fixed
+        /// text or type) and the walk goes on, so rows a-d of the same run stay graded.</summary>
+        private async Task PartAsync(AccountsProbe probe, string part, Func<Task> run)
+        {
+            try
+            {
+                await run();
+            }
+            catch (Exception error)
+            {
+                lock (_gate)
+                {
+                    probe.FailedPart ??= part;
+                    probe.Error ??= error is StepFailed ? $"{part}: {error.Message}" : $"{part}: {error.GetType().Name}";
+                }
+            }
+        }
+
+        /// <summary>The model's step list once the section connected GitHub on step <paramref name="index"/>: the steps
+        /// up to it must be the ones walked.</summary>
+        private static IReadOnlyList<OnboardingModel.Step> StepsAfter(
+            OnboardingModel model, IReadOnlyList<OnboardingModel.Step> walked, int index)
+        {
+            IReadOnlyList<OnboardingModel.Step> now = model.Steps;
+            if (now.Count <= index + 1 || !now.Take(index + 1).SequenceEqual(walked.Take(index + 1)))
+                throw new StepFailed("the step list changed before the current step");
+            return now;
+        }
+
+        /// <summary>The GitHub step: the clone step hidden before, a probe profile when the step has none, then Add
+        /// GitHub Account and the stub's device flow as the M8 sign-in run drives it; the account on the profile and
+        /// on the step, and the clone step shown after GitHub.</summary>
+        private async Task ConnectAsync(MainWindow window, OnboardingModel model, WindowManager windows, AccountsProbe probe)
+        {
+            probe.CloneHiddenBefore = !model.Steps.Contains(OnboardingModel.Step.Clone);
+            probe.ConnectedBefore = model.GitHubConnected;
+            // Refused before anything changes: no sign-in, no seeded profile, nothing for the clean-up to delete.
+            if (probe.ConnectedBefore)
+                throw Refuse(probe, "GitHub was connected before the sign-in: the section signs in only on a profile "
+                    + "made in this run");
+            ProfileLibrary library = windows.ProfileLibrary;
+            // The store as it is now (LoadedAsync gives the first read's): the profile step's Next may have added one.
+            if (await library.LoadedAsync() is null || library.Store is not { } loaded)
+                throw new StepFailed("the profiles were not read");
+            if (OnboardingModel.GitHubProfile(loaded) is null)
+            {
+                Guid id;
+                do
+                {
+                    id = Guid.NewGuid();
+                }
+                while (id == QaFlags.PersistentProfileId);
+                var seeded = new Profile(
+                    "Onboarding probe", ProfileColors.Hexes[0], new ProfileIdentity("Histq QA", "qa@histq.invalid"), id: id);
+                _ = library.UpdateAsync(latest => latest.Upsert(seeded));
+                _seededProfile = id;
+                probe.ProfileSeeded = true;
+            }
+
+            if (library.Store is not { } store || OnboardingModel.GitHubProfile(store) is not { } profile)
+                throw new StepFailed("the GitHub step has no profile");
+            // Never the persistent QA profile's records, nor those of a profile that was there before the run: the
+            // clean-up deletes every record of this profile. A profile the probe seeded or the profile step's Next added
+            // in this run has a new id, so only this run's records can be under it.
+            if (profile.Id == QaFlags.PersistentProfileId)
+                throw Refuse(probe, "the GitHub step's profile is the persistent QA profile");
+            if (profile.Id != _seededProfile)
+            {
+                if (_profilesAtStart is not { } before)
+                    throw Refuse(probe, "the profiles were not read as the walk began: the section signs in only on a "
+                        + "profile made in this run");
+                if (before.Contains(profile.Id))
+                    throw Refuse(probe, "the GitHub step's profile existed before the run: the section signs in only "
+                        + "on a profile made in this run");
+            }
+
+            _signedProfile = profile.Id;
+            _signedCredentials = library.Credentials;
+
+            HostingAddKind kind = HostingAddKind.All.First(each => each.Kind == HostingKind.GitHub
+                && string.Equals(each.Host, "github.com", StringComparison.OrdinalIgnoreCase));
+            if (!kind.CanSignIn)
+                throw new StepFailed("this build has no GitHub client id: its sign-in is not offered");
+            Button? add = null;
+            if (!await UntilAsync(() => (add = ShownNamed(window, AddAccountName) as Button) is { IsEnabled: true },
+                    ShortLimit))
+                throw new StepFailed("Add GitHub Account is not shown");
+
+            long start = Stopwatch.GetTimestamp();
+            SignInDialog? dialog = null;
+            bool opened = false;
+            Action<SignInDialog> made = shown =>
+            {
+                dialog = shown;
+                shown.Opened += (_, _) => opened = true;
+            };
+            SignInDialog.QaOpened += made;
+            try
+            {
+                probe.AddClicked = Invoke(add!);
+                probe.DialogOpened = await UntilAsync(() => opened, StepLimit);
+            }
+            finally
+            {
+                SignInDialog.QaOpened -= made;
+            }
+
+            if (dialog is not { } signIn || !probe.DialogOpened)
+                throw new StepFailed("the Add Account dialog did not open");
+            try
+            {
+                if (!signIn.QaSignInEnabled)
+                    throw new StepFailed("Sign In is not enabled");
+                signIn.QaSignIn();
+                await UntilAsync(() => signIn.QaUserCodeShown || signIn.QaClosed || signIn.QaErrorText is not null,
+                    StepLimit);
+                if (signIn.QaErrorText is not null)
+                    throw new StepFailed("the Add Account dialog showed an error before the code");
+                probe.UserCodeShown = signIn.QaUserCodeShown;
+                if (signIn.QaUserCodeShown)
+                {
+                    int recordedBefore = BrowserLaunch.Recorded.Count;
+                    signIn.QaOpen();
+                    // The Click may be raised on a later turn.
+                    probe.OpenRecorded = await UntilAsync(
+                        () => BrowserLaunch.Recorded.Skip(recordedBefore)
+                            .Contains(GitHubStub.VerificationUri, StringComparer.Ordinal),
+                        TimeSpan.FromSeconds(2));
+                }
+
+                await UntilAsync(() => signIn.QaClosed || signIn.QaErrorText is not null, StepLimit);
+                if (signIn.QaErrorText is not null)
+                    throw new StepFailed("the Add Account dialog showed an error");
+                probe.DialogClosed = signIn.QaClosed;
+            }
+            finally
+            {
+                if (!signIn.QaClosed)
+                    signIn.Hide();
+                // The watchdog (or a crash) cleaned up while the dialog ran: a token stored since is deleted too.
+                if (Volatile.Read(ref _finished) == 1)
+                    await Task.Run(DeleteSignedCredentials);
+            }
+
+            Guid profileId = profile.Id;
+            probe.SignedIn = await UntilAsync(
+                () => library.Store?.ProfileById(profileId)?.AccountForHost("github.com") is not null, StepLimit);
+            probe.SignInMs = Ms(start);
+            // The step lists it once the model's Changed refreshed the body.
+            probe.AccountListed = await UntilAsync(() => ShownMatching(window, AccountRowName()), ShortLimit);
+            probe.GitHubConnected = model.GitHubConnected;
+            IReadOnlyList<OnboardingModel.Step> steps = model.Steps;
+            int github = IndexOf(steps, OnboardingModel.Step.GitHub);
+            int clone = IndexOf(steps, OnboardingModel.Step.Clone);
+            probe.CloneShownAfter = clone >= 0;
+            probe.CloneAfterGitHub = github >= 0 && clone == github + 1;
+        }
+
+        /// <summary>Marks the section refused (its later parts do not run) and returns the failure to throw.</summary>
+        private static StepFailed Refuse(AccountsProbe probe, string message)
+        {
+            probe.ConnectRefused = true;
+            return new StepFailed($"refused: {message}");
+        }
+
+        /// <summary>The clone step: the form's GitHub list, its first listed repository picked, a folder of the state
+        /// folder, the step's Clone clicked, and its outcome (or still running after <see cref="CloneLimit"/>).</summary>
+        private async Task CloneAsync(MainWindow window, OnboardingModel model, CloneProbe probe)
+        {
+            // The card's: the step's body made it as it showed.
+            CloneFormView form = model.CloneForm();
+            probe.SourceGitHub = form.QaIsGitHubSource;
+            long listStart = Stopwatch.GetTimestamp();
+            probe.ListLoaded = await UntilAsync(() => form.QaListLoaded, ListLimit);
+            probe.ListMs = Ms(listStart);
+            probe.ListState = form.QaListState;
+            if (!probe.ListLoaded)
+                throw new StepFailed("the account's repository list did not load");
+            HostingAccount? account = form.QaListAccount;
+            probe.Listed = form.QaListed.Count;
+            await UntilAsync(() => form.QaShownRepos.Count > 0, ShortLimit);
+            IReadOnlyList<HostedCloneRepository> shown = form.QaShownRepos;
+            probe.Shown = shown.Count;
+            HostedCloneRepository first = shown.FirstOrDefault(repo =>
+                    account is null || CloneRepos.CloneRefusal(repo.CloneURL, account) is null)
+                ?? throw new StepFailed("the list shows no repository that can be cloned");
+            probe.PickedIsHosted = first.CloneURL.StartsWith(GitHubStub.HostedClones + @"\", StringComparison.Ordinal);
+            form.QaPickRepo(first);
+            probe.PickTaken = form.QaPickedId == first.Id;
+
+            string parent = Path.Combine(_stateRoot, CloneParent);
+            await Task.Run(() => Directory.CreateDirectory(parent));
+            form.QaSetLocation(parent, CloneName);
+            _cloneForm = form;
+            _cloneFolder = Path.Combine(parent, CloneName);
+            Button? clone = null;
+            probe.CloneEnabled = await UntilAsync(
+                () => (clone = ShownNamed(window, "Clone") as Button) is { IsEnabled: true }, ShortLimit);
+            if (!probe.CloneEnabled)
+                throw new StepFailed("the clone step's Clone is not enabled");
+
+            long start = Stopwatch.GetTimestamp();
+            probe.Started = Invoke(clone!) && await UntilAsync(() => form.IsBusy || form.QaOutcome is not null, ShortLimit);
+            if (!probe.Started)
+                throw new StepFailed("the clone did not start");
+            probe.Finished = await UntilAsync(() => form.QaOutcome is not null, CloneLimit);
+            probe.Outcome = form.QaOutcome;
+            probe.ElapsedMs = probe.Finished ? Ms(start) : null;
+            probe.RunningAtStep = form.IsBusy;
+            string folder = _cloneFolder;
+            probe.PendingAtStep = model.PendingClones.Any(pending => SameFolder(pending, folder));
+        }
+
+        /// <summary>After Start using: the clone that went through opened in a tab (and is in the recent repos), or
+        /// the one still running went on in a Welcome tab, which opens it once it is done.</summary>
+        private async Task ClonedOpenedAsync(MainWindow window, WindowManager windows, CloneProbe probe)
+        {
+            if (_cloneForm is not { } form || _cloneFolder is not { } folder)
+                return;
+            bool Opened() => window.Tabs.Tabs.Any(tab => tab.Path is { } path && SameFolder(path, folder));
+            long start = Stopwatch.GetTimestamp();
+            if (probe.PendingAtEnd)
+            {
+                probe.OpenedInTab = await UntilAsync(Opened, OpenLimit);
+                probe.OpenMs = probe.OpenedInTab ? Ms(start) : null;
+                probe.InRecents = windows.RecentRepos.Paths.Any(path => SameFolder(path, folder));
+                return;
+            }
+
+            if (!probe.RunningAtEnd)
+                return;
+            // AdoptWelcomeClone selects the Welcome tab it hands the form to.
+            probe.AdoptedByWelcome = window.Tabs.SelectedTabId is { } selected
+                && window.Tabs.Tabs.FirstOrDefault(tab => tab.Id == selected) is { Path: null, IsDemo: false }
+                && ReferenceEquals(window.QaWelcomeIfAny(selected)?.Form, form);
+            if (!probe.AdoptedByWelcome)
+            {
+                // It ended between the check and Start using: then the onboarding opened it as a pending clone.
+                probe.OpenedInTab = await UntilAsync(Opened, OpenLimit);
+                probe.OpenMs = probe.OpenedInTab ? Ms(start) : null;
+                return;
+            }
+
+            probe.OpenedAfterAdoption = await UntilAsync(Opened, CloneLimit);
+            probe.OpenMs = probe.OpenedAfterAdoption ? Ms(start) : null;
+        }
+
+        /// <summary>The AI step: the provider's seeded key removed (memory store only), the fake key typed into the key
+        /// box and Save clicked; the box emptied, the key stored, and the memory store read back and compared in
+        /// memory.</summary>
+        private static async Task SaveKeyAsync(MainWindow window, AIKeyProbe probe)
+        {
+            probe.MemoryKeychain = AIKeys.IsInMemory;
+            // The section runs only with the memory store; never remove or write a real key.
+            if (!AIKeys.IsInMemory)
+                throw new StepFailed("the AI key store is not the memory one");
+            AISetup setup = AISetup.Shared;
+            probe.ShowFeatures = setup.ShowFeatures;
+            if (!setup.ShowFeatures)
+                setup.SetShowFeatures(true);
+            AIProvider provider = setup.Provider;
+            if (!provider.RequiresApiKey)
+            {
+                provider = AIProviders.All.First(each => each.RequiresApiKey);
+                setup.SetProvider(provider);
+                probe.ProviderSet = true;
+            }
+
+            probe.Provider = provider.RawValue;
+            probe.KeysLoaded = await UntilAsync(() => setup.KeysLoaded, StepLimit);
+            if (!probe.KeysLoaded)
+                throw new StepFailed("the AI keys were not read");
+            // The stub seeded the fake key for every provider: removed first, so the box shows and the save is real.
+            await setup.RemoveKeyAsync(provider);
+            probe.KeyGoneBeforeSave = await AIKeys.KeyAsync(provider) is null;
+
+            PasswordBox? shownBox = null;
+            probe.KeyBoxShown = await UntilAsync(() => (shownBox = ShownKeyBox(window)) is not null, ShortLimit);
+            if (shownBox is not { } box)
+                throw new StepFailed("the AI step's key box is not shown");
+            box.Password = AIStub.FakeKey;
+            Button? save = null;
+            probe.SaveEnabled = await UntilAsync(() => (save = ShownButton(window, "Save")) is { IsEnabled: true },
+                FrameLimit);
+            if (!probe.SaveEnabled)
+            {
+                box.Password = string.Empty;
+                throw new StepFailed("the AI step's Save is not enabled");
+            }
+
+            long start = Stopwatch.GetTimestamp();
+            probe.SaveClicked = Invoke(save!);
+            // The Click may be raised on a later turn; Save empties the box before it awaits.
+            probe.KeyBoxEmptied = await UntilAsync(() => box.Password.Length == 0, FrameLimit);
+            probe.Saved = await UntilAsync(
+                () => setup.KeyStored.TryGetValue(provider, out bool stored) && stored, StepLimit);
+            probe.SaveMs = probe.Saved ? Ms(start) : null;
+            await QaTabProbes.FramesAsync(1);
+            probe.SavedShown = ShownNamed(window, "API key saved") is not null;
+            // Compared in memory; only the boolean is kept.
+            probe.KeyStoredInMemoryKeychain = AIKeys.IsInMemory
+                && string.Equals(await AIKeys.KeyAsync(provider), AIStub.FakeKey, StringComparison.Ordinal);
+        }
+
+        /// <summary>The stubs' request counters at the end of the run.</summary>
+        private static RequestsProbe Requests() => new()
+        {
+            AiAnswered = AIStub.Answered,
+            AiNonStub = AIStub.NonStub,
+            HostingAnswered = GitHubStub.Ledger.Answered,
+            HostingNonStub = GitHubStub.Ledger.NonStub,
+            HostingRefused = GitHubStub.Ledger.Refused,
+            HostingBypassed = GitHubStub.Ledger.Bypassed,
+            ForeignToken = GitHubStub.Ledger.ForeignToken,
+            BrowserLaunched = BrowserLaunch.Launched,
+        };
+
+        /// <summary>Deletes the Credential Manager records of the profile the sign-in added its account to (once, any
+        /// thread, every exit path): Credential Manager is per Windows user, so nothing of a stub run may stay. Records
+        /// the count deleted and left.</summary>
+        private void CleanupCredentials()
+        {
+            if (_signedCredentials is null || Interlocked.Exchange(ref _cleaned, 1) == 1)
+                return;
+            DeleteSignedCredentials();
+        }
+
+        /// <summary>Deletes the signed profile's records and records the counts (any thread; also run again once the
+        /// sign-in dialog closed after the watchdog's clean-up).</summary>
+        private void DeleteSignedCredentials()
+        {
+            if (_signedCredentials is not { } credentials)
+                return;
+            Guid id = _signedProfile;
+            int? deleted = null;
+            int? left = null;
+            int? win32 = null;
+            try
+            {
+                deleted = credentials.DeleteProfile(id);
+                left = credentials.List().Count(target => target.ProfileId == id);
+            }
+            catch (Win32Exception error)
+            {
+                win32 = error.NativeErrorCode;
+            }
+
+            lock (_gate)
+            {
+                if (_accounts is { } accounts)
+                {
+                    accounts.CredentialsDeleted = deleted;
+                    accounts.CredentialsLeft = left;
+                    accounts.CleanupWin32Error = win32;
+                }
+            }
+        }
+
+        /// <summary>An account row of the GitHub step (its automation name, AccountRow).</summary>
+        private static Regex AccountRowName() => new(", connected$", RegexOptions.CultureInvariant);
+
+        private static int IndexOf(IReadOnlyList<OnboardingModel.Step> steps, OnboardingModel.Step step)
+        {
+            for (int i = 0; i < steps.Count; i++)
+            {
+                if (steps[i] == step)
+                    return i;
+            }
+
+            return -1;
+        }
+
+        /// <summary>The AI step's key box when it shows.</summary>
+        private static PasswordBox? ShownKeyBox(MainWindow window) =>
+            CardOf(window) is { } card
+                ? Descendants(card).OfType<PasswordBox>().FirstOrDefault(box => IsShown(box, card))
+                : null;
+
+        /// <summary>A shown button of the card whose content is <paramref name="text"/> (Settings rows' buttons have no
+        /// automation name).</summary>
+        private static Button? ShownButton(MainWindow window, string text) =>
+            CardOf(window) is { } card
+                ? Descendants(card).OfType<Button>().FirstOrDefault(button =>
+                    button.Content is string content && string.Equals(content, text, StringComparison.Ordinal)
+                    && IsShown(button, card))
+                : null;
+
+        private static bool SameFolder(string a, string b)
+        {
+            try
+            {
+                return string.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(a)),
+                    Path.TrimEndingDirectorySeparator(Path.GetFullPath(b)), StringComparison.OrdinalIgnoreCase);
+            }
+            catch (Exception error) when (error is ArgumentException or NotSupportedException or PathTooLongException)
+            {
+                return false;
+            }
+        }
+
+        /// <summary>Polls <paramref name="done"/> (on the UI thread) until it holds or <paramref name="limit"/>
+        /// passed; whether it held.</summary>
+        private static async Task<bool> UntilAsync(Func<bool> done, TimeSpan limit)
+        {
+            long start = Stopwatch.GetTimestamp();
+            while (!done())
+            {
+                if (Stopwatch.GetElapsedTime(start) >= limit)
+                    return false;
+                await Task.Delay(50);
+            }
+
+            return true;
+        }
+
         // Helpers.
 
         /// <summary>Clicks <paramref name="button"/> through its automation peer (as UI Automation's Invoke does);
@@ -946,6 +1498,8 @@ namespace Histq.App
         {
             if (Interlocked.Exchange(ref _finished, 1) == 1)
                 return;
+            // The watchdog and crash paths too: the sign-in's token never stays in Credential Manager.
+            CleanupCredentials();
             try
             {
                 lock (_gate)
@@ -964,6 +1518,8 @@ namespace Histq.App
                 Trace.WriteLine($"Histq: {Path.GetFileName(_file)} not written: {failure.GetType().Name}");
             }
 
+            // Best effort: a token the sign-in stored while the file was written (a watchdog mid-sign-in).
+            DeleteSignedCredentials();
             Environment.Exit(code);
         }
 
@@ -1077,7 +1633,17 @@ namespace Histq.App
         private sealed class WalkProbe
         {
             public string? StartStep { get; set; }
+
+            /// <summary>The steps shown as the walk began (before the accounts section).</summary>
+            public List<string>? StepListAtStart { get; set; }
+
+            /// <summary>The steps as walked: the expected actions follow it.</summary>
             public List<string>? StepList { get; set; }
+
+            /// <summary><see cref="OnboardingModel.GitHubConnected"/> as the walk began and before Start using (row c
+            /// grades the clone step's place in the step lists against them).</summary>
+            public bool? GitHubConnectedAtStart { get; set; }
+            public bool? GitHubConnectedAtEnd { get; set; }
             public List<ActionProbe> Actions { get; set; } = [];
             public List<RefusalProbe> Refusals { get; set; } = [];
             public GitProbe? Git { get; set; }
@@ -1087,6 +1653,110 @@ namespace Histq.App
             public bool GlobalConfigPresent { get; set; }
             public bool? GlobalConfigUnchanged { get; set; }
             public int? BrowserLaunched { get; set; }
+            public AccountsProbe? Accounts { get; set; }
+        }
+
+        /// <summary>The accounts section (task 6.2, O1 row e).</summary>
+        private sealed class AccountsProbe
+        {
+            public bool Enabled { get; set; }
+
+            /// <summary>Why the section did not run (a fixed text); null when it ran.</summary>
+            public string? Skipped { get; set; }
+
+            /// <summary>The first part that could not run, and its fixed text or exception type.</summary>
+            public string? FailedPart { get; set; }
+            public string? Error { get; set; }
+
+            [JsonIgnore]
+            public bool ConnectRan { get; set; }
+
+            /// <summary>The GitHub part refused to sign in (connected before, or a profile that was there before the
+            /// run): the clone and AI parts do not run.</summary>
+            [JsonIgnore]
+            public bool ConnectRefused { get; set; }
+
+            public bool CloneHiddenBefore { get; set; }
+            public bool ConnectedBefore { get; set; }
+            public bool ProfileSeeded { get; set; }
+            public bool AddClicked { get; set; }
+            public bool DialogOpened { get; set; }
+            public bool UserCodeShown { get; set; }
+            public bool OpenRecorded { get; set; }
+            public bool DialogClosed { get; set; }
+            public bool SignedIn { get; set; }
+            public double? SignInMs { get; set; }
+            public bool AccountListed { get; set; }
+            public bool GitHubConnected { get; set; }
+            public bool CloneShownAfter { get; set; }
+            public bool CloneAfterGitHub { get; set; }
+            public CloneProbe? Clone { get; set; }
+            public AIKeyProbe? AiKey { get; set; }
+            public RequestsProbe? Requests { get; set; }
+            public int? CredentialsDeleted { get; set; }
+            public int? CredentialsLeft { get; set; }
+            public int? CleanupWin32Error { get; set; }
+        }
+
+        /// <summary>The clone step's clone and where it went.</summary>
+        private sealed class CloneProbe
+        {
+            public bool SourceGitHub { get; set; }
+            public bool ListLoaded { get; set; }
+            public double? ListMs { get; set; }
+            public string? ListState { get; set; }
+            public int Listed { get; set; }
+            public int Shown { get; set; }
+            public bool PickedIsHosted { get; set; }
+            public bool PickTaken { get; set; }
+            public bool CloneEnabled { get; set; }
+            public bool Started { get; set; }
+            public bool Finished { get; set; }
+
+            /// <summary>The outcome's kind (Cloned, Failed, Stopped); null while it runs.</summary>
+            public string? Outcome { get; set; }
+            public double? ElapsedMs { get; set; }
+            public bool RunningAtStep { get; set; }
+            public bool PendingAtStep { get; set; }
+            public bool PendingAtEnd { get; set; }
+            public bool RunningAtEnd { get; set; }
+            public bool OpenedInTab { get; set; }
+            public bool InRecents { get; set; }
+            public bool AdoptedByWelcome { get; set; }
+            public bool OpenedAfterAdoption { get; set; }
+            public double? OpenMs { get; set; }
+        }
+
+        /// <summary>The AI step's key: booleans only, never the key.</summary>
+        private sealed class AIKeyProbe
+        {
+            public bool MemoryKeychain { get; set; }
+            public string? Provider { get; set; }
+            public bool ProviderSet { get; set; }
+            public bool ShowFeatures { get; set; }
+            public bool KeysLoaded { get; set; }
+            public bool KeyGoneBeforeSave { get; set; }
+            public bool KeyBoxShown { get; set; }
+            public bool SaveEnabled { get; set; }
+            public bool SaveClicked { get; set; }
+            public bool KeyBoxEmptied { get; set; }
+            public bool Saved { get; set; }
+            public double? SaveMs { get; set; }
+            public bool SavedShown { get; set; }
+            public bool KeyStoredInMemoryKeychain { get; set; }
+        }
+
+        /// <summary>The stubs' request counters (non-nullable: a 0 is written).</summary>
+        private sealed class RequestsProbe
+        {
+            public long AiAnswered { get; set; }
+            public long AiNonStub { get; set; }
+            public int HostingAnswered { get; set; }
+            public int HostingNonStub { get; set; }
+            public int HostingRefused { get; set; }
+            public int HostingBypassed { get; set; }
+            public int ForeignToken { get; set; }
+            public int BrowserLaunched { get; set; }
         }
 
         /// <summary>The launch gate.</summary>
@@ -1122,6 +1792,15 @@ namespace Histq.App
             public GateProbe? Gate { get; set; }
             public List<string> Stages { get; set; } = [];
         }
+    }
+
+    /// <summary>What the onboarding probe reads of a window's Welcome tabs.</summary>
+    public sealed partial class MainWindow
+    {
+        /// <summary>The state of Welcome tab <paramref name="tabId"/> when it has one; never makes one (unlike
+        /// <see cref="WelcomeFor"/>). UI thread.</summary>
+        internal global::Histq.App.Welcome.WelcomeState? QaWelcomeIfAny(Guid tabId) =>
+            _welcomes.TryGetValue(tabId, out global::Histq.App.Welcome.WelcomeState? state) ? state : null;
     }
 }
 #endif

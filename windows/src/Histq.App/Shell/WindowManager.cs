@@ -1627,7 +1627,9 @@ internal sealed partial class WindowManager
             closeDemo: () => CloseDemoTab(window),
             end: () => _ = EndOnboarding(window),
             confirmSkipAll: () => ConfirmSkipOnboardingAsync(window),
-            leftoverSweep: LeftoverSweep);
+            leftoverSweep: LeftoverSweep,
+            cloneRequest: closed => CloneRequest(window, closed),
+            finishClone: (outcome, keep) => FinishOnboardingClone(window, outcome, keep));
         window.Onboarding = onboarding;
         onboarding.Start(step, stop);
     }
@@ -1635,23 +1637,50 @@ internal sealed partial class WindowManager
     /// <summary>
     /// Ends <paramref name="window"/>'s onboarding without marking it done (its Finish and Skip mark it first, then
     /// call this; WindowModel.endOnboarding, WindowModel.swift 2213 at dc864cb): the demo tab closes, then its
-    /// repository is removed off the UI thread, and the shown tab takes the keyboard back. Nothing when none runs.
-    /// Returns the demo's removal (completed when none runs). UI thread.
+    /// repository is removed off the UI thread; the clone step's clones open (the Mac's close() opens its
+    /// pendingClones), a clone still running goes on in a Welcome tab (<see cref="MainWindow.AdoptWelcomeClone"/>, the
+    /// Mac's adoptWelcome), and the shown tab takes the keyboard back. Nothing when none runs. Returns the demo's
+    /// removal (completed when none runs). UI thread.
     /// </summary>
     internal Task EndOnboarding(MainWindow window) => EndOnboarding(window, closing: false);
 
     /// <summary><see cref="EndOnboarding(MainWindow)"/>; <paramref name="closing"/>: the window is about to close, so
     /// no tab takes the keyboard. Returns the demo's removal (<see cref="OnboardingModel.DiscardDemo"/>; completed when
-    /// none runs).</summary>
+    /// none runs). Closing, nothing opens and a clone still running in the clone step stops (the Mac's
+    /// endOnboarding(openingQueued: false)).</summary>
     private Task EndOnboarding(MainWindow window, bool closing)
     {
         if (window.Onboarding is not { } onboarding)
             return Task.CompletedTask;
         Task removal = onboarding.DiscardDemo();
+        bool open = !closing && !_quitting && _windows.Contains(window);
+        // Before the card goes: the running clone's form leaves the card's tree and the model's handler.
+        (IReadOnlyList<string> clones, CloneFormView? running) = onboarding.Release(handOver: open);
         window.Onboarding = null;
-        if (!closing && _windows.Contains(window))
-            window.FocusShownTab();
+        if (!open)
+            return removal;
+        foreach (string folder in clones)
+            OpenRepo(window, folder);
+        // After the clones: one opened in the selected Welcome tab never takes the running clone's tab.
+        if (running is not null)
+            window.AdoptWelcomeClone(running);
+        window.FocusShownTab();
         return removal;
+    }
+
+    /// <summary>A clone of <paramref name="window"/>'s onboarding ended (its clone step; the Mac's welcome.open
+    /// during the onboarding): handled as the Clone dialog's (<see cref="FinishClone"/>, its toasts), but a clone that
+    /// went through goes into the recent repos at once and to <paramref name="keep"/>, to open when the onboarding
+    /// ends. Nothing once the window closed. UI thread.</summary>
+    internal void FinishOnboardingClone(MainWindow window, CloneOutcome outcome, Action<string> keep)
+    {
+        if (_quitting || !_windows.Contains(window))
+            return;
+        FinishClone(window, outcome, folder =>
+        {
+            keep(folder);
+            _ = AddRecentAsync(folder);
+        });
     }
 
     /// <summary>
