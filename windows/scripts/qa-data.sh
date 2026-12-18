@@ -1392,14 +1392,14 @@
 #       "powershell.exe" with exactly ["-NoExit"] as INFO-PASS when Windows Terminal is not found; anything else fails;
 #       workingDirectoryIsRepo true), the same for the folder whose name holds ";" (semicolonLaunch: the folder never
 #       reaches argv), recordOnly true and launchesTried 0. altChord (M12 task 3.3, real keys sent with SendInput, the
-#       window in front): foreground true, keysSent true, releasesSeen true (each chord's Alt and Ctrl read up before
+#       window in front: the probe brings Histq to the front itself, M13 task 3.3): foreground true, keysSent true, releasesSeen true (each chord's Alt and Ctrl read up before
 #       the menu is watched for 0.6 s), logoFocused true (no text, no terminal page); Ctrl+Alt+T (Alt pressed first,
 #       released last) launched (ctrlAltTLaunched true) with no app menu after the Alt release (menuOpenAfterCtrlAltT
 #       false; this row also passes without the M12 task 3.3 fix: Ctrl's own key down clears the lone Alt); Alt+F5 (combo
 #       "Alt+F5", refusal null) given to Next Tab resolves to nextTab, its press moves the shown tab (before != after,
 #       neither "-1") and its Alt release opens no app menu (menuOpenAfterAltF5 false); a lone Alt press and release
-#       opens it (loneAltMenuOpened true). A missing or empty section fails. INFO: unbound (the
-#       commands with no default key), steps. Prints every row, then "check-shortcuts: PASS|FAIL"; exits 1 on any FAIL
+#       opens it (loneAltMenuOpened true). A missing or empty section fails. checkForUpdates is listed as unbound
+#       (M13 task 3.2: shown, no default key). INFO: unbound (the commands with no default key), steps. Prints every row, then "check-shortcuts: PASS|FAIL"; exits 1 on any FAIL
 #       or a missing or unreadable file, 2 on bad arguments.
 #       The VM run (task 3.4; M12 task 3.2 adds the repo): a QA build; a fresh state folder with preferences.json
 #       {"autoFetchMinutes":0}; a fresh fx-ops copy; Histq launched with -HistqStateDir <state> -HistqOpen <fx-ops>
@@ -1631,6 +1631,25 @@
 #       -HistqGitHubStub YES -HistqWelcomeCloneURL file:///C:/HistqQA/data/m12-w1/remote.git -HistqWelcomeFolderName
 #       w1-clone -HistqWelcomeProbe all (optionally -HistqWelcomeRepoQuery dotfiles). Exit 0 when every step ran, 1
 #       otherwise, 2 refused, 3 watchdog. Fetch <state>\Probes, grade it here.
+#   windows/scripts/qa-data.sh check-update <dir>
+#       Grades a -HistqUpdateProbe all run (QaUpdateRun in windows/src/Histq.App/Debug/QaUpdateRun.cs, M13 gate U0):
+#       the update.json in <dir> or <dir>/Probes (or a file literally named "Probes\update.json"; a file path is taken
+#       as it is). Needs a readable JSON object, not refused, ok true, exit 0 and no failed step. The probe records
+#       whether -HistqFakeUpdate was given (fake) and this grades the matching case, printing which. A QA build never
+#       builds an update source, so launch.enabled is false in both cases (no source built).
+#       fake true: the updater is Ready with "9.9.9" (state Ready, available, pendingVersion 9.9.9), Help's title reads
+#       "Install Update and Relaunch", the Update button shows in the first drawn frame (button.shownAfterFrame; its
+#       width > 0) with the tooltip "Install Histq 9.9.9", About's Updates line shows the update ("Update available:
+#       9.9.9"), the button's click was invoked and its call took under 100 ms (the click reacts in the same frame; the
+#       restart itself is U1 b). INFO: Help's enabled flag and tooltip (a QA build has no source, so the item is
+#       greyed), shownAtSettle, the click's callMs and frameMs.
+#       fake false: not available (state Idle), Help's title "Check for Updates…", the item greyed with the tooltip
+#       "Updates are off in this build.", the Update button hidden (at once and after a frame), About's line the same
+#       off text, no click.
+#       Prints each check, then "check-update: PASS|FAIL"; exits 1 on any FAIL or a missing or unreadable file, 2 on
+#       bad arguments. The VM run (task 3.4): a QA build, a fresh state folder, Histq launched with -HistqStateDir
+#       <state> -HistqUpdateProbe all, once with -HistqFakeUpdate and once without. Exit 0 when every step ran, 1
+#       otherwise, 2 refused, 3 watchdog. Fetch <state>\Probes, grade it here.
 #   windows/scripts/qa-data.sh exit-m10-plan [results-dir]
 #       Prints the M10 exit run for the Windows VM (default results-dir ~/Downloads/HistqQA-probes/m10/exit): the First
 #       line, Setup (S1 the lock, S2 the VM's status, S3 du of C:\HistqQA and C:\Build\Histq, the Histq processes
@@ -1858,6 +1877,7 @@ usage() {
     "| check-graph <dir> [--worktree <folder>] | check-onboarding <json|dir> <a|b|c|d|e|f> [show|markDone|stay]" \
     "| check-tour <json|dir> [--tour-id <id>]" \
     "| m12-w1 <out> | check-welcome <json|dir>" \
+    "| check-update <dir>" \
     "| check-rows <fixture> <rows.json> | check-scroll <scroll.json|diffscroll.json> | dump <n> [out]" \
     "| check <spike.json> [n] | exit-m4 <results-dir> | exit-m4-plan [results-dir]" \
     "| exit-m5 <results-dir> | exit-m5-plan [results-dir] | exit-m6 <results-dir> | exit-m6-plan [results-dir]" \
@@ -10349,6 +10369,8 @@ row(graded == total and resolved_ok == total,
 unbound = probe.get("unbound", MISSING)
 listed = ", ".join(v(u, 40) for u in unbound) if isinstance(unbound, list) else show(unbound)
 print(f"INFO  unbound (no default key): {listed}")
+row(isinstance(unbound, list) and "checkForUpdates" in unbound,
+    f"checkForUpdates is shown and has no default key (listed as unbound): {listed}")
 
 
 def keyed(key, table, context):
@@ -12080,6 +12102,127 @@ else:
     equals(c, "entries", 2, "init withFile: only keep.txt and .git")
 info("the Clone dialog regression (M11's clonedialog row over sshd) is W1's separate row")
 end()
+PY
+}
+
+check_update() {
+  [ $# -eq 1 ] || usage
+  [ -e "$1" ] || die "no such file or folder: $1"
+  python3 -I - "$1" <<'PY'
+import json
+import os
+import re
+import sys
+
+target = sys.argv[1]
+MISSING = object()
+failed = False
+OFF = "Updates are off in this build."
+INSTALL = "Install Update and Relaunch"
+CHECK = "Check for Updates\u2026"
+
+
+def v(value, limit=300):
+    """A VM value as printed (null for none): control characters blanked, at most <limit> characters."""
+    text = "null" if value is None else re.sub(r"[\x00-\x1f\x7f]", " ", str(value))
+    return text if len(text) <= limit else text[:limit] + "..."
+
+
+def show(value):
+    if value is MISSING:
+        return "missing"
+    if value is None or isinstance(value, (bool, int, float)):
+        return json.dumps(value)
+    return v(value, 80) if isinstance(value, str) else type(value).__name__
+
+
+def row(ok, text):
+    global failed
+    print(f"{'PASS' if ok else 'FAIL'}  {text}")
+    failed |= not ok
+
+
+def get(obj, key):
+    return obj.get(key, MISSING) if isinstance(obj, dict) else MISSING
+
+
+def number(x):
+    return isinstance(x, (int, float)) and not isinstance(x, bool)
+
+
+def equals(obj, key, want, label):
+    got = get(obj, key)
+    ok = got is want if isinstance(want, bool) or want is None else (got == want and not isinstance(got, bool))
+    row(ok, f"{label}: {key} {json.dumps(want, ensure_ascii=False)}: {show(got)}")
+
+
+name = "update.json"
+if os.path.isfile(target):
+    path = target
+else:
+    path = next((p for p in (os.path.join(target, name), os.path.join(target, "Probes", name),
+                             os.path.join(target, "Probes\\" + name)) if os.path.isfile(p)), None)
+probe = None
+if path is not None:
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            probe = json.load(f)
+    except (OSError, ValueError):
+        probe = None
+if not isinstance(probe, dict):
+    print(f"FAIL  {v(target)} is or holds a readable {name} object (or Probes/{name})")
+    print("check-update: FAIL")
+    sys.exit(1)
+
+refused = get(probe, "refused")
+row(refused is False, f"not refused: {show(refused)} {v(probe.get('refusal')) if refused is True else ''}".rstrip())
+if refused is not True:
+    equals(probe, "mode", "all", "run")
+    steps = get(probe, "failedSteps")
+    row(get(probe, "ok") is True and get(probe, "exit") == 0 and steps == [],
+        f"run: ok true, exit 0, no failed step: ok {show(get(probe, 'ok'))}, exit {show(get(probe, 'exit'))},"
+        f" failedSteps {v(json.dumps(steps)) if steps is not MISSING else 'missing'},"
+        f" errors {v(json.dumps(probe.get('errors')))}")
+    fake = get(probe, "fake")
+    row(isinstance(fake, bool), f"fake recorded: {show(fake)}")
+    print(f"INFO  graded case: {'-HistqFakeUpdate' if fake is True else 'no fake update'}")
+    launch, button, help_, about, click = (get(probe, k) for k in ("launch", "button", "help", "about", "click"))
+    for label, obj in (("launch", launch), ("button", button), ("help", help_), ("about", about), ("click", click)):
+        row(isinstance(obj, dict), f"{label}: an object: {show(obj)}")
+    equals(launch, "enabled", False, "launch (no update source built in a QA build)")
+    if fake is True:
+        equals(launch, "state", "Ready", "launch")
+        equals(launch, "available", True, "launch")
+        equals(launch, "pendingVersion", "9.9.9", "launch")
+        equals(launch, "menuTitle", INSTALL, "launch")
+        equals(button, "shownAfterFrame", True, "button")
+        width = get(button, "width")
+        row(number(width) and width > 0, f"button: width > 0: {show(width)}")
+        equals(button, "tooltip", "Install Histq 9.9.9", "button")
+        equals(help_, "text", INSTALL, "help")
+        line = get(about, "line")
+        row(get(about, "shown") is True and isinstance(line, str) and "Update available: 9.9.9" in line,
+            f"about: the Updates line shows the update: shown {show(get(about, 'shown'))}, line {show(line)}")
+        equals(click, "invoked", True, "click")
+        call = get(click, "callMs")
+        row(number(call) and call < 100, f"click: the call returned in the click's frame (< 100 ms): callMs {show(call)}")
+        print(f"INFO  click: callMs {show(call)}, frameMs {show(get(click, 'frameMs'))};"
+              f" button shownAtSettle {show(get(button, 'shownAtSettle'))};"
+              f" help enabled {show(get(help_, 'enabled'))}, tooltip {show(get(help_, 'tooltip'))}")
+    elif fake is False:
+        equals(launch, "state", "Idle", "launch")
+        equals(launch, "available", False, "launch")
+        equals(launch, "menuTitle", CHECK, "launch")
+        equals(button, "shownAtSettle", False, "button")
+        equals(button, "shownAfterFrame", False, "button")
+        equals(help_, "text", CHECK, "help")
+        equals(help_, "enabled", False, "help")
+        equals(help_, "tooltip", OFF, "help")
+        equals(about, "shown", True, "about")
+        equals(about, "line", OFF, "about")
+        equals(click, "invoked", False, "click")
+print("check-update: FAIL" if failed else "check-update: PASS")
+sys.exit(1 if failed else 0)
 PY
 }
 
@@ -18690,6 +18833,7 @@ case "$command" in
   check-tour) check_tour "$@" ;;
   m12-w1) m12_w1 "$@" ;;
   check-welcome) check_welcome "$@" ;;
+  check-update) check_update "$@" ;;
   check-rows) check_rows "$@" ;;
   check-scroll) check_scroll "$@" ;;
   dump) dump "$@" ;;

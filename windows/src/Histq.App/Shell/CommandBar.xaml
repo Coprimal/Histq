@@ -189,6 +189,29 @@
             VerticalAlignment="Center"
             Orientation="Horizontal"
             Spacing="8">
+            <!-- The Update button (the Mac's): fixed, just before the capsules and not one of the
+                 customizable items; shown only while an update is Ready (UpdateService), its tooltip and click in code. -->
+            <Border x:Name="UpdateTip" Background="Transparent" Visibility="Collapsed">
+                <Button
+                    x:Name="UpdateButton"
+                    Height="{StaticResource CommandButtonHeight}"
+                    Padding="12,0"
+                    AutomationProperties.Name="Update"
+                    Content="Update"
+                    CornerRadius="14"
+                    FontSize="13"
+                    Foreground="White">
+                    <Button.Resources>
+                        <SolidColorBrush x:Key="ButtonBackground" Color="#2EA043" />
+                        <SolidColorBrush x:Key="ButtonBackgroundPointerOver" Color="#3FB950" />
+                        <SolidColorBrush x:Key="ButtonBackgroundPressed" Color="#238636" />
+                        <SolidColorBrush x:Key="ButtonForeground" Color="White" />
+                        <SolidColorBrush x:Key="ButtonForegroundPointerOver" Color="White" />
+                        <SolidColorBrush x:Key="ButtonForegroundPressed" Color="White" />
+                    </Button.Resources>
+                </Button>
+            </Border>
+
             <!-- History: Undo and Redo of the selected tab's operation journal (HeaderToolbar.swift's historyGroup), one
                  capsule of two 32×28 icon buttons. Each tooltip sits on a hit-testable wrapper, so a greyed button still
                  says why. Enabled state and tooltips in code. -->

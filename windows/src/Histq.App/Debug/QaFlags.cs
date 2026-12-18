@@ -216,6 +216,10 @@ namespace Histq.App
     /// W1): the Welcome option cards' frame times, a clone from the URL into the Welcome tab, a clone across a tab switch,
     /// a clone of the GitHub stub's first listed repository and Init's created, kept and refused folders, into
     /// <c>Probes\welcome.json</c>, then exit; see <see cref="QaWelcomeRun"/>.</item>
+    /// <item><c>-HistqUpdateProbe all</c> (with <c>-HistqStateDir</c>, alone; optionally <c>-HistqFakeUpdate</c>, which
+    /// <see cref="Updates.UpdateService"/> reads as a fake Ready "9.9.9"; M13 gate U0): the Update button, Help's updater
+    /// item, About's Updates line and the button's click timing into <c>Probes\update.json</c>, then exit; see
+    /// <see cref="QaUpdateRun"/>.</item>
     /// </list>
     /// workspace.json reads the saved file back as the app opens one and lists each tab of each window with its stored
     /// <c>path</c> / <c>home</c> strings, the native path they resolved to and whether that folder exists (a UNC or
@@ -485,6 +489,8 @@ namespace Histq.App
             QaOnboardingRun.Read([.. Environment.GetCommandLineArgs().Skip(1)])
                 ?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
             QaWelcomeRun.Read([.. Environment.GetCommandLineArgs().Skip(1)])
+                ?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
+            QaUpdateRun.Read([.. Environment.GetCommandLineArgs().Skip(1)])
                 ?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
             _sshProbe?.Start(paths);
             _netEnvProbe?.Start(paths);

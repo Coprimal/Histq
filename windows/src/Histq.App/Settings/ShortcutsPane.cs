@@ -63,7 +63,7 @@ internal sealed class ShortcutsPane : StackPanel, ISettingsRevealPane
         foreach (ShortcutGroup group in Enum.GetValues<ShortcutGroup>())
         {
             List<ShortcutCommand> commands =
-                [.. ShortcutCommands.All.Where(command => command.Group == group && !command.IsHidden)];
+                [.. ShortcutCommands.All.Where(command => command.Group == group)];
             if (commands.Count == 0)
                 continue;
             StackPanel card = SettingsRows.Group(group.Title,

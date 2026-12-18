@@ -232,8 +232,6 @@ namespace Histq.App
             var unbound = new List<string>();
             foreach (ShortcutCommand command in ShortcutCommands.All)
             {
-                if (command.IsHidden)
-                    continue;
                 if (command.Defaults.Count == 0)
                 {
                     unbound.Add(command.Id);
@@ -430,8 +428,7 @@ namespace Histq.App
         {
             Shell.TitleBar bar = window.QaTitleBar;
             var probe = new AltChordProbe { Combo = AltF5.Display };
-            window.Activate();
-            probe.Foreground = await UntilAsync(() => GetForegroundWindow() == window.Handle);
+            probe.Foreground = await ForegroundAsync(window);
             if (!probe.Foreground)
                 throw new StepFailed("the window is not in front: the keys would reach another app");
             bool focused = bar.QaFocusLogo();
@@ -473,6 +470,34 @@ namespace Histq.App
             probe.LogoFocused = focused;
             lock (_gate)
                 _result.AltChord = probe;
+        }
+
+        /// <summary>Brings <paramref name="window"/> to the front (M13 task 3.3, the K1 fix: a run started from a VM exec
+        /// leaves Histq behind another window, and Activate alone does not take the foreground from it): Activate and
+        /// wait; else attach this thread's input to the foreground window's thread, which lets SetForegroundWindow
+        /// through, restore (when minimized) and raise the window, and wait again. Whether it is in front.</summary>
+        private static async Task<bool> ForegroundAsync(MainWindow window)
+        {
+            window.Activate();
+            if (await UntilAsync(() => GetForegroundWindow() == window.Handle))
+                return true;
+            nint front = GetForegroundWindow();
+            uint frontThread = front == 0 ? 0 : GetWindowThreadProcessId(front, out _);
+            uint mine = GetCurrentThreadId();
+            bool attached = frontThread != 0 && frontThread != mine && AttachThreadInput(mine, frontThread, true);
+            try
+            {
+                window.Manager.Show(window);
+                BringWindowToTop(window.Handle);
+                SetForegroundWindow(window.Handle);
+            }
+            finally
+            {
+                if (attached)
+                    AttachThreadInput(mine, frontThread, false);
+            }
+
+            return await UntilAsync(() => GetForegroundWindow() == window.Handle);
         }
 
         /// <summary>Whether Alt and Ctrl read up on this thread (their releases handled), and whether the app menu
@@ -573,6 +598,24 @@ namespace Histq.App
 
         [DllImport("user32.dll")]
         private static extern nint GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(nint window, out uint processId);
+
+        [DllImport("kernel32.dll")]
+        private static extern uint GetCurrentThreadId();
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool AttachThreadInput(uint thread, uint attachTo, [MarshalAs(UnmanagedType.Bool)] bool attach);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool BringWindowToTop(nint window);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetForegroundWindow(nint window);
 
         [DllImport("user32.dll")]
         private static extern uint MapVirtualKeyW(uint code, uint mapType);

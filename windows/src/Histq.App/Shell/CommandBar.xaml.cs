@@ -8,6 +8,7 @@ using Histq.App.Shell.Tabs;
 using Histq.App.Sidebar;
 using Histq.App.Support;
 using Histq.App.Terminal;
+using Histq.App.Updates;
 using Histq.Core;
 using Microsoft.UI;
 using Microsoft.UI.Dispatching;
@@ -178,11 +179,21 @@ public sealed partial class CommandBar : UserControl
             ["stash"] = ([StashTip], StashButton, StashButton),
             ["pop"] = ([PopTip], PopButton, PopButton),
         };
+        // Install and Relaunch in the click's frame: UpdateService hands the work to the quit path and Velopack's updater.
+        UpdateButton.Click += (_, _) => (Application.Current as App)?.Updates?.ApplyAndRestart();
         Loaded += (_, _) =>
         {
             _root = XamlRoot;
             DialogGate.Changed -= OnDialogChanged;
             DialogGate.Changed += OnDialogChanged;
+            // A QA build's fake update is Ready before any window, so no Changed comes for it: read it here too.
+            if ((Application.Current as App)?.Updates is { } updates)
+            {
+                updates.Changed -= UpdateUpdateButton;
+                updates.Changed += UpdateUpdateButton;
+            }
+
+            UpdateUpdateButton();
             UpdateActions();
         };
         Unloaded += (_, _) => StopDialogs();
@@ -220,6 +231,7 @@ public sealed partial class CommandBar : UserControl
         var shown = items.Where(item => item.Shown).Select(item => item.Id).ToHashSet(StringComparer.Ordinal);
         LeadingItems.Children.Clear();
         TrailingItems.Children.Clear();
+        TrailingItems.Children.Add(UpdateTip);
         foreach (CommandBarUnit unit in Ordered(items))
         {
             var visible = unit.Members.Where(member => shown.Contains(member.Id)).ToList();
@@ -474,7 +486,20 @@ public sealed partial class CommandBar : UserControl
     private void StopDialogs()
     {
         DialogGate.Changed -= OnDialogChanged;
+        if ((Application.Current as App)?.Updates is { } updates)
+            updates.Changed -= UpdateUpdateButton;
         _root = null;
+    }
+
+    /// <summary>The Update button shows while an update is Ready, its tooltip naming the version (already sanitized by
+    /// <see cref="UpdateService"/>). Raised on the UI thread by <see cref="UpdateService.Changed"/>.</summary>
+    private void UpdateUpdateButton()
+    {
+        UpdateService? updates = (Application.Current as App)?.Updates;
+        bool shown = updates is { UpdateAvailable: true };
+        UpdateTip.Visibility = shown ? Visibility.Visible : Visibility.Collapsed;
+        if (shown)
+            SetTip(UpdateButton, UpdateTip, $"Install Histq {updates!.PendingVersion}");
     }
 
     /// <summary>

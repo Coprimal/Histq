@@ -76,7 +76,7 @@ public static class SettingsSearch
     /// command's id.</summary>
     private static readonly SettingsSearchItem[] ShortcutItems =
     [
-        .. ShortcutCommands.All.Where(command => !command.IsHidden).Select(command =>
+        .. ShortcutCommands.All.Select(command =>
             new SettingsSearchItem("shortcuts", command.Group.Title, command.Title, ShortcutKeywords, command.Id)),
     ];
 
