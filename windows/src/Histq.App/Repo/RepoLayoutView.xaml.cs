@@ -671,8 +671,9 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
     }
 
     /// <summary>Shift+F10 or the Menu key in the open diff with no line selected (a click on a file's row gives the
-    /// diff's lines the keyboard, as the Mac's diff table takes the first responder): the open file's row menu in the
-    /// detail panel that shows it. Nothing when no shown Files card lists it (a diff opened from a tool).</summary>
+    /// diff's lines the keyboard, as the Mac's diff table takes the first responder), or in the conflict editor's panes
+    /// or Output: the open file's row menu in the detail panel that shows it (a conflicted file's: the WIP panel's
+    /// Conflicted card, tried first there). Nothing when no shown Files card lists it (a diff opened from a tool).</summary>
     private void ShowOpenFileMenu()
     {
         if (_closed)
@@ -801,6 +802,7 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         Grid.SetRow(editor, 1);
         editor.SizeChanged += OnPaneSizeChanged;
         editor.CloseRequested += () => CloseDiff(focusGraph: true);
+        editor.FileMenuRequested += ShowOpenFileMenu;
         PanelsGrid.Children.Add(editor);
         return _conflictEditor = editor;
     }

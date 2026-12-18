@@ -212,6 +212,7 @@ internal sealed partial class ConflictLinePane : UserControl, IConflictScrollVie
         root.Children.Add(_canvas);
         Content = root;
         AutomationProperties.SetName(this, side == ThreeWayMerge.Side.A ? "Side A lines" : "Side B lines");
+        ContextRequested += OnContextRequested;
 
         Loaded += (_, _) => Attach();
         Unloaded += (_, _) =>
@@ -224,6 +225,10 @@ internal sealed partial class ConflictLinePane : UserControl, IConflictScrollVie
 
     /// <summary>A tick box was clicked (or toggled through UI Automation). UI thread.</summary>
     internal event Action<ConflictTickRequest>? TickRequested;
+
+    /// <summary>Shift+F10 or the Menu key in the pane (the Mac's conflict editor has no menu of its own): the owner
+    /// opens the conflicted file's row menu, as the diff's lines do with no line selected. UI thread.</summary>
+    internal event Action? FileMenuRequested;
 
     /// <inheritdoc/>
     public event Action<IConflictScrollView>? TopLineChanged;
@@ -841,6 +846,16 @@ internal sealed partial class ConflictLinePane : UserControl, IConflictScrollVie
         else
             ScrollByPixels(-notches * WheelLines * LineHeight);
         e.Handled = true;
+    }
+
+    /// <summary>Shift+F10 or the Menu key (no pointer position): <see cref="FileMenuRequested"/>. A right click or a
+    /// touch long-press is left as it was (unhandled).</summary>
+    private void OnContextRequested(UIElement sender, ContextRequestedEventArgs e)
+    {
+        if (e.TryGetPosition(this, out _))
+            return;
+        e.Handled = true;
+        FileMenuRequested?.Invoke();
     }
 
     /// <summary>Up, Down, Page Up, Page Down, Home, End, Left and Right scroll; Shift+Up and Shift+Down move the

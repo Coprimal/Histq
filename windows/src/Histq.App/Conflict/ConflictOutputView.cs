@@ -162,6 +162,7 @@ internal sealed partial class ConflictOutputView : UserControl, IConflictScrollV
         // The box is made (collapsed) with the view, so it is in the tree and loaded before the first open focuses it.
         Box();
         AutomationProperties.SetName(this, "Output");
+        ContextRequested += OnContextRequested;
 
         GotFocus += (_, _) => _canvas.Invalidate();
         LostFocus += (_, _) => _canvas.Invalidate();
@@ -178,6 +179,10 @@ internal sealed partial class ConflictOutputView : UserControl, IConflictScrollV
     /// copy the view does not keep) as its merge and shows it in panes A and B and <see cref="ScrollSync.Merge"/>;
     /// Output already shows it (a <see cref="Show"/> of it again changes nothing). UI thread.</summary>
     internal event Action<ThreeWayMerge>? MergeChanged;
+
+    /// <summary>Shift+F10 or the Menu key in Output's rows (not in the open edit box, which keeps its own text menu):
+    /// the owner opens the conflicted file's row menu, as the diff's lines do with no line selected. UI thread.</summary>
+    internal event Action? FileMenuRequested;
 
     /// <inheritdoc/>
     public event Action<IConflictScrollView>? TopLineChanged;
@@ -1022,6 +1027,19 @@ internal sealed partial class ConflictOutputView : UserControl, IConflictScrollV
         else
             ScrollByPixels(-notches * WheelLines * LineHeight);
         e.Handled = true;
+    }
+
+    /// <summary>Shift+F10 or the Menu key (no pointer position) on the rows: <see cref="FileMenuRequested"/>. In the
+    /// open edit box the TextBox's own text menu (Cut, Copy, Paste, …) stays; a right click or a touch long-press is
+    /// left as it was (unhandled).</summary>
+    private void OnContextRequested(UIElement sender, ContextRequestedEventArgs e)
+    {
+        if (_box is { } box && _edit is not null && box.FocusState != FocusState.Unfocused)
+            return;
+        if (e.TryGetPosition(this, out _))
+            return;
+        e.Handled = true;
+        FileMenuRequested?.Invoke();
     }
 
     /// <summary>Up and Down move the focused row; Enter or F2 opens its region's box; Ctrl+Z, Ctrl+Y and

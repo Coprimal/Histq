@@ -128,6 +128,21 @@ public sealed partial class MainWindow : Window
     /// <summary>The onboarding's card over the window while <see cref="Onboarding"/> is set; null otherwise.</summary>
     private OnboardingCard? _onboardingCard;
 
+    /// <summary>The last element of the window's content (the title bar's excluded) that had the keyboard focus while
+    /// the window was active and not minimized: what a restore gives the keys back to (<see cref="FollowFocus"/>).
+    /// Held weakly, so a closed tab's control is not kept.</summary>
+    private WeakReference<FrameworkElement>? _lastFocus;
+
+    /// <summary>The presenter's state as last seen in AppWindow.Changed: minimized.</summary>
+    private bool _minimized;
+
+    /// <summary>The window is the active one (its last Activated was not Deactivated).</summary>
+    private bool _active;
+
+    /// <summary>The window was minimized and the keyboard focus is not given back yet: it is once the window is
+    /// restored and activated from the keyboard or the taskbar; a click into the window drops it.</summary>
+    private bool _focusOnRestore;
+
     /// <summary>Where the tabs show: the app's position as the window opens (<see cref="WindowManager.CurrentTabPosition"/>),
     /// then each switch (<see cref="SetTabPosition"/>). Only the view it names is synced.</summary>
     private TabPosition _tabPosition;
@@ -211,6 +226,7 @@ public sealed partial class MainWindow : Window
         InitializeComponent();
         // Before the first Apply, whose Sync reconciles it.
         Terminals = new WindowTerminals(this);
+        FollowFocus();
         Title = "Histq";
         // Settings › General › Notifications, read off the UI thread (once for every window).
         ToastHost.FollowLevel(manager.Preferences);
@@ -477,6 +493,206 @@ public sealed partial class MainWindow : Window
         }
 
         return null;
+    }
+
+    // The keyboard focus across a minimize (the M11 follow-up: after a restore no element had the keys again).
+    // fef04ea's terminal-only rule asked the terminal at the minimize seen through AppWindow.Changed, which worked for
+    // Win+M but not for the caption Minimize button. Likely cause (read from the code, not traced): that path goes
+    // through SC_MINIMIZE, which deactivates the window and takes the Win32 focus from the WebView2's child window
+    // before the WM_SIZE that raises AppWindow.Changed, so the terminal no longer read as focused there, while Win+M
+    // minimizes first. The window now remembers the focus itself, while it is active, and
+    // gives it back after the restore: a terminal through WindowTerminals' focus request, anything else here.
+
+    /// <summary>
+    /// Follows the keyboard focus for <see cref="RestoreFocusAfterMinimize"/>: every focus change in the content while
+    /// the window is active and not minimized, the focused element again as the window deactivates and as it is
+    /// minimized while still active (Win+M); the minimize and the restore (the presenter's state, compared on every
+    /// AppWindow.Changed: the presenter itself does not change, so DidPresenterChange is not the signal) and the
+    /// activations. In the constructor, so the drawers stop showing only after the focus is remembered.
+    /// </summary>
+    private void FollowFocus()
+    {
+        RootGrid.GotFocus += (_, args) =>
+        {
+            if (_active && !_minimized)
+                RememberFocus(args.OriginalSource as DependencyObject);
+        };
+        AppWindow.Changed += (_, _) => OnPresenterStateChanged();
+        Activated += (_, args) => OnFocusActivation(args.WindowActivationState);
+    }
+
+    /// <summary>The window was minimized or restored. Minimized: the focus is remembered (the terminal's case handed to
+    /// <see cref="WindowTerminals.Minimized"/>, before its drawers stop showing) and waits for the restore. Restored:
+    /// the drawers show again and the focus comes back once the window is also active.</summary>
+    private void OnPresenterStateChanged()
+    {
+        bool minimized = AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Minimized };
+        if (minimized == _minimized)
+            return;
+        _minimized = minimized;
+        if (minimized)
+        {
+            if (_active)
+                RememberFocus(FocusedElement());
+            _focusOnRestore = true;
+            // Only a terminal that still shows: one of a tab switched away from (the switch's focus went to the title
+            // bar, which is not remembered) never pulls the keys into the selected tab's terminal. Nor while the keys
+            // are in a dialog or a popup (the palette, a flyout), whose focus is not remembered over the terminal's.
+            Terminals.Minimized(!IsFocusInPopup() && LastFocus() is { } last && IsLive(last) && IsInTerminal(last));
+            return;
+        }
+
+        Terminals.Restored();
+        RestoreFocusAfterMinimize();
+    }
+
+    /// <summary>The window became active or inactive. Deactivated: the focused element is read once more (the caption
+    /// Minimize button's path deactivates before the minimize shows). Restored without being activated (Win+Shift+M,
+    /// Win+D twice while another app was in front), the focus waits for the window's next activation from the keyboard
+    /// or the taskbar; a click into the window drops it (the user chose where the keys go).</summary>
+    private void OnFocusActivation(WindowActivationState state)
+    {
+        _active = state != WindowActivationState.Deactivated;
+        if (!_active)
+        {
+            if (!_minimized)
+                RememberFocus(FocusedElement());
+            return;
+        }
+
+        if (state == WindowActivationState.PointerActivated && !_minimized)
+        {
+            _focusOnRestore = false;
+            Terminals.CancelFocusRestore();
+        }
+
+        RestoreFocusAfterMinimize();
+    }
+
+    /// <summary>
+    /// Restored and active after a minimize: the remembered element gets the keyboard again, once. Under the onboarding
+    /// the card's focus guard owns the keys, so it goes into the card (<see cref="FocusOnboardingCard"/>). A terminal
+    /// asks through <see cref="WindowTerminals.RestoreFocus"/>, its only owner (the page's bounded attempt), on the next
+    /// turn when no dialog is up and the focus is not in a popup meanwhile. Anything else (the graph, a list, a field)
+    /// is focused here on the next turn under the same rule, when it is still in the live tree and shows. Whenever the
+    /// terminal is not asked, its pending request is dropped (<see cref="WindowTerminals.CancelFocusRestore"/>).
+    /// </summary>
+    private void RestoreFocusAfterMinimize()
+    {
+        if (_minimized || !_active || !_focusOnRestore)
+            return;
+        _focusOnRestore = false;
+        FrameworkElement? target = LastFocus();
+        if (_onboardingCard is { } card)
+        {
+            Terminals.CancelFocusRestore();
+            DispatcherQueue.TryEnqueue(() => FocusOnboardingCard(card, target));
+            return;
+        }
+
+        if (IsInTerminal(target))
+        {
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                if (CanRestoreFocus())
+                    Terminals.RestoreFocus();
+                else
+                    Terminals.CancelFocusRestore();
+            });
+            return;
+        }
+
+        Terminals.CancelFocusRestore();
+        if (target is null)
+            return;
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (!CanRestoreFocus() || !IsLive(target))
+                return;
+            target.Focus(FocusState.Programmatic);
+        });
+    }
+
+    /// <summary>The onboarding's card takes the keyboard after a restore: the remembered element when it is the card's
+    /// and still shows, else the card's first control. Nothing when the card is gone meanwhile.</summary>
+    private void FocusOnboardingCard(OnboardingCard card, FrameworkElement? target)
+    {
+        if (!ReferenceEquals(_onboardingCard, card) || !CanRestoreFocus())
+            return;
+        if (target is not null && IsLive(target) && IsUnder(target, card) && target.Focus(FocusState.Programmatic))
+            return;
+        (Microsoft.UI.Xaml.Input.FocusManager.FindFirstFocusableElement(card) as Control)?.Focus(FocusState.Programmatic);
+    }
+
+    /// <summary>The window may move the focus: no dialog is up and the focus is not in a popup (a menu, a flyout).</summary>
+    private bool CanRestoreFocus()
+    {
+        if (Content?.XamlRoot is not { } root || DialogGate.IsShowing(root))
+            return false;
+        return !IsFocusInPopup();
+    }
+
+    /// <summary>The keyboard focus is now outside the window's content: in a popup (a menu, a flyout, the palette) or a
+    /// dialog.</summary>
+    private bool IsFocusInPopup() => FocusedElement() is { } focused && !IsUnder(focused, RootGrid);
+
+    /// <summary>Remembers <paramref name="focused"/> when it is a control of the window's content that shows
+    /// (<see cref="IsInContent"/>); else keeps the last one.</summary>
+    private void RememberFocus(DependencyObject? focused)
+    {
+        if (focused is FrameworkElement element && IsInContent(element))
+            _lastFocus = new WeakReference<FrameworkElement>(element);
+    }
+
+    private FrameworkElement? LastFocus() =>
+        _lastFocus is not null && _lastFocus.TryGetTarget(out FrameworkElement? element) ? element : null;
+
+    private DependencyObject? FocusedElement() =>
+        Content?.XamlRoot is { } root
+            ? Microsoft.UI.Xaml.Input.FocusManager.GetFocusedElement(root) as DependencyObject
+            : null;
+
+    /// <summary><paramref name="element"/> is loaded in this window's tree, under its content and shows.</summary>
+    private bool IsLive(FrameworkElement element) =>
+        element.IsLoaded && Content?.XamlRoot is { } root && ReferenceEquals(element.XamlRoot, root)
+        && IsInContent(element);
+
+    /// <summary><paramref name="element"/> is under the window's content (not in a popup), not in the title bar, and no
+    /// element on its path is collapsed (a hidden tab's layout).</summary>
+    private bool IsInContent(DependencyObject element)
+    {
+        for (DependencyObject? node = element; node is not null; node = VisualTreeHelper.GetParent(node))
+        {
+            if (ReferenceEquals(node, AppTitleBar) || node is UIElement { Visibility: Visibility.Collapsed })
+                return false;
+            if (ReferenceEquals(node, RootGrid))
+                return true;
+        }
+
+        return false;
+    }
+
+    private static bool IsUnder(DependencyObject element, DependencyObject ancestor)
+    {
+        for (DependencyObject? node = element; node is not null; node = VisualTreeHelper.GetParent(node))
+        {
+            if (ReferenceEquals(node, ancestor))
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <summary><paramref name="element"/> is a terminal's page (<see cref="TerminalWebView.HasFocus"/>'s test).</summary>
+    private static bool IsInTerminal(DependencyObject? element)
+    {
+        for (DependencyObject? node = element; node is not null; node = VisualTreeHelper.GetParent(node))
+        {
+            if (node is TerminalWebView)
+                return true;
+        }
+
+        return false;
     }
 
     /// <summary>The recent repos changed (saved after an open): its Welcome page lists them again.</summary>
