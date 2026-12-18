@@ -279,6 +279,14 @@ Submodules in the VM come from an ssh URL, `ssh://<user>@localhost/C:/HistqQA/â€
 
 The Windows VM runs builds from `scripts/vm-build.sh` (above) or CI artifacts: `gh run download <run> -n Histq-win-arm64`, add `scripts/vm-install.ps1`, zip the folder, copy it into the VM's `Downloads` (`VMPalMachine --cli cp`), then `Expand-Archive` and `vm-install.ps1 -Folder <folder> -AppArgs '-HistqStateDir','C:\HistqQA\state\<check>',â€¦ -Wait` (`-Launch` alone starts it without arguments). Never clone in the VM or build anywhere but `C:\Build\Histq`. Keep fixtures and states in `C:\HistqQA`, unzip a fresh fixture before each check, and look for `<stateDir>\Logs\crash.log` after each run (a recovered or fatal exception is written there in every build).
 
+## Release and updates
+
+Releases and updates use Velopack (`vpk`, pinned in `windows/.config/dotnet-tools.json`). Frozen names (the update service and the release tooling depend on them): packId `Histq`, channel and runtime `win-<arch>` (`arm64`, `x64`), and per arch the assets `Histq-win-<arch>-Setup.exe`, `Histq-<v>-win-<arch>-full.nupkg`, `Histq-win-<arch>-Portable.zip` and the feed `releases.win-<arch>.json`. End-user steps (SmartScreen, portable zip, uninstall, update timing) are in [scripts/install-notes.md](scripts/install-notes.md).
+
+- **Packs:** `windows/scripts/vm-build.sh -Pack -Version <v> -Arch both` builds in the Windows VM into `C:\Build\Histq\releases\<v>\win-<arch>` and copies the result, with `build-info.json` (version, commit, clean flag, sha256 per file), to `~/Downloads/HistqRelease/<v>`. Dev packs use the untagged versions `0.0.<n>-dev` with `-UpdateOverride`, which compiles in the `HISTQ_UPDATE_URL` feed override; a release pack needs a clean tree and no override.
+- **Local feed:** `windows/scripts/serve-update.sh <pack dir for one arch>` serves it on port 8765 of the VMPal bridge address only (it refuses to start when no bridgeN interface carries 192.168.128.x), logging one line per request to `~/Downloads/HistqQA-probes/m13/u1/`. Point the VM's `HISTQ_UPDATE_URL` at `http://<bridge address>:8765/`.
+- **Checks:** `windows/scripts/fetch-release.sh <v>` moves the pack to `release/windows/<v>` (gitignored) and re-hashes every file against `build-info.json`. `windows/scripts/check-release.sh <dir> <v> [--dev] [--commit <sha>]` checks the asset set per arch, the feed, `build-info.json`, the PE machine type, and in release mode that the packaged `Histq.dll` holds no QA types and no `HISTQ_UPDATE_URL` (in `--dev` mode the override string is required). Exit 0 passes, 1 fails (naming the file), 2 is bad arguments.
+
 ## Build cache
 
 .NET builds into each project's `bin/` and `obj/` (gitignored). NuGet packages are cached in `~/.nuget/packages` (on Windows CI `%USERPROFILE%\.nuget\packages`). There is no repo `nuget.config`; packages come from nuget.org.
