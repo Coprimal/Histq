@@ -506,13 +506,19 @@ public sealed partial class MainWindow : Window
     // before the WM_SIZE that raises AppWindow.Changed, so the terminal no longer read as focused there, while Win+M
     // minimizes first. The window now remembers the focus itself, while it is active, and
     // gives it back after the restore: a terminal through WindowTerminals' focus request, anything else here.
+    // The caption path then still failed in the VM (graph and terminal, Win+M fine). With these changes the VM run
+    // showed the graph's and the terminal's focus back after a caption Minimize and a taskbar restore: the Deactivated
+    // read only fills a gap in the trail, the minimize's popup test runs only while active, an element above RootGrid
+    // is not a popup, and the Win32 focus is handed back to the window when empty before the element takes the focus.
+    // The run was not traced, so which single change was decisive is not isolated.
 
     /// <summary>
     /// Follows the keyboard focus for <see cref="RestoreFocusAfterMinimize"/>: every focus change in the content while
-    /// the window is active and not minimized, the focused element again as the window deactivates and as it is
-    /// minimized while still active (Win+M); the minimize and the restore (the presenter's state, compared on every
-    /// AppWindow.Changed: the presenter itself does not change, so DidPresenterChange is not the signal) and the
-    /// activations. In the constructor, so the drawers stop showing only after the focus is remembered.
+    /// the window is active and not minimized, the focused element again as the window is minimized while still active
+    /// (Win+M) or as it deactivates with nothing live remembered; the minimize and the restore (the presenter's state,
+    /// compared on every AppWindow.Changed: the presenter itself does not change, so DidPresenterChange is not the
+    /// signal) and the activations. In the constructor, so the drawers stop showing only after the focus is
+    /// remembered.
     /// </summary>
     private void FollowFocus()
     {
@@ -554,8 +560,12 @@ public sealed partial class MainWindow : Window
             _focusOnRestore = true;
             // Only a terminal that still shows: one of a tab switched away from (the switch's focus went to the title
             // bar, which is not remembered) never pulls the keys into the selected tab's terminal. Nor while the keys
-            // are in a dialog or a popup (the palette, a flyout), whose focus is not remembered over the terminal's.
-            Terminals.Minimized(!IsFocusInPopup() && LastFocus() is { } last && IsLive(last) && IsInTerminal(last));
+            // are in a dialog or a popup (the palette, a flyout), whose focus is not remembered over the terminal's:
+            // read live only while still active (Win+M); minimized after a deactivation (the caption Minimize button)
+            // the live focus is the inactive window's, so the remembered element decides and the restore's
+            // CanRestoreFocus guards the popup case.
+            Terminals.Minimized(
+                !(_active && IsFocusInPopup()) && LastFocus() is { } last && IsLive(last) && IsInTerminal(last));
             return;
         }
 
@@ -563,10 +573,13 @@ public sealed partial class MainWindow : Window
         RestoreFocusAfterMinimize();
     }
 
-    /// <summary>The window became active or inactive. Deactivated: the focused element is read once more (the caption
-    /// Minimize button's path deactivates before the minimize shows). Restored without being activated (Win+Shift+M,
-    /// Win+D twice while another app was in front), the focus waits for the window's next activation from the keyboard
-    /// or the taskbar; a click into the window drops it (the user chose where the keys go).</summary>
+    /// <summary>The window became active or inactive. Deactivated: the focused element is read only when nothing live is
+    /// remembered yet (a focus given before the first activation); otherwise the trail taken while the window was the
+    /// foreground one stays, as the caption Minimize button's path deactivates before the minimize shows and the focus
+    /// read then is no longer the user's (an empty or unrelated one never replaces it). Restored without being
+    /// activated (Win+Shift+M, Win+D twice while another app was in front), the focus waits for the window's next
+    /// activation from the keyboard or the taskbar; a click into the window drops it (the user chose where the keys
+    /// go).</summary>
     private void OnFocusActivation(WindowActivationState state)
     {
         if (_closed)
@@ -574,7 +587,7 @@ public sealed partial class MainWindow : Window
         _active = state != WindowActivationState.Deactivated;
         if (!_active)
         {
-            if (!_minimized)
+            if (!_minimized && (LastFocus() is not { } last || !IsLive(last)))
                 RememberFocus(FocusedElement());
             return;
         }
@@ -628,8 +641,19 @@ public sealed partial class MainWindow : Window
         {
             if (!CanRestoreFocus() || !IsLive(target))
                 return;
+            GiveWin32Focus();
             target.Focus(FocusState.Programmatic);
         });
+    }
+
+    /// <summary>After a restore the window's thread can be left without a Win32 focus (the caption Minimize button's
+    /// path took it before the minimize), so the keys go nowhere even when XAML still holds the element: XAML's Focus
+    /// on the element it already holds changes nothing. The window's own handle takes it then, which hands it to the
+    /// content as an activation does; XAML's focused element gets the keys again.</summary>
+    private void GiveWin32Focus()
+    {
+        if (GetFocus() == 0)
+            SetFocus(Handle);
     }
 
     /// <summary>The onboarding's card takes the keyboard after a restore: the remembered element when it is the card's
@@ -638,6 +662,7 @@ public sealed partial class MainWindow : Window
     {
         if (_closed || !ReferenceEquals(_onboardingCard, card) || !CanRestoreFocus())
             return;
+        GiveWin32Focus();
         if (target is not null && IsLive(target) && IsUnder(target, card) && target.Focus(FocusState.Programmatic))
             return;
         (Microsoft.UI.Xaml.Input.FocusManager.FindFirstFocusableElement(card) as Control)?.Focus(FocusState.Programmatic);
@@ -652,8 +677,10 @@ public sealed partial class MainWindow : Window
     }
 
     /// <summary>The keyboard focus is now outside the window's content: in a popup (a menu, a flyout, the palette) or a
-    /// dialog.</summary>
-    private bool IsFocusInPopup() => FocusedElement() is { } focused && !IsUnder(focused, RootGrid);
+    /// dialog. An element above the content (the window's root, which can hold the focus after a deactivation) is not
+    /// a popup.</summary>
+    private bool IsFocusInPopup() =>
+        FocusedElement() is { } focused && !IsUnder(focused, RootGrid) && !IsUnder(RootGrid, focused);
 
     /// <summary>Remembers <paramref name="focused"/> when it is a control of the window's content that shows
     /// (<see cref="IsInContent"/>); else keeps the last one.</summary>
@@ -1123,6 +1150,12 @@ public sealed partial class MainWindow : Window
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool DestroyIcon(nint icon);
+
+    [DllImport("user32.dll")]
+    private static extern nint GetFocus();
+
+    [DllImport("user32.dll")]
+    private static extern nint SetFocus(nint window);
 
     /// <summary>
     /// The selected tab's bounds in RootGrid (and so SheetPath) coordinates as the strip shows it (mid-slide included),
