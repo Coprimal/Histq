@@ -197,6 +197,19 @@ namespace Histq.App
     /// onboarding confirmed, the global git config unchanged); gate, e.g. with <c>-HistqOnboarding auto</c>, records
     /// the launch gate's outcome and the leftover sweep; into <c>Probes\onboarding.json</c>, then exit; see
     /// <see cref="QaOnboardingRun"/>.</item>
+    /// <item>The Welcome flags (the Mac's DEBUG flags, WelcomeView.swift 128-135 and 1103 at dc864cb; M12 task 5.2),
+    /// parsed once into <see cref="Welcome.WelcomeState"/>'s QA statics and read as each Welcome tab's clone form is
+    /// made: <c>-HistqWelcomeSource github</c> (<see cref="Welcome.WelcomeState.QaSource"/>: the form starts on the GitHub
+    /// source, with <c>-HistqGitHubStub YES</c>), <c>-HistqWelcomeCloneURL &lt;url&gt;</c>
+    /// (<see cref="Welcome.WelcomeState.QaCloneUrl"/>: the URL source's URL) with <c>-HistqWelcomeFolderName
+    /// &lt;name&gt;</c> (<see cref="Welcome.WelcomeState.QaFolderName"/>), and <c>-HistqWelcomeRepoQuery &lt;text&gt;</c>
+    /// (<see cref="Welcome.WelcomeState.QaRepoQuery"/>: typed into the GitHub list's search box by the Welcome
+    /// probe).</item>
+    /// <item><c>-HistqWelcomeProbe all</c> (with <c>-HistqStateDir</c> and <c>-HistqWelcomeCloneURL</c>, optionally
+    /// <c>-HistqWelcomeFolderName</c>, <c>-HistqWelcomeRepoQuery</c> and <c>-HistqGitHubStub YES</c>, alone; M12 gate
+    /// W1): the Welcome option cards' frame times, a clone from the URL into the Welcome tab, a clone across a tab switch,
+    /// a clone of the GitHub stub's first listed repository and Init's created, kept and refused folders, into
+    /// <c>Probes\welcome.json</c>, then exit; see <see cref="QaWelcomeRun"/>.</item>
     /// </list>
     /// workspace.json reads the saved file back as the app opens one and lists each tab of each window with its stored
     /// <c>path</c> / <c>home</c> strings, the native path they resolved to and whether that folder exists (a UNC or
@@ -464,6 +477,8 @@ namespace Histq.App
             _diffRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
             _graphRun?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
             QaOnboardingRun.Read([.. Environment.GetCommandLineArgs().Skip(1)])
+                ?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
+            QaWelcomeRun.Read([.. Environment.GetCommandLineArgs().Skip(1)])
                 ?.Start(windows, Task.WhenAll(restored, launched, workspaceRun), paths);
             _sshProbe?.Start(paths);
             _netEnvProbe?.Start(paths);
@@ -13428,9 +13443,9 @@ namespace Histq.App
     /// without a prompt; the VM passes the key, it does not seed profiles.json.
     /// <para>Each run opens the dialog as the menu item does (<see cref="WindowManager.CloneAsync"/>), fills it as a user
     /// would (the URL, the location and the folder name from the destination, "Clone submodules" on) and presses Clone
-    /// (<see cref="CloneForm"/>'s own start, the button's); its progress lines are read where the dialog shows them (the
-    /// form's only writer of its progress text) and its toasts where the flow raises them (then found on the window's
-    /// toast host).</para>
+    /// (<see cref="CloneFormView"/>'s own start, the button's); its progress lines are read where the dialog shows them
+    /// (the form's only writer of its progress text) and its toasts where the flow raises them (then found on the
+    /// window's toast host).</para>
     /// <list type="number">
     /// <item><c>clone</c>: <c>&lt;url&gt;</c> into <c>&lt;dest&gt;</c>: <c>dialogAtClick</c> (the dialog made in the
     /// call's own turn), <c>cloneEnabled</c>, <c>startingAtSubmit</c> / <c>inputsOffAtSubmit</c> (the press's own turn),
@@ -13619,7 +13634,7 @@ namespace Histq.App
             var clone = new CloneDialogStep { Id = "clone" };
             lock (_resultGate)
                 _result.Steps.Add(clone);
-            (CloneForm form, var toasts) = await DialogRunAsync(clone, windows, window, context, _url!, folder, null);
+            (CloneFormView form, var toasts) = await DialogRunAsync(clone, windows, window, context, _url!, folder, null);
             List<(string Raw, string Shown)> lines = form.QaLines();
             clone.LastLine = lines.Count > 0 ? Shown(lines[^1].Shown) : null;
             clone.Toasts = [.. toasts.Select(toast => new CloneDialogToast
@@ -13705,7 +13720,7 @@ namespace Histq.App
             string failing = Path.Combine(_stateRoot, $"clone-userinfo {_name}");
             if (Directory.Exists(failing) || File.Exists(failing))
                 throw new InvalidOperationException($"{failing} already exists (use a fresh state folder or another name)");
-            (CloneForm failForm, var failToasts) = await DialogRunAsync(userinfo, windows, window, null, url, failing, seed);
+            (CloneFormView failForm, var failToasts) = await DialogRunAsync(userinfo, windows, window, null, url, failing, seed);
             List<(string Raw, string Shown)> failLines = failForm.QaLines();
             userinfo.RawLinesWithUserinfo = failLines.Count(line => HasUserinfo(line.Raw, secret));
             userinfo.ShownLinesWithUserinfo = failLines.Count(line => HasUserinfo(line.Shown, secret));
@@ -13817,11 +13832,11 @@ namespace Histq.App
         /// Cancel then, and the run fails). A form whose Clone is off closes and fails the run with its problem. The
         /// form and the toasts the flow raised.
         /// </summary>
-        private async Task<(CloneForm Form, List<(ToastKind Kind, string Title, string? Detail, string? Message)> Toasts)>
+        private async Task<(CloneFormView Form, List<(ToastKind Kind, string Title, string? Detail, string? Message)> Toasts)>
             DialogRunAsync(
                 CloneDialogStep step, WindowManager windows, MainWindow window,
                 Func<CancellationToken, Task<CloneContext>>? context, string url, string folder, string? seed,
-                Func<CloneForm, Task>? during = null)
+                Func<CloneFormView, Task>? during = null)
         {
             step.FolderBefore = Directory.Exists(folder) || File.Exists(folder);
             step.TabsBefore = window.Tabs.Tabs.Count;
@@ -13842,46 +13857,47 @@ namespace Histq.App
             step.DialogAtClick = form is not null;
             if (form is null)
                 throw new InvalidOperationException("the Clone dialog did not open (another dialog is up?)");
+            CloneFormView view = form.QaView;
             await QaTabProbes.FramesAsync(2);
-            form.QaFill(url, Path.GetDirectoryName(folder)!, Path.GetFileName(folder), submodules: true);
+            view.QaFill(url, Path.GetDirectoryName(folder)!, Path.GetFileName(folder), submodules: true);
             // TextChanged comes after the change: the form settles first.
             await Task.Delay(FillWait);
             await QaTabProbes.FramesAsync(2);
             step.CloneEnabled = form.QaCloneEnabled;
             if (step.CloneEnabled != true)
             {
-                string problem = Shown(form.QaErrorText);
-                form.QaStop();
+                string problem = Shown(view.QaErrorText);
+                view.QaStop();
                 await flow;
                 throw new InvalidOperationException($"{step.Id}: Clone is off: {problem}");
             }
 
             _toasts = toasts;
             var clock = Stopwatch.StartNew();
-            _ = form.QaSubmitAsync();
-            step.StartingAtSubmit = form.QaStatusShown
-                && string.Equals(form.QaLineText, CloneFlow.ShownProgress("Starting…"), StringComparison.Ordinal);
-            step.InputsOffAtSubmit = !form.QaInputsEnabled;
+            _ = view.QaSubmitAsync();
+            step.StartingAtSubmit = view.QaStatusShown
+                && string.Equals(view.QaLineText, CloneFlow.ShownProgress("Starting…"), StringComparison.Ordinal);
+            step.InputsOffAtSubmit = !view.QaInputsEnabled;
             if (seed is not null)
-                form.QaShow(seed);
+                view.QaShow(seed);
             if (during is not null)
-                await during(form);
+                await during(view);
             // A failed clone keeps the form open (M11 task 12.3): once it shows its error, Cancel closes it (no outcome
             // and no toast then).
             var limit = Stopwatch.StartNew();
-            while (!flow.IsCompleted && !form.QaFailedInForm && limit.Elapsed < FlowLimit)
+            while (!flow.IsCompleted && !view.QaFailedInForm && limit.Elapsed < FlowLimit)
                 await Task.WhenAny(flow, Task.Delay(Poll));
-            if (!flow.IsCompleted && form.QaFailedInForm)
+            if (!flow.IsCompleted && view.QaFailedInForm)
             {
                 step.FormKeptOpen = true;
-                step.InlineErrorShown = form.QaErrorText.Length > 0;
-                step.ErrorTextUserinfoShown = _secret is { } secret && HasUserinfo(form.QaErrorText, secret);
-                form.QaStop();
+                step.InlineErrorShown = view.QaErrorText.Length > 0;
+                step.ErrorTextUserinfoShown = _secret is { } secret && HasUserinfo(view.QaErrorText, secret);
+                view.QaStop();
             }
 
             if (await Task.WhenAny(flow, Task.Delay(FlowLimit)) != flow)
             {
-                form.QaStop();
+                view.QaStop();
                 throw new TimeoutException($"{step.Id}: the clone did not end within {FlowLimit.TotalMinutes} minutes");
             }
 
@@ -13889,11 +13905,11 @@ namespace Histq.App
             // A toast raised after the flow's tab open is in this turn already.
             _toasts = null;
             step.Ms = Math.Round(clock.Elapsed.TotalMilliseconds, 1);
-            step.LineCount = form.QaLines().Count;
-            step.Outcome = form.QaOutcome;
+            step.LineCount = view.QaLines().Count;
+            step.Outcome = view.QaOutcome;
             step.FolderAfter = Directory.Exists(folder);
             step.TabsAfter = window.Tabs.Tabs.Count;
-            return (form, toasts);
+            return (view, toasts);
         }
 
         /// <summary>The clone's context with <c>-HistqSshKey</c>: git of the gitPath preference, a QA profile with the
@@ -21583,12 +21599,21 @@ namespace Histq.App.Shell.Dialogs
         }
     }
 
-    /// <summary>What <see cref="QaCloneDialogProbe"/> reads and drives in the Clone dialog.</summary>
+    /// <summary>What <see cref="QaCloneDialogProbe"/> reads and presses in the Clone dialog itself.</summary>
     internal sealed partial class CloneForm
     {
         /// <summary>A Clone dialog's form, as it is made (before it shows). UI thread.</summary>
         internal static Action<CloneForm>? QaOpened;
 
+        /// <summary>The clone form the dialog hosts.</summary>
+        internal CloneFormView QaView => _view;
+
+        internal bool QaCloneEnabled => Dialog.IsPrimaryButtonEnabled;
+    }
+
+    /// <summary>What <see cref="QaCloneDialogProbe"/> reads and drives in the clone form.</summary>
+    internal sealed partial class CloneFormView
+    {
         /// <summary>Each line the progress text showed: the raw line given and the text shown (memory only).</summary>
         private readonly List<(string Raw, string Shown)> _qaLines = [];
 
@@ -21603,8 +21628,6 @@ namespace Histq.App.Shell.Dialogs
         internal bool QaStatusShown => _status.Visibility == Visibility.Visible;
 
         internal bool QaInputsEnabled => _url.IsEnabled && _name.IsEnabled && _choose.IsEnabled && _submodules.IsEnabled;
-
-        internal bool QaCloneEnabled => Dialog.IsPrimaryButtonEnabled;
 
         /// <summary>The last clone's outcome kind, set as it ended (also for a failure the form kept open, whose run it
         /// drops).</summary>
@@ -21641,7 +21664,7 @@ namespace Histq.App.Shell.Dialogs
         /// <summary>A line through the progress text's only writer.</summary>
         internal void QaShow(string raw) => ShowLine(raw);
 
-        /// <summary>Cancel, as the button presses it while the clone runs.</summary>
+        /// <summary>Cancel, as the dialog's button presses it while the clone runs.</summary>
         internal void QaStop() => Stop();
     }
 }

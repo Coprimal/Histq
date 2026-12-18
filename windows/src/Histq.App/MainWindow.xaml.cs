@@ -11,6 +11,7 @@ using Histq.App.Shell.Dialogs;
 using Histq.App.Shell.Tabs;
 using Histq.App.Terminal;
 using Histq.App.Theme;
+using Histq.App.Welcome;
 using Histq.Core;
 using Microsoft.Graphics.Canvas;
 using Microsoft.Graphics.Canvas.Brushes;
@@ -245,6 +246,8 @@ public sealed partial class MainWindow : Window
         AppTitleBar.Attach(this, RootGrid);
         AppCommandBar.Attach(this);
         ContentHost.Attach(this);
+        // A Welcome tab's clone goes with the window (after the host, which stops the pages).
+        Closed += (_, _) => StopWelcomes(_welcomes.Keys.ToList());
 
         // Apply rebuilds the joined sheet in the same input event, so it moves in the same frame as the tab highlight;
         // the strip's scroll, selection slide steps and moves in the window (its GeometryChanged) and the sizes it
@@ -335,6 +338,8 @@ public sealed partial class MainWindow : Window
         else
             AppTitleBar.TabStrip.Sync(Tabs);
         ContentHost.Sync(Tabs);
+        // After the host unmounted a closed tab's page: WindowTabs raises no removal event.
+        PruneWelcomes();
         AppCommandBar.Update();
         UpdateFooter();
         UpdateSheet();
@@ -759,6 +764,82 @@ public sealed partial class MainWindow : Window
 
     /// <summary>The recent repos changed (saved after an open): its Welcome page lists them again.</summary>
     internal void ShowRecentRepos() => ContentHost.ShowRecentRepos();
+
+    // Welcome tabs' state (the Mac's WindowModel.welcomes, WindowModel.swift 155-161, 472-502, 1259, 2235-2251 at
+    // dc864cb).
+
+    /// <summary>The Welcome tabs' state by tab id: made on first use (<see cref="WelcomeFor"/>), it outlives the page
+    /// across tab switches, and stops (its clone with it) once its tab closes, takes a repo or leaves the window, and
+    /// when the window closes.</summary>
+    private readonly Dictionary<Guid, WelcomeState> _welcomes = [];
+
+    /// <summary>The state of Welcome tab <paramref name="tabId"/>, made on first use: what its page shows, and the clone
+    /// that runs there while another tab shows. UI thread.</summary>
+    internal WelcomeState WelcomeFor(Guid tabId)
+    {
+        if (!_welcomes.TryGetValue(tabId, out WelcomeState? state))
+        {
+            state = new WelcomeState(this, tabId);
+            _welcomes[tabId] = state;
+        }
+
+        return state;
+    }
+
+    /// <summary>
+    /// Takes in a running clone's form (the onboarding's Clone step ended while it ran; the Mac's adoptWelcome): the
+    /// selected Welcome tab gets it, else another Welcome tab, else a new one (never one whose own clone runs, nor the
+    /// demo tab), and is selected. That tab's own state stops; the clone's progress shows there and the repo opens in
+    /// that tab when it ends (toasts and recents as any Welcome clone); closing the tab or the window stops it. The
+    /// caller took <paramref name="form"/>'s root out of its own tree and dropped its own Finished handlers first.
+    /// Returns the tab's id. UI thread.
+    /// </summary>
+    internal Guid AdoptWelcomeClone(CloneFormView form)
+    {
+        bool Takes(WindowTabs.Tab tab) => tab.Path is null && !tab.IsDemo && !tab.Archived
+            && !(_welcomes.TryGetValue(tab.Id, out WelcomeState? state) && state.IsCloning);
+
+        Guid id;
+        if (Tabs.SelectedTabId is { } selected && Tabs.Tabs.FirstOrDefault(tab => tab.Id == selected) is { } shown
+            && Takes(shown))
+        {
+            id = selected;
+        }
+        else if (Tabs.Tabs.FirstOrDefault(Takes) is { } other)
+        {
+            id = other.Id;
+        }
+        else
+        {
+            Apply(model => model.OpenTab(null));
+            id = Tabs.SelectedTabId!.Value;
+        }
+
+        StopWelcomes([id]);
+        _welcomes[id] = new WelcomeState(this, id, form);
+        // A page showing the state just stopped is made again on the adopted one.
+        ContentHost.UnmountWelcome(id);
+        Apply(model => model.SelectTab(id));
+        return id;
+    }
+
+    /// <summary>Stops the state of every Welcome tab that is gone or has a repo now.</summary>
+    private void PruneWelcomes()
+    {
+        if (_welcomes.Count == 0)
+            return;
+        var welcomeTabs = new HashSet<Guid>(Tabs.Tabs.Where(tab => tab.Path is null).Select(tab => tab.Id));
+        StopWelcomes([.. _welcomes.Keys.Where(id => !welcomeTabs.Contains(id))]);
+    }
+
+    private void StopWelcomes(IReadOnlyList<Guid> ids)
+    {
+        foreach (Guid id in ids)
+        {
+            if (_welcomes.Remove(id, out WelcomeState? state))
+                state.Stop();
+        }
+    }
 
     /// <summary>The selected tab's mounted repo session (<see cref="TabContentHost.SelectedSession"/>); null for a
     /// tab without one. UI thread.</summary>

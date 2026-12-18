@@ -181,8 +181,8 @@ internal sealed partial class SignInDialog : ContentDialog
     private const int MethodSignIn = 0;
     private const int MethodToken = 1;
 
-    private readonly SettingsWindow _window;
     private readonly ProfileLibrary _library;
+    private readonly CancellationTokenRegistration _hostClosed;
     private readonly Guid _profileId;
     private readonly HostingAddKind _kind;
 
@@ -228,10 +228,10 @@ internal sealed partial class SignInDialog : ContentDialog
     private string _userCodeText = string.Empty;
     private Uri? _openUri;
 
-    private SignInDialog(SettingsWindow window, XamlRoot root, Guid profileId, HostingAddKind kind)
+    private SignInDialog(
+        XamlRoot root, ProfileLibrary library, CancellationToken closed, Guid profileId, HostingAddKind kind)
     {
-        _window = window;
-        _library = window.Profiles;
+        _library = library;
         _profileId = profileId;
         _kind = kind;
         XamlRoot = root;
@@ -311,12 +311,12 @@ internal sealed partial class SignInDialog : ContentDialog
         content.Children.Add(_error);
         Content = new ScrollViewer { Content = content, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
 
-        window.Closed += OnWindowClosed;
+        _hostClosed = closed.Register(OnWindowClosed);
         Closed += (_, _) =>
         {
-            // Cancel, Esc, a finished connection or the Settings window closing: polling and checks stop here.
+            // Cancel, Esc, a finished connection or the host window closing: polling and checks stop here.
             _closed = true;
-            _window.Closed -= OnWindowClosed;
+            _hostClosed.Dispose();
             _spinnerTimer.Stop();
             CancelConnection();
         };
@@ -334,11 +334,34 @@ internal sealed partial class SignInDialog : ContentDialog
     /// <paramref name="window"/>; nothing while another dialog is up there. Ends when the dialog closes.</summary>
     internal static async Task ShowAsync(SettingsWindow window, Guid profileId, HostingAddKind kind)
     {
-        if (window.Content?.XamlRoot is not { } root || !DialogGate.TryEnter(root))
+        if (window.Content?.XamlRoot is not { } root)
+            return;
+        using var closed = new CancellationTokenSource();
+        void OnClosed(object sender, WindowEventArgs args) => closed.Cancel();
+        window.Closed += OnClosed;
+        try
+        {
+            await ShowAsync(root, window.Profiles, closed.Token, profileId, kind);
+        }
+        finally
+        {
+            window.Closed -= OnClosed;
+        }
+    }
+
+    /// <summary>Shows Add Account for <paramref name="kind"/> and profile <paramref name="profileId"/> of
+    /// <paramref name="library"/> in <paramref name="root"/> (any window: Settings, or the main window's onboarding);
+    /// nothing while another dialog is up there (DialogGate keyed on <paramref name="root"/>) or once
+    /// <paramref name="closed"/> is cancelled. <paramref name="closed"/> is cancelled on the UI thread when the host
+    /// window closes: the connection in flight stops and the dialog hides. Ends when the dialog closes.</summary>
+    internal static async Task ShowAsync(
+        XamlRoot root, ProfileLibrary library, CancellationToken closed, Guid profileId, HostingAddKind kind)
+    {
+        if (closed.IsCancellationRequested || !DialogGate.TryEnter(root))
             return;
         try
         {
-            var dialog = new SignInDialog(window, root, profileId, kind);
+            var dialog = new SignInDialog(root, library, closed, profileId, kind);
 #if HISTQ_QA
             QaOpened?.Invoke(dialog);
 #endif
@@ -350,7 +373,7 @@ internal sealed partial class SignInDialog : ContentDialog
         }
     }
 
-    private void OnWindowClosed(object sender, WindowEventArgs args)
+    private void OnWindowClosed()
     {
         CancelConnection();
         if (!_closed)

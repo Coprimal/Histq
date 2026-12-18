@@ -527,27 +527,11 @@ internal sealed partial class WindowManager
         {
             if (window.Content?.XamlRoot is not { } root)
                 return;
-            var request = new CloneDialogRequest(
-                DefaultCloneParent(), () => PickFolderAsync(window), context ?? CloneContextAsync, closed.Token,
-                ProfileLibrary, () => OpenSettings("integrations"));
-            CloneOutcome? outcome = await CloneDialog.AskAsync(root, request);
+            CloneOutcome? outcome = await CloneDialog.AskAsync(root, CloneRequest(window, closed.Token, context));
             // The await resumes on the UI thread; the window may have closed meanwhile.
             if (outcome is null || _quitting || !_windows.Contains(window))
                 return;
-            switch (outcome)
-            {
-                case CloneOutcome.Cloned cloned:
-                    OpenRepo(window, cloned.Folder);
-                    if (cloned.SubmoduleWarning is { } warning)
-                        ShowCloneToast(window, ToastKind.Warning, "Cloning submodules failed", warning, null);
-                    break;
-                case CloneOutcome.Failed failed:
-                    ShowCloneToast(window, ToastKind.Failure, "Clone failed", failed.Leftover, failed.Message);
-                    break;
-                case CloneOutcome.Stopped { Leftover: { } leftover }:
-                    ShowCloneToast(window, ToastKind.Warning, "Clone stopped", leftover, null);
-                    break;
-            }
+            FinishClone(window, outcome, folder => OpenRepo(window, folder));
         }
         catch (Exception error)
         {
@@ -558,6 +542,97 @@ internal sealed partial class WindowManager
             window.Closed -= OnClosed;
         }
     }
+
+    /// <summary>What a clone form of <paramref name="window"/> is made with (the Clone dialog, a Welcome tab's Clone card:
+    /// <see cref="Welcome.WelcomeState"/>): the default location, the window's folder picker, what the clone runs as
+    /// (<paramref name="context"/>, else <see cref="CloneContextAsync"/>), <paramref name="closed"/> as the host's close,
+    /// the profiles for the GitHub source and Settings › Integrations. UI thread.</summary>
+    internal CloneDialogRequest CloneRequest(
+        MainWindow window, CancellationToken closed, Func<CancellationToken, Task<CloneContext>>? context = null) =>
+        new(DefaultCloneParent(), () => PickFolderAsync(window), context ?? CloneContextAsync, closed, ProfileLibrary,
+            () => OpenSettings("integrations"));
+
+    /// <summary>How a clone that ended shows in <paramref name="window"/>, for the Clone dialog and a Welcome tab's Clone
+    /// card alike: a clone opens (<paramref name="open"/>) and a failed submodule step shows the "Cloning submodules
+    /// failed" warning; a failed clone shows "Clone failed" with git's words (redacted), a stopped one a warning only
+    /// when its unfinished folder could not be removed. UI thread; the caller checked the window is still open.</summary>
+    private void FinishClone(MainWindow window, CloneOutcome outcome, Action<string> open)
+    {
+        switch (outcome)
+        {
+            case CloneOutcome.Cloned cloned:
+                open(cloned.Folder);
+                if (cloned.SubmoduleWarning is { } warning)
+                    ShowCloneToast(window, ToastKind.Warning, "Cloning submodules failed", warning, null);
+                break;
+            case CloneOutcome.Failed failed:
+                ShowCloneToast(window, ToastKind.Failure, "Clone failed", failed.Leftover, failed.Message);
+                break;
+            case CloneOutcome.Stopped { Leftover: { } leftover }:
+                ShowCloneToast(window, ToastKind.Warning, "Clone stopped", leftover, null);
+                break;
+        }
+    }
+
+    /// <summary>
+    /// A Welcome tab's clone ended (<see cref="Welcome.WelcomeState"/>), handled as the Clone dialog's
+    /// (<see cref="FinishClone"/>): the clone opens in that tab (<see cref="OpenFromWelcome"/>). <paramref name="tabId"/>
+    /// null: the tab closed or took another repo meanwhile, so nothing opens (as the Mac's cancel()) and only a failure
+    /// or a folder left behind shows. Nothing once the window closed. UI thread.
+    /// </summary>
+    internal void FinishWelcomeClone(MainWindow window, Guid? tabId, CloneOutcome outcome)
+    {
+        if (_quitting || !_windows.Contains(window))
+            return;
+        if (tabId is not { } id)
+        {
+            if (outcome is not CloneOutcome.Cloned)
+                FinishClone(window, outcome, _ => { });
+            return;
+        }
+
+        FinishClone(window, outcome, folder => OpenFromWelcome(window, id, folder));
+    }
+
+    /// <summary>
+    /// Opens <paramref name="path"/> from the Welcome tab <paramref name="id"/> (a clone or an Init it ran; the Mac's
+    /// open(_:fromWelcome:), WindowModel.swift 491-502 at dc864cb): while that tab is selected, as
+    /// <see cref="OpenRepo"/> (it fills it); a clone that ended after the user switched away fills that tab without
+    /// selecting it (<see cref="WindowTabs.Locate"/>, then the recent repos), unless the tab is gone or has a repo now,
+    /// or the window already has the repo as a tab or in its archive (then nothing opens). UI thread.
+    /// </summary>
+    internal void OpenFromWelcome(MainWindow window, Guid id, string path)
+    {
+        if (_quitting || !_windows.Contains(window))
+            return;
+        if (window.Tabs.SelectedTabId == id)
+        {
+            OpenRepo(window, path);
+            return;
+        }
+
+        if (window.Tabs.Tabs.FirstOrDefault(tab => tab.Id == id) is not { Path: null } || window.Tabs.HasRepo(path))
+            return;
+        bool located = false;
+        window.Apply(model => located = model.Locate(id, path));
+        if (located)
+            _ = AddRecentAsync(path);
+    }
+
+    /// <summary>
+    /// A Welcome tab's Init (WelcomeView.initRepository at dc864cb): <c>git init</c> in <paramref name="folder"/>
+    /// (<see cref="GitOperations.InitRepositoryAsync"/>: made when missing, its files kept) with git of the gitPath
+    /// preference in the write environment of no profile, off the UI thread (the preference read there too). Throws
+    /// what it throws: <see cref="IOException"/> for a refused folder (its message names the path, raw),
+    /// <see cref="GitError"/>, <see cref="GitExecutableError"/>.
+    /// </summary>
+    internal Task InitRepositoryAsync(string folder) => Task.Run(async () =>
+    {
+        (GitRunner runner, Dictionary<string, string> @base) = await AppGitAsync(CancellationToken.None)
+            .ConfigureAwait(false);
+        await GitOperations.InitRepositoryAsync(
+            folder, runner, GitInvocation.Environment(null, @base, GitInvocation.Access.Write)).ConfigureAwait(false);
+    });
 
     /// <summary>Where the Clone dialog puts a clone at first (the Mac's cloneParent): the folder of the most recent
     /// repo, else the user's profile folder; a UNC or device folder is never proposed (the as-typed check would reach
@@ -580,6 +655,18 @@ internal sealed partial class WindowManager
     /// </summary>
     private async Task<CloneContext> CloneContextAsync(CancellationToken ct)
     {
+        (GitRunner runner, Dictionary<string, string> @base) = await AppGitAsync(ct).ConfigureAwait(false);
+        Profile? profile = (await ProfileLibrary.LoadedAsync().ConfigureAwait(false))?.DefaultProfile;
+        ct.ThrowIfCancellationRequested();
+        IReadOnlyList<GitCredential> credentials =
+            await HostingTokens.CredentialsAsync(profile, ProfileLibrary.Credentials).ConfigureAwait(false);
+        return new CloneContext(runner, profile, @base, credentials);
+    }
+
+    /// <summary>Git of the gitPath preference (<see cref="GitWarmup.GitAsync"/>), run in the app's job as the tabs' git,
+    /// with its base environment: what a clone and an Init run. Off the UI thread.</summary>
+    private async Task<(GitRunner Runner, Dictionary<string, string> Base)> AppGitAsync(CancellationToken ct)
+    {
         GitExecutable git = await GitWarmup.GitAsync(Preferences.Get<string>(PrefKey.GitPath), ct).ConfigureAwait(false);
         Action<Process>? join = null;
         try
@@ -588,16 +675,10 @@ internal sealed partial class WindowManager
         }
         catch (Exception error) when (error is System.ComponentModel.Win32Exception)
         {
-            Trace.WriteLine($"Histq: the clone's git runs outside the app's job: {error.Message}");
+            Trace.WriteLine($"Histq: the clone's or Init's git runs outside the app's job: {error.Message}");
         }
 
-        var runner = new GitRunner(git.ExecutablePath, join);
-        Dictionary<string, string> @base = GitInvocation.BaseEnvironment(gitExecutable: git.ExecutablePath);
-        Profile? profile = (await ProfileLibrary.LoadedAsync().ConfigureAwait(false))?.DefaultProfile;
-        ct.ThrowIfCancellationRequested();
-        IReadOnlyList<GitCredential> credentials =
-            await HostingTokens.CredentialsAsync(profile, ProfileLibrary.Credentials).ConfigureAwait(false);
-        return new CloneContext(runner, profile, @base, credentials);
+        return (new GitRunner(git.ExecutablePath, join), GitInvocation.BaseEnvironment(gitExecutable: git.ExecutablePath));
     }
 
     /// <summary>A toast of the clone in <paramref name="window"/> (QA builds: recorded for the Clone dialog

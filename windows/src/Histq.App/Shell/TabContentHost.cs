@@ -15,7 +15,9 @@ namespace Histq.App.Shell;
 /// <see cref="WindowTabs.KeptLayouts"/>), and every one with unsaved editor text, stay mounted, Collapsed and not
 /// hit-testable while another tab shows, so a switch back shows the tab as it was without building it again (its log is
 /// not read again). "Repo not found" and
-/// Welcome (<see cref="WelcomePage"/>) are made per tab and only while selected. A layout unmounted (its tab gone or no
+/// Welcome (<see cref="WelcomePage"/>) are made per tab and only while selected; a Welcome page shows its tab's
+/// <see cref="WelcomeState"/> (<see cref="MainWindow.WelcomeFor"/>), whose clone runs on while another tab shows. A
+/// layout unmounted (its tab gone or no
 /// longer kept, the window closed) stops its load. In a workspace window a tab on a UNC or device path shows "Repo not
 /// found" whatever its folder check says, so no git ever runs in a received network folder.
 /// </summary>
@@ -48,7 +50,8 @@ public sealed partial class TabContentHost : Grid
     internal void Attach(MainWindow window)
     {
         _window = window;
-        // The tree goes with the window: only the loads (and a Welcome page's git check) are stopped.
+        // The tree goes with the window: only the loads (and a Welcome page's git check) are stopped; the window stops
+        // the Welcome tabs' clones.
         window.Closed += (_, _) =>
         {
             foreach (Mounted mounted in _mounted.Values)
@@ -179,14 +182,24 @@ public sealed partial class TabContentHost : Grid
     /// "Repo not found".</summary>
     private FrameworkElement Make(ContentKind kind, WindowTabs.Tab tab) => kind switch
     {
-        ContentKind.Welcome => new WelcomePage(_window),
+        ContentKind.Welcome => new WelcomePage(_window, _window.WelcomeFor(tab.Id)),
         ContentKind.Repo => new RepoLayoutView(_window, tab.Path!),
         // Empty, in the same frame as the selection: the check takes milliseconds, so no spinner.
         ContentKind.Checking => new Grid(),
         _ => new RepoNotFoundView(_window, tab.Id, tab.Path ?? ""),
     };
 
-    /// <summary>Removes a tab's content; a repo layout stops its load, a Welcome page its git check.</summary>
+    /// <summary>Unmounts tab <paramref name="id"/>'s Welcome page, if one is mounted: the next <see cref="Sync"/> makes
+    /// it again on the tab's state as it is now (a running clone handed over: <see cref="MainWindow.AdoptWelcomeClone"/>).
+    /// UI thread.</summary>
+    internal void UnmountWelcome(Guid id)
+    {
+        if (_mounted.TryGetValue(id, out Mounted? mounted) && mounted.Element is WelcomePage)
+            Unmount(id);
+    }
+
+    /// <summary>Removes a tab's content; a repo layout stops its load, a Welcome page its git check (its clone runs on
+    /// in the tab's <see cref="WelcomeState"/>).</summary>
     private void Unmount(Guid id)
     {
         if (!_mounted.Remove(id, out Mounted? mounted))
@@ -196,7 +209,8 @@ public sealed partial class TabContentHost : Grid
     }
 
     /// <summary>Stops what a content runs: a repo layout's load, a Welcome page's spinner and git check (a page taken
-    /// out before it loaded gets no Unloaded).</summary>
+    /// out before it loaded gets no Unloaded); a Welcome page gives its clone form back to its tab's state and leaves
+    /// its clone running (the tab's close or the window's stops it: <see cref="MainWindow"/>).</summary>
     private static void Stop(FrameworkElement element)
     {
         if (element is RepoLayoutView layout)

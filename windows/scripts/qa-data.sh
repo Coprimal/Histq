@@ -1546,6 +1546,42 @@
 #       the kill row: -HistqOnboarding tour, a demo-* folder seen in <state>\Onboarding, Stop-Process, then the f show
 #       launch again on the same state folder. Exit 0 when every step ran, 1 otherwise, 2 refused, 3 watchdog. Fetch
 #       <state>\Probes, grade it here.
+#   windows/scripts/qa-data.sh m12-w1 <out>
+#       Builds M12 gate W1's clone remote and zips it as <out>/fx-m12-w1.zip (folder m12-w1, kept as the zip's top
+#       folder, as the other fixtures): m12-w1/remote.git, a bare repository whose HEAD is main, with 3 commits on main
+#       (fixed identity and dates, so the same on every run; no submodules, no other branch or tag) and user.name /
+#       user.email in its own config. Expand-Archive it into C:\HistqQA\data in the VM; the Welcome probe clones
+#       file:///C:/HistqQA/data/m12-w1/remote.git.
+#   windows/scripts/qa-data.sh check-welcome <json|dir>
+#       Grades a -HistqWelcomeProbe all run (QaWelcomeRun in windows/src/Histq.App/Debug/QaWelcomeRun.cs, M12 gate W1):
+#       the welcome.json given, or in <dir> or <dir>/Probes (or a file literally named "Probes\welcome.json"). Needs a
+#       readable JSON object, not refused, ok true, exit 0 and no failed step. A missing key FAILs. Rows:
+#       options: open, clone and init each picked once, each card shown in the call with the other two collapsed,
+#       still shown at the next frame (a frame came: frameMs not null) and laid out (height > 0). INFO: callMs and
+#       frameMs (never graded).
+#       url: the form's URL came from -HistqWelcomeCloneURL, a file URL, Clone pressed, outcome Cloned, the Welcome tab
+#       now holds the clone (welcome/<folder name>), HEAD main with 3 commits. INFO: elapsedMs, canStartMs.
+#       switch: Clone pressed, the other tab selected right after it, the clone ran on (two frames later still running,
+#       or already Cloned), the tab selected again, outcome Cloned, the clone in its own tab
+#       (welcome/<name>-switch), the other tab still on its repo, HEAD main with 3 commits. INFO: whether it was still
+#       running away and after the switch back, the page made again with the same form.
+#       stub: the GitHub stub on (-HistqGitHubStub YES), the form on the GitHub source, the list loaded with at least
+#       one repository, the first one picked (a local bare repository of the stub's hosted folder; pr-stub-repo's
+#       fixture), outcome Cloned, the tab holds welcome/<name>-stub. A listed link that is not https on the account's
+#       host: its pick refused when the list has one; the stub lists none, so INFO (with the https rule's own answer
+#       for an http link, INFO).
+#       init: unc (\\server\share\x) and driveRoot (C:\) refused, reasons network and driveRoot, refused before git
+#       ran (Core's refusal words), the tab still a Welcome tab, and no path in the message shown; empty and withFile
+#       created (.git), opened in their tab (welcome-init/empty-repo, welcome-init/with-file), not refused; withFile
+#       keeps keep.txt byte for byte with no other entry but .git. INFO: each case's ms and HEAD branch (git's
+#       init.defaultBranch decides it).
+#       The Clone dialog regression (M11's clonedialog row over sshd) is W1's separate row, graded by its own checker.
+#       Prints each check, then "check-welcome: PASS|FAIL"; exits 1 on any FAIL or a missing or unreadable file, 2 on
+#       bad arguments. The VM run: a QA build, fx-m12-w1.zip expanded in C:\HistqQA\data, pr-stub-repo's fixture made
+#       (its hosted bare repositories), a fresh state folder, Histq launched with -HistqStateDir <state>
+#       -HistqGitHubStub YES -HistqWelcomeCloneURL file:///C:/HistqQA/data/m12-w1/remote.git -HistqWelcomeFolderName
+#       w1-clone -HistqWelcomeProbe all (optionally -HistqWelcomeRepoQuery dotfiles). Exit 0 when every step ran, 1
+#       otherwise, 2 refused, 3 watchdog. Fetch <state>\Probes, grade it here.
 #   windows/scripts/qa-data.sh exit-m10-plan [results-dir]
 #       Prints the M10 exit run for the Windows VM (default results-dir ~/Downloads/HistqQA-probes/m10/exit): the First
 #       line, Setup (S1 the lock, S2 the VM's status, S3 du of C:\HistqQA and C:\Build\Histq, the Histq processes
@@ -1696,6 +1732,7 @@ usage() {
     "| check-terminal-gate <dir> | check-terminal <dir> --case <case> | check-layout <dir> [--baseline <dir>] [--matrix]" \
     "| check-shortcuts <dir> | check-prefs-live <dir> | check-settings <dir> | check-palette <dir> | check-diff <dir>" \
     "| check-graph <dir> [--worktree <folder>] | check-onboarding <json|dir> <a|b|c|d|f> [show|markDone|stay]" \
+    "| m12-w1 <out> | check-welcome <json|dir>" \
     "| check-rows <fixture> <rows.json> | check-scroll <scroll.json|diffscroll.json> | dump <n> [out]" \
     "| check <spike.json> [n] | exit-m4 <results-dir> | exit-m4-plan [results-dir]" \
     "| exit-m5 <results-dir> | exit-m5-plan [results-dir] | exit-m6 <results-dir> | exit-m6-plan [results-dir]" \
@@ -11215,6 +11252,272 @@ sys.exit(1 if failed else 0)
 PY
 }
 
+# m12-w1 <out>: gate W1's clone remote, m12-w1/remote.git (a bare repo, HEAD main, 3 commits, its own identity),
+# zipped as <out>/fx-m12-w1.zip; prints the zip.
+m12_w1() {
+  [ $# -eq 1 ] || usage
+  local out="$1"
+  mkdir -p "$out"
+  qa_tmp="$(mktemp -d "${TMPDIR:-/tmp}/histq-qa-m12-w1.XXXXXX")"
+  local top="$qa_tmp/m12-w1" work="$qa_tmp/work"
+  mkdir -p "$top" "$work" "$qa_tmp/home"
+  (
+    unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES \
+      GIT_COMMON_DIR GIT_NAMESPACE GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_TEMPLATE_DIR XDG_CONFIG_HOME
+    export HOME="$qa_tmp/home" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 TZ=UTC LC_ALL=C
+    export GIT_AUTHOR_NAME="Histq Fixture" GIT_AUTHOR_EMAIL="fixture@histq.invalid"
+    export GIT_COMMITTER_NAME="Histq Fixture" GIT_COMMITTER_EMAIL="fixture@histq.invalid"
+    export GIT_CONFIG_COUNT=2 \
+      GIT_CONFIG_KEY_0=commit.gpgSign GIT_CONFIG_VALUE_0=false \
+      GIT_CONFIG_KEY_1=gc.auto GIT_CONFIG_VALUE_1=0
+    local bare="$top/remote.git"
+    git init -q --bare "$bare"
+    git -C "$bare" symbolic-ref HEAD refs/heads/main
+    git -C "$bare" config user.name "Histq QA"
+    git -C "$bare" config user.email "qa@histq.invalid"
+    # The Mac's own settings, meaningless in the VM's copy.
+    git -C "$bare" config --unset core.ignorecase || true
+    git -C "$bare" config --unset core.precomposeunicode || true
+    cd "$work"
+    git init -q
+    git symbolic-ref HEAD refs/heads/main
+    git config core.autocrlf false
+    local t=1767355200 i
+    for i in 1 2 3; do
+      t=$((t + 3600))
+      printf 'Histq W1 remote, commit %s\n' "$i" >README.md
+      printf 'line %s\n' "$i" >"file-$i.txt"
+      git add README.md "file-$i.txt"
+      GIT_AUTHOR_DATE="$t +0000" GIT_COMMITTER_DATE="$t +0000" git commit -q -m "W1 commit $i"
+    done
+    git push -q "$bare" main
+    [ "$(git -C "$bare" rev-list --count main)" = 3 ] || die "m12-w1: not 3 commits on main"
+    [ "$(git -C "$bare" symbolic-ref HEAD)" = refs/heads/main ] || die "m12-w1: HEAD is not main"
+    [ "$(git -C "$bare" for-each-ref '--format=%(refname)' | tr '\n' ' ')" = "refs/heads/main " ] \
+      || die "m12-w1: refs other than main"
+    [ -z "$(git -C "$bare" ls-tree -r --name-only main -- .gitmodules)" ] || die "m12-w1: a .gitmodules"
+  )
+  zip_fixture "$top" "$out/fx-m12-w1.zip"
+}
+
+check_welcome() {
+  [ $# -eq 1 ] || usage
+  [ -e "$1" ] || die "no such file or folder: $1"
+  python3 -I - "$1" <<'PY'
+import json
+import os
+import re
+import sys
+
+target = sys.argv[1]
+MISSING = object()
+failed = False
+
+
+def v(value, limit=300):
+    """A VM value as printed (null for none): control characters blanked, at most <limit> characters."""
+    text = "null" if value is None else re.sub(r"[\x00-\x1f\x7f]", " ", str(value))
+    return text if len(text) <= limit else text[:limit] + "..."
+
+
+def show(value):
+    if value is MISSING:
+        return "missing"
+    if value is None or isinstance(value, (bool, int, float)):
+        return json.dumps(value)
+    return v(value, 80) if isinstance(value, str) else type(value).__name__
+
+
+def row(ok, text):
+    global failed
+    print(f"{'PASS' if ok else 'FAIL'}  {text}")
+    failed |= not ok
+
+
+def info(text):
+    print(f"INFO  {text}")
+
+
+def end():
+    print("check-welcome: FAIL" if failed else "check-welcome: PASS")
+    sys.exit(1 if failed else 0)
+
+
+def get(obj, key):
+    return obj.get(key, MISSING) if isinstance(obj, dict) else MISSING
+
+
+def integer(x):
+    return isinstance(x, int) and not isinstance(x, bool)
+
+
+def number(x):
+    return isinstance(x, (int, float)) and not isinstance(x, bool)
+
+
+def equals(obj, key, want, label):
+    got = get(obj, key)
+    ok = got is want if isinstance(want, bool) or want is None else (got == want and not isinstance(got, bool))
+    row(ok, f"{label}: {key} {json.dumps(want)}: {show(got)}")
+
+
+def at_least(obj, key, low, label):
+    got = get(obj, key)
+    row(integer(got) and got >= low, f"{label}: {key} >= {low}: {show(got)}")
+
+
+name = "welcome.json"
+if os.path.isfile(target):
+    path = target
+else:
+    path = next((p for p in (os.path.join(target, name), os.path.join(target, "Probes", name),
+                             os.path.join(target, "Probes\\" + name)) if os.path.isfile(p)), None)
+probe = None
+if path is not None:
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            probe = json.load(f)
+    except (OSError, ValueError):
+        probe = None
+if not isinstance(probe, dict):
+    print(f"FAIL  {v(target)} is or holds a readable {name} object (or Probes/{name})")
+    print("check-welcome: FAIL")
+    sys.exit(1)
+
+refused = get(probe, "refused")
+row(refused is False, f"not refused: {show(refused)} {v(probe.get('refusal')) if refused is True else ''}".rstrip())
+if refused is True:
+    end()
+equals(probe, "mode", "all", "run")
+steps = get(probe, "failedSteps")
+row(get(probe, "ok") is True and get(probe, "exit") == 0 and steps == [],
+    f"run: ok true, exit 0, no failed step: ok {show(get(probe, 'ok'))}, exit {show(get(probe, 'exit'))},"
+    f" failedSteps {v(json.dumps(steps)) if steps is not MISSING else 'missing'},"
+    f" errors {v(json.dumps(probe.get('errors')))}")
+launch = get(probe, "launch")
+folder = get(launch, "folderName")
+folder = folder if isinstance(folder, str) and folder else "w1-clone"
+info(f"launch: urlScheme {show(get(launch, 'urlScheme'))}, folderName {show(get(launch, 'folderName'))},"
+     f" sourceFlag {show(get(launch, 'sourceFlag'))}, repoQueryGiven {show(get(launch, 'repoQueryGiven'))},"
+     f" gitHubStub {show(get(launch, 'gitHubStub'))}")
+
+# Options.
+options = get(probe, "options")
+if not isinstance(options, list):
+    row(False, f"options: a list: {show(options)}")
+else:
+    ids = [get(o, "option") for o in options]
+    row(ids == ["open", "clone", "init"], f"options: open, clone and init picked in turn: {v(json.dumps(ids))}")
+    for o in options:
+        label = f"option {show(get(o, 'option'))}"
+        equals(o, "shownInCall", True, label)
+        equals(o, "othersHidden", True, label)
+        equals(o, "shownAtFrame", True, label)
+        frame = get(o, "frameMs")
+        row(number(frame), f"{label}: a frame came after the call: frameMs {show(frame)}")
+        equals(o, "laidOut", True, label)
+        info(f"{label}: changed {show(get(o, 'changed'))}, callMs {show(get(o, 'callMs'))}, frameMs {show(frame)}")
+
+
+def clone_rows(obj, label, repo):
+    equals(obj, "started", True, label)
+    equals(obj, "outcome", "Cloned", label)
+    equals(obj, "tabHoldsRepo", True, label)
+    equals(obj, "repo", repo, label)
+    equals(obj, "headBranch", "main", label)
+
+
+# URL clone.
+url = get(probe, "url")
+if not isinstance(url, dict):
+    row(False, f"url: an object: {show(url)}")
+else:
+    equals(url, "urlFromFlag", True, "url")
+    equals(url, "urlScheme", "file", "url")
+    clone_rows(url, "url", f"welcome/{folder}")
+    equals(url, "commitCount", 3, "url")
+    info(f"url: canStartMs {show(get(url, 'canStartMs'))}, elapsedMs {show(get(url, 'elapsedMs'))},"
+         f" factsError {show(get(url, 'factsError'))}")
+
+# A clone across a tab switch.
+switch = get(probe, "switch")
+if not isinstance(switch, dict):
+    row(False, f"switch: an object: {show(switch)}")
+else:
+    equals(switch, "switchedAway", True, "switch")
+    equals(switch, "keptRunning", True, "switch")
+    equals(switch, "switchedBack", True, "switch")
+    clone_rows(switch, "switch", f"welcome/{folder}-switch")
+    equals(switch, "commitCount", 3, "switch")
+    equals(switch, "otherTabKept", True, "switch")
+    info(f"switch: cloningAtPress {show(get(switch, 'cloningAtPress'))}, pageUnmounted"
+         f" {show(get(switch, 'pageUnmounted'))}, cloningAfterSwitch {show(get(switch, 'cloningAfterSwitch'))},"
+         f" outcomeBeforeBack {show(get(switch, 'outcomeBeforeBack'))}, cloningAway {show(get(switch, 'cloningAway'))},"
+         f" cloningAfterBack {show(get(switch, 'cloningAfterBack'))}, pageRemounted {show(get(switch, 'pageRemounted'))},"
+         f" sameFormShown {show(get(switch, 'sameFormShown'))}, elapsedMs {show(get(switch, 'elapsedMs'))}")
+
+# The stub account's clone.
+stub = get(probe, "stub")
+if not isinstance(stub, dict):
+    row(False, f"stub: an object: {show(stub)}")
+else:
+    equals(stub, "enabled", True, "stub (-HistqGitHubStub YES)")
+    if get(stub, "enabled") is True:
+        equals(stub, "sourceGitHub", True, "stub")
+        equals(stub, "listLoaded", True, "stub")
+        at_least(stub, "listed", 1, "stub")
+        equals(stub, "pickedIsHosted", True, "stub")
+        equals(stub, "pickTaken", True, "stub")
+        equals(stub, "started", True, "stub")
+        equals(stub, "outcome", "Cloned", "stub")
+        equals(stub, "tabHoldsRepo", True, "stub")
+        equals(stub, "repo", f"welcome/{folder}-stub", "stub")
+        non_https = get(stub, "listedNonHttps")
+        if integer(non_https) and non_https > 0:
+            equals(stub, "nonHttpsPickRefused", True, "stub: a listed non-https link")
+        else:
+            info(f"stub: the stub lists no non-https link (listedNonHttps {show(non_https)}): its refusal is not"
+                 f" exercised by the list; the https rule refuses an http link: {show(get(stub, 'ruleRefusesNonHttps'))}")
+        info(f"stub: picked {show(get(stub, 'picked'))}, listed {show(get(stub, 'listed'))}, shown"
+             f" {show(get(stub, 'shown'))}, listMs {show(get(stub, 'listMs'))}, elapsedMs {show(get(stub, 'elapsedMs'))},"
+             f" headBranch {show(get(stub, 'headBranch'))}, commitCount {show(get(stub, 'commitCount'))}")
+
+# Init.
+init = get(probe, "init")
+if not isinstance(init, list):
+    row(False, f"init: a list: {show(init)}")
+else:
+    cases = {get(c, "case"): c for c in init if isinstance(c, dict)}
+    row(sorted(k for k in cases if isinstance(k, str)) == ["driveRoot", "empty", "unc", "withFile"],
+        f"init: the cases unc, driveRoot, empty and withFile: {v(json.dumps(list(cases)))}")
+    for key, reason in (("unc", "network"), ("driveRoot", "driveRoot")):
+        c = cases.get(key, {})
+        label = f"init {key}"
+        equals(c, "ran", True, label)
+        equals(c, "refused", True, label)
+        equals(c, "reason", reason, label)
+        equals(c, "refusedBeforeGit", True, label)
+        equals(c, "tabKeptWelcome", True, label)
+        equals(c, "messageHasPath", False, label)
+        info(f"{label}: ms {show(get(c, 'ms'))}")
+    for key, repo in (("empty", "welcome-init/empty-repo"), ("withFile", "welcome-init/with-file")):
+        c = cases.get(key, {})
+        label = f"init {key}"
+        equals(c, "ran", True, label)
+        equals(c, "refused", False, label)
+        equals(c, "created", True, label)
+        equals(c, "opened", True, label)
+        equals(c, "repo", repo, label)
+        info(f"{label}: ms {show(get(c, 'ms'))}, headBranch {show(get(c, 'headBranch'))},"
+             f" factsError {show(get(c, 'factsError'))}")
+    c = cases.get("withFile", {})
+    equals(c, "fileKept", True, "init withFile: keep.txt byte for byte")
+    equals(c, "entries", 2, "init withFile: only keep.txt and .git")
+info("the Clone dialog regression (M11's clonedialog row over sshd) is W1's separate row")
+end()
+PY
+}
+
 check_rows() {
   [ $# -eq 2 ] || usage
   local fixture="$1" rows="$2"
@@ -16860,6 +17163,8 @@ case "$command" in
   check-diff) check_diff "$@" ;;
   check-graph) check_graph "$@" ;;
   check-onboarding) check_onboarding "$@" ;;
+  m12-w1) m12_w1 "$@" ;;
+  check-welcome) check_welcome "$@" ;;
   check-rows) check_rows "$@" ;;
   check-scroll) check_scroll "$@" ;;
   dump) dump "$@" ;;
