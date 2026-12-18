@@ -10,6 +10,14 @@
 # authenticated, a non-empty `## [X.Y.Z]` CHANGELOG.md section and no existing tag vX.Y.Z (the
 # bump check).
 #
+# With --windows the same release also carries the Windows assets (one shared vX.Y.Z). The Windows
+# pack is built BEFORE this script (vm-build.sh -Pack in the Windows VM, then
+# windows/scripts/fetch-release.sh <X.Y.Z> -> release/windows/<X.Y.Z>/). --windows requires, before
+# the notarization: the pack folder, csproj <Version> == MARKETING_VERSION, a `## [X.Y.Z]` section
+# in windows/CHANGELOG.md (as committed), and windows/scripts/check-release.sh passing in release mode on the
+# pack with --commit <the release commit>. It then passes --windows on to publish-release.sh.
+# Without --windows nothing changes: a Mac-only release as before.
+#
 # Prereqs (one-time - docs/RELEASING.md section 0, details in each script's header):
 #   - "Developer ID Application" cert of team TEAM_ID in the login Keychain
 #   - TEAM_ID (default 86H6CNLN4C, or export TEAM_ID=<id>)
@@ -21,6 +29,7 @@
 #
 # Usage:
 #   scripts/ship.sh
+#   scripts/ship.sh --windows                # also publish release/windows/<X.Y.Z>/ (macOS + Windows)
 #   NOTARY_PROFILE=my-profile scripts/ship.sh
 #   ARCHS="arm64 x86_64" GH_REPO=owner/repo scripts/ship.sh
 #
@@ -28,6 +37,14 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
+
+WINDOWS=false
+for arg in "$@"; do
+  case "$arg" in
+    --windows) WINDOWS=true ;;
+    *) echo "usage: scripts/ship.sh [--windows]" >&2; exit 1 ;;
+  esac
+done
 
 GH_REPO="${GH_REPO:-Coprimal/Histq}"
 export GH_REPO
@@ -86,6 +103,32 @@ if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null \
   exit 1
 fi
 
+# Windows checks (only with --windows), before any notarization: the one shared version, the
+# Windows release notes, and the fetched pack of this version built from this very commit.
+WIN_DIR="release/windows/$VERSION"
+if [[ "$WINDOWS" == true ]]; then
+  CSPROJ_VERSIONS="$(git show "$release_sha:windows/src/Histq.App/Histq.App.csproj" \
+    | sed -nE 's|^[[:space:]]*<Version>([^<]*)</Version>[[:space:]]*$|\1|p')"
+  [[ "$(printf '%s\n' "$CSPROJ_VERSIONS" | grep -c .)" == "1" && "$CSPROJ_VERSIONS" == "$VERSION" ]] \
+    || { echo "error: windows/src/Histq.App/Histq.App.csproj <Version> (${CSPROJ_VERSIONS:-none}) must be the single value $VERSION (MARKETING_VERSION) - run scripts/bump-version.sh $VERSION." >&2; exit 1; }
+
+  WIN_NOTES_BODY="$(awk -v ver="$VERSION" '
+    BEGIN { gsub(/\./, "\\.", ver) }
+    capture && /^## / { exit }
+    $0 ~ ("^## \\[" ver "\\]") { capture=1; next }
+    capture { print }
+  ' <(git show "$release_sha:windows/CHANGELOG.md" 2>/dev/null || true) || true)"
+  [[ -n "$(printf '%s' "$WIN_NOTES_BODY" | tr -d '[:space:]')" ]] \
+    || { echo "error: no '## [$VERSION]' section with content in the committed windows/CHANGELOG.md - add the Windows release notes first." >&2; exit 1; }
+
+  [[ -d "$WIN_DIR" ]] \
+    || { echo "error: Windows pack $WIN_DIR not found - run the Windows build step first:" >&2
+         echo "         windows/scripts/vm-build.sh -Pack -Version $VERSION -Arch both, then windows/scripts/fetch-release.sh $VERSION" >&2
+         exit 1; }
+  windows/scripts/check-release.sh "$WIN_DIR" "$VERSION" --commit "$release_sha" \
+    || { echo "error: the Windows pack check failed ($WIN_DIR); nothing was built or published" >&2; exit 1; }
+fi
+
 ZIP="release/export/Histq-$VERSION.zip"
 
 echo "========================================"
@@ -104,7 +147,11 @@ fi
 
 # Step 2 - Tag + GitHub Release (zip + DMG uploaded)
 echo "==> Step 2/4: tag + GitHub Release"
-scripts/publish-release.sh --yes "$ZIP"
+if [[ "$WINDOWS" == true ]]; then
+  scripts/publish-release.sh --yes --windows "$WIN_DIR" "$ZIP"
+else
+  scripts/publish-release.sh --yes "$ZIP"
+fi
 
 # Step 3 - Generate + commit + push the appcast
 echo "==> Step 3/4: appcast"
@@ -122,4 +169,11 @@ echo "  Histq v$VERSION shipped!"
 echo "  GitHub : https://github.com/$GH_REPO/releases/tag/v$VERSION"
 echo "  Appcast: https://histq.coprimal.dev/appcast.xml (served by pages.yml)"
 echo "  Brew   : brew install --cask coprimal/tap/histq"
+if [[ "$WINDOWS" == true ]]; then
+  echo "  Windows assets (win-arm64, win-x64):"
+  for f in "$WIN_DIR"/win-*/Histq-*-Setup.exe "$WIN_DIR"/win-*/Histq-*-Portable.zip \
+           "$WIN_DIR"/win-*/Histq-*-full.nupkg "$WIN_DIR"/win-*/releases.win-*.json; do
+    if [[ -f "$f" ]]; then echo "    $(basename "$f")"; fi
+  done
+fi
 echo "========================================"

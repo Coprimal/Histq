@@ -46,6 +46,17 @@ It updates itself with [Sparkle](https://sparkle-project.org).
 
 Needs macOS 15 or later on Apple silicon, and git 2.36 or later (the Command Line Tools git or Homebrew's).
 
+## Install on Windows
+
+Histq also runs on Windows 11 (x64 and ARM64). It uses the [Git for Windows](https://gitforwindows.org) you already have.
+
+- Download `Histq-win-arm64-Setup.exe` (Windows on ARM) or `Histq-win-x64-Setup.exe` (Intel and AMD PCs) from
+  [Releases](https://github.com/Coprimal/Histq/releases/latest) and run it. It installs per user, with no administrator prompt.
+- The build is unsigned for now, so SmartScreen may show "Windows protected your PC": click "More info", then "Run anyway".
+- Prefer no installer? `Histq-win-<arch>-Portable.zip` holds the same app: unzip it anywhere and run `Histq.exe`. A portable copy does not update itself.
+- An installed copy updates itself: it checks 10 seconds after launch and then once a day, and installs a newer version when you quit or from the Update button.
+- To uninstall, use Settings > Apps > Installed apps > Histq. Your settings stay in `%APPDATA%\Histq`.
+
 ## Privacy
 
 No account, no analytics, no telemetry. Histq goes online only for your git remotes, GitHub once you connect an
