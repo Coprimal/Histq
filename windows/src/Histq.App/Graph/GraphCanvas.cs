@@ -1528,7 +1528,8 @@ public sealed partial class GraphCanvas : UserControl
             if (hasRefs)
             {
                 _badges.Draw(
-                    ds, r, badges, (float)refs.X, top, (float)refs.Width, row.Color, m, nodeAlpha, _litBranches, boldRefs);
+                    ds, r, badges, (float)refs.X, top, (float)refs.Width, row.Color, m, nodeAlpha, _litBranches, boldRefs,
+                    covered: r == _stackRow);
             }
 
             if (graph.IsShown)
