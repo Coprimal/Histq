@@ -6,13 +6,14 @@ using Histq.Core;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.Windows.AppLifecycle;
+using Velopack;
 
 namespace Histq.App;
 
 /// <summary>
 /// The entry point (the csproj defines DISABLE_XAML_GENERATED_MAIN): one instance per state folder (a second launch on
 /// the same folder hands its activation to the first and exits), the saved session read off the UI thread while XAML
-/// starts, then what the generated Main does. Velopack's startup comes here later. QA builds start
+/// starts, then what the generated Main does. Velopack's hooks run before all of it. QA builds start
 /// <c>SpikeHarness</c> with the launch arguments.
 /// </summary>
 public static class Program
@@ -20,6 +21,10 @@ public static class Program
     [STAThread]
     private static void Main(string[] args)
     {
+        // First, before anything else: Velopack runs its install, update and uninstall hooks here and exits. The startup
+        // auto-apply is off so a second launch cannot replace the running instance (updates apply on the Update button or
+        // on quit). The hooks are empty until phase 5.
+        VelopackApp.Build().SetAutoApplyOnStartup(false).Run();
         WinRT.ComWrappersSupport.InitializeComWrappers();
         // Before the first git starts: its processes inherit the mode, so a stopped clone shows no system error box.
         Histq.Platform.SystemServices.ErrorDialogs.SuppressCriticalErrorBoxes();

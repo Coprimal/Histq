@@ -41,4 +41,5 @@ Packages/HistqCore/Package.resolved
 
 windows/**/bin/
 windows/**/obj/
+windows/**/TestResults/
 /docs

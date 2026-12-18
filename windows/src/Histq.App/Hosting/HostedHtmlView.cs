@@ -459,15 +459,14 @@ internal sealed partial class HostedHtmlView : UserControl
         return await CoreWebView2Environment.CreateWithOptionsAsync(null, UserDataFolder(), options);
     }
 
-    /// <summary><c>%LOCALAPPDATA%\Histq\WebView2</c>; <c>&lt;stateDir&gt;\WebView2</c> under <c>-HistqStateDir</c> (or
+    /// <summary><c>%LOCALAPPDATA%\HistqData\WebView2</c>; <c>&lt;stateDir&gt;\WebView2</c> under <c>-HistqStateDir</c> (or
     /// <c>HISTQ_DATA_ROOT</c>), so a probe run and the persistent profile never share one.</summary>
     private static string UserDataFolder()
     {
         StatePaths paths = ((App)Application.Current).StatePaths;
         return paths.IsStateDirMode
             ? Path.Combine(paths.Root, "WebView2")
-            : Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Histq", "WebView2");
+            : Path.Combine(paths.DataRoot, "WebView2");
     }
 
     private void LockDown(CoreWebView2 core)

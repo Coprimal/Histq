@@ -405,15 +405,14 @@ internal sealed partial class TerminalWebView : UserControl
         return s_environment;
     }
 
-    /// <summary><c>%LOCALAPPDATA%\Histq\WebView2-Terminal</c>; <c>&lt;stateDir&gt;\WebView2-Terminal</c> under
+    /// <summary><c>%LOCALAPPDATA%\HistqData\WebView2-Terminal</c>; <c>&lt;stateDir&gt;\WebView2-Terminal</c> under
     /// <c>-HistqStateDir</c>, as HostedHtmlView's folder.</summary>
     private static string UserDataFolder()
     {
         StatePaths paths = ((App)Application.Current).StatePaths;
         return paths.IsStateDirMode
             ? Path.Combine(paths.Root, "WebView2-Terminal")
-            : Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Histq", "WebView2-Terminal");
+            : Path.Combine(paths.DataRoot, "WebView2-Terminal");
     }
 
     private static Dictionary<string, (byte[] Body, string Headers)> LoadAssets()

@@ -119,11 +119,12 @@ internal sealed class AvatarStore
         DispatcherQueue.GetForCurrentThread(), Folder(((App)Application.Current).StatePaths));
 
     /// <summary>Windows: the disk cache's folder: <c>&lt;stateDir&gt;\Avatars</c> in a QA state-dir run, else
-    /// <c>%LOCALAPPDATA%\Histq\Avatars</c>. Created on the first write.</summary>
+    /// <c>%LOCALAPPDATA%\HistqData\Avatars</c> (outside the Velopack root, which an update replaces). Created on the
+    /// first write.</summary>
     internal static string Folder(StatePaths paths) =>
         paths.IsStateDirMode
             ? Path.Combine(paths.Root, "Avatars")
-            : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Histq", "Avatars");
+            : Path.Combine(paths.DataRoot, "Avatars");
 
     /// <summary>
     /// Pictures arrived (the Mac's <c>didChange</c> with its email): the identities whose picture is now in memory
