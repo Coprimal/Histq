@@ -317,8 +317,13 @@ M14 ports no Mac source (the parity diff against the M12 baseline found nothing 
 
 Not done in M14: the sync probe's other pull modes (rebase, fast-forward) and its drive of them stay as the Follow-ups of the M6 phases list them.
 
-User-run (M14; not part of the agent's exit run; needs real typing):
+M14 exit tooling (`qa-data.sh`, see its header): `exit-m14-plan [results-dir]` prints the M14 exit run and `exit-m14 <results-dir>` grades it. No new runner file: the rows reuse M11's conflict-writes rows (`m11-conflict-lf-save`, `-chunks`, `-binary`, `-modify-delete-keep`), M10's terminal cases `m10-paste`, `m10-keys` and `m10-osc8`, and exit-m9's chat rows with the canary and the Catch Up rows (`m9-7-native`, `-text`, `-long`, `-scripted`, `m9-8-explain-wip`, `m9-8-read_file-1`, `m9-8-read_file-2-text`, `m9-11-catch-up`, `-selection`, `-escape`), plus the D1 build row `m14-vmbuild` (`vm-build.sh -Arch both -Test`, whose summary also holds the junction rows), the recorded Trust Host dialog row `m14-trust-host` and the three graded Cleanup lines. `exit-m14` prints `exit-m14: PASS|FAIL, n of m passed, k pending`: a user-run session with no `result.txt` is PENDING and never counts as PASS, a `FAIL <n>:` line in a result file is a FAIL, `canary-whole-run` stays PENDING until `m9-6-load-models` has a result, and a folder holding an entry the plan does not list is refused. It exits 1 on any FAIL, 0 otherwise.
 
+User-run (M14; not part of the agent's exit run; each is graded from the user's `result.txt` with `PASS <n>: <evidence>` lines, and is PENDING until that file exists):
+
+- `m12-click-gitlab`, `m12-click-bitbucket` and `m12-click-avatars`: the carried hosting-stub and avatar sessions of M12.
+- `m13-click-junction`: a junction named like a submodule path is refused and its target stays untouched.
+- `m9-6-load-models`: the Loaded models popup, its typed filter and the refused `https://user@host` base URL in Settings > AI.
 - `m14-click-ime`: a dead-key and input method check in the conflict Output box (the Mac fix `9f6c0b0` keeps text after dead keys and input method typing; no automated Windows proof exists).
 - M13's and M12's user-run items above.
 
