@@ -210,13 +210,16 @@ internal sealed partial class RepoTabSession
 
         // The size first, so a huge blob is never read: the working tree entry, its index and HEAD versions, or the
         // file at the revision and its first parent (largestSize).
+        // A working tree file already over the cap (its stat size) is refused with that size: no cat-file call.
         long? size = blame.Revision is { } revision
             ? await LargestSizeAsync(
                 runner, root, env, new FileTarget(revision, new FileChange(FileChangeKind.Unchanged, blame.Path)), ct)
                 .ConfigureAwait(false)
-            : await WipSizeAsync(
-                runner, root, env, new FileChange(FileChangeKind.Unchanged, blame.Path), DiffSide.Unstaged, ct)
-                .ConfigureAwait(false);
+            : WorktreeSize(root, blame.Path) is > FileSizeLimit and var statSize
+                ? statSize
+                : await WipSizeAsync(
+                    runner, root, env, new FileChange(FileChangeKind.Unchanged, blame.Path), DiffSide.Unstaged, ct)
+                    .ConfigureAwait(false);
         if (size > FileSizeLimit)
         {
             PostTool(dispatcher, token, new ToolContent.Refused(ToolRefusal.TooLarge, size.Value));

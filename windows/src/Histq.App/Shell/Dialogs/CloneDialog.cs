@@ -66,8 +66,9 @@ internal abstract record CloneOutcome
     internal sealed record Cloned(string Folder, string? SubmoduleWarning) : CloneOutcome;
 
     /// <summary>The clone failed: git's or Histq's words (<paramref name="Message"/>), and what became of its unfinished
-    /// folder when it could not be removed (<paramref name="Leftover"/>).</summary>
-    internal sealed record Failed(string Message, string? Leftover) : CloneOutcome;
+    /// folder when it could not be removed (<paramref name="Leftover"/>). <paramref name="Raw"/> is the message before
+    /// its cap (redacted): the inline line is picked from all of it, not from the lines the cap kept.</summary>
+    internal sealed record Failed(string Message, string? Leftover, string? Raw = null) : CloneOutcome;
 
     /// <summary>Cancel (or the window's close) stopped the clone; <paramref name="Leftover"/> as for
     /// <see cref="Failed"/>.</summary>
@@ -131,7 +132,10 @@ internal static partial class CloneFlow
             bool gitMayHaveRun = entered && !existed
                 && (error is GitError || (stopped && error is OperationCanceledException));
             string? leftover = gitMayHaveRun ? RemoveUnfinished(folder, enteredAt - CreationSlack) : null;
-            return stopped ? new CloneOutcome.Stopped(leftover) : new CloneOutcome.Failed(FailureText(error), leftover);
+            if (stopped)
+                return new CloneOutcome.Stopped(leftover);
+            string raw = RawFailureText(error);
+            return new CloneOutcome.Failed(RepoTabSession.CappedLines(raw), leftover, raw);
         }
 
         if (!withSubmodules)
@@ -251,7 +255,7 @@ internal static partial class CloneFlow
     {
         List<string> lines =
         [
-            .. failed.Message.Split('\n').Select(line => line.Trim())
+            .. (failed.Raw ?? failed.Message).Split('\n').Select(line => line.Trim())
                 .Where(line => line.Length > 0 && !line.StartsWith("…and ", StringComparison.Ordinal)),
         ];
         string line = lines.LastOrDefault(each => each.StartsWith("fatal:", StringComparison.Ordinal)
@@ -262,8 +266,11 @@ internal static partial class CloneFlow
 
     /// <summary>A failed clone's message (the Mac's message(for:), whole: the toast shows its first lines and copies
     /// it all), every URL's userinfo removed, capped and sanitized line by line.</summary>
-    public static string FailureText(Exception error) =>
-        RepoTabSession.CappedLines(DisplayText.RedactUrlCredentials(error switch
+    public static string FailureText(Exception error) => RepoTabSession.CappedLines(RawFailureText(error));
+
+    /// <summary><see cref="FailureText"/> before its cap: git's whole stderr tail, URL userinfo removed.</summary>
+    private static string RawFailureText(Exception error) =>
+        DisplayText.RedactUrlCredentials(error switch
         {
             GitError { Kind: GitErrorKind.Timeout } => "The clone took too long, so git was stopped.",
             GitError git => string.IsNullOrWhiteSpace(git.StderrTail) ? "git failed." : git.StderrTail,
@@ -271,7 +278,7 @@ internal static partial class CloneFlow
             GitExecutableError => "No usable git was found.",
             IOException or GitOperationError or NetworkTokenWithheld or AskPassMissingError => error.Message,
             _ => Unexpected(error),
-        }));
+        });
 
     private static string Unexpected(Exception error)
     {

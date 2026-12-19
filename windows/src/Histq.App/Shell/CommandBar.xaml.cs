@@ -334,8 +334,23 @@ public sealed partial class CommandBar : UserControl
         // The window's onboarding greys the whole bar while it runs (its card shows on every step until the tour's
         // spotlight, phase 7): its buttons and dropdowns run window actions the onboarding refuses
         // (Accelerators.Refused), several of them not through Accelerators. The card covers the bar too; this keeps an
-        // automation click off it. The buttons' own states come back with it.
-        window.OnboardingChanged += () => IsEnabled = !Accelerators.IsOnboarding(window);
+        // automation click off it. The buttons' own states come back with it. While the tour's spotlight shows, the bar
+        // stays enabled so the framed item looks normal: the layer takes every pointer event, the card is down and
+        // Accelerators still refuses the keys and the palette.
+        bool spotlightHooked = false;
+        void UpdateOnboardingGate()
+        {
+            bool onboarding = Accelerators.IsOnboarding(window);
+            if (onboarding && !spotlightHooked)
+            {
+                spotlightHooked = true;
+                window.Spotlight.ShownChanged += UpdateOnboardingGate;
+            }
+
+            IsEnabled = !onboarding || (spotlightHooked && window.Spotlight.IsShown);
+        }
+
+        window.OnboardingChanged += UpdateOnboardingGate;
         // The static gate must not keep a closed window's bar (Unloaded may not come then).
         window.Closed += (_, _) =>
         {

@@ -265,7 +265,24 @@ internal sealed partial class OnboardingCard
 
         _refreshBody = Refresh;
         // The clone goes on (the model holds the form); only this body stops following it.
-        panel.Unloaded += (_, _) => Unhost();
+        panel.Unloaded += (_, _) =>
+        {
+            Unhost();
+            // A git check this body started is dropped when it leaves the card (the git step's rule).
+            if (ReferenceEquals(_gitCheckOwner, panel))
+            {
+                _gitCheckOwner = null;
+                _gitCheckRun++;
+                _gitChecking = false;
+                _gitCheckCancel?.Cancel();
+            }
+        };
+        // A launch straight on this step skipped the git step: Clone turns off if git is missing (the Mac's
+        // checkGitIfNeeded on appear). Once: a result already there is kept.
+        if (_gitChecking)
+            _gitCheckOwner = panel;
+        else if (_gitCheck is null)
+            CheckGit(panel, Task.CompletedTask);
         return panel;
     }
 

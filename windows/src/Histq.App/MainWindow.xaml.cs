@@ -777,7 +777,7 @@ public sealed partial class MainWindow : Window
         {
             return Content?.XamlRoot;
         }
-        catch (COMException)
+        catch (COMException error) when ((uint)error.HResult == 0x800710DD)
         {
             return null;
         }

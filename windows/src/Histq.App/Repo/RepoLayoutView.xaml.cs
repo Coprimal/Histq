@@ -437,7 +437,7 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
 
     /// <summary>The keyboard focus goes to what panel 2 shows (the open diff's lines, the open tool's card, else the
     /// graph): the operation banner collapses with the focus inside it.</summary>
-    private void FocusPanel2()
+    internal void FocusPanel2()
     {
         if (_diff is { Visibility: Visibility.Visible } diff)
             diff.Lines.Focus(FocusState.Programmatic);
