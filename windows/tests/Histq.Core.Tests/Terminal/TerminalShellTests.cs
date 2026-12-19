@@ -34,6 +34,18 @@ public sealed class TerminalShellTests
         Assert.Equal("PowerShell 7", result.Shell!.DisplayName);
     }
 
+    // Security: a pwsh.exe on a network, removable or subst drive is not trusted; Windows PowerShell wins instead.
+    [Theory]
+    [InlineData(false, @"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")]
+    [InlineData(true, @"X:\Tools\pwsh.exe")]
+    public void PwshOnAnotherDriveIsUsedOnlyWhenTheDriveIsPlainAndFixed(bool plain, string expected)
+    {
+        var result = TerminalShell.Resolve(
+            "", path => path == @"X:\Tools\pwsh.exe", @"X:\Tools", SystemRoot, ProgramFiles, letter => plain || letter != 'X');
+
+        Assert.Equal(expected, result.Shell?.ExePath);
+    }
+
     [Fact]
     public void PathPwshIsTheFallbackWhenNotInstalled()
     {

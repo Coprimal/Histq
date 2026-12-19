@@ -1,0 +1,2 @@
+# The vendored terminal assets (xterm.js, addons, CSS) keep their bytes: no end-of-line rewrite on checkout.
+src/Histq.App/Terminal/Assets/** -text

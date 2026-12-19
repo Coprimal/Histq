@@ -65,7 +65,11 @@ internal sealed class TerminalSession
     public TerminalSession(string folder)
     {
         Folder = folder;
-        _onInput = bytes => _process.Write(bytes);
+        _onInput = bytes =>
+        {
+            if (!_process.Write(bytes))
+                InputRefused?.Invoke();
+        };
         _onResized = OnResized;
         _process.Output += OnOutput;
         _process.Exited += OnExited;
@@ -92,6 +96,10 @@ internal sealed class TerminalSession
                 return _total;
         }
     }
+
+    /// <summary>The shell is not reading and its input queue is full: the typed or pasted input was refused (the older
+    /// input stays queued). Raised on the thread that sent the input (the UI thread).</summary>
+    public event Action? InputRefused;
 
     /// <summary>The shell exited by itself (exit code); not raised after <see cref="End"/>. Background thread.</summary>
     public event Action<int>? Exited;

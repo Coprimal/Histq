@@ -85,6 +85,25 @@ public sealed class PseudoConsoleTests
     }
 
     [Fact]
+    public void WriteNeverBlocksWhileTheProgramDoesNotRead()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var pty = new PseudoConsoleProcess();
+        // A foreground ping that reads no input for the whole test.
+        pty.Start(Cmd, ["/c", "ping.exe", "-n", "30", "127.0.0.1"], Path.GetTempPath(), MinimalEnvironment(), 120, 30);
+        var chunk = new byte[256 * 1024];
+        Array.Fill(chunk, (byte)'x');
+
+        var clock = Stopwatch.StartNew();
+        var refused = 0;
+        // 24 MiB: well past PseudoConsoleProcess.MaxQueuedInputBytes.
+        for (var i = 0; i < 96; i++)
+            if (!pty.Write(chunk)) refused++;
+
+        Assert.True(clock.Elapsed < StartBound, $"Write blocked: 24 MiB took {clock.Elapsed.TotalSeconds:F1} s ({refused} refused).");
+    }
+
+    [Fact]
     public void CtrlCStopsARunningProgramEvenWhenTheLauncherIgnoresIt()
     {
         Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
