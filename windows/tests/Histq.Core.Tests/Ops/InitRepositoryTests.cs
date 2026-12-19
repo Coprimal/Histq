@@ -242,7 +242,7 @@ public sealed class InitRepositoryTests
             {
                 WorkspaceDisk.WindowsReparseReader = path =>
                     path.StartsWith(temp, StringComparison.OrdinalIgnoreCase) && new FileInfo(path).LinkTarget is { } target
-                        ? ReparseDataTests.Junction(target)
+                        ? ReparseDataTests.Junction(target.StartsWith(@"\??\", StringComparison.Ordinal) ? target : @"\??\" + target)
                         : null;
             }
 
