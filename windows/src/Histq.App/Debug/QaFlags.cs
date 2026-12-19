@@ -2360,9 +2360,8 @@ namespace Histq.App
     /// open box applied first, the save prompt answered Save Output when conflicts are left), <c>chunks</c> (the save
     /// prompt's Create Conflict Chunks), <c>take:a|b</c> (a binary or too large conflict's Take A or B), <c>keep</c>
     /// (Keep File of a file deleted on one side), <c>delete</c> (its Delete File), <c>mergetool[:&lt;tool&gt;]</c>
-    /// (Open in external merge tool; with a tool, the repo's git config <c>merge.tool</c> is set to it for the step and put
-    /// back after, never <see cref="PrefKey.MergeTool"/>, which must be empty and is compared before and after:
-    /// <c>preferenceUnchanged</c>) and <c>leave[:save|dont|cancel]</c> (the close button, the leave prompt answered as given, Cancel when not
+    /// (Open in external merge tool; with a tool, <see cref="PrefKey.MergeTool"/> is set to it for the step and put back
+    /// after) and <c>leave[:save|dont|cancel]</c> (the close button, the leave prompt answered as given, Cancel when not
     /// given). A write step's entry has <c>write</c> (true), <c>done</c> (the session's write went through),
     /// <c>dirty</c> (unsaved ticks or edits before it), <c>prompted</c> (the save prompt for save, the leave prompt for
     /// leave), <c>answer</c>, <c>tool</c>, <c>stagesBefore</c> and <c>stagesAfter</c> (<c>ls-files -u</c> of the path:
@@ -4713,9 +4712,7 @@ namespace Histq.App
             byte[]? expectedFile = null;
             int saveAsked = ConflictDialogs.QaSaveAsked;
             int leaveAsked = ConflictDialogs.QaLeaveAsked;
-            bool toolScoped = false;
-            string? previousMergeTool = null;
-            string? preferenceBefore = null;
+            string? previousTool = null;
             Task<bool>? write = null;
             switch (step.Kind)
             {
@@ -4767,22 +4764,8 @@ namespace Histq.App
                     expectedStage = 3;
                     if (step.Arg is { } tool)
                     {
-                        // The tool is scoped to the repo's own git config (merge.tool, put back after the step), never the
-                        // MergeTool preference: a set preference would win over merge.tool, so the step refuses it.
-                        preferenceBefore = await Task.Run(() => windows.Preferences.Get<string>(PrefKey.MergeTool)) ?? "";
-                        if (preferenceBefore.Trim().Length > 0)
-                        {
-                            entry.Error = "the MergeTool preference is set: the scoped merge.tool would not apply";
-                            return;
-                        }
-
-                        GitResult held = await runner.RunAsync(
-                            ["config", "--local", "--get", "merge.tool"], root, environment, allowedExitCodes: [0, 1],
-                            timeout: StepLimit).ConfigureAwait(false);
-                        previousMergeTool = held.ExitCode == 0 ? held.Text.TrimEnd('\n') : null;
-                        await runner.RunAsync(["config", "--local", "merge.tool", tool], root, environment,
-                            timeout: StepLimit).ConfigureAwait(false);
-                        toolScoped = true;
+                        previousTool = await Task.Run(() => windows.Preferences.Get<string>(PrefKey.MergeTool)) ?? "";
+                        await windows.SetPreference(PrefKey.MergeTool, tool);
                         entry.Tool = tool;
                     }
 
@@ -4829,17 +4812,8 @@ namespace Histq.App
             {
                 ConflictDialogs.QaNextSave = null;
                 ConflictDialogs.QaNextLeave = null;
-                if (toolScoped)
-                {
-                    await (previousMergeTool is null
-                        ? runner.RunAsync(["config", "--local", "--unset", "merge.tool"], root, environment,
-                            allowedExitCodes: [0, 5], timeout: StepLimit)
-                        : runner.RunAsync(["config", "--local", "merge.tool", previousMergeTool], root, environment,
-                            timeout: StepLimit)).ConfigureAwait(false);
-                    entry.PreferenceUnchanged = string.Equals(
-                        preferenceBefore, await Task.Run(() => windows.Preferences.Get<string>(PrefKey.MergeTool)) ?? "",
-                        StringComparison.Ordinal);
-                }
+                if (previousTool is not null)
+                    await windows.SetPreference(PrefKey.MergeTool, previousTool);
             }
 
             entry.Prompted = step.Kind == ConflictStepKind.Leave
@@ -7908,7 +7882,6 @@ namespace Histq.App
             public bool? Prompted { get; set; }
             public string? Answer { get; set; }
             public string? Tool { get; set; }
-            public bool? PreferenceUnchanged { get; set; }
             public List<string>? StagesBefore { get; set; }
             public List<string>? StagesAfter { get; set; }
             public bool? Unmerged { get; set; }

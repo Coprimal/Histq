@@ -2535,7 +2535,7 @@ for step in steps:
         continue
     name = str(step.get("step"))
     fields = " ".join(f"{key}={json.dumps(step.get(key))}" for key in (
-        "done", "dirty", "prompted", "answer", "tool", "preferenceUnchanged", "unmerged", "indexBlob", "expectedBlob", "indexMatches",
+        "done", "dirty", "prompted", "answer", "tool", "unmerged", "indexBlob", "expectedBlob", "indexMatches",
         "worktreeMatches", "fileExists", "editorStillOpen", "shownFile", "shows") if key in step)
     error = f" error: {step.get('error')}" if step.get("error") else ""
     print(f"INFO  {name}: ok={json.dumps(step.get('ok'))} {fields}{error}")
