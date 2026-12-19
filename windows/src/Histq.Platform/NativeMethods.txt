@@ -40,3 +40,5 @@ GetExitCodeProcess
 CloseHandle
 SetConsoleCtrlHandler
 SHChangeNotify
+GetDriveTypeW
+QueryDosDeviceW

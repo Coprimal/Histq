@@ -13,6 +13,9 @@
 // `DroppingIgnoredLines` also reads C-quoted spans and the rules a word split cannot catch (`MayNameSpannedRule`),
 // with bounded work per line; `Filtered` also reads `* Unmerged path` and `Submodule` summary entries; and
 // `AIIgnore.Matches` bounds its work per path (a path too long, too deep or too costly to read counts as matched).
+// After the open, `Load` checks the leaf and its folder chain for a link again and that the opened length is the one
+// seen at the pre-check; the residual is a swap in the microseconds between that second check and the first read (a
+// handle-based identity check would need Platform code).
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
@@ -580,11 +583,20 @@ public sealed class AIIgnore : IEquatable<AIIgnore>
 
         try
         {
+            var seenLength = new FileInfo(path).Length;
             using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, bufferSize: 1);
             // Windows: the opened handle is checked too, so what was read is a regular file, never a folder or a
             // device (the open follows a link, so a link swapped in after the check above shows its target here).
             if ((File.GetAttributes(stream.SafeFileHandle)
                  & (FileAttributes.ReparsePoint | FileAttributes.Directory | FileAttributes.Device)) != 0)
+            {
+                throw new LoadError();
+            }
+
+            // After the open, the leaf and the folder chain are looked at again and the opened length must be the one
+            // seen before: a link or a file swapped in between throws, as a link does at the first check.
+            if (RepoPath.IsLinkEntry(path) || RepoPath.IsBelowLink(worktree, ".aiignore", leaf: true)
+                || stream.Length != seenLength)
             {
                 throw new LoadError();
             }

@@ -9,3 +9,7 @@ All notable changes to Histq for Windows are listed here. Windows ships in the s
 - A per-user installer for each architecture (`Histq-win-arm64-Setup.exe`, `Histq-win-x64-Setup.exe`, built with Velopack), and a portable zip per architecture.
 - Updates inside the app: it checks 10 seconds after launch and then once a day, downloads a newer version in the background, and installs it when you quit or from the Update button in the toolbar. Help › Check for Updates checks on demand, and Help › About shows the update status.
 - `.histqws` workspace files open in Histq when you double-click them; a second launch with a workspace file or a folder opens it in the running window.
+- The Trust Host dialog names the remote it scans (for example "Remote origin") and reads a remote with a port (`ssh://git@host:2222/repo`) as that host and port; with several ssh remotes and no host from ssh it lists them and guesses none.
+- The terminal drawer shows "Shell is not reading: input dropped" for a few seconds when the shell does not read its input and the input is refused.
+- Secrets in the commit text that Catch Up sends to an AI provider are redacted.
+- One streamed AI answer ends after 10 minutes with the usual "timed out" message, keeping the text received so far.

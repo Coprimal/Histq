@@ -37,9 +37,13 @@ public sealed class PseudoConsoleProcess : IDisposable
     private static readonly TimeSpan Grace = TimeSpan.FromSeconds(1);
     private const int ReadBufferSize = 16 * 1024;
 
+    /// <summary>The most input bytes queued or being written at once; beyond it <see cref="Write"/> refuses.</summary>
+    public const int MaxQueuedInputBytes = 4 * 1024 * 1024;
+
     private readonly Lock _lifetime = new();
     private readonly ManualResetEventSlim _readGate = new(initialState: true);
     private readonly BlockingCollection<byte[]> _writes = [];
+    private long _queuedBytes;
     private ClosePseudoConsoleSafeHandle? _console;
     private SafeFileHandle? _job;
     private ProcessWaitHandle? _process;
@@ -97,10 +101,20 @@ public sealed class PseudoConsoleProcess : IDisposable
         }
     }
 
-    /// <summary>Queues <paramref name="data"/> for the program's input; a writer thread sends it.</summary>
-    public void Write(ReadOnlySpan<byte> data)
+    /// <summary>
+    /// Queues <paramref name="data"/> for the program's input; a writer thread sends it, so a shell that does not read
+    /// never blocks the caller. At most <see cref="MaxQueuedInputBytes"/> are held (queued or being written): beyond it
+    /// the new input is refused (false) and the older input stays; the queue drains when the program reads again.
+    /// True also when there is nothing to send or the program has ended (nothing is refused for a bound).
+    /// </summary>
+    public bool Write(ReadOnlySpan<byte> data)
     {
-        if (data.IsEmpty || _ending || _process is null) return;
+        if (data.IsEmpty || _ending || _process is null) return true;
+        if (Interlocked.Add(ref _queuedBytes, data.Length) > MaxQueuedInputBytes)
+        {
+            Interlocked.Add(ref _queuedBytes, -data.Length);
+            return false;
+        }
         try
         {
             _writes.Add(data.ToArray());
@@ -108,7 +122,9 @@ public sealed class PseudoConsoleProcess : IDisposable
         catch (InvalidOperationException)
         {
             // The end completed the queue.
+            Interlocked.Add(ref _queuedBytes, -data.Length);
         }
+        return true;
     }
 
     /// <summary>Resizes the console. Throws <see cref="COMException"/> when Windows refuses.</summary>
@@ -335,7 +351,10 @@ public sealed class PseudoConsoleProcess : IDisposable
         try
         {
             foreach (var bytes in _writes.GetConsumingEnumerable())
+            {
                 stream.Write(bytes);
+                Interlocked.Add(ref _queuedBytes, -bytes.Length);
+            }
         }
         catch (IOException)
         {

@@ -1024,7 +1024,7 @@ internal sealed partial class RepoTabSession : IDisposable
     private async Task<WorktreeInfo> InfoAsync(Worktree worktree, string? current, CancellationToken ct)
     {
         PathFlavor flavor = PathFlavor.Host;
-        if (LocalWorktreeFolder(worktree) is not { } real)
+        if (!MayProbe(worktree.Path) || LocalWorktreeFolder(worktree) is not { } real)
             return new WorktreeInfo(worktree, false, null);
         if (current is not null && flavor.KeysEqual(real, current))
             return new WorktreeInfo(worktree, true, null);
@@ -1071,7 +1071,8 @@ internal sealed partial class RepoTabSession : IDisposable
         // The pump replaces the list as a whole (never changes one in place): its last one, from any thread.
         IReadOnlyList<WorktreeInfo> worktrees = Volatile.Read(ref _worktrees);
         WorktreeInfo? info = worktrees.FirstOrDefault(w => string.Equals(w.Path, path, StringComparison.Ordinal));
-        if (info is null || info.IsCurrent || LocalWorktreeFolder(info.Worktree) is not { } real || !Directory.Exists(real))
+        if (info is null || info.IsCurrent || !MayProbe(info.Worktree.Path)
+            || LocalWorktreeFolder(info.Worktree) is not { } real || !Directory.Exists(real))
             throw new ArgumentException("Histq doesn't read this worktree's folder.", nameof(path));
 
         GitRunner runner = _runner ?? throw new InvalidOperationException("git is not resolved yet");

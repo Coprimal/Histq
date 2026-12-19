@@ -79,6 +79,33 @@ public sealed class HostKeyTrustTests
         Assert.Equal(new HostKeyTrust.Host("example.org"), HostKeyTrust.HostFromRemoteUrl("git@example.org:team/repo.git"));
     }
 
+    // What reaches known_hosts: one lower-case host and port, `[host]:port` for a port other than 22 (as ssh-keyscan and
+    // ssh match it); an scp-like path is never read as a port.
+    [Theory]
+    [InlineData("ssh://git@host.example:2222/x.git", "host.example", 2222, "[host.example]:2222")]
+    [InlineData("ssh://git@Host.EXAMPLE/x.git", "host.example", null, "host.example")]
+    [InlineData("ssh://git@host.example:22/x.git", "host.example", 22, "host.example")]
+    [InlineData("ssh://git@[::1]:22/x.git", "::1", 22, "::1")]
+    [InlineData("ssh://git@[::1]:2200/x.git", "::1", 2200, "[::1]:2200")]
+    [InlineData("git@Host.Example:2222/team/repo.git", "host.example", null, "host.example")]
+    [InlineData("git@[::1]:team/repo.git", "::1", null, "::1")]
+    public void HostFromRemoteUrlIsCanonical(string url, string name, int? port, string knownHostsName)
+    {
+        HostKeyTrust.Host? host = HostKeyTrust.HostFromRemoteUrl(url);
+
+        Assert.Equal(new HostKeyTrust.Host(name, port), host);
+        Assert.Equal(knownHostsName, host!.KnownHostsName);
+    }
+
+    [Fact]
+    public void HostFromGitErrorReadsPlainHostPortAndUpperCase()
+    {
+        var error = GitError.HostKey(128,
+            "No ED25519 host key is known for Example.COM:2222 and you have requested strict checking.\n");
+
+        Assert.Equal(Example, HostKeyTrust.HostFromGitError(error));
+    }
+
     // A one-letter drive is a local path on Windows, never scp host `c` (roadmap M6 follow-up).
     [Theory]
     [InlineData("C:\\x")]

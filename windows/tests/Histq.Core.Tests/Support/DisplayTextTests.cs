@@ -81,10 +81,14 @@ public sealed class DisplayTextTests
     [InlineData("run tool --password=\"abc def", "run tool --password=[redacted]")]
     [InlineData("ghp_" + Body + " gho_" + Body + " ghs_" + Body + " github_pat_" + Body + " glpat-" + Body,
         "ghp_[redacted] gho_[redacted] ghs_[redacted] github_pat_[redacted] glpat-[redacted]")]
+    [InlineData("curl -H Bearer\u00A0" + Body + " x", "curl -H Bearer\u00A0[redacted] x")]
+    [InlineData("run tool --token\u3000" + Body + " go", "run tool --token\u3000[redacted] go")]
+    [InlineData("Authorization:\u2007Basic " + Body, "Authorization:\u2007[redacted]")]
     public void RedactsTokenShapedSecrets(string text, string expected)
     {
         Assert.Equal(expected, DisplayText.RedactSecrets(text));
         Assert.Equal(expected, DisplayText.RedactUrlCredentials(text));
+        Assert.Equal(expected, DisplayText.RedactSecrets(expected));
     }
 
     // Security: a hostile line (many quotes and backslashes) is scanned in linear time.

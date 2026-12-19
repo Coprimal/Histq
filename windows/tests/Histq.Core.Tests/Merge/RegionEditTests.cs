@@ -3,7 +3,7 @@
 // byte for byte (hidden characters and their own line breaks), wherever they sit between changed lines; a changed line
 // gets the file's line break, the last line the region's final break (a file without a final newline gains none); an
 // unchanged box is no change, an empty box an empty region (a region of one empty line opens as an empty box, so it is
-// no change there). A changed line that replaced one line keeps the hidden characters at its unchanged start and end.
+// no change there). A changed block of k lines that replaced k lines keeps the hidden characters of each pair at its unchanged start and end.
 // The rows follow ticks, unticks, tick-alls, region edits and undo steps line for line (fixed seed). No Mac test: the
 // Mac Output is a text view with no such mapping.
 namespace Histq.Core.Tests;
@@ -41,6 +41,17 @@ public sealed class RegionEditTests
         string? text = RegionEdit.Applied(opened, $"ONE\rtwo\rth{Stand}r{Stand}ee{Stand}x\rfour\rFIVE");
 
         Assert.Equal("ONE\ntwo\nth\fr\u200Fee\u2028x\nfour\nFIVE\n", text);
+    }
+
+    [Fact]
+    public void ABlockOfKLinesReplacedByKLinesKeepsEachLinesHiddenTailCharacters()
+    {
+        var (merge, region) = Edited("one\nab\u2028\ncd\u200F\nfive\n");
+        RegionEditText opened = RegionEdit.Open(merge, region);
+
+        string? text = RegionEdit.Applied(opened, $"one\rXb{Stand}\rYd{Stand}\rfive");
+
+        Assert.Equal("one\nXb\u2028\nYd\u200F\nfive\n", text);
     }
 
     [Fact]

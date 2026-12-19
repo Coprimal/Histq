@@ -28,6 +28,7 @@ public sealed class RemoteDisplayTests
     [InlineData("https:///o/r")]
     [InlineData("https://user:secret@/o/r")]
     [InlineData("://host/o/r")]
+    [InlineData("token@host")]
     [InlineData("ht tp://host/o/r")]
     public void ShowsNothingWithoutAHost(string? url) => Assert.Null(RemoteDisplay.Shown(url));
 

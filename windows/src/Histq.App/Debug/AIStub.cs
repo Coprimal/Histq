@@ -804,6 +804,12 @@ internal static partial class AIStub
     /// makes instead of <c>git_log</c>, in order (arguments <c>{}</c> when none); empty without the flag.</summary>
     private static readonly IReadOnlyList<(string Name, string Arguments)> ScriptedTools = ReadScriptedTools();
 
+    /// <summary>A <c>repeat-id</c> entry in the <c>-HistqAIStubTool</c> list (M14 probe): every native call of the list
+    /// carries the same id, as a model may send, so the chat's tool rows are tried with a repeated id.</summary>
+    private const string RepeatIdOption = "repeat-id";
+
+    private static readonly bool RepeatId = QaAIFlags.StubTool?.Split(';').Any(entry => entry.Trim() == RepeatIdOption) == true;
+
     private static List<(string Name, string Arguments)> ReadScriptedTools()
     {
         if (QaAIFlags.StubTool is not { } value)
@@ -811,6 +817,8 @@ internal static partial class AIStub
         var calls = new List<(string Name, string Arguments)>();
         foreach (string entry in value.Split(';'))
         {
+            if (entry.Trim() == RepeatIdOption)
+                continue;
             string[] parts = entry.Trim(' ').Split(' ', 2, StringSplitOptions.RemoveEmptyEntries);
             if (parts.Length > 0)
                 calls.Add((parts[0], parts.Length > 1 ? parts[1] : "{}"));
@@ -899,6 +907,8 @@ internal static partial class AIStub
     {
         if (!native)
             return Sse(AITextToolProtocol.CallText(new AIToolCall("stub", name, arguments)), wire);
+        if (RepeatId)
+            number = 1;
         List<string> elements = Pieces(arguments, 1);
         string[] pieces = [string.Concat(elements.Take(8)), string.Concat(elements.Skip(8))];
         var events = new List<(string? Name, string Data)>();

@@ -76,9 +76,29 @@ internal static class KeyPaths
     internal static bool IsLink(string path)
     {
         string? folder = System.IO.Path.GetDirectoryName(path);
-        if (folder is not null && IsReparsePoint(folder))
+        if (folder is not null && (IsReparsePoint(folder) || AncestorIsLink(folder)))
             return true;
         return IsReparsePoint(path) || IsReparsePoint(path + ".pub");
+    }
+
+    /// <summary>Whether a folder above <paramref name="folder"/> is a reparse point: every ancestor up to the drive
+    /// root, or, for a key below the user's profile folder, only those below it (the profile folder itself and what is
+    /// above it, such as a OneDrive-redirected profile, are not judged). Never throws.</summary>
+    private static bool AncestorIsLink(string folder)
+    {
+        string profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile).TrimEnd('\\', '/');
+        bool below = profile.Length > 0 && folder.Length > profile.Length
+            && folder.StartsWith(profile, StringComparison.OrdinalIgnoreCase) && folder[profile.Length] is '\\' or '/';
+        for (string? ancestor = System.IO.Path.GetDirectoryName(folder); ancestor is not null;
+            ancestor = System.IO.Path.GetDirectoryName(ancestor))
+        {
+            if (below && ancestor.Length <= profile.Length)
+                return false;
+            if (IsReparsePoint(ancestor))
+                return true;
+        }
+
+        return false;
     }
 
     private static bool IsReparsePoint(string path)

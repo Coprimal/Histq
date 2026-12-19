@@ -6,6 +6,7 @@ using System.Collections;
 using System.ComponentModel;
 using Histq.App.Terminal;
 using Histq.Core;
+using Histq.Platform.SystemServices;
 
 namespace Histq.App.Repo;
 
@@ -35,7 +36,8 @@ internal sealed partial class RepoTabSession
         TerminalShellResult resolved = TerminalShell.Resolve(
             custom, File.Exists, Environment.GetEnvironmentVariable("PATH"),
             Environment.GetEnvironmentVariable("SystemRoot") ?? "",
-            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles));
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+            DriveKinds.IsPlainFixedDrive);
         if (resolved.Shell is not { } shell)
             return resolved.Error ?? TerminalShell.NoWindowsPowerShellError;
         // The login shell's last choice (Windows PowerShell) is not checked by Resolve.

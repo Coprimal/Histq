@@ -296,6 +296,10 @@ public static class AIHttp
     /// read of the body.</summary>
     internal static readonly TimeSpan IdleTimeout = TimeSpan.FromSeconds(60);
 
+    /// <summary>The longest one streamed answer may run in wall clock, however steadily it sends: a stream past it ends
+    /// with the same "timed out" error as an idle one, the text received before it kept as for a cancel.</summary>
+    internal static readonly TimeSpan TotalStreamLimit = TimeSpan.FromMinutes(10);
+
     private static readonly HashSet<int> RedirectStatuses = [301, 302, 303, 307, 308];
 
     private static long _requests;
@@ -598,9 +602,10 @@ public sealed class AIChatClient
         await using (stream.ConfigureAwait(false))
         {
             var buffer = new byte[16_384];
+            var clock = System.Diagnostics.Stopwatch.StartNew();
             while (true)
             {
-                var read = await ReadNextAsync(stream, buffer, cancellationToken).ConfigureAwait(false);
+                var read = await ReadNextAsync(stream, buffer, clock, cancellationToken).ConfigureAwait(false);
                 var start = 0;
                 for (var index = 0; index < Math.Max(read, 1); index++)
                 {
@@ -653,12 +658,17 @@ public sealed class AIChatClient
         }
     }
 
-    /// <summary>The next read of the body into <paramref name="buffer"/> (0 at its end), within the idle limit.
-    /// Transport errors become <see cref="AIClientError"/>s.</summary>
-    private static async Task<int> ReadNextAsync(Stream stream, byte[] buffer, CancellationToken cancellationToken)
+    /// <summary>The next read of the body into <paramref name="buffer"/> (0 at its end), within the idle limit
+    /// and what is left of <see cref="AIHttp.TotalStreamLimit"/> on <paramref name="clock"/>. Transport errors become
+    /// <see cref="AIClientError"/>s.</summary>
+    private static async Task<int> ReadNextAsync(
+        Stream stream, byte[] buffer, System.Diagnostics.Stopwatch clock, CancellationToken cancellationToken)
     {
+        var left = AIHttp.TotalStreamLimit - clock.Elapsed;
+        if (left <= TimeSpan.Zero)
+            throw AIClientError.Transport("timed out");
         using var idle = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        idle.CancelAfter(AIHttp.IdleTimeout);
+        idle.CancelAfter(left < AIHttp.IdleTimeout ? left : AIHttp.IdleTimeout);
         try
         {
             return await stream.ReadAsync(buffer, idle.Token).ConfigureAwait(false);

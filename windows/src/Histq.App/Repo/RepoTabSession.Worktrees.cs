@@ -407,6 +407,26 @@ internal sealed partial class RepoTabSession
         return flavor.KeysEqual(RepoKeys.RepoKey(listed), key);
     }
 
+    /// <summary>
+    /// Whether the listed worktree <paramref name="path"/> may be opened or revealed: <see cref="MayProbe"/>, then
+    /// <see cref="LocalWorktreeFolder"/>, before anything touches the disk (the list is the repo's own, untrusted). A
+    /// folder that is merely missing passes (its action says so itself); a network, device or relative path, a drive
+    /// that is not this computer's, or a link that leads to a share is refused with the Warning toast
+    /// "Not opened: ..." and false. The disk reads run off the UI thread; the caller acts after the await. UI thread.
+    /// </summary>
+    internal async Task<bool> WorktreeMayBeOpenedAsync(string path)
+    {
+        Worktree? listed = Volatile.Read(ref _worktrees).FirstOrDefault(each => string.Equals(each.Path, path, StringComparison.Ordinal))?.Worktree;
+        bool allowed = listed is not null
+            && await Task.Run(() => MayProbe(path) && (LocalWorktreeFolder(listed) is not null || IsMissing(path)))
+                .ConfigureAwait(true);
+        if (_disposed)
+            return false;
+        if (!allowed)
+            WriteFailed?.Invoke(Warning("Not opened: the folder is not a local one", DisplayText.Sanitize(path)));
+        return allowed;
+    }
+
     /// <summary>A worktree path (as the list has it) whose links may be read: not refused as a string
     /// (<see cref="StashWorktreeReader.IsRefusedPath"/>: a network, device or relative path) and on a drive of this
     /// computer (<see cref="IsLocalDrive"/>). Nothing is probed on disk.</summary>

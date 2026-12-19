@@ -68,6 +68,8 @@ internal sealed partial class TerminalDrawer : UserControl
     private readonly Grid _placeholder;
     private readonly TextBlock _prompt;
     private readonly TextBlock _error;
+    private readonly TextBlock _inputNotice;
+    private readonly DispatcherQueueTimer _noticeTimer;
     private readonly Border _viewHost;
     private readonly ProgressRing _spinner;
     private readonly DispatcherQueueTimer _spinnerTimer;
@@ -201,6 +203,22 @@ internal sealed partial class TerminalDrawer : UserControl
             OpacityTransition = new ScalarTransition { Duration = PaletteResources.TimeSpan("MotionStandardDuration") },
         };
         body.Children.Add(_spinner);
+        // The shell is not reading and its input queue is full (PseudoConsoleProcess.MaxQueuedInputBytes).
+        _inputNotice = new TextBlock
+        {
+            Text = "Shell is not reading: input dropped",
+            FontSize = 12,
+            Opacity = 0.6,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Bottom,
+            IsHitTestVisible = false,
+            Visibility = Visibility.Collapsed,
+        };
+        body.Children.Add(_inputNotice);
+        _noticeTimer = DispatcherQueue.GetForCurrentThread().CreateTimer();
+        _noticeTimer.Interval = TimeSpan.FromSeconds(4);
+        _noticeTimer.IsRepeating = false;
+        _noticeTimer.Tick += (_, _) => _inputNotice.Visibility = Visibility.Collapsed;
         _spinnerTimer = DispatcherQueue.GetForCurrentThread().CreateTimer();
         _spinnerTimer.Interval = PaletteResources.TimeSpan("SpinnerDelay");
         _spinnerTimer.IsRepeating = false;
@@ -289,6 +307,7 @@ internal sealed partial class TerminalDrawer : UserControl
         _released = true;
         WindowManager.PreferenceChanged -= _onPreference;
         _spinnerTimer.Stop();
+        _noticeTimer.Stop();
         EndFocusWatch();
         DropView();
         _session = null;
@@ -318,6 +337,7 @@ internal sealed partial class TerminalDrawer : UserControl
         view.OpenLinkRequested += OnOpenLinkRequested;
         view.ShortcutRequested += OnShortcutRequested;
         session.ReplayNeeded += OnReplayNeeded;
+        session.InputRefused += OnInputRefused;
         session.Attach(view);
         // A shell already running drew before this page: a full-screen program draws again once replayed.
         _nudge = session.IsStarted;
@@ -334,6 +354,7 @@ internal sealed partial class TerminalDrawer : UserControl
         if (_session is { } session)
         {
             session.ReplayNeeded -= OnReplayNeeded;
+            session.InputRefused -= OnInputRefused;
             session.Detach(view);
         }
 
@@ -390,6 +411,16 @@ internal sealed partial class TerminalDrawer : UserControl
         _pageError = "The terminal could not show: " + reason;
         DropView();
         Show(_terminals.StateOf(_tabId));
+    }
+
+    /// <summary>Input was refused: the dim line shows for a few seconds (again at each refusal).</summary>
+    private void OnInputRefused()
+    {
+        if (_released)
+            return;
+        _inputNotice.Visibility = Visibility.Visible;
+        _noticeTimer.Stop();
+        _noticeTimer.Start();
     }
 
     /// <summary>The ring no longer holds what the hidden page missed: a fresh page replays it.</summary>

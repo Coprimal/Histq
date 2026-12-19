@@ -24,15 +24,16 @@ public sealed partial class GitOperations
     /// <paramref name="remote"/> (<c>push [-u] [--force-with-lease=refs/heads/&lt;target&gt;:&lt;sha&gt;]
     /// --end-of-options &lt;remote&gt; refs/heads/&lt;branch&gt;:refs/heads/&lt;target&gt;</c>), in one lane through the
     /// gate. <paramref name="setUpstream"/> adds <c>-u</c>. <paramref name="forceWithLease"/> is the sha the remote
-    /// branch must still have, else git refuses the push (<see cref="GitErrorKind.NonFastForward"/>); one that is not an
-    /// object id is refused before git runs (<see cref="GitOperationErrorKind.InvalidObjectID"/>). The names are checked
-    /// as <see cref="ValidateBranchNameAsync"/> checks them, the remote as <see cref="FetchAsync"/> checks it.
+    /// branch must still have, else git refuses the push (<see cref="GitErrorKind.NonFastForward"/>); one that is not a
+    /// full object id (40 or 64 hex digits) is refused before git runs
+    /// (<see cref="GitOperationErrorKind.InvalidObjectID"/>). The names are checked as
+    /// <see cref="ValidateBranchNameAsync"/> checks them, the remote as <see cref="FetchAsync"/> checks it.
     /// </summary>
     public async Task PushAsync(
         string branch, string remote, string? remoteBranch = null, bool setUpstream = false,
         string? forceWithLease = null, CancellationToken ct = default)
     {
-        if (forceWithLease is not null && !IsObjectID(forceWithLease))
+        if (forceWithLease is not null && !IsFullObjectID(forceWithLease))
         {
             throw new GitOperationError(GitOperationErrorKind.InvalidObjectID, forceWithLease);
         }
@@ -122,4 +123,9 @@ public sealed partial class GitOperations
         await LaneAsync(ops => ops.NetworkExecAsync(args, new GitInvocation.NetworkTarget.Push(remote)), ct)
             .ConfigureAwait(false);
     }
+
+    /// <summary>A lease is a full id as the callers pass it: 40 (SHA-1) or 64 (SHA-256) hex digits, never an
+    /// abbreviation (which a ref name such as <c>cafe</c> could also be).</summary>
+    private static bool IsFullObjectID(string text) => text.Length is 40 or 64 && text.All(char.IsAsciiHexDigit);
 }
+

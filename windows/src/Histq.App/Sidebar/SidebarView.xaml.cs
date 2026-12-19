@@ -2531,7 +2531,7 @@ public sealed partial class SidebarView : UserControl
         bool missing = info?.Worktree.IsPrunable ?? false;
         var items = new List<MenuFlyoutItemBase>
         {
-            actions.Item("Open in New Tab", () => host.Manager.OpenWorktree(host.Session, path), enabled: canOpen),
+            actions.Item("Open in New Tab", () => _ = OpenWorktreeAsync(host, path), enabled: canOpen),
             new MenuFlyoutSeparator(),
             actions.Item($"Remove {name}…", () => _ = RemoveWorktreeAsync(host, path),
                 enabled: info is not null && reason is null, toolTip: reason, destructive: true),
@@ -2667,10 +2667,32 @@ public sealed partial class SidebarView : UserControl
 
     /// <summary>Reveal in File Explorer (the Mac's Reveal in Finder): the worktree's folder selected in Explorer, from
     /// the tab's window; a toast when it is gone.</summary>
-    private static void RevealWorktree(IRepoMenuHost host, string path)
+    private static async void RevealWorktree(IRepoMenuHost host, string path)
     {
-        if (host.Manager.TabOf(host.Session) is { } tab)
-            ExplorerReveal.Show(tab.Window, "Reveal in File Explorer", path, "Its folder is missing.");
+        try
+        {
+            // The gate reads the disk off the UI thread; the click already reacted.
+            if (await host.Session.WorktreeMayBeOpenedAsync(path) && host.Manager.TabOf(host.Session) is { } tab)
+                ExplorerReveal.Show(tab.Window, "Reveal in File Explorer", path, "Its folder is missing.");
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            CrashLog.Recovered("SidebarView reveal worktree", error);
+        }
+    }
+
+    /// <summary>Open in New Tab: the worktree's tab once its folder passed the local-folder gate (off the UI thread).</summary>
+    private static async Task OpenWorktreeAsync(IRepoMenuHost host, string path)
+    {
+        try
+        {
+            if (await host.Session.WorktreeMayBeOpenedAsync(path))
+                host.Manager.OpenWorktree(host.Session, path);
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            CrashLog.Recovered("SidebarView open worktree", error);
+        }
     }
 
     /// <summary>A ref row's menu (a right click, the menu key): its operations, visibility and Copy; a stash row's: the graph stash

@@ -80,7 +80,7 @@ public sealed class ReparseDataTests
         Buffer(ReparseData.SymlinkTag, name, relative ? ReparseData.RelativeFlag : 0u);
 
     /// <summary>A junction's (mount point's) REPARSE_DATA_BUFFER.</summary>
-    private static byte[] Junction(string name) => Buffer(ReparseData.MountPointTag, name, null);
+    internal static byte[] Junction(string name) => Buffer(ReparseData.MountPointTag, name, null);
 
     private static byte[] Buffer(uint tag, string name, uint? flags)
     {

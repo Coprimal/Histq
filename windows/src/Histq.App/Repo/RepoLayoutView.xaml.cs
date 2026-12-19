@@ -244,7 +244,7 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
 
     /// <summary>A fetch's unknown host key, until its failure's toast takes it (<see cref="OnWriteFailed"/>). UI
     /// thread.</summary>
-    private (Func<CancellationToken, Task<HostKeyTrust.Host?>> Host, Func<Task> Retry, string Key)? _untrustedHost;
+    private (HostKeyTrust.Resolver Host, Func<Task> Retry, string Key)? _untrustedHost;
 
     /// <summary>Whether the layout was shown when its visibility last changed.</summary>
     private bool _isShown = true;
@@ -1598,7 +1598,7 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
     /// action, keyed by its host. An operation's failure gets Ask AI (<see cref="AskAIAction"/>).</summary>
     private void OnWriteFailed(WriteProblem problem)
     {
-        (Func<CancellationToken, Task<HostKeyTrust.Host?>> Host, Func<Task> Retry, string Key)? untrusted =
+        (HostKeyTrust.Resolver Host, Func<Task> Retry, string Key)? untrusted =
             _untrustedHost;
         _untrustedHost = null;
         if (_closed)
@@ -1637,7 +1637,7 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
     /// <summary>The session's <see cref="RepoTabSession.HostKeyUntrusted"/>: kept for the failure it comes with (the
     /// next <see cref="OnWriteFailed"/>, in the same call). UI thread.</summary>
     private void OnHostKeyUntrusted(
-        Func<CancellationToken, Task<HostKeyTrust.Host?>> host, Func<Task> retry, string key) =>
+        HostKeyTrust.Resolver host, Func<Task> retry, string key) =>
         _untrustedHost = _closed ? null : (host, retry, key);
 
     /// <summary>An operation went through (Undo, Redo, Edit Message, a push or a pull with what it changed as

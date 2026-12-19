@@ -35,7 +35,7 @@ internal sealed partial class TrustHostDialog : ContentDialog
         + "intercepting the connection. Histq will not replace the key: confirm the new key with the host's "
         + "administrator, then remove the old line from " + KnownHostsPath + " yourself.";
 
-    private readonly Func<CancellationToken, Task<HostKeyTrust.Host?>> _resolve;
+    private readonly HostKeyTrust.Resolver _resolve;
     private readonly Func<HostKeyTrust.Host, CancellationToken, Task<HostKeyTrust.Scan>> _scan;
     private readonly Func<HostKeyTrust.Scan, Task> _trust;
     private readonly CancellationTokenSource _cancel = new();
@@ -50,6 +50,7 @@ internal sealed partial class TrustHostDialog : ContentDialog
         TextWrapping = TextWrapping.Wrap,
         Visibility = Visibility.Collapsed,
     };
+    private readonly RadioButtons _choices = new() { Visibility = Visibility.Collapsed };
     private readonly StackPanel _keys = new() { Spacing = 6, Visibility = Visibility.Collapsed };
     private readonly TextBlock _error = new()
     {
@@ -66,7 +67,7 @@ internal sealed partial class TrustHostDialog : ContentDialog
     private bool _closed;
 
     private TrustHostDialog(
-        XamlRoot root, Func<CancellationToken, Task<HostKeyTrust.Host?>> resolve,
+        XamlRoot root, HostKeyTrust.Resolver resolve,
         Func<HostKeyTrust.Host, CancellationToken, Task<HostKeyTrust.Scan>> scan, Func<HostKeyTrust.Scan, Task> trust)
     {
         _resolve = resolve;
@@ -104,6 +105,7 @@ internal sealed partial class TrustHostDialog : ContentDialog
 
         var content = new StackPanel { Spacing = 10, MinWidth = 440 };
         content.Children.Add(_hostLine);
+        content.Children.Add(_choices);
         content.Children.Add(_status);
         content.Children.Add(_intro);
         content.Children.Add(_keys);
@@ -123,6 +125,7 @@ internal sealed partial class TrustHostDialog : ContentDialog
             _spinnerTimer.Stop();
             _cancel.Cancel();
         };
+        AutomationProperties.SetName(_choices, "Remote");
         Opened += (_, _) => _ = ReadAsync();
         SetReading(true);
     }
@@ -134,7 +137,7 @@ internal sealed partial class TrustHostDialog : ContentDialog
     /// another dialog is up there.
     /// </summary>
     public static async Task<bool> AskAsync(
-        XamlRoot root, Func<CancellationToken, Task<HostKeyTrust.Host?>> host,
+        XamlRoot root, HostKeyTrust.Resolver host,
         Func<HostKeyTrust.Host, CancellationToken, Task<HostKeyTrust.Scan>> scan, Func<HostKeyTrust.Scan, Task> trust)
     {
         if (!DialogGate.TryEnter(root))
@@ -152,28 +155,29 @@ internal sealed partial class TrustHostDialog : ContentDialog
     }
 
     /// <summary>Resolves the host, then scans it; the outcome shows unless the dialog closed meanwhile (which cancels
-    /// both).</summary>
+    /// both). Several hosts (ssh named none and several remotes have an ssh URL) are no guess: the remotes are listed by
+    /// name and the chosen one is scanned; nothing is chosen by default.</summary>
     private async Task ReadAsync()
     {
         CancellationToken ct = _cancel.Token;
         try
         {
-            HostKeyTrust.Host? host = await _resolve(ct);
+            IReadOnlyList<HostKeyTrust.RemoteHost> hosts = await _resolve(ct);
             if (_closed)
                 return;
-            if (host is null)
+            if (hosts.Count == 0)
             {
                 ShowError("Histq could not tell which host this is.");
                 return;
             }
 
-            ShowHost(host);
-            HostKeyTrust.Scan scan = await _scan(host, ct);
-            if (_closed)
+            if (hosts.Count > 1)
+            {
+                ShowChoices(hosts);
                 return;
-            _scanned = scan;
-            ShowKeys(scan);
-            IsPrimaryButtonEnabled = true;
+            }
+
+            await ScanAsync(hosts[0], ct);
         }
         catch (OperationCanceledException) when (_closed)
         {
@@ -188,6 +192,64 @@ internal sealed partial class TrustHostDialog : ContentDialog
             if (!_closed)
                 SetReading(false);
         }
+    }
+
+    /// <summary>Scans <paramref name="found"/>'s host and shows its keys; Trust Host is on once they show.</summary>
+    private async Task ScanAsync(HostKeyTrust.RemoteHost found, CancellationToken ct)
+    {
+        ShowHost(found);
+        HostKeyTrust.Scan scan = await _scan(found.Host, ct);
+        if (_closed)
+            return;
+        _scanned = scan;
+        ShowKeys(scan);
+        IsPrimaryButtonEnabled = true;
+    }
+
+    /// <summary>The remotes to pick from, none selected; picking one scans its host.</summary>
+    private void ShowChoices(IReadOnlyList<HostKeyTrust.RemoteHost> hosts)
+    {
+        _hostLine.Children.Clear();
+        _hostLine.Children.Add(new TextBlock
+        {
+            Text = "Histq cannot tell which remote failed. Choose the host to trust.",
+            TextWrapping = TextWrapping.Wrap,
+        });
+        _hostLine.Visibility = Visibility.Visible;
+        foreach (HostKeyTrust.RemoteHost each in hosts)
+            _choices.Items.Add(DisplayText.Sanitize($"Remote {each.Remote}: {each.Host.KnownHostsName}", MessageLength));
+        _choices.SelectionChanged += async (_, _) =>
+        {
+            int index = _choices.SelectedIndex;
+            if (index < 0 || index >= hosts.Count || _closed)
+                return;
+            _choices.IsEnabled = false;
+            SetReading(true);
+            try
+            {
+                await ScanAsync(hosts[index], _cancel.Token);
+            }
+            catch (OperationCanceledException) when (_closed)
+            {
+            }
+            catch (Exception error)
+            {
+                if (!_closed)
+                    ShowError(Message(error));
+            }
+            finally
+            {
+                if (!_closed)
+                {
+                    SetReading(false);
+                    // A failed scan can be tried again with another choice.
+                    _choices.IsEnabled = _scanned is null;
+                    if (_scanned is null)
+                        _choices.SelectedIndex = -1;
+                }
+            }
+        };
+        _choices.Visibility = Visibility.Visible;
     }
 
     private void OnTrustClick(ContentDialog sender, ContentDialogButtonClickEventArgs args)
@@ -243,9 +305,12 @@ internal sealed partial class TrustHostDialog : ContentDialog
             _spinnerTimer.Start();
     }
 
-    private void ShowHost(HostKeyTrust.Host host)
+    private void ShowHost(HostKeyTrust.RemoteHost found)
     {
-        TextBlock line = new DialogText().Code(host.KnownHostsName).MessageBlock();
+        var text = new DialogText();
+        if (found.Remote is not null)
+            text.Text("Remote ").Code(DisplayText.Sanitize(found.Remote, KeyTypeLength)).Text(": ");
+        TextBlock line = text.Code(found.Host.KnownHostsName).MessageBlock();
         line.IsTextSelectionEnabled = true;
         _hostLine.Children.Clear();
         _hostLine.Children.Add(line);

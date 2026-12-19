@@ -409,14 +409,14 @@ internal sealed partial class RepoTabSession
     /// remote whose host is resolved ("remote origin"). Raised just before that failure's <see cref="WriteFailed"/>, in
     /// the same call, so a listener pairs the two. UI thread.
     /// </summary>
-    internal event Action<Func<CancellationToken, Task<HostKeyTrust.Host?>>, Func<Task>, string>? HostKeyUntrusted;
+    internal event Action<HostKeyTrust.Resolver, Func<Task>, string>? HostKeyUntrusted;
 
     /// <summary>
     /// Raises <see cref="HostKeyUntrusted"/> when <paramref name="operation"/> is a user fetch
     /// (<see cref="RepoOperation.Retry"/>) that failed on an unknown host key. The retry runs the fetch again as it was
     /// (a Fetch All in which one remote failed runs Fetch All again, as the Mac's trustHost does). The host is the one ssh named,
     /// else (the Mac's remoteHost, 7008-7023 at 24127bc) the ssh host of the failed remote's URL, of the fetch's own
-    /// remote's, of the checked-out branch's upstream's remote's, else of the first remote with an ssh URL. UI thread.
+    /// remote's, of the checked-out branch's upstream's remote's, else of the one remote with an ssh URL (several: the dialog lists them, no guess). UI thread.
     /// </summary>
     private void OfferHostKeyTrust(RepoOperation operation, Exception error)
     {
@@ -430,7 +430,9 @@ internal sealed partial class RepoTabSession
             : "remote " + (own ?? upstream);
         bool ran = false;
         HostKeyUntrusted.Invoke(
-            ct => named is not null ? Task.FromResult<HostKeyTrust.Host?>(named) : ResolveHostAsync(own, upstream, ct),
+            ct => named is not null
+                ? Task.FromResult<IReadOnlyList<HostKeyTrust.RemoteHost>>([new(null, named)])
+                : ResolveHostAsync(own, upstream, ct),
             () =>
             {
                 if (ran || _disposed)
@@ -451,16 +453,18 @@ internal sealed partial class RepoTabSession
     }
 
     /// <summary>
-    /// The ssh host of the URL of <paramref name="own"/>, else <paramref name="upstream"/>, else of the first remote with
-    /// an ssh URL (each remote's first fetch URL, <c>git remote get-url</c> with the read environment), off the UI
-    /// thread; null when none has one, git is not resolved, or git fails (logged by kind only: a URL may hold a
-    /// password). Throws <see cref="OperationCanceledException"/> when <paramref name="ct"/> is cancelled.
+    /// The ssh host of the URL of <paramref name="own"/>, else <paramref name="upstream"/> (each remote's first fetch
+    /// URL, <c>git remote get-url</c> with the read environment), as one guess with its remote's name. Neither has one:
+    /// every other remote with an ssh URL, so exactly one is a guess and several are choices for the user (no default).
+    /// Off the UI thread; empty when none has one, git is not resolved, or git fails (logged by kind only: a URL may
+    /// hold a password). Throws <see cref="OperationCanceledException"/> when <paramref name="ct"/> is cancelled.
     /// </summary>
-    private Task<HostKeyTrust.Host?> ResolveHostAsync(string? own, string? upstream, CancellationToken ct) =>
-        Task.Run(async () =>
+    private Task<IReadOnlyList<HostKeyTrust.RemoteHost>> ResolveHostAsync(string? own, string? upstream, CancellationToken ct) =>
+        Task.Run<IReadOnlyList<HostKeyTrust.RemoteHost>>(async () =>
         {
             if (_runner is not { } runner || _base is null)
-                return null;
+                return [];
+            var found = new List<HostKeyTrust.RemoteHost>();
             try
             {
                 Dictionary<string, string> env = await ReadEnvironmentAsync(_path, ct).ConfigureAwait(false);
@@ -469,21 +473,22 @@ internal sealed partial class RepoTabSession
                 {
                     if (name is not null && tried.Add(name)
                         && await RemoteHostAsync(runner, name, env, ct).ConfigureAwait(false) is { } host)
-                        return host;
+                        return [new(name, host)];
                 }
 
                 foreach (string name in await GitInvocation.RemoteNamesAsync(runner, _path, env, ct).ConfigureAwait(false))
                 {
                     if (tried.Add(name) && await RemoteHostAsync(runner, name, env, ct).ConfigureAwait(false) is { } host)
-                        return host;
+                        found.Add(new(name, host));
                 }
             }
             catch (Exception error) when (error is not OperationCanceledException)
             {
                 Trace.WriteLine($"Histq: host of the remotes not read: {FailureKind(error)}");
+                return [];
             }
 
-            return null;
+            return found;
         }, ct);
 
     /// <summary>The ssh host of <paramref name="remote"/>'s first fetch URL (as git rewrites it); null for another

@@ -11608,6 +11608,7 @@ namespace Histq.App
                 {
                     Check(pull, "pullModeSet", pull.PullModeSet == true);
                     Check(pull, "success", pull.Toasts.Any(toast => toast is { Kind: "Success", Title: "Pull" }));
+                    Check(pull, "detail", PullDetailIs(pull, pull.After?.Remote));
                     Check(pull, "headMoved", pull.Before?.Remote is { } remote && pull.Before.Head != remote
                         && pull.After?.Head == remote);
                     Check(pull, "trackingMoved", pull.After?.Tracking is { } tracking && tracking == pull.Before?.Remote);
@@ -11619,6 +11620,8 @@ namespace Histq.App
                     string? made = push.Made?.FirstOrDefault();
                     Check(push, "success", push.Toasts.Any(toast => toast.Kind == "Success")
                         && push.Toasts.All(toast => toast.Kind == "Success"));
+                    Check(push, "detail", push.Toasts.Any(toast => toast.Detail
+                        == Shown($"Pushed 1 commit to {Remote}/{push.RawBranch}.")));
                     Check(push, "remoteMoved", made is not null && push.Before?.Remote != made && push.After?.Remote == made);
                     Check(push, "trackingMoved", made is not null && push.After?.Tracking == made);
                     CheckClickFrame(push);
@@ -11669,6 +11672,8 @@ namespace Histq.App
                     Check(first, "returned", first.Returned == true);
                     Check(first, "success", first.Toasts.Any(toast => toast.Kind == "Success")
                         && first.Toasts.All(toast => toast.Kind == "Success"));
+                    Check(first, "detail", first.Toasts.Any(toast => toast.Detail
+                        == Shown($"Created {Remote}/{first.RawBranch}.")));
                     Check(first, "remoteCreated", first.Before?.Remote is null && diverged is not null
                         && first.After?.Remote == diverged);
                     Check(first, "upstreamSet", first.Before?.Upstream is null
@@ -11697,6 +11702,7 @@ namespace Histq.App
                     Check(hintPull, "enabledAtClick", hintPull.Timing.EnabledAtClick == true);
                     Check(hintPull, "success", hintPull.Toasts.Any(toast => toast is { Kind: "Success", Title: "Pull" })
                         && hintPull.Toasts.All(toast => toast.Kind == "Success"));
+                    Check(hintPull, "detail", PullDetailIs(hintPull, remoteAgain));
                     Check(hintPull, "noPrompt", hintPull.Prompts.Count == 0);
                     Check(hintPull, "headMoved", remoteAgain is not null && hintPull.After?.Head == remoteAgain
                         && hintPull.After.Branch == remoteAgain);
@@ -11711,6 +11717,12 @@ namespace Histq.App
 
             SyncStep? Find(string id) => _result.Steps.FirstOrDefault(step => step.Id == id);
         }
+
+        /// <summary>The step's "Pull" success toast has the detail "&lt;branch&gt; is now at &lt;7 hex of
+        /// <paramref name="commit"/>&gt;." (a missing detail, or no commit to compare, is a miss).</summary>
+        private static bool PullDetailIs(SyncStep step, string? commit) =>
+            commit is { Length: >= 7 } && step.Toasts.Any(toast => toast is { Kind: "Success", Title: "Pull" }
+                && toast.Detail == Shown($"{step.RawBranch} is now at {commit[..7]}."));
 
         private static void Check(SyncStep step, string check, bool ok)
         {
