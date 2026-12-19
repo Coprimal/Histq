@@ -385,6 +385,10 @@ public sealed partial class GitOperations
     private async Task PullInLaneAsync(PullMode mode, bool autostash)
     {
         var remote = await UpstreamRemoteAsync().ConfigureAwait(false);
+        // `branch.<name>.remote` is the repo's own (untrusted) config: a URL, a path or an option never reaches the fetch.
+        await RequireRemoteAsync(remote, CancellationToken.None).ConfigureAwait(false);
+        // A git dir on a share is refused here, before the fetch, so FETCH_HEAD is never read from one (no fallback).
+        await GitPathsAsync(["FETCH_HEAD"]).ConfigureAwait(false);
         // As `pull`, before the fetch moves the tracking ref; null without one or without a fork point.
         var forkPoint = mode == PullMode.Rebase ? await ForkPointAsync().ConfigureAwait(false) : null;
         await NetworkExecAsync(["fetch", "--end-of-options", remote], new GitInvocation.NetworkTarget.Fetch([remote]))

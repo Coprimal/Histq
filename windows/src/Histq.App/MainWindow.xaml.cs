@@ -419,7 +419,7 @@ public sealed partial class MainWindow : Window
     /// <paramref name="askAI"/>: its Ask AI. UI thread.
     /// </summary>
     internal void ShowHostKeyToast(
-        string title, string? detail, string? message, Func<CancellationToken, Task<HostKeyTrust.Host?>> host,
+        string title, string? detail, string? message, HostKeyTrust.Resolver host,
         Func<HostKeyTrust.Host, CancellationToken, Task<HostKeyTrust.Scan>> scan, Func<Task> retry, object owner,
         string hostKey, ToastAskAI? askAI = null) =>
         Toasts.Show(ToastKind.Failure, title, detail, message, new ToastAction("Trust Host…", () =>
@@ -432,7 +432,7 @@ public sealed partial class MainWindow : Window
 
     /// <summary>The Trust Host dialog, then the retry when the host was trusted. Never throws (logged).</summary>
     private static async Task TrustHostAsync(
-        XamlRoot root, Func<CancellationToken, Task<HostKeyTrust.Host?>> host,
+        XamlRoot root, HostKeyTrust.Resolver host,
         Func<HostKeyTrust.Host, CancellationToken, Task<HostKeyTrust.Scan>> scan, Func<Task> retry)
     {
         try

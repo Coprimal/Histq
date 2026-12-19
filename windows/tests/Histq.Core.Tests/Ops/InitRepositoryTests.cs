@@ -221,6 +221,42 @@ public sealed class InitRepositoryTests
         }
     }
 
+    // Security: a folder named through a link (a symlink here, a junction in the Windows run) that leads to a protected
+    // folder is refused like that folder, also when the folder to make is not there yet; an ordinary subfolder is not.
+    [Fact]
+    public void InitDestinationIsRefusedThroughALinkToAProtectedFolder()
+    {
+        var temp = Fixtures.MakeTempDirectory("HistqInit");
+        try
+        {
+            var system = Path.Combine(temp, "system");
+            Directory.CreateDirectory(Path.Combine(system, "inner"));
+            var plain = Path.Combine(temp, "plain");
+            Directory.CreateDirectory(Path.Combine(plain, "inner"));
+            var link = Path.Combine(temp, "x");
+            Fixtures.MakeFolderLink(link, system);
+            var guarded = ((IReadOnlyList<string>)[WorkspaceDisk.Host.RealPath(system)!], (IReadOnlyList<string>)[]);
+
+            foreach (var path in new[] { link, Path.Combine(link, "inner"), Path.Combine(link, "not-made-yet") })
+            {
+                Assert.Equal(
+                    GitOperations.InitRefusal.ProtectedFolder,
+                    GitOperations.ResolvedDestinationRefusal(path, null, PathFlavor.Host, guarded));
+            }
+
+            Assert.Equal(
+                GitOperations.InitRefusal.None,
+                GitOperations.ResolvedDestinationRefusal(Path.Combine(plain, "inner"), null, PathFlavor.Host, guarded));
+            Assert.Equal(
+                GitOperations.InitRefusal.None,
+                GitOperations.ResolvedDestinationRefusal(Path.Combine(plain, "new"), null, PathFlavor.Host, guarded));
+        }
+        finally
+        {
+            Fixtures.RemoveTempDirectory(temp);
+        }
+    }
+
     /// <summary>A runner and a hermetic environment (HOME in <paramref name="temp"/>).</summary>
     private static async Task<(GitRunner Runner, Dictionary<string, string> Env)> GitIn(string temp)
     {

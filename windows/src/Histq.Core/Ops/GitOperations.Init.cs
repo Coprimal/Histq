@@ -9,7 +9,8 @@
 // folder itself, a protected Windows folder (%WINDIR% and anything below it, the Program Files folders and below,
 // ProgramData, the %APPDATA% and %LOCALAPPDATA% roots), or when its parent folder is missing. The checks run on the
 // path as given and again on its full form (Path.GetFullPath, which folds `..` and the trailing dots and spaces
-// Windows drops), so `C:\x\..` or `C:\Users\me.` cannot slip past them.
+// Windows drops), so `C:\x\..` or `C:\Users\me.` cannot slip past them, and once more with its deepest existing
+// folder resolved through links (a junction `x` that points at `C:\Windows` is refused like it).
 //
 // Ported from GitOperations.swift at dc864cb (initRepository 1748). Deviations: the Windows refusals above (the Mac
 // leaves the folder to its open panel and to git).
@@ -152,6 +153,52 @@ public sealed partial class GitOperations
         }
     }
 
+    /// <summary>
+    /// <see cref="InitDestinationRefusal"/> of <paramref name="folder"/> (a full path) with its deepest existing folder
+    /// resolved through every link on the way (the folders not yet made stay as written), so a junction named
+    /// <c>x</c> that points at <c>C:\Windows</c> is refused like <c>C:\Windows</c>. Reads the disk (links only);
+    /// <see cref="InitRefusal.None"/> when nothing is a link, or the real path cannot be had (a link to a share, a
+    /// dangling one: left as before). The profile folder is compared as given and in its real form.
+    /// </summary>
+    internal static InitRefusal ResolvedDestinationRefusal(
+        string folder, string? profile, PathFlavor flavor,
+        (IReadOnlyList<string> Roots, IReadOnlyList<string> Exact)? protectedFolders = null)
+    {
+        var missing = new List<string>();
+        var existing = folder;
+        while (!Path.Exists(existing))
+        {
+            var parent = flavor.Parent(existing);
+            if (flavor.KeysEqual(parent, existing))
+            {
+                return InitRefusal.None;
+            }
+
+            missing.Insert(0, flavor.LastComponent(existing));
+            existing = parent;
+        }
+
+        if (WorkspaceDisk.Host.RealPath(existing) is not { } real)
+        {
+            return InitRefusal.None;
+        }
+
+        var resolved = missing.Aggregate(Path.TrimEndingDirectorySeparator(real), Path.Combine);
+        if (flavor.KeysEqual(flavor.Standardized(resolved), flavor.Standardized(folder)))
+        {
+            return InitRefusal.None;
+        }
+
+        var refusal = InitDestinationRefusal(resolved, profile, flavor, protectedFolders);
+        if (refusal == InitRefusal.None && !string.IsNullOrEmpty(profile)
+            && WorkspaceDisk.Host.RealPath(profile) is { } realProfile)
+        {
+            refusal = InitDestinationRefusal(resolved, realProfile, flavor, protectedFolders);
+        }
+
+        return refusal;
+    }
+
     /// <summary><paramref name="destination"/> as a full path without a trailing separator, once it passes
     /// <see cref="InitDestinationRefusal"/> both as given and in that full form; else <see cref="IOException"/>.</summary>
     private static string InitDestination(string destination)
@@ -165,6 +212,11 @@ public sealed partial class GitOperations
         if (refusal == InitRefusal.None)
         {
             refusal = InitDestinationRefusal(folder, profile, PathFlavor.Host, protectedFolders);
+        }
+
+        if (refusal == InitRefusal.None)
+        {
+            refusal = ResolvedDestinationRefusal(folder, profile, PathFlavor.Host, protectedFolders);
         }
 
         return refusal switch

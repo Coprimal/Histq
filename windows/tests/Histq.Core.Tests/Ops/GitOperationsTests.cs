@@ -165,6 +165,41 @@ public sealed class GitOperationsTests
                 fx.Ops.PushAsync("main", "origin", forceWithLease: "main", ct: Token)));
     }
 
+    // Security: a lease is a full object id (40 hex digits here): an abbreviation is refused before git runs.
+    [Fact]
+    public async Task ForceWithLeaseMustBeAFullObjectId()
+    {
+        using var fx = await Repo.CreateAsync();
+        var full = await fx.GitAsync("rev-parse", "origin/main");
+
+        Assert.Equal(40, full.Length);
+        Assert.Equal(
+            new GitOperationError(GitOperationErrorKind.InvalidObjectID, full[..12]),
+            await Assert.ThrowsAsync<GitOperationError>(() =>
+                fx.Ops.PushAsync("main", "origin", forceWithLease: full[..12], ct: Token)));
+        await fx.Ops.PushAsync("main", "origin", forceWithLease: full, ct: Token);
+    }
+
+    // Security: a branch whose `branch.<name>.remote` is a path, a UNC path or an option never reaches git's fetch.
+    [Theory]
+    [InlineData("--upload-pack=x")]
+    [InlineData("-x")]
+    [InlineData("../graph-origin.git")]
+    [InlineData(@"\\host\share\repo.git")]
+    public async Task PullRefusesAnUnlistedBranchRemote(string remote)
+    {
+        using var fx = await Repo.CreateAsync();
+        await fx.CleanAsync();
+        await fx.GitAsync("config", "branch.main.remote", remote);
+        var head = await fx.GitAsync("rev-parse", "HEAD");
+
+        Assert.Equal(
+            new GitOperationError(GitOperationErrorKind.InvalidRemoteName, remote),
+            await Assert.ThrowsAsync<GitOperationError>(() =>
+                fx.Ops.PullAsync(GitOperations.PullMode.FastForward, ct: Token)));
+        Assert.Equal(head, await fx.GitAsync("rev-parse", "HEAD"));
+    }
+
     // Security: a push, mirror or remote rename to a remote `git remote` does not list (an option, a URL or path, an
     // unknown name) is refused before git runs; the origin's refs stay. (Not a Mac case: the Mac passes the remote as
     // given.)

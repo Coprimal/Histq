@@ -96,6 +96,14 @@ public sealed partial class HostKeyTrust(IReadOnlyDictionary<string, string> env
             Port is { } port && port != 22 ? string.Create(CultureInfo.InvariantCulture, $"[{Name}]:{port}") : Name;
     }
 
+    /// <summary>A host found for a failed fetch, with the remote it came from (null when ssh named the host).</summary>
+    public sealed record RemoteHost(string? Remote, Host Host);
+
+    /// <summary>Finds the host(s) a Trust Host dialog may scan, off the UI thread: none (Histq cannot tell), one (the
+    /// guess, said with its remote), or one per ssh remote when ssh named none and several remotes have one (no
+    /// guess: the user picks).</summary>
+    public delegate Task<IReadOnlyList<RemoteHost>> Resolver(CancellationToken ct);
+
     /// <param name="Line">The known_hosts line (<c>&lt;host&gt; &lt;type&gt; &lt;base64&gt;</c>), appended as is by
     /// <see cref="Trust"/>.</param>
     /// <param name="Fingerprint"><c>SHA256:...</c>, as <c>ssh-keygen -lf</c> prints it.</param>
@@ -184,7 +192,9 @@ public sealed partial class HostKeyTrust(IReadOnlyDictionary<string, string> env
         }
 
         // scp-like: a colon before any slash; `./a:b`, `/a:b` and a one-letter drive (`C:\x`, `C:/x`) are paths.
-        var colon = url.IndexOf(':', StringComparison.Ordinal);
+        // A bracketed host (`git@[::1]:path`) holds colons of its own: the path starts after its `]`. The part after
+        // the host is a path, never a port (git reads `host:2222` as the folder 2222).
+        var colon = ScpColon(url);
         if (colon < 0 || url.AsSpan(0, colon).Contains('/') || RemoteUrl.IsDriveLetter(url, colon))
         {
             return null;
@@ -202,7 +212,20 @@ public sealed partial class HostKeyTrust(IReadOnlyDictionary<string, string> env
             authority = authority[1..^1];
         }
 
-        return authority.Length == 0 ? null : new Host(authority);
+        return authority.Length == 0 ? null : new Host(authority.ToLowerInvariant());
+    }
+
+    /// <summary>The index of the colon that ends the host of an scp-like URL: the first one, or the first after the
+    /// closing <c>]</c> of a bracketed host (the one in the user part is skipped); -1 when there is none.</summary>
+    private static int ScpColon(string url)
+    {
+        var start = url.LastIndexOf('@', Math.Max(url.IndexOf(':', StringComparison.Ordinal), 0)) + 1;
+        if (start < url.Length && url[start] == '[' && url.IndexOf(']', start) is var close and > 0)
+        {
+            return url.IndexOf(':', close);
+        }
+
+        return url.IndexOf(':', StringComparison.Ordinal);
     }
 
     /// <summary>
@@ -477,7 +500,8 @@ public sealed partial class HostKeyTrust(IReadOnlyDictionary<string, string> env
             FileMode.OpenOrCreate, FileSystemRights.Read | FileSystemRights.Write, FileShare.Read, 4096, FileOptions.None,
             OwnerOnlyFile.Security());
 
-    /// <summary><c>host</c>, <c>[host]:port</c>, or <c>host:port</c> (one colon only: a bare IPv6 address has several).</summary>
+    /// <summary><c>host</c>, <c>[host]:port</c>, or <c>host:port</c> (one colon only: a bare IPv6 address has several).
+    /// The name is lower case, as ssh matches known_hosts.</summary>
     private static Host? ParseHostToken(string token)
     {
         if (token.StartsWith('[') && token.IndexOf(']', StringComparison.Ordinal) is var close and > 0)
@@ -487,15 +511,16 @@ public sealed partial class HostKeyTrust(IReadOnlyDictionary<string, string> env
             int? port = rest.StartsWith(':') && int.TryParse(rest.AsSpan(1), NumberStyles.None, CultureInfo.InvariantCulture, out var value)
                 ? value
                 : null;
-            return name.Length == 0 ? null : new Host(name, port);
+            return name.Length == 0 ? null : new Host(name.ToLowerInvariant(), port);
         }
 
-        return token.Length == 0 ? null : new Host(token);
+        return ParseAuthority(token);
     }
 
+    /// <summary><c>host</c>, <c>host:port</c> or <c>[v6]:port</c> (the authority of an ssh URL), lower case.</summary>
     private static Host? ParseAuthority(string authority)
     {
-        if (authority.StartsWith('['))
+        if (authority.StartsWith('[') && authority.Contains(']', StringComparison.Ordinal))
         {
             return ParseHostToken(authority);
         }
@@ -503,10 +528,10 @@ public sealed partial class HostKeyTrust(IReadOnlyDictionary<string, string> env
         var parts = authority.Split(':');
         if (parts.Length == 2 && int.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out var port))
         {
-            return parts[0].Length == 0 ? null : new Host(parts[0], port);
+            return parts[0].Length == 0 ? null : new Host(parts[0].ToLowerInvariant(), port);
         }
 
-        return authority.Length == 0 ? null : new Host(authority);
+        return authority.Length == 0 ? null : new Host(authority.ToLowerInvariant());
     }
 
     [GeneratedRegex(@"host key is known for (\S+) and")]
