@@ -444,7 +444,9 @@ public static partial class AIPrompts
     private const int CatchUpHashLength = 10;
 
     /// <summary>One commit of a Catch Up's commit list (repository text, for a data block only), ending with a line
-    /// break. <paramref name="files"/> is null when its stats are unknown; a merge has none.</summary>
+    /// break. <paramref name="files"/> is null when its stats are unknown; a merge has none. The subject and body pass
+    /// through <see cref="DisplayText.RedactSecrets"/> before any cap: stricter than the Mac, on purpose (M9's other
+    /// gates), so a token in a commit message never leaves the machine.</summary>
     private static string CatchUpRecord(
         Commit commit, IReadOnlyList<int> branches, IReadOnlyList<string> refs, IReadOnlyList<CommitStats.File>? files,
         int bodyLimit, bool listsPaths)
@@ -462,8 +464,8 @@ public static partial class AIPrompts
             lines.Add("branches: " + string.Join(" ", branches.Select(index => index.ToString(CultureInfo.InvariantCulture))));
         if (commit.IsMerge)
             lines.Add("merge: yes");
-        lines.Add("subject: " + commit.Subject);
-        var body = commit.Body.Trim();
+        lines.Add("subject: " + DisplayText.RedactSecrets(commit.Subject));
+        var body = DisplayText.RedactSecrets(commit.Body).Trim();
         if (bodyLimit > 0 && body.Length > 0)
         {
             var cut = CharacterCount(body) > bodyLimit ? CharacterPrefix(body, bodyLimit) + "..." : body;

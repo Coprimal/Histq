@@ -718,7 +718,14 @@ internal sealed class AIChatModel : IDisposable
                                 await AISettingsCatalog.RunToolAsync(call, toolCt).ConfigureAwait(false), null, null)
                             : await _runTool(call, toolCt).ConfigureAwait(false);
                         lock (turn.Gate)
-                            turn.ToolRuns[call.Id] = run;
+                        {
+                            // The counter OnLoopEvent gave this call when it was first seen (none: a run with no
+                            // call event, kept under a fresh one so it never overwrites another).
+                            var key = turn.RunKeys.TryGetValue(call.Id, out var keys) && keys.Count > 0
+                                ? keys.Peek()
+                                : -(++turn.RunCounter);
+                            turn.ToolRuns[key] = run;
+                        }
                         return run.Result;
                     },
                     loopEvent =>
@@ -782,13 +789,33 @@ internal sealed class AIChatModel : IDisposable
             case AIToolLoopEvent.Text text:
                 Push(turn, new Pending.Text(new StringBuilder(text.Value)));
                 break;
-            case AIToolLoopEvent.ToolCall:
+            case AIToolLoopEvent.ToolCall toolCall:
+                // The model's call id is not unique (two calls may share one, or have none): each call gets an
+                // internal counter, and the result is paired through the id's queue of counters.
+                lock (turn.Gate)
+                {
+                    if (!turn.RunKeys.TryGetValue(toolCall.Call.Id, out var keys))
+                        turn.RunKeys[toolCall.Call.Id] = keys = new Queue<int>();
+                    keys.Enqueue(++turn.RunCounter);
+                }
+
                 Push(turn, Pending.Clear.Instance);
                 break;
             case AIToolLoopEvent.ToolResult result:
                 AIChatToolRun? run;
                 lock (turn.Gate)
-                    run = turn.ToolRuns.Remove(result.Call.Id, out var kept) ? kept : null;
+                {
+                    run = null;
+                    if (turn.RunKeys.TryGetValue(result.Call.Id, out var keys) && keys.TryDequeue(out var key)
+                        && turn.ToolRuns.Remove(key, out var kept))
+                    {
+                        run = kept;
+                    }
+
+                    if (keys is { Count: 0 })
+                        turn.RunKeys.Remove(result.Call.Id);
+                }
+
                 Push(turn, new Pending.Tool(result.Call, result.Result, run));
                 break;
         }
@@ -1251,9 +1278,16 @@ internal sealed class AIChatModel : IDisposable
         /// <summary>When the text was last written (<see cref="Stopwatch.GetTimestamp"/>).</summary>
         public long ShownAt { get; set; }
 
-        /// <summary>The tool rows' counts and digests by call id, from the tool run until the loop reports the
-        /// result.</summary>
-        public Dictionary<string, AIChatToolRun> ToolRuns { get; } = new(StringComparer.Ordinal);
+        /// <summary>The tool rows' counts and digests by internal run counter, from the tool run until the loop reports
+        /// the result. Under <see cref="Gate"/>.</summary>
+        public Dictionary<int, AIChatToolRun> ToolRuns { get; } = [];
+
+        /// <summary>The counters of the calls announced and not yet answered, by the model's call id (which may repeat
+        /// or be empty), oldest first. Under <see cref="Gate"/>.</summary>
+        public Dictionary<string, Queue<int>> RunKeys { get; } = new(StringComparer.Ordinal);
+
+        /// <summary>The last internal run counter given. Under <see cref="Gate"/>.</summary>
+        public int RunCounter;
     }
 
     /// <summary>What a turn's worker queued for the UI thread.</summary>

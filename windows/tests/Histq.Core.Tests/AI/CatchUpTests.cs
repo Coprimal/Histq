@@ -174,6 +174,23 @@ public sealed class CatchUpTests
 
     // MARK: - Builder budget
 
+    // Security: a token in a commit's subject or body reaches the built prompt redacted (stricter than the Mac).
+    [Fact]
+    public void RedactsSecretsInSubjectAndBody()
+    {
+        var commit = MakeCommit(
+            0, subject: "add ghp_" + new string('A', 20) + " to ci",
+            body: "Authorization: Bearer " + new string('b', 24));
+        var context = AIPrompts.ChatCatchUpContext(
+            [commit], [[0]], new Dictionary<string, CommitStats>(), [Main],
+            new Dictionary<string, IReadOnlyList<string>>(), null);
+
+        Assert.Contains("ghp_[redacted]", context.Text, StringComparison.Ordinal);
+        Assert.Contains("Authorization: [redacted]", context.Text, StringComparison.Ordinal);
+        Assert.DoesNotContain(new string('A', 20), context.Text, StringComparison.Ordinal);
+        Assert.DoesNotContain(new string('b', 24), context.Text, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void BuilderFitsCeiling()
     {
