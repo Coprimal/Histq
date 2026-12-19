@@ -99,7 +99,10 @@ public static partial class DisplayText
     /// <c>ghr_</c>, <c>github_pat_</c>), GitLab (<c>glpat-</c>), AWS access key ids (<c>AKIA</c>), Slack (<c>xoxb-</c>,
     /// <c>xoxp-</c>, ...), <c>Bearer</c> tokens, <c>Authorization:</c> header values (to the end of the line),
     /// <c>...token=</c>, <c>...secret=</c>, <c>...password=</c> values and, Windows only, <c>x-access-token:</c> values
-    /// (git's GitHub username before a token). A best effort for what hooks and remotes print, never a guarantee. Run it
+    /// (git's GitHub username before a token), and also JSON values of token, secret, password or api key members,
+    /// the value after a <c>--token</c>, <c>--secret</c> or <c>--password</c> style flag, AWS key ids (<c>AKIA</c>,
+    /// <c>ASIA</c>) and <c>aws_secret_access_key</c> values, JWTs (<c>eyJ</c>), PEM private key blocks, <c>npm_</c>,
+    /// <c>sk-</c> and <c>AIza</c> keys. A best effort for what hooks and remotes print, never a guarantee. Run it
     /// on the raw text, before any cap; running it again without <paramref name="cut"/> changes nothing. Ported from
     /// AIPrompts.swift at 76522de (redactingSecrets).
     /// </summary>
@@ -165,6 +168,8 @@ public static partial class DisplayText
     // its first group, then x-access-token (Windows only).
     private static readonly Regex[] SecretPatterns =
     [
+        PemPattern(), JsonSecretPattern(), FlagSecretPattern(), AwsSecretKeyPattern(), JwtPattern(), NpmTokenPattern(),
+        ApiKeyPattern(), GoogleKeyPattern(),
         AuthorizationPattern(), BearerPattern(), GitHubTokenPattern(), GitHubPatPattern(), GitLabPatPattern(),
         AwsKeyPattern(), SlackTokenPattern(), SecretValuePattern(), AccessTokenUserPattern(),
     ];
@@ -184,14 +189,42 @@ public static partial class DisplayText
     [GeneratedRegex(@"\b(glpat-)[A-Za-z0-9_-]{16,}", RegexOptions.CultureInvariant)]
     private static partial Regex GitLabPatPattern();
 
-    [GeneratedRegex(@"\b(AKIA)[0-9A-Z]{16}\b", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"\b(AKIA|ASIA)[0-9A-Z]{16}\b", RegexOptions.CultureInvariant)]
     private static partial Regex AwsKeyPattern();
 
     [GeneratedRegex(@"\b(xox[abposr]-)[A-Za-z0-9-]{8,}", RegexOptions.CultureInvariant)]
     private static partial Regex SlackTokenPattern();
 
-    [GeneratedRegex(@"(?i)\b([a-z_]*(?:token|secret|password)=)[^&\s""'#]+", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"(?i)\b([a-z_]*(?:token|secret|password)=)(?:""(?:[^""\\\r\n]|\\[^\r\n])*\\?(?:""|(?=[\r\n]|\z))|'(?:[^'\\\r\n]|\\[^\r\n])*\\?(?:'|(?=[\r\n]|\z))|[^&\s""'#]+)", RegexOptions.CultureInvariant)]
     private static partial Regex SecretValuePattern();
+
+    // A private key block, to its END line or, in a cut tail, to the end of the text.
+    [GeneratedRegex(@"(?s)(-----BEGIN [A-Z ]*PRIVATE KEY-----)(?!\[redacted\]).*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z)", RegexOptions.CultureInvariant)]
+    private static partial Regex PemPattern();
+
+    // "token": "value" in JSON (the closing quote stays).
+    [GeneratedRegex(@"(?i)(""[a-z_-]*(?:token|secret|password|passwd|api_?key)""\s*:\s*"")(?:[^""\\\r\n]|\\.)+(?="")", RegexOptions.CultureInvariant)]
+    private static partial Regex JsonSecretPattern();
+
+    // --token value, -password value (a value that starts with "-" is the next flag; `--token=value` is the
+    // SecretValuePattern's).
+    [GeneratedRegex(@"(?i)(\s--?[a-z-]*(?:token|secret|password|passwd)\s+)(?!-)(?:""(?:[^""\\\r\n]|\\[^\r\n])*\\?(?:""|(?=[\r\n]|\z))|'(?:[^'\\\r\n]|\\[^\r\n])*\\?(?:'|(?=[\r\n]|\z))|[^\s""']+)", RegexOptions.CultureInvariant)]
+    private static partial Regex FlagSecretPattern();
+
+    [GeneratedRegex(@"(?i)\b(aws_secret_access_key\s*[=:]\s*)(?:""(?:[^""\\\r\n]|\\[^\r\n])*\\?(?:""|(?=[\r\n]|\z))|'(?:[^'\\\r\n]|\\[^\r\n])*\\?(?:'|(?=[\r\n]|\z))|[^\s""']+)", RegexOptions.CultureInvariant)]
+    private static partial Regex AwsSecretKeyPattern();
+
+    [GeneratedRegex(@"\b(eyJ)[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*", RegexOptions.CultureInvariant)]
+    private static partial Regex JwtPattern();
+
+    [GeneratedRegex(@"\b(npm_)[A-Za-z0-9]{16,}", RegexOptions.CultureInvariant)]
+    private static partial Regex NpmTokenPattern();
+
+    [GeneratedRegex(@"(?<![A-Za-z0-9-])(sk-)[A-Za-z0-9_-]{20,}", RegexOptions.CultureInvariant)]
+    private static partial Regex ApiKeyPattern();
+
+    [GeneratedRegex(@"\b(AIza)[A-Za-z0-9_-]{35,}", RegexOptions.CultureInvariant)]
+    private static partial Regex GoogleKeyPattern();
 
     [GeneratedRegex(@"(?i)\b(x-access-token:)[^@\s""']+", RegexOptions.CultureInvariant)]
     private static partial Regex AccessTokenUserPattern();

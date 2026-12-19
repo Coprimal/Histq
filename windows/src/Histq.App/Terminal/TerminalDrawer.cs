@@ -653,12 +653,22 @@ internal sealed partial class TerminalDrawer : UserControl
     {
         const string fallback = "Cascadia Mono, Consolas";
         name = name.Trim();
-        if (name.Length == 0 || name.Any(char.IsControl))
+        if (name.Length is 0 or > MaxFontNameLength || name.Any(IsUnsafeInFontName))
             return fallback;
         string quoted = name.Replace(@"\", @"\\", StringComparison.Ordinal)
             .Replace("\"", "\\\"", StringComparison.Ordinal);
         return $"\"{quoted}\", {fallback}";
     }
+
+    private const int MaxFontNameLength = 128;
+
+    /// <summary>A control, format (bidi, zero-width), line or paragraph separator, surrogate or private-use character,
+    /// or one that closes a CSS string or style (<c>&lt;</c>, <c>&gt;</c>, <c>{</c>, <c>}</c>, <c>;</c>).</summary>
+    private static bool IsUnsafeInFontName(char c) =>
+        char.IsControl(c) || char.IsSurrogate(c) || c is '<' or '>' or '{' or '}' or ';'
+        || char.GetUnicodeCategory(c) is System.Globalization.UnicodeCategory.Format
+            or System.Globalization.UnicodeCategory.LineSeparator or System.Globalization.UnicodeCategory.ParagraphSeparator
+            or System.Globalization.UnicodeCategory.PrivateUse;
 
     /// <summary>A page still loading starts the spinner's delay; a ready page (or none) hides it.</summary>
     private void UpdateSpinner()

@@ -127,8 +127,13 @@ internal sealed class TerminalSession
     /// <see cref="Replay"/>s it. UI thread.</summary>
     public event Action? ReplayNeeded;
 
+    private static readonly HashSet<string> s_repoVariables =
+        new(["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"], StringComparer.OrdinalIgnoreCase);
+
     /// <summary>
-    /// Starts <paramref name="exePath"/> with <paramref name="arguments"/> and exactly <paramref name="environment"/> in
+    /// Starts <paramref name="exePath"/> with <paramref name="arguments"/> and <paramref name="environment"/> (without
+    /// <c>GIT_DIR</c>, <c>GIT_WORK_TREE</c> and <c>GIT_INDEX_FILE</c>, which would point the shell's git elsewhere than
+    /// its folder, whatever the caller passed) in
     /// <see cref="Folder"/>, at the attached view's grid (else <see cref="DefaultColumns"/> x <see cref="DefaultRows"/>).
     /// Once. False, starting nothing, when the session ended first. Throws as
     /// <see cref="PseudoConsoleProcess.Start"/> does for a refused program, folder or environment. Off the UI thread.
@@ -142,7 +147,10 @@ internal sealed class TerminalSession
             (columns, rows) = (_columns, _rows);
         try
         {
-            _process.Start(exePath, arguments, Folder, environment, columns, rows);
+            var inherited = environment
+                .Where(pair => !s_repoVariables.Contains(pair.Key))
+                .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.OrdinalIgnoreCase);
+            _process.Start(exePath, arguments, Folder, inherited, columns, rows);
         }
         catch (ObjectDisposedException)
         {

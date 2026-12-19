@@ -82,14 +82,31 @@ public static class SuggestionGate
     /// <summary>Whether a suggested change shows every one of <paramref name="lines"/> as it is: at most its
     /// <see cref="LinesShown"/> lines, none cut or changed by DisplayText.Sanitize (tabs aside, which the box shows as
     /// tabs: <see cref="ShownLine"/>), and none holding a character that shows as nothing or as another (format,
-    /// control, separator and private-use characters such as zero-width ones and tags; Hangul fillers; variation
-    /// selectors). Emoji built with a joiner or a variation selector fail too: no Apply is better than one on text the
-    /// box cannot show.</summary>
+    /// control, separator and private-use characters such as zero-width ones and tags; spaces other than " " (no-break,
+    /// ideographic, ...); the blank Braille U+2800; lone surrogates; Hangul fillers; variation selectors). Homoglyphs
+    /// (a Cyrillic "a" for a Latin one) stay a residual: the box cannot tell them apart. Emoji built with a joiner or a variation selector fail too: no
+    /// Apply is better than one on text the box cannot show.</summary>
     private static bool ShowsInFull(List<string> lines) =>
         lines.Count <= LinesShown && lines.All(line =>
             line.Length <= LineLength
             && string.Equals(ShownLine(line), line, StringComparison.Ordinal)
+            && !HasLoneSurrogate(line)
             && line.EnumerateRunes().All(Visible));
+
+    /// <summary>Whether <paramref name="line"/> holds a surrogate with no partner (which a rune walk would read as
+    /// U+FFFD).</summary>
+    private static bool HasLoneSurrogate(string line)
+    {
+        for (var i = 0; i < line.Length; i++)
+        {
+            if (char.IsHighSurrogate(line[i]) && i + 1 < line.Length && char.IsLowSurrogate(line[i + 1]))
+                i++;
+            else if (char.IsSurrogate(line[i]))
+                return true;
+        }
+
+        return false;
+    }
 
     /// <summary>Whether <paramref name="rune"/> shows as itself in a suggested change's line.</summary>
     private static bool Visible(Rune rune)
@@ -97,6 +114,8 @@ public static class SuggestionGate
         var value = rune.Value;
         if (value == '\t')
             return true;
+        if (value == 0x2800 || (value != ' ' && Rune.GetUnicodeCategory(rune) == UnicodeCategory.SpaceSeparator))
+            return false;
         if (value is 0x115F or 0x1160 or 0x3164 or 0xFFA0 or 0x034F or 0x180E or 0x17B4 or 0x17B5
             || value is >= 0x180B and <= 0x180F || value is >= 0xFE00 and <= 0xFE0F || value is >= 0xE0100 and <= 0xE01EF)
             return false;

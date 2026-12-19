@@ -55,7 +55,7 @@ internal sealed partial class TerminalWebView : UserControl
 
     public const string ContentSecurityPolicy =
         "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
-        + "connect-src 'none'; frame-src 'none'";
+        + "connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'";
 
     private const string ResourcePrefix = "Histq.Terminal.";
     private const int MaxPostBytes = 64 * 1024;
@@ -699,7 +699,9 @@ internal sealed partial class TerminalWebView : UserControl
         string? json = null;
         try
         {
-            if (string.Equals(e.Source, PageUrl, StringComparison.Ordinal))
+            // The sender's origin and the main frame's own document (a frame never loads: FrameNavigationStarting).
+            if (string.Equals(e.Source, PageUrl, StringComparison.Ordinal)
+                && string.Equals(sender.Source, PageUrl, StringComparison.Ordinal))
                 json = e.WebMessageAsJson;
         }
         catch (Exception)

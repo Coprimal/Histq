@@ -11,6 +11,9 @@ public sealed record CoAuthor(string Name, string Email);
 
 public static class CoAuthors
 {
+    /// <summary>The most trailer lines read, and the longest line kept (a hostile message's cap).</summary>
+    internal const int MaxTrailerLines = 100, MaxTrailerLineLength = 1000;
+
     /// <summary>
     /// The co-authors of <paramref name="body"/> (the message without its subject), in order, once each by email (case
     /// ignored), without the commit's author (<paramref name="authorEmail"/>). A line without <c>&lt;email&gt;</c> is
@@ -30,8 +33,10 @@ public static class CoAuthors
 
         var seen = new HashSet<string>(StringComparer.Ordinal) { TrimSpaces(authorEmail).ToLowerInvariant() };
         var result = new List<CoAuthor>();
-        foreach (var line in lines[start..end])
+        foreach (var line in lines[start..Math.Min(end, start + MaxTrailerLines)])
         {
+            if (line.Length > MaxTrailerLineLength)
+                continue;
             var colon = line.IndexOf(':', StringComparison.Ordinal);
             if (colon < 0 || TrimSpaces(line[..colon]).ToLowerInvariant() != "co-authored-by")
                 continue;

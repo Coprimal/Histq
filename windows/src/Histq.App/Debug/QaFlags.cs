@@ -17485,6 +17485,10 @@ namespace Histq.App
             string phase, PullRequestPage page, IPrPageHost host, PullRequestAction action, Func<PullRequestDetail, bool> shows,
             PrExtraStep step)
         {
+            // Before every extra's write: no request outside the stub, so a write never goes where the stub is not (the
+            // ledger counts a refused request when it arrives and a bypassing load when it ends).
+            if (GitHubStub.Ledger.NonStub != 0)
+                throw new InvalidOperationException($"{phase}: a request outside the stub was made before the write");
             Task<bool>? watch = null;
             Phase written = await ActionAsync(phase, page, host, StubNumber, action, started: () =>
                 watch = BeforeAnswerAsync(phase, () => page.State.Value is { } shown && shown.Pull.Number == StubNumber && shows(shown)));

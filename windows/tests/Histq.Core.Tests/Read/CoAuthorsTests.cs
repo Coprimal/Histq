@@ -40,4 +40,14 @@ public sealed class CoAuthorsTests
         Assert.Empty(CoAuthors.Parse("Just text.\n\nMore text.", "a@b"));
         Assert.Equal([new CoAuthor("x@y", "x@y")], CoAuthors.Parse("Co-authored-by: <x@y>", "a@b"));
     }
+
+    // Security: a hostile message reads at most MaxTrailerLines trailer lines and skips a line over the length cap.
+    [Fact]
+    public void TrailerCaps()
+    {
+        var many = string.Join("\n", Enumerable.Range(0, 300).Select(i => $"Co-authored-by: P{i} <p{i}@example.com>"));
+        Assert.Equal(CoAuthors.MaxTrailerLines, CoAuthors.Parse("Subject\n\n" + many, "a@b").Count);
+        var long1 = "Co-authored-by: " + new string('x', CoAuthors.MaxTrailerLineLength) + " <long@example.com>";
+        Assert.Equal([new CoAuthor("Ok", "ok@example.com")], CoAuthors.Parse(long1 + "\nCo-authored-by: Ok <ok@example.com>", "a@b"));
+    }
 }
