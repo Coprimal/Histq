@@ -235,26 +235,49 @@ public sealed class InitRepositoryTests
             Directory.CreateDirectory(Path.Combine(plain, "inner"));
             var link = Path.Combine(temp, "x");
             Fixtures.MakeFolderLink(link, system);
-            var guarded = ((IReadOnlyList<string>)[WorkspaceDisk.Host.RealPath(system)!], (IReadOnlyList<string>)[]);
-
-            foreach (var path in new[] { link, Path.Combine(link, "inner"), Path.Combine(link, "not-made-yet") })
+            // Core tests run without Histq.Platform's reader (the app sets it at launch): on Windows read the junction's
+            // target here, for this test's links only.
+            var previous = WorkspaceDisk.WindowsReparseReader;
+            if (OperatingSystem.IsWindows())
             {
-                Assert.Equal(
-                    GitOperations.InitRefusal.ProtectedFolder,
-                    GitOperations.ResolvedDestinationRefusal(path, null, PathFlavor.Host, guarded));
+                WorkspaceDisk.WindowsReparseReader = path =>
+                    path.StartsWith(temp, StringComparison.OrdinalIgnoreCase) && new FileInfo(path).LinkTarget is { } target
+                        ? ReparseDataTests.Junction(target)
+                        : null;
             }
 
-            Assert.Equal(
-                GitOperations.InitRefusal.None,
-                GitOperations.ResolvedDestinationRefusal(Path.Combine(plain, "inner"), null, PathFlavor.Host, guarded));
-            Assert.Equal(
-                GitOperations.InitRefusal.None,
-                GitOperations.ResolvedDestinationRefusal(Path.Combine(plain, "new"), null, PathFlavor.Host, guarded));
+            try
+            {
+                AssertRefusedThroughLink(temp, system, plain, link);
+            }
+            finally
+            {
+                WorkspaceDisk.WindowsReparseReader = previous;
+            }
         }
         finally
         {
             Fixtures.RemoveTempDirectory(temp);
         }
+    }
+
+    private static void AssertRefusedThroughLink(string temp, string system, string plain, string link)
+    {
+        var guarded = ((IReadOnlyList<string>)[WorkspaceDisk.Host.RealPath(system)!], (IReadOnlyList<string>)[]);
+
+        foreach (var path in new[] { link, Path.Combine(link, "inner"), Path.Combine(link, "not-made-yet") })
+        {
+            Assert.Equal(
+                GitOperations.InitRefusal.ProtectedFolder,
+                GitOperations.ResolvedDestinationRefusal(path, null, PathFlavor.Host, guarded));
+        }
+
+        Assert.Equal(
+            GitOperations.InitRefusal.None,
+            GitOperations.ResolvedDestinationRefusal(Path.Combine(plain, "inner"), null, PathFlavor.Host, guarded));
+        Assert.Equal(
+            GitOperations.InitRefusal.None,
+            GitOperations.ResolvedDestinationRefusal(Path.Combine(plain, "new"), null, PathFlavor.Host, guarded));
     }
 
     /// <summary>A runner and a hermetic environment (HOME in <paramref name="temp"/>).</summary>
