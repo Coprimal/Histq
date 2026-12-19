@@ -386,6 +386,17 @@ internal sealed partial class CloneFormView
         }
     }
 
+    /// <summary>The URL box's text (the Welcome state carries it to the next form after Cancel).</summary>
+    internal string UrlText => _url.Text;
+
+    /// <summary>Puts <paramref name="url"/> in the URL box as typing does (its repository name proposed). A fresh
+    /// form only.</summary>
+    internal void RestoreUrl(string url)
+    {
+        _url.Text = url;
+        OnUrlChanged();
+    }
+
     /// <summary>The URL changed: another repository name replaces the folder name (an edit included; the same name
     /// keeps an edit, as the Mac's cloneURL didSet), the name box's placeholder shows it, and the URL is checked.</summary>
     private void OnUrlChanged()

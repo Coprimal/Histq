@@ -13,4 +13,9 @@
     <!-- No NativeMethods.json: the generated Win32 types stay internal. -->
     <PackageReference Include="Microsoft.Windows.CsWin32" PrivateAssets="all" />
   </ItemGroup>
+
+  <ItemGroup>
+    <!-- FileAssociation writes the entries Core.CommandLine describes. -->
+    <ProjectReference Include="..\Histq.Core\Histq.Core.csproj" />
+  </ItemGroup>
 </Project>

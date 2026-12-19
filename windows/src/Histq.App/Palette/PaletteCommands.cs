@@ -10,22 +10,25 @@
 //   already holds, the enabled states the menus would show, the live keys' text, the settings rows from the catalog's
 //   snapshot); the rows are then made from that capture alone (Rows), so the first PaletteModel.Limit rows are made in
 //   the same call (they show in its first frame) and the whole snapshot on a worker, the first rows its prefix.
-// - The Mac's repo and ref menus are data (MenuEntry) it flattens into rows; Windows' are XAML menu items whose actions
-//   are private to their menus, so only the operations with a shared handler are rows here: the open file's File
-//   History / Blame (GraphMenus.FileTools' handler), and for every branch but the checked-out one "Merge <it> into
-//   <current> (<choice>)" (RepoTabSession.MergeIntoCurrentAsync) and "Rebase <current> onto <it>"
-//   (RefMenus.RebaseAsync), as the ref menus run them. The rest of the Mac's operations (the WIP, commit, stash, tag and
-//   remote menus, a local branch's other items, Pull ▾ / Push ▾, the submodule menus) wait for a data form of those
-//   menus.
+// - The Mac's repo and ref menus are data (MenuEntry) it flattens into rows; Windows' are XAML menus, built through
+//   TabContextMenu.MenuActions' recording mode (item -> action) and flattened the same way (MenuRowsAsync): the working
+//   tree's, the selected commit's, the open file's tools, each stash's, the checked-out branch's, every other branch's
+//   Merge submenus and their other items, each remote branch's and tag's, then the Remotes menu, "Checkout ..." items
+//   left out (the Checkout rows run the same flow). They are built on the UI thread after the opening's call (a few
+//   items per turn), so the opening is not held and nothing builds them before a palette opens; the first
+//   PaletteModel.Limit rows rarely need them (they come last, so a head is still a prefix), the whole snapshot waits for them.
 // - Repository rows run the command bar's commands (Fetch, Pull, Push, Stash, Pop), Apply Patch…, Show in Explorer and
 //   Optimize Repository… as their menu items do; Create Branch and Filter by Author… have no Windows row yet. Show /
 //   Hide Terminal is View's item (M10 carry-over). Show Onboarding… runs Help's item (app-wide, Accelerators.Run).
+using Histq.App.Graph;
 using Histq.App.Repo;
 using Histq.App.Settings;
 using Histq.App.Shell;
 using Histq.App.Shell.Tabs;
 using Histq.App.Sidebar;
+using Histq.App.Support;
 using Histq.Core;
+using Microsoft.UI.Xaml.Controls;
 
 namespace Histq.App.Palette;
 
@@ -45,17 +48,17 @@ internal static class PaletteCommands
     private const string TerminalGlyph = "";
     private const string EyeGlyph = "";
     private const string FileGlyph = "";
-    private const string MergeGlyph = "";
     private const string EducationGlyph = "";
 
-    /// <summary>A "Merge X into Y" submenu's choices as the palette names them (mergeChoices' palette titles,
-    /// GraphMenus.swift 777-781 at d4ecc67).</summary>
-    private static readonly (string Title, GitOperations.MergeMode Mode)[] MergeChoices =
-    [
-        ("fast-forward if possible", GitOperations.MergeMode.FastForward),
-        ("fast-forward only", GitOperations.MergeMode.FastForwardOnly),
-        ("always create a merge commit", GitOperations.MergeMode.NoFastForward),
-    ];
+    /// <summary>The palette's suffix of each <see cref="RefMenus.MergeChoices"/> choice, in its order (mergeChoices'
+    /// palette titles, GraphMenus.swift 777-781 at d4ecc67).</summary>
+    private static readonly string[] MergeSuffixes =
+        ["fast-forward if possible", "fast-forward only", "always create a merge commit"];
+
+    private const string WipGlyph = "\uE70F";
+    private const string StashGlyph = "\uE7B8";
+    private const string TagGlyph = "\uE8EC";
+    private const string RemotesGlyph = "\uE774";
 
     /// <summary>The commands whose live key a row shows.</summary>
     private static readonly ShortcutCommand[] Keyed =
@@ -94,7 +97,7 @@ internal static class PaletteCommands
         bool HiddenOrSolo,
         bool HideStale,
         FileTarget? OpenFile,
-        bool HasRows,
+        IReadOnlyList<Row> Menus,
         IReadOnlyList<TabRow> Tabs,
         Guid? SelectedTab,
         WindowTabs.Tab? MovedTab,
@@ -115,8 +118,24 @@ internal static class PaletteCommands
     {
         Capture capture = CaptureOf(window);
         List<PaletteItem> head = Items(capture, PaletteModel.Limit);
-        Task<PaletteSnapshot> full = Task.Run(() => PaletteSnapshot.Of(Items(capture, int.MaxValue)));
-        return (head, full);
+        // The window's earlier build (its palette closed, or this one reopened over it) stops at its next turn.
+        var source = new CancellationTokenSource();
+        if (Builds.TryGetValue(window, out CancellationTokenSource? earlier))
+            earlier.Cancel();
+        Builds.AddOrUpdate(window, source);
+        return (head, FullAsync(capture, source.Token));
+    }
+
+    /// <summary>Each window's latest snapshot build; the one before it is cancelled when a new one starts.</summary>
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<MainWindow, CancellationTokenSource> Builds = new();
+
+    /// <summary>The whole snapshot: the menus' rows built on the UI thread first (<see cref="MenuRowsAsync"/>), then the
+    /// rows made on a worker. Starts on the UI thread.</summary>
+    private static async Task<PaletteSnapshot> FullAsync(Capture capture, CancellationToken token)
+    {
+        IReadOnlyList<Row> menus = await MenuRowsAsync(capture, token);
+        Capture full = capture with { Menus = menus };
+        return await Task.Run(() => PaletteSnapshot.Of(Items(full, int.MaxValue)));
     }
 
     private static List<PaletteItem> Items(Capture capture, int limit)
@@ -176,7 +195,7 @@ internal static class PaletteCommands
             repoEnabled, Accelerators.CanApplyPatch(session), session is { HasRows: true, IsOptimizing: false },
             host?.ViewKnown == true,
             visibility is not null && (visibility.Hidden.Count > 0 || visibility.Solo.Count > 0),
-            host?.View.HideStale == true, session?.OpenFile, session?.HasRows == true,
+            host?.View.HideStale == true, session?.OpenFile, [],
             [.. tabs.Tabs.Select(tab => new TabRow(tab.Id, tab.Title, tab.Path))], selected, moved, moves,
             window.Workspace is { IsClosing: false }, [.. manager.RecentWorkspaces.Paths],
             window.TabPosition, manager.CurrentLayoutPreset,
@@ -211,11 +230,8 @@ internal static class PaletteCommands
             yield return row;
         foreach (PaletteSettings.Row row in c.Settings)
             yield return new Row(row.Title, row.Detail, PaletteSection.Settings, row.Glyph, true, () => PaletteSettings.Apply(row));
-        if (c.Session is { } opSession && c.Host is { } opHost)
-        {
-            foreach (Row row in Operations(c, opSession, opHost))
-                yield return row;
-        }
+        foreach (Row row in c.Menus)
+            yield return row;
     }
 
     /// <summary>Undo and Redo (enabled as Edit's items, the journal's next entry as the detail), the command bar's repo
@@ -379,61 +395,209 @@ internal static class PaletteCommands
             PaletteSection.App, EducationGlyph, true, () => Accelerators.Run(ShortcutCommand.ShowOnboarding, window));
     }
 
-    /// <summary>The open file's File History and Blame (none for an untracked file, a submodule or a conflict, no Blame
-    /// for a deleted file), then for every branch but the checked-out one its merge into the checked-out branch (each
-    /// mode) and the rebase of the checked-out branch onto it, as the ref menus run them.</summary>
-    private static IEnumerable<Row> Operations(Capture c, RepoTabSession session, IRepoMenuHost host)
+    /// <summary>The repo's context menus as rows (RepoMenus in PaletteCommands.swift operations, 322-369 at d4ecc67), in the
+    /// Mac's order: the working tree's (when it has changes), the selected commit's, the open file's tools, each
+    /// stash's, the checked-out branch's, every other branch's, each remote branch's and tag's, then the Remotes menu.
+    /// Each menu is built through a recording <see cref="TabContextMenu.MenuActions"/>; the commit's ref submenus (each
+    /// ref has its own rows) and every "Checkout ..." item but the detached one are left out, and of another branch's
+    /// submenus only the Merge choices are listed. UI thread; a few menus per turn, so a long list of refs holds it no
+    /// longer than a frame or two.</summary>
+    private static async Task<IReadOnlyList<Row>> MenuRowsAsync(Capture c, CancellationToken token)
     {
+        // The opening's call returns first.
+        var dispatcher = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread();
+        await YieldAsync(dispatcher, token);
+        var rows = new List<Row>();
+        if (c.Session is not { } session || c.Host is not { } host)
+            return rows;
+        int built = 0;
+
+        void Add(Func<TabContextMenu.MenuActions, IEnumerable<MenuFlyoutItemBase>> fill, string detail, string glyph,
+            Func<string, bool>? skip = null, bool mergeOnly = false)
+        {
+            try
+            {
+                var actions = TabContextMenu.MenuActions.Recording();
+                Flatten(fill(actions), actions.Recorded, detail, glyph, "", skip, mergeOnly, rows);
+            }
+            catch (Exception error)
+            {
+                CrashLog.Recovered("Palette rows (a menu not listed)", error);
+            }
+        }
+
+        var layout = host as RepoLayoutView;
+        if (layout?.PaletteMenuInputs is { } graph)
+        {
+            GraphData data = graph.Data;
+            if (session.ShownStatus is { Entries.Count: > 0 })
+            {
+                var wip = new GraphItem(GraphItemKind.Wip, "wip");
+                Add(actions => GraphMenus.Wip(wip, data, [wip], graph.Compare, graph.DiscardAll, host, actions), "Working tree",
+                    WipGlyph);
+            }
+
+            if (graph.Selected is { Kind: GraphItemKind.Commit } commit)
+            {
+                HashSet<string> refMenus = RefMenuTitles(c.Refs);
+                Add(actions => GraphMenus.Commit(commit.Id, data, host, actions, [commit], graph.Compare),
+                    $"Commit {commit.Id[..Math.Min(7, commit.Id.Length)]}", RepoGlyph,
+                    title => refMenus.Contains(title)
+                        || (IsCheckout(title) && !title.EndsWith("(Detached)…", StringComparison.Ordinal)));
+            }
+        }
+
+        // The open file's File History and Blame (none for an untracked file, a submodule or a conflict, no Blame for a
+        // deleted file or an image).
         if (c.OpenFile is { IsConflict: false, File: { Kind: not FileChangeKind.Untracked, IsSubmodule: false } file } target)
         {
             // The revision the file menus give: none for a working tree file, a compare's head, else the commit.
             string? revision = target.Wip is not null ? null : target.Compare is { } compare ? compare.Head : target.Commit;
-            string path = file.Path;
-            string detail = $"File {file.Name}";
-            bool enabled = c.HasRows && RepoPath.IsSafe(path);
-            yield return new Row("File History", detail, PaletteSection.Operations, FileSearchModal.Glyph(FileSearchMode.History),
-                enabled, () => session.SelectTool(new RepoTool.History(path, revision, Follow: false)));
-            if (file.Kind != FileChangeKind.Deleted)
+            bool blame = file.Kind != FileChangeKind.Deleted && !ImageSniff.IsImagePath(file.Path);
+            Add(actions => GraphMenus.FileTools(file.Path, revision, blame, host, actions), $"File {file.Name}",
+                FileSearchModal.Glyph(FileSearchMode.History));
+        }
+
+        if (layout?.PaletteMenuInputs is { } stashInputs)
+        {
+            IReadOnlyList<Stash> stashes = stashInputs.Data.Snapshot.Stashes;
+            foreach (Stash stash in stashes)
             {
-                yield return new Row("Blame", detail, PaletteSection.Operations, FileSearchModal.Glyph(FileSearchMode.Blame),
-                    enabled, () => session.SelectTool(new RepoTool.Blame(path, revision)));
+                Add(actions => GraphMenus.StashRow(stash.Hash, stashes, host, actions),
+                    $"Stash {stash.Selector} {stash.Message}", StashGlyph);
+                if (++built % MenusPerTurn == 0)
+                    await YieldAsync(dispatcher, token);
             }
         }
 
-        if (c.Refs is not { } refs || CurrentBranch(refs) is not { } current)
-            yield break;
-        bool integrate = !c.CheckingOut;
+        if (c.Refs is not { } refs)
+            return rows;
+        string? current = CurrentBranch(refs);
+        int refMenuCount = 0;
+        if (current is not null)
+        {
+            refMenuCount++;
+            Add(actions => RefMenus.Ref(SidebarRowKind.Local, current, host, actions), $"Branch {current}", BranchGlyph,
+                IsCheckout);
+        }
+
         foreach (LocalBranch branch in refs.LocalBranches)
         {
             if (string.Equals(branch.Name, current, StringComparison.Ordinal))
                 continue;
-            foreach (Row row in Integrate(
-                         branch.Name, branch.RefName, $"Branch {branch.Name}", current, integrate, session, host))
-                yield return row;
+            if (refMenuCount++ >= MaxRefMenus)
+                break;
+            Add(actions => RefMenus.Ref(SidebarRowKind.Local, branch.Name, host, actions), $"Branch {branch.Name}",
+                BranchGlyph, IsCheckout, mergeOnly: true);
+            if (++built % MenusPerTurn == 0)
+                await YieldAsync(dispatcher, token);
         }
 
         foreach (RemoteBranch branch in refs.RemoteBranches)
         {
-            foreach (Row row in Integrate(
-                         branch.Name, branch.RefName, $"Remote branch {branch.Name}", current, integrate, session, host))
-                yield return row;
+            if (refMenuCount++ >= MaxRefMenus)
+                break;
+            Add(actions => RefMenus.Ref(SidebarRowKind.Remote, branch.Name, host, actions),
+                $"Remote branch {branch.Name}", CloudGlyph, IsCheckout);
+            if (++built % MenusPerTurn == 0)
+                await YieldAsync(dispatcher, token);
         }
-    }
 
-    /// <summary>"Merge &lt;name&gt; into &lt;current&gt; (&lt;choice&gt;)" for each merge mode and "Rebase &lt;current&gt;
-    /// onto &lt;name&gt;": the ref menus' handlers (RefMenus.Integrate).</summary>
-    private static IEnumerable<Row> Integrate(string name, string refName, string detail, string current, bool enabled,
-        RepoTabSession session, IRepoMenuHost host)
-    {
-        foreach ((string choice, GitOperations.MergeMode mode) in MergeChoices)
+        foreach (TagRef tag in refs.Tags)
         {
-            yield return new Row($"Merge {name} into {current} ({choice})", detail, PaletteSection.Operations, MergeGlyph,
-                enabled, () => _ = session.MergeIntoCurrentAsync(refName, name, current, mode));
+            if (refMenuCount++ >= MaxRefMenus)
+                break;
+            Add(actions => RefMenus.Ref(SidebarRowKind.Tag, tag.Name, host, actions), $"Tag {tag.Name}", TagGlyph);
+            if (++built % MenusPerTurn == 0)
+                await YieldAsync(dispatcher, token);
         }
 
-        yield return new Row($"Rebase {current} onto {name}", detail, PaletteSection.Operations, MergeGlyph, enabled,
-            () => _ = RefMenus.RebaseAsync(host, refName, $"Rebase {current} onto {name}"));
+        Add(actions => SidebarView.Remotes(host, actions), "Remotes", RemotesGlyph);
+        return rows;
     }
+
+    /// <summary>Gives the UI thread's lower-priority work (layout, drawing, input) its turn: a chain of Normal-priority
+    /// continuations (Task.Yield) would run ahead of it, and hold the frames back until the last menu is built.</summary>
+    private static Task YieldAsync(Microsoft.UI.Dispatching.DispatcherQueue? dispatcher, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (dispatcher is null)
+            return Task.Delay(1);
+        var done = new TaskCompletionSource();
+        if (!dispatcher.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () => done.SetResult()))
+            done.SetResult();
+        return done.Task;
+    }
+
+    /// <summary>How many refs get their own menu's rows (local branches first, then remote branches, then tags). Every ref
+    /// stays in the palette through its "Checkout ..." row; a repo with more refs than this (the 7,500-ref fixture made
+    /// 85,000 rows, whose ranking held the UI thread in garbage collections) loses only the rest's other operations.
+    /// </summary>
+    internal const int MaxRefMenus = 1500;
+
+    /// <summary>How many menus are built before the UI thread gets a turn.</summary>
+    private const int MenusPerTurn = 8;
+
+    private static bool IsCheckout(string title) => title.StartsWith("Checkout ", StringComparison.Ordinal);
+
+    /// <summary>The titles of the commit menu's ref submenus (GraphMenus.RefSubmenu): one per ref.</summary>
+    private static HashSet<string> RefMenuTitles(Refs? refs)
+    {
+        var titles = new HashSet<string>(StringComparer.Ordinal);
+        if (refs is null)
+            return titles;
+        foreach (LocalBranch branch in refs.LocalBranches)
+            titles.Add("Branch " + DisplayText.Sanitize(branch.Name));
+        foreach (RemoteBranch branch in refs.RemoteBranches)
+            titles.Add("Remote Branch " + DisplayText.Sanitize(branch.Name));
+        foreach (TagRef tag in refs.Tags)
+            titles.Add("Tag " + DisplayText.Sanitize(tag.Name));
+        return titles;
+    }
+
+    /// <summary>A menu's recorded items as rows (PaletteSnapshot.add(_:detail:...) in PaletteCommands.swift 55-85 at
+    /// d4ecc67): separators dropped, a submenu's items titled "Submenu › Item" (the whole submenu left out when
+    /// <paramref name="mergeOnly"/> and it is not a Merge one), a "Merge X into Y" submenu's as "Merge X into Y
+    /// (fast-forward only)", items whose title <paramref name="skip"/> accepts left out with their submenus.</summary>
+    private static void Flatten(
+        IEnumerable<MenuFlyoutItemBase> items, IReadOnlyDictionary<MenuFlyoutItemBase, Action> recorded, string detail,
+        string glyph, string prefix, Func<string, bool>? skip, bool mergeOnly, List<Row> rows)
+    {
+        foreach (MenuFlyoutItemBase item in items)
+        {
+            switch (item)
+            {
+                case MenuFlyoutSubItem submenu when skip?.Invoke(submenu.Text) != true:
+                    bool merge = IsMergeSubmenu(submenu.Text);
+                    if (mergeOnly && !merge)
+                        break;
+                    if (!merge)
+                    {
+                        Flatten(submenu.Items, recorded, detail, glyph, prefix + submenu.Text + " › ", skip, false, rows);
+                        break;
+                    }
+
+                    foreach (MenuFlyoutItemBase child in submenu.Items)
+                    {
+                        if (child is not MenuFlyoutItem choice || !recorded.TryGetValue(choice, out Action? run))
+                            continue;
+                        int index = Array.FindIndex(RefMenus.MergeChoices, each => each.Title == choice.Text);
+                        string suffix = index >= 0 ? MergeSuffixes[index] : choice.Text;
+                        rows.Add(new Row($"{prefix}{submenu.Text} ({suffix})", detail, PaletteSection.Operations, glyph,
+                            choice.IsEnabled, run));
+                    }
+
+                    break;
+                case MenuFlyoutItem entry when skip?.Invoke(entry.Text) != true && recorded.TryGetValue(entry, out Action? action):
+                    rows.Add(new Row(prefix + entry.Text, detail, PaletteSection.Operations, glyph, entry.IsEnabled, action));
+                    break;
+            }
+        }
+    }
+
+    /// <summary>Whether a menu title is a "Merge X into Y" submenu's (RepoMenus.isMergeSubmenu).</summary>
+    private static bool IsMergeSubmenu(string title) =>
+        title.StartsWith("Merge ", StringComparison.Ordinal) && title.Contains(" into ", StringComparison.Ordinal);
 
     /// <summary>The checked-out branch's short name; null on a detached or unborn HEAD.</summary>
     private static string? CurrentBranch(Refs refs) => refs.Head is Head.Branch head ? head.Name : null;

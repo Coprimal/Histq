@@ -615,9 +615,15 @@ public static partial class GitInvocation
     {
         var decision = await NetworkTokenAsync(new NetworkTarget.CloneUrl(url), credentials, @base, runner, RootFolder, ct)
             .ConfigureAwait(false);
-        return decision is TokenDecision.Attach attach
-            ? Environment(profile, @base, Access.Network(new NetworkKind.Fetch()), attach.Credentials)
-            : Environment(profile, @base, Access.Write);
+        if (decision is TokenDecision.Attach attach)
+        {
+            return Environment(profile, @base, Access.Network(new NetworkKind.Fetch()), attach.Credentials);
+        }
+
+        // No token: the user's own transports (a typed local path included) but no `ext::` or remote helper.
+        var plain = Environment(profile, @base, Access.Write);
+        plain["GIT_ALLOW_PROTOCOL"] = "ssh:https:http:git:file";
+        return plain;
     }
 
     /// <summary>

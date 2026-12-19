@@ -37,6 +37,14 @@
     An existing copy there is replaced. It must not be -Folder, lie inside it or
     contain it.
 
+.PARAMETER Setup
+    A Velopack Setup.exe, or a folder holding Histq-win-<arch>-Setup.exe for this machine's architecture (directly or
+    in a win-<arch> subfolder). Copied to C:\HistqQA\setup and run with --silent (installs under
+    %LOCALAPPDATA%\Histq). Replaces the -Folder install.
+
+.PARAMETER Uninstall
+    Stops Histq and runs Velopack's `Update.exe uninstall --silent` from %LOCALAPPDATA%\Histq.
+
 .EXAMPLE
     powershell -NoProfile -ExecutionPolicy Bypass -File Z:\Downloads\Histq-win\<RUN>\vm-install.ps1 -Folder Z:\Downloads\Histq-win\<RUN> -Launch
 
@@ -51,7 +59,9 @@ param(
     [switch]$Launch,
     [Alias('Args')][string[]]$AppArgs = @(),
     [switch]$Wait,
-    [string]$Dest
+    [string]$Dest,
+    [string]$Setup,
+    [switch]$Uninstall
 )
 
 $ErrorActionPreference = 'Stop'
@@ -81,7 +91,39 @@ function Find-AppFolder {
     throw "Histq.exe not found for $arch under '$Folder' (looked in '$flat' and '$perArch')."
 }
 
+function Invoke-Velopack([string]$exe, [string[]]$exeArgs) {
+    Get-Process Histq -ErrorAction SilentlyContinue | Stop-Process -Force
+    # WaitForExit, not Start-Process -Wait: -Wait also waits for the processes the child spawns, and Update.exe's
+    # uninstall leaves a helper that removes its own folder after it exits.
+    $proc = Start-Process -FilePath $exe -ArgumentList $exeArgs -PassThru
+    $proc.WaitForExit()
+    Write-Host "$(Split-Path -Leaf $exe) exited with code $($proc.ExitCode)"
+    exit $proc.ExitCode
+}
+
 try {
+    if ($Uninstall) {
+        $update = Join-Path $env:LOCALAPPDATA 'Histq\Update.exe'
+        if (-not (Test-Path -LiteralPath $update -PathType Leaf)) { throw "No Velopack install: '$update' not found." }
+        Invoke-Velopack $update @('uninstall', '--silent')
+    }
+    if ($Setup) {
+        if (-not (Test-Path -LiteralPath $Setup)) { throw "Setup '$Setup' not found." }
+        $item = Get-Item -LiteralPath $Setup
+        if ($item.PSIsContainer) {
+            $name = "Histq-win-$(Get-Arch)-Setup.exe"
+            $found = Get-ChildItem -LiteralPath $item.FullName -Recurse -File -Filter $name | Select-Object -First 1
+            if (-not $found) { throw "$name not found under '$Setup'." }
+            $item = $found
+        }
+        # Z: is a network zone: run from a local copy.
+        $local = 'C:\HistqQA\setup'
+        New-Item -ItemType Directory -Path $local -Force | Out-Null
+        $copy = Join-Path $local $item.Name
+        Copy-Item -LiteralPath $item.FullName -Destination $copy -Force
+        Unblock-File -LiteralPath $copy
+        Invoke-Velopack $copy @('--silent')
+    }
     if (-not $Folder) {
         throw 'Pass -Folder (a CI app folder).'
     }

@@ -200,8 +200,13 @@ internal sealed partial class WindowManager
     public event EventHandler? GraphLookChanged;
 
     /// <summary>The sidebars' card order and hidden cards (sidebarSectionOrder, hiddenSidebarSections), as read at
-    /// launch.</summary>
-    internal SidebarSections SidebarSections { get; }
+    /// launch, then changed through <see cref="SetSidebarSections"/>, which every sidebar follows
+    /// (<see cref="SidebarSectionsChanged"/>).</summary>
+    internal SidebarSections SidebarSections { get; private set; }
+
+    /// <summary><see cref="SidebarSections"/> changed (Settings › Appearance › Sidebar): every sidebar takes it. UI
+    /// thread.</summary>
+    internal event EventHandler? SidebarSectionsChanged;
 
     /// <summary>The app's keyboard shortcuts, one set for every window (the Mac's ShortcutStore.shared).</summary>
     internal ShortcutStore Shortcuts { get; }
@@ -285,6 +290,23 @@ internal sealed partial class WindowManager
         _store.Schedule();
     }
 
+    /// <summary>Runs when the last window has closed and Histq is ending (the updater applies a Ready update then).
+    /// UI thread; set by the app.</summary>
+    internal Action? QuitHook { get; init; }
+
+    /// <summary>Runs <see cref="QuitHook"/>; a failing hook never keeps Histq open.</summary>
+    private void RunQuitHook()
+    {
+        try
+        {
+            QuitHook?.Invoke();
+        }
+        catch (Exception error)
+        {
+            CrashLog.Recovered("Quit hook", error);
+        }
+    }
+
     /// <summary>Brings the front window forward (a second launch handed its activation here).</summary>
     public void BringForward()
     {
@@ -366,14 +388,14 @@ internal sealed partial class WindowManager
     /// </summary>
     public void QuitAll() => _ = QuitAllAsync();
 
-    /// <summary><see cref="QuitAll"/>: every window with unsaved editor text asks first, one by one (front first); a
+    /// <summary><see cref="QuitAll"/>: true when the quit went ahead. Every window with unsaved editor text asks first, one by one (front first); a
     /// Cancel stops the quit, so a later Exit asks again. A quit asking already, or under way, is not entered again.
     /// <see cref="_quitting"/> is set only once none is left with unsaved text, so the windows stay usable, and close as
     /// before, while the prompts are up.</summary>
-    private async Task QuitAllAsync()
+    public async Task<bool> QuitAllAsync()
     {
         if (_quitting || _askingToQuit)
-            return;
+            return false;
         _askingToQuit = true;
         try
         {
@@ -383,7 +405,7 @@ internal sealed partial class WindowManager
             while (true)
             {
                 if (!await AskEveryWindowAsync(() => _windows))
-                    return;
+                    return false;
                 List<MainWindow> onboarding = [.. _windows.Where(Accelerators.IsOnboarding)];
                 if (onboarding.Count == 0)
                     break;
@@ -396,7 +418,7 @@ internal sealed partial class WindowManager
         {
             // Not awaited (QuitAll): the quit stops, as a Cancel does; a later Exit asks again.
             CrashLog.Recovered("Exit (kept)", error);
-            return;
+            return false;
         }
         finally
         {
@@ -444,6 +466,7 @@ internal sealed partial class WindowManager
         // The quit could not complete: the windows left stay usable, and a later Exit tries again.
         if (failed)
             _quitting = false;
+        return !failed;
     }
 
     /// <summary>
@@ -936,6 +959,25 @@ internal sealed partial class WindowManager
         GraphLook = GraphLook with { AvatarMode = mode };
         _ = SetPreference(PrefKey.AvatarMode, mode);
         GraphLookChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    /// <summary>Settings › Appearance › Sidebar: the sections' order and hidden ids as the two preferences keep them
+    /// (sidebarSectionOrder, hiddenSidebarSections); every sidebar follows at once, and a preference is written only
+    /// when it changed. UI thread.</summary>
+    internal void SetSidebarSections(string order, string hidden)
+    {
+        var next = new SidebarSections(order, hidden);
+        SidebarSections before = SidebarSections;
+        bool orderChanged = !string.Equals(next.OrderText, before.OrderText, StringComparison.Ordinal);
+        bool hiddenChanged = !string.Equals(next.HiddenText, before.HiddenText, StringComparison.Ordinal);
+        if (!orderChanged && !hiddenChanged)
+            return;
+        SidebarSections = next;
+        if (orderChanged)
+            _ = SetPreference(PrefKey.SidebarSectionOrder, next.OrderText);
+        if (hiddenChanged)
+            _ = SetPreference(PrefKey.HiddenSidebarSections, next.HiddenText);
+        SidebarSectionsChanged?.Invoke(this, EventArgs.Empty);
     }
 
     /// <summary>Set Author Emoji… / Remove Author Emoji: <paramref name="emoji"/> (null removes it) as the avatar of the
@@ -1602,8 +1644,9 @@ internal sealed partial class WindowManager
     /// when the window runs one already, is gone, or while quitting. UI thread.
     /// <para>
     /// The Mac's openAfterOnboarding (folders opened from outside during the onboarding, opened when it ends) is not
-    /// ported: on Windows a second launch's arguments are ignored (<see cref="App.OnRedirectedActivation"/>) and a first
-    /// launch with paths gets Stay from the gate (<see cref="OnboardingGate"/>), so no folder arrives meanwhile.
+    /// ported: on Windows a second launch during the onboarding only brings the window forward and its folders are not
+    /// opened later (<see cref="App.OnRedirectedActivation"/>), and a first launch with paths gets Stay from the gate
+    /// (<see cref="OnboardingGate"/>), so no folder arrives meanwhile.
     /// </para>
     /// <para>
     /// The card shows at once, also while the launch's <see cref="LeftoverSweep"/> still runs (a start in the launch's
@@ -2300,6 +2343,7 @@ internal sealed partial class WindowManager
                 if (!AIChatModel.WaitForStores(WriteFlushTimeout))
                     Trace.WriteLine("Histq: AI chat saves still running at quit");
                 CloseSettings();
+                RunQuitHook();
             }
 
             return;
@@ -2312,6 +2356,7 @@ internal sealed partial class WindowManager
             FlushWrites();
             _windows.Remove(window);
             CloseSettings();
+            RunQuitHook();
             return;
         }
 

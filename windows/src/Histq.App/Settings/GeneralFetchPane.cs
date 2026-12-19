@@ -319,13 +319,13 @@ internal sealed class GeneralFetchPane : StackPanel, ISettingsRevealPane
     // MARK: Onboarding
 
     /// <summary>Show Onboarding…: Settings closes first, then Help › Show Onboarding… runs on the front main window (the
-    /// one Settings opened over, unless another was used since): a running onboarding's window comes forward instead.
+    /// one Settings opened over, else the first open): a running onboarding's window comes forward instead.
     /// </summary>
     private void ShowOnboarding()
     {
         if (_manager.Windows.Count == 0)
             return;
-        MainWindow target = _manager.Windows[0];
+        MainWindow target = _manager.Windows.Any(each => ReferenceEquals(each, _window.Owner)) ? _window.Owner : _manager.Windows[0];
         _window.Close();
         Accelerators.Run(ShortcutCommand.ShowOnboarding, target);
     }

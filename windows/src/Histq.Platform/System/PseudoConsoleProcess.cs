@@ -235,15 +235,48 @@ public sealed class PseudoConsoleProcess : IDisposable
         }
 
         PInvoke.CloseHandle(info.hThread);
-        _console = console;
-        _job = job;
-        _process = new ProcessWaitHandle(info.hProcess);
-        ProcessId = (int)info.dwProcessId;
-        _reader = new Thread(ReadLoop) { IsBackground = true, Name = "Histq terminal reader" };
-        _reader.Start(new FileStream(outputRead, FileAccess.Read, bufferSize: 0));
-        new Thread(WriteLoop) { IsBackground = true, Name = "Histq terminal writer" }
-            .Start(new FileStream(inputWrite, FileAccess.Write, bufferSize: 0));
-        _exitWait = ThreadPool.RegisterWaitForSingleObject(_process, OnProcessExited, null, Timeout.Infinite, executeOnlyOnce: true);
+        // The program runs from here on: a failure below ends it (the job's close kills the tree) and frees every
+        // handle, leaving no field set for Dispose to use.
+        ProcessWaitHandle? process = null;
+        FileStream? input = null, output = null;
+        try
+        {
+            process = new ProcessWaitHandle(info.hProcess);
+            var reader = new Thread(ReadLoop) { IsBackground = true, Name = "Histq terminal reader" };
+            var writer = new Thread(WriteLoop) { IsBackground = true, Name = "Histq terminal writer" };
+            input = new FileStream(inputWrite!, FileAccess.Write, bufferSize: 0);
+            inputWrite = null;
+            output = new FileStream(outputRead!, FileAccess.Read, bufferSize: 0);
+            outputRead = null;
+            _console = console;
+            _job = job;
+            _process = process;
+            ProcessId = (int)info.dwProcessId;
+            _reader = reader;
+            reader.Start(output);
+            writer.Start(input);
+            _exitWait = ThreadPool.RegisterWaitForSingleObject(_process, OnProcessExited, null, Timeout.Infinite, executeOnlyOnce: true);
+        }
+        catch
+        {
+            _console = null;
+            _job = null;
+            _process = null;
+            _reader = null;
+            ProcessId = 0;
+            _writes.CompleteAdding(); // A writer thread that started ends.
+            job?.Dispose(); // KILL_ON_JOB_CLOSE ends the tree.
+            if (process is null)
+                PInvoke.CloseHandle(info.hProcess);
+            else
+                process.Dispose();
+            input?.Dispose(); // Owns inputWrite once created (inputWrite is then null).
+            output?.Dispose();
+            inputWrite?.Dispose();
+            outputRead?.Dispose();
+            console?.Dispose();
+            throw;
+        }
     }
 
     /// <summary>

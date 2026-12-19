@@ -214,6 +214,8 @@ internal sealed partial class RepoTabSession
 
         string folder = RebaseFolder(ops.Cwd)
             ?? throw new GitOperationError(GitOperationErrorKind.Unsupported, "an interactive rebase without a state folder");
+        if (RepoPath.IsLinkEntry(folder))
+            throw new GitOperationError(GitOperationErrorKind.Unsupported, "the rebase folder is a link");
         if (Directory.Exists(folder))
             Directory.Delete(folder, recursive: true);
         Directory.CreateDirectory(folder);
@@ -293,7 +295,7 @@ internal sealed partial class RepoTabSession
 
                 lock (_rebaseLock)
                 {
-                    if (generation == _rebaseGeneration && Directory.Exists(folder))
+                    if (generation == _rebaseGeneration && !RepoPath.IsLinkEntry(folder) && Directory.Exists(folder))
                         Directory.Delete(folder, recursive: true);
                 }
             }

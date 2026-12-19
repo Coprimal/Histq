@@ -232,6 +232,7 @@ internal sealed class SettingsWindow : Window
     internal SettingsWindow(WindowManager manager, string? pane, MainWindow near)
     {
         Manager = manager;
+        Owner = near;
         Title = "Settings";
         ExtendsContentIntoTitleBar = true;
         AppWindow.TitleBar.PreferredHeightOption = TitleBarHeightOption.Tall;
@@ -288,6 +289,9 @@ internal sealed class SettingsWindow : Window
 
     /// <summary>The app's windows (preferences, recent repos, the profile library).</summary>
     internal WindowManager Manager { get; }
+
+    /// <summary>The main window this Settings window opened over (Show Onboarding… runs on it while it is open).</summary>
+    internal MainWindow Owner { get; }
 
     /// <summary>The profiles every window shares.</summary>
     internal ProfileLibrary Profiles => Manager.ProfileLibrary;
@@ -730,6 +734,9 @@ internal sealed class SettingsWindow : Window
         double viewport = page.Scroll.ViewportHeight;
         return new QaRowPlace(true, true, top >= -1 && bottom <= viewport + 1, top, bottom, viewport);
     }
+
+    /// <summary>QA: pane <paramref name="id"/>'s built page; null before it is built.</summary>
+    internal UIElement? QaContent(string id) => _built.TryGetValue(id, out BuiltPane? page) ? page.Content : null;
 
     /// <summary>QA: pane <paramref name="id"/> is selected and shows, built (its page visible) or as the
     /// skeleton.</summary>

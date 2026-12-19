@@ -87,6 +87,10 @@ public static class RepoPath
         return true;
     }
 
+    /// <summary>Whether <paramref name="path"/> exists and is a link (a symlink, a junction or another reparse point),
+    /// read without following it: a folder that is one is never recursed into or replaced.</summary>
+    public static bool IsLinkEntry(string path) => Lstat(path) == EntryKind.Link;
+
     /// <summary>
     /// The full path of <paramref name="relative"/> under <paramref name="cwd"/> for a write: an
     /// <see cref="IsSafe"/> path whose folders are checked from the worktree down without following links (each one

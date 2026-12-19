@@ -385,6 +385,9 @@ internal static class RefMenus
         string name, string? upstream, IRepoMenuHost host, TabContextMenu.MenuActions actions)
     {
         var submenu = new MenuFlyoutSubItem { Text = "Set Upstream" };
+        // The palette's rows (a recorder) leave the choice list out: one item per remote branch for every branch.
+        if (actions.IsRecording)
+            return submenu;
         foreach (RemoteBranch remote in host.Refs?.RemoteBranches ?? [])
         {
             // The remote branch's name as the refs read it, never a typed one.
@@ -431,7 +434,7 @@ internal static class RefMenus
     }
 
     /// <summary>A "Merge X into Y" submenu's choices (mergeChoices at 52c12c9): the item's title and the mode.</summary>
-    private static readonly (string Title, GitOperations.MergeMode Mode)[] MergeChoices =
+    internal static readonly (string Title, GitOperations.MergeMode Mode)[] MergeChoices =
     [
         ("Fast-forward if possible", GitOperations.MergeMode.FastForward),
         ("Fast-forward only", GitOperations.MergeMode.FastForwardOnly),

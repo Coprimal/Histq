@@ -197,6 +197,32 @@ public sealed class PathFlavorTests
         }
     }
 
+    // A link entry (phase 12): a symlink or junction to a folder is one, read without following it; a real folder, a
+    // file and a missing path are not.
+    [Fact]
+    public void IsLinkEntryTellsALinkFromARealFolder()
+    {
+        var cwd = Path.Combine(Path.GetTempPath(), "histq-linkentry-" + Guid.NewGuid().ToString("N"));
+        var outside = Path.Combine(cwd, "outside");
+        Directory.CreateDirectory(outside);
+        Directory.CreateDirectory(Path.Combine(cwd, "real"));
+        File.WriteAllText(Path.Combine(cwd, "file.txt"), "x");
+        try
+        {
+            Fixtures.MakeFolderLink(Path.Combine(cwd, "junc"), outside);
+            Assert.True(RepoPath.IsLinkEntry(Path.Combine(cwd, "junc")));
+            Assert.False(RepoPath.IsLinkEntry(Path.Combine(cwd, "real")));
+            Assert.False(RepoPath.IsLinkEntry(Path.Combine(cwd, "file.txt")));
+            Assert.False(RepoPath.IsLinkEntry(Path.Combine(cwd, "missing")));
+        }
+        finally
+        {
+            if (Directory.Exists(Path.Combine(cwd, "junc")))
+                Directory.Delete(Path.Combine(cwd, "junc"));
+            Directory.Delete(cwd, recursive: true);
+        }
+    }
+
     // IsBelowLink, on a real link (a junction on Windows, a folder symlink elsewhere): a path below the link, or one git
     // would fold into it through `..` (from a missing folder or from a file too), or a rooted path counts; a real
     // folder's file and the link itself as the leaf do not (security, review r4).

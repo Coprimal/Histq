@@ -58,10 +58,45 @@ public sealed class DisplayTextTests
     [InlineData("slack xoxb-1234-5678-" + Body + ", xoxp-" + Body, "slack xoxb-[redacted], xoxp-[redacted]")]
     [InlineData("credential x-access-token:" + Body + "@github.com", "credential x-access-token:[redacted]@github.com")]
     [InlineData("fatal: 'https://x-access-token:" + Body + "@github.com/o/r'", "fatal: 'https://github.com/o/r'")]
+    [InlineData("{\"access_token\": \"" + Body + "\", \"name\": \"x\"}", "{\"access_token\": \"[redacted]\", \"name\": \"x\"}")]
+    [InlineData("run tool --password " + Body + " --verbose", "run tool --password [redacted] --verbose")]
+    [InlineData("run tool --password \"hunter2 x\" --verbose", "run tool --password [redacted] --verbose")]
+    [InlineData("run tool --token 'abc def' go", "run tool --token [redacted] go")]
+    [InlineData("aws_secret_access_key = \"a b\" x", "aws_secret_access_key = [redacted] x")]
+    [InlineData("{\"access-token\": \"ab\\\"" + Body + "\", \"client-secret\": \"" + Body + "\"}", "{\"access-token\": \"[redacted]\", \"client-secret\": \"[redacted]\"}")]
+    [InlineData("run tool --client-secret=" + Body, "run tool --client-secret=[redacted]")]
+    [InlineData("aws_secret_access_key = " + Body, "aws_secret_access_key = [redacted]")]
+    [InlineData("temp key ASIA" + "FAKEFAKEFAKEFAKE here", "temp key ASIA[redacted] here")]
+    [InlineData("jwt eyJ" + Body + "." + Body + "." + Body + " end", "jwt eyJ[redacted] end")]
+    [InlineData("-----BEGIN RSA PRIVATE KEY-----\nMIIB" + Body + "\n-----END RSA PRIVATE KEY-----\nafter", "-----BEGIN RSA PRIVATE KEY-----[redacted]\nafter")]
+    [InlineData("-----BEGIN PRIVATE KEY-----\nMIIB" + Body + "\n", "-----BEGIN PRIVATE KEY-----[redacted]")]
+    [InlineData("npm ERR! npm_" + Body + Body + " rejected", "npm ERR! npm_[redacted] rejected")]
+    [InlineData("openai sk-proj-" + Body + Body + " bad", "openai sk-[redacted] bad")]
+    [InlineData("key=AIza" + Body + Body + " x", "key=AIza[redacted] x")]
+    [InlineData("run tool --password \"abc def", "run tool --password [redacted]")]
+    [InlineData("run tool --token 'abc def\nnext", "run tool --token [redacted]\nnext")]
+    [InlineData("run tool --password \"a\\\"b c\" --x", "run tool --password [redacted] --x")]
+    [InlineData("run tool password=\"a b\" x", "run tool password=[redacted] x")]
+    [InlineData("run tool --password=\"a b\" x", "run tool --password=[redacted] x")]
+    [InlineData("run tool --password=\"abc def", "run tool --password=[redacted]")]
+    [InlineData("ghp_" + Body + " gho_" + Body + " ghs_" + Body + " github_pat_" + Body + " glpat-" + Body,
+        "ghp_[redacted] gho_[redacted] ghs_[redacted] github_pat_[redacted] glpat-[redacted]")]
     public void RedactsTokenShapedSecrets(string text, string expected)
     {
         Assert.Equal(expected, DisplayText.RedactSecrets(text));
         Assert.Equal(expected, DisplayText.RedactUrlCredentials(text));
+    }
+
+    // Security: a hostile line (many quotes and backslashes) is scanned in linear time.
+    [Fact]
+    public void RedactsHostileLongLineQuickly()
+    {
+        string text = "run --password " + string.Concat(Enumerable.Repeat("\\\"'", 5000));
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        string result = DisplayText.RedactSecrets(text);
+        watch.Stop();
+        Assert.True(watch.ElapsedMilliseconds < 2000, $"took {watch.ElapsedMilliseconds} ms");
+        Assert.Equal(result, DisplayText.RedactSecrets(result));
     }
 
     // Security: ordinary words, short look-alikes and already masked text stay as they are (a second pass changes
@@ -72,6 +107,11 @@ public sealed class DisplayTextTests
     [InlineData("authorization failed for ghp_short and AKIA1234")]
     [InlineData("Bearer abc, glpat-short, xoxb-1234, github_pattern")]
     [InlineData("x-access-token is the user name; AKIA" + "FAKEFAKEFAKEFAKE1 is no key")]
+    [InlineData("commit 0123456789abcdef0123456789abcdef01234567 task-force risk-assessment-of-the-release-notes")]
+    [InlineData("usage: --password-stdin, --token --verbose; \"name\": \"token reset\"; eyJ.short sk-short npm_x AIzaX")]
+    [InlineData("dev-sk-some-long-identifier-name-here and run tool --password [redacted] --x")]
+    [InlineData("-----BEGIN PUBLIC KEY----- is not private; ghp_short gho_short glpat-short github_pat_short")]
+    [InlineData("-----BEGIN RSA PRIVATE KEY-----[redacted]\nafter")]
     [InlineData("Authorization: [redacted]\ntoken=[redacted] Bearer [redacted] ghp_[redacted] x-access-token:[redacted]")]
     public void KeepsTextWithoutSecrets(string text) =>
         Assert.Equal(text, DisplayText.RedactSecrets(text));

@@ -19,6 +19,24 @@
 .PARAMETER Test
     Also run the Histq.Core and Histq.Platform tests (natively, arm64), as the CI test jobs do.
 
+.PARAMETER Pack
+    Release pack with Velopack (vpk), per architecture, into C:\Build\Histq\releases\<Version>\win-<arch>, then
+    build-info.json and a copy to Z:\Downloads\HistqRelease\<Version>. Release only, never HistqQa (HistqRelease=true
+    makes MSBuild refuse both). Refuses a dirty tree unless -Version ends in -dev. The Bitbucket client secret is read
+    by MSBuild from HISTQ_BITBUCKET_CLIENT_SECRET (set by vm-build.sh --env), never printed.
+
+.PARAMETER Version
+    The pack's version (required with -Pack): X.Y.Z, or 0.0.<n>-dev for a dev pack.
+
+.PARAMETER UpdateOverride
+    Dev packs only: compiles UPDATE_URL_OVERRIDE (-p:HistqUpdateOverride=true).
+
+.PARAMETER Commit
+    The Mac commit sha, set by vm-build.sh (the mirror has no .git); recorded in build-info.json.
+
+.PARAMETER Clean
+    Set by vm-build.sh when git status --porcelain -- windows scripts/make-fixtures.sh was empty.
+
 .PARAMETER NoApp
     Skip the app publish (with -Test: tests only).
 #>
@@ -26,7 +44,12 @@ param(
     [ValidateSet('arm64', 'x64', 'both')] [string] $Arch = 'arm64',
     [ValidateSet('Debug', 'Release')] [string] $Configuration = 'Debug',
     [switch] $Test,
-    [switch] $NoApp
+    [switch] $NoApp,
+    [switch] $Pack,
+    [string] $Version,
+    [switch] $UpdateOverride,
+    [string] $Commit,
+    [switch] $Clean
 )
 
 $ErrorActionPreference = 'Stop'
@@ -67,6 +90,29 @@ robocopy $source $src /MIR /XD bin obj /NFL /NDL /NJH /NJS /NP | Out-Null
 if ($LASTEXITCODE -ge 8) { throw "robocopy failed (exit $LASTEXITCODE)" }
 Set-Location (Join-Path $src 'windows')
 
+if ($Pack) {
+    if ($NoApp) { throw '-Pack cannot be combined with -NoApp' }
+    if (-not $Version) { throw '-Pack needs -Version' }
+    # Used in paths and MSBuild properties: only X.Y.Z or 0.0.<n>-dev (no separators, ';' or spaces).
+    if ($Version -cnotmatch '^([0-9]+\.[0-9]+\.[0-9]+|0\.0\.[0-9]+-dev)\z') { throw "-Version must be X.Y.Z or 0.0.<n>-dev, got '$Version'" }
+    if ($PSBoundParameters.ContainsKey('Configuration') -and $Configuration -ne 'Release') { throw '-Pack is Release only' }
+    $Configuration = 'Release'
+    $isDev = $Version.EndsWith('-dev')
+    if (-not $Clean -and -not $isDev) { throw 'Refusing a release pack from a dirty tree (only a -dev version may)' }
+    if ($UpdateOverride -and -not $isDev) { throw '-UpdateOverride needs a -dev version' }
+    $releaseRoot = Join-Path $root "releases\$Version"
+    if (Test-Path -LiteralPath $releaseRoot) { Remove-Item -LiteralPath $releaseRoot -Recurse -Force }
+    # vpk at the version pinned in .config/dotnet-tools.json, installed under C:\Build\Histq\tools.
+    $vpkVersion = (Get-Content -Raw '.config\dotnet-tools.json' | ConvertFrom-Json).tools.vpk.version
+    $tools = Join-Path $root 'tools'
+    $vpk = Join-Path $tools 'vpk.exe'
+    if (Test-Path -LiteralPath $vpk) {
+        Invoke-Step 'update vpk' { dotnet tool update vpk --tool-path $tools --version $vpkVersion }
+    } else {
+        Invoke-Step 'install vpk' { dotnet tool install vpk --tool-path $tools --version $vpkVersion }
+    }
+}
+
 if (-not $NoApp) {
     $arches = if ($Arch -eq 'both') { @('arm64', 'x64') } else { @($Arch) }
     foreach ($a in $arches) {
@@ -79,7 +125,10 @@ if (-not $NoApp) {
         # histq-askpass.exe first, into the same folder: where a shared runtime file differs, the App's copy stays.
         Invoke-Step "publish askpass $a" { dotnet publish src/Histq.AskPass/Histq.AskPass.csproj @common }
         $appArgs = @('src/Histq.App/Histq.App.csproj') + $common
-        if ($Configuration -eq 'Release') { $appArgs += '-p:HistqQa=true' }
+        if ($Pack) {
+            $appArgs += '-p:HistqRelease=true', "-p:Version=$Version"
+            if ($UpdateOverride) { $appArgs += '-p:HistqUpdateOverride=true' }
+        } elseif ($Configuration -eq 'Release') { $appArgs += '-p:HistqQa=true' }
         Invoke-Step "publish app $a" { dotnet publish @appArgs }
 
         $expected = if ($a -eq 'arm64') { 0xAA64 } else { 0x8664 }
@@ -95,6 +144,15 @@ if (-not $NoApp) {
         if ($errors) { throw "App folder check failed for ${a}: $($errors -join '; ')" }
         Copy-Item -LiteralPath (Join-Path $src 'windows\scripts\vm-install.ps1') -Destination $stage -Force
         "==> $a app OK: $app"
+
+        if ($Pack) {
+            $out = Join-Path $releaseRoot "win-$a"
+            # No --skipVeloAppCheck: Program.cs runs VelopackApp. No --framework: the app imports no VC runtime (P0a).
+            Invoke-Step "vpk pack $a" {
+                & $vpk pack --packId Histq --packTitle Histq --packVersion $Version --packDir $app --mainExe Histq.exe `
+                    --icon (Join-Path $src 'windows\src\Histq.App\Assets\Histq.ico') --runtime "win-$a" --channel "win-$a" --outputDir $out
+            }
+        }
     }
 }
 
@@ -106,4 +164,18 @@ if ($Test) {
     $env:HISTQ_ASKPASS_EXE = Join-Path $askpass 'histq-askpass.exe'
     Invoke-Step 'Histq.Core.Tests' { dotnet test tests/Histq.Core.Tests/Histq.Core.Tests.csproj -nologo }
     Invoke-Step 'Histq.Platform.Tests' { dotnet test tests/Histq.Platform.Tests/Histq.Platform.Tests.csproj -nologo }
+}
+
+if ($Pack) {
+    $assets = [ordered]@{}
+    Get-ChildItem -LiteralPath $releaseRoot -Recurse -File | ForEach-Object {
+        $assets[$_.FullName.Substring($releaseRoot.Length + 1)] = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+    }
+    [ordered]@{ version = $Version; commit = $Commit; clean = [bool]$Clean; sha256 = $assets } |
+        ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $releaseRoot 'build-info.json') -Encoding UTF8
+    $share = "Z:\Downloads\HistqRelease\$Version"
+    if (Test-Path -LiteralPath $share) { Remove-Item -LiteralPath $share -Recurse -Force }
+    New-Item -ItemType Directory -Force -Path $share | Out-Null
+    Copy-Item -Path (Join-Path $releaseRoot '*') -Destination $share -Recurse
+    "==> pack OK: $releaseRoot (copied to $share)"
 }

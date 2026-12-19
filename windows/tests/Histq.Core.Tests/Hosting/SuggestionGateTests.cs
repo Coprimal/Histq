@@ -75,6 +75,10 @@ public sealed class SuggestionGateTests
         { "Khmer inherent vowel", SeedBody, "a\u17B4b\n", SeedTo, false },
         { "bidi override", SeedBody, "a\u202Eb\n", SeedTo, false },
         { "control character", SeedBody, "a\u0007b\n", SeedTo, false },
+        { "no-break space", SeedBody, "a\u00A0b\n", SeedTo, false },
+        { "ideographic space", SeedBody, "a\u3000b\n", SeedTo, false },
+        { "blank Braille", SeedBody, "a\u2800b\n", SeedTo, false },
+        { "paired surrogates kept", Body("x\U0001F600"), "a\U0001F600\n", "x\U0001F600\n", true },
         { "tab kept", Body("x\ty"), "a\tb\n", "x\ty\n", true },
         { "200 lines", SeedBody, string.Concat(Enumerable.Repeat("x\n", 200)), SeedTo, true },
         { "201 lines", SeedBody, string.Concat(Enumerable.Repeat("x\n", 201)), SeedTo, false },
@@ -86,6 +90,14 @@ public sealed class SuggestionGateTests
     [MemberData(nameof(Rows))]
     public void MayApplyOnlyWhatShowsAsTheHostCommitsIt(string name, string body, string? from, string? to, bool expected) =>
         Assert.True(SuggestionGate.MayApply(Comment(body, Host(77, from, to)), 0) == expected, name);
+
+    // A lone surrogate fails (not a Theory row: the runner would turn it into U+FFFD on the way).
+    [Fact]
+    public void LoneSurrogatesFail()
+    {
+        foreach (var from in new[] { "a" + '\uD800' + "b\n", "a" + '\uDC00' + "\n", "a" + '\uD800', "\uDC00\uD800\n" })
+            Assert.False(SuggestionGate.MayApply(Comment(SeedBody, Host(77, from, SeedTo)), 0), from);
+    }
 
     // The body's blocks pair one for one with the host's suggestions, or none may be applied; an index out of range or a
     // comment without a body fails too.

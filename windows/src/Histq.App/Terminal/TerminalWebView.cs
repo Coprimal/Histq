@@ -55,7 +55,7 @@ internal sealed partial class TerminalWebView : UserControl
 
     public const string ContentSecurityPolicy =
         "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
-        + "connect-src 'none'; frame-src 'none'";
+        + "connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'";
 
     private const string ResourcePrefix = "Histq.Terminal.";
     private const int MaxPostBytes = 64 * 1024;
@@ -405,15 +405,14 @@ internal sealed partial class TerminalWebView : UserControl
         return s_environment;
     }
 
-    /// <summary><c>%LOCALAPPDATA%\Histq\WebView2-Terminal</c>; <c>&lt;stateDir&gt;\WebView2-Terminal</c> under
+    /// <summary><c>%LOCALAPPDATA%\HistqData\WebView2-Terminal</c>; <c>&lt;stateDir&gt;\WebView2-Terminal</c> under
     /// <c>-HistqStateDir</c>, as HostedHtmlView's folder.</summary>
     private static string UserDataFolder()
     {
         StatePaths paths = ((App)Application.Current).StatePaths;
         return paths.IsStateDirMode
             ? Path.Combine(paths.Root, "WebView2-Terminal")
-            : Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Histq", "WebView2-Terminal");
+            : Path.Combine(paths.DataRoot, "WebView2-Terminal");
     }
 
     private static Dictionary<string, (byte[] Body, string Headers)> LoadAssets()
@@ -700,7 +699,9 @@ internal sealed partial class TerminalWebView : UserControl
         string? json = null;
         try
         {
-            if (string.Equals(e.Source, PageUrl, StringComparison.Ordinal))
+            // The sender's origin and the main frame's own document (a frame never loads: FrameNavigationStarting).
+            if (string.Equals(e.Source, PageUrl, StringComparison.Ordinal)
+                && string.Equals(sender.Source, PageUrl, StringComparison.Ordinal))
                 json = e.WebMessageAsJson;
         }
         catch (Exception)

@@ -2,10 +2,12 @@ using Histq.App.Repo;
 using Histq.App.Shell.Dialogs;
 using Histq.App.Shell.Tabs;
 using Histq.App.Terminal;
+using Histq.App.Updates;
 using Histq.Core;
 using Microsoft.UI.Input;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
@@ -50,6 +52,7 @@ public sealed partial class TitleBar : UserControl
     private MenuFlyoutItem _fileHistoryItem = null!;
     private MenuFlyoutItem _openInTerminalItem = null!;
     private MenuFlyoutItem _customizeItem = null!;
+    private MenuFlyoutItem _updatesItem = null!;
 
     /// <summary>The app menu's items for a command, whose shortcut text follows the live keys
     /// (<see cref="ShowShortcuts"/>).</summary>
@@ -183,8 +186,10 @@ public sealed partial class TitleBar : UserControl
     /// Repository has Fetch All, Pull, Push, Stash and Pop Stash (as the command bar's buttons), File History… (the file
     /// search, <see cref="Palette.FileSearchModal"/>; with a repo tab), Open in Terminal (<see cref="ExternalTerminal"/>) and
     /// Show in Explorer (both with a repo tab); Window has Maximize / Restore (Zoom) and the open windows;
-    /// Help has Keyboard Shortcuts (Settings › Keyboard Shortcuts), Show Onboarding… (app-wide,
-    /// <see cref="Accelerators.Run(ShortcutCommand, MainWindow)"/>) and About Histq (<see cref="AboutDialog"/>). Every
+    /// Help has Check for Updates… / Install Update and Relaunch (<see cref="UpdateService.MenuTitle"/>;
+    /// greyed with "Updates are off in this build." while updates are off), Keyboard Shortcuts (Settings › Keyboard
+    /// Shortcuts), Show Onboarding… (app-wide, <see cref="Accelerators.Run(ShortcutCommand, MainWindow)"/>) and About
+    /// Histq (<see cref="AboutDialog"/>). Every
     /// item of a command shows its live key (<see cref="ShowShortcuts"/>).
     /// </summary>
     private void BuildAppMenu()
@@ -300,6 +305,8 @@ public sealed partial class TitleBar : UserControl
 
         _windowMenu = new MenuFlyoutSubItem { Text = "Window" };
         var help = new MenuFlyoutSubItem { Text = "Help" };
+        _updatesItem = Keyed(ShortcutCommand.CheckForUpdates);
+        help.Items.Add(_updatesItem);
         help.Items.Add(Keyed(ShortcutCommand.KeyboardShortcuts, afterMenu: true));
         help.Items.Add(Keyed(ShortcutCommand.ShowOnboarding, afterMenu: true));
         help.Items.Add(AfterMenu("About Histq", () => _ = AboutDialog.OpenAsync(XamlRoot)));
@@ -328,6 +335,7 @@ public sealed partial class TitleBar : UserControl
             double size = _window.Manager.Preferences.Get<double>(PrefKey.CodeFontSize);
             _zoomInItem.IsEnabled = Settings.AppearancePane.CodeFontSizes.Any(listed => listed > size);
             _zoomOutItem.IsEnabled = Settings.AppearancePane.CodeFontSizes.Any(listed => listed < size);
+            UpdateUpdatesItem();
             UpdateTerminalItem();
             UpdateLayoutItems();
             UpdateHistoryItems();
@@ -335,6 +343,19 @@ public sealed partial class TitleBar : UserControl
             FillWindowMenu();
             GreyRefused();
         };
+    }
+
+    /// <summary>Help's updater item as the menu opens (HistqApp.swift validateMenuItem at dc864cb): the updater's title,
+    /// enabled while a check may start or a Ready update may install, the off tooltip (also its help text) while updates
+    /// are off in this build.</summary>
+    private void UpdateUpdatesItem()
+    {
+        UpdateService? updates = (Application.Current as App)?.Updates;
+        string? tip = updates is { IsEnabled: true } ? null : UpdateService.OffTooltip;
+        _updatesItem.Text = updates?.MenuTitle ?? "Check for Updates…";
+        _updatesItem.IsEnabled = updates?.CanAct ?? false;
+        ToolTipService.SetToolTip(_updatesItem, tip);
+        AutomationProperties.SetHelpText(_updatesItem, tip ?? "");
     }
 
     /// <summary>

@@ -260,7 +260,7 @@ internal sealed partial class AvatarDisc : Grid
         string account = user?.Login ?? login;
         long? id = user is { Id: > 0 } ? user.Id : null;
         string? url = user?.AvatarURL;
-        avatars.Remember(account, url);
+        avatars.Remember(account, id, url);
         Target(pixels => avatars.Image(account, id, url, pixels),
             changed => avatars.Matches(changed, account, id, url));
     }
@@ -470,7 +470,7 @@ internal readonly record struct HostAvatars(HostAvatarSource Source, string Host
     internal DecodedImage? Image(string login, long? id, string? avatarUrl, int pixels) => Source switch
     {
         HostAvatarSource.GitHub => AvatarStore.Shared.GitHub(login, id, pixels),
-        HostAvatarSource.Hosted => AvatarStore.Shared.Hosted(HostedUrl(login, avatarUrl), Host, pixels),
+        HostAvatarSource.Hosted => AvatarStore.Shared.Hosted(HostedUrl(login, id, avatarUrl), Host, pixels),
         _ => null,
     };
 
@@ -479,18 +479,19 @@ internal readonly record struct HostAvatars(HostAvatarSource Source, string Host
     internal bool Matches(IReadOnlySet<string> changed, string login, long? id, string? avatarUrl) => Source switch
     {
         HostAvatarSource.GitHub => changed.Contains(AvatarSources.GitHubIdentity(login, id)),
-        HostAvatarSource.Hosted => AvatarSources.HostedIdentity(HostedUrl(login, avatarUrl), Host) is { } identity
+        HostAvatarSource.Hosted => AvatarSources.HostedIdentity(HostedUrl(login, id, avatarUrl), Host) is { } identity
             && changed.Contains(identity),
         _ => false,
     };
 
     /// <summary>Keeps a hosted account's picture URL by its login (<see cref="AvatarStore.RememberHosted"/>); nothing
     /// for another source.</summary>
-    internal void Remember(string login, string? avatarUrl)
+    internal void Remember(string login, long? id, string? avatarUrl)
     {
         if (Source == HostAvatarSource.Hosted)
-            AvatarStore.Shared.RememberHosted(Host, login, avatarUrl);
+            AvatarStore.Shared.RememberHosted(Host, login, id, avatarUrl);
     }
 
-    private string? HostedUrl(string login, string? avatarUrl) => avatarUrl ?? AvatarStore.Shared.HostedUrl(Host, login);
+    private string? HostedUrl(string login, long? id, string? avatarUrl) =>
+        avatarUrl ?? AvatarStore.Shared.HostedUrl(Host, login, id);
 }

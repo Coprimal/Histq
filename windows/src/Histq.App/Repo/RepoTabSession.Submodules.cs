@@ -93,6 +93,29 @@ internal sealed partial class RepoTabSession
             : null;
 
     /// <summary>
+    /// <see cref="SubmoduleFolder"/> for a folder about to be opened or read: null too when the path is below a link
+    /// (a junction named like a submodule would send git or a tab to another place), the disk read on a worker, never
+    /// in the click's update. A refusal raises the warning toast "Not opened: the folder is below a link". UI thread
+    /// to call.
+    /// </summary>
+    internal async Task<string?> SubmoduleFolderCheckedAsync(string path)
+    {
+        if (SubmoduleFolder(path) is not { } folder)
+            return null;
+        string root = WorktreeRoot;
+        bool below = await Task.Run(() => RepoPath.IsBelowLink(root, path, leaf: true) || RepoPath.IsLinkEntry(folder)).ConfigureAwait(true);
+        if (_disposed)
+            return null;
+        if (below)
+        {
+            WriteFailed?.Invoke(Warning("Not opened: the folder is below a link", DisplayText.Sanitize(path)));
+            return null;
+        }
+
+        return folder;
+    }
+
+    /// <summary>
     /// Data was handed out (the drain): the submodules are read again when it carries another status or other refs than
     /// the last read followed (the Mac reads them with every status or refs read). UI thread.
     /// </summary>
@@ -208,7 +231,9 @@ internal sealed partial class RepoTabSession
                 ?? throw new SubmoduleOperationError(SubmoduleOperationErrorKind.NotASubmodule, path);
             bool nested = SubmoduleDetail.IsNestedIn(path, list);
             if (submodule.State is not SubmoduleState.CheckedOut checkedOut
-                || SubmoduleFolder(path) is not { } folder)
+                || SubmoduleFolder(path) is not { } folder
+                || RepoPath.IsBelowLink(WorktreeRoot, path, leaf: true)
+                || RepoPath.IsLinkEntry(folder))
             {
                 return new SubmoduleDetail(submodule, nested, null, null, null);
             }
@@ -269,6 +294,12 @@ internal sealed partial class RepoTabSession
 
             string? head = submodule?.State is SubmoduleState.CheckedOut checkedOut ? checkedOut.Head : null;
 
+            // The folder, but not one below a link (this runs off the UI thread).
+            string? Unlinked(string each) =>
+                RepoPath.IsBelowLink(root, each, leaf: true) || SubmoduleFolder(each) is not { } own || RepoPath.IsLinkEntry(own)
+                    ? null
+                    : SubmoduleFolder(each);
+
             // ls-tree takes no "--": after its tree every word is a path, so "--" would list a file named so too.
             async Task<string> RawAsync(IReadOnlyList<string> args, IReadOnlyCollection<int>? allowed = null,
                 bool separator = true)
@@ -326,8 +357,8 @@ internal sealed partial class RepoTabSession
             if (side is not { } found)
                 return null;
             string? folder = worktreeSide
-                ? head is not null ? SubmoduleFolder(path) : null
-                : SubmoduleFolder(path) is { } candidate && SubmoduleReader.IsCheckout(candidate, root) ? candidate : null;
+                ? head is not null ? Unlinked(path) : null
+                : Unlinked(path) is { } candidate && SubmoduleReader.IsCheckout(candidate, root) ? candidate : null;
             SubmoduleChange? change = folder is not null && found.To is { } movedTo
                 && !string.Equals(found.From, movedTo, StringComparison.Ordinal)
                 ? await SubmoduleReader.ChangeAsync(runner, folder, @base, found.From, movedTo, token).ConfigureAwait(false)

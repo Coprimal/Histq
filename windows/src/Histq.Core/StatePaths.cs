@@ -3,9 +3,10 @@ namespace Histq.Core;
 /// <summary>
 /// Where Histq keeps its files: state (session, profiles, workspaces, repo view, AI chat, undo) and the tab icon
 /// images (<c>Root\Icons</c>, the App's CustomIconImages) in <see cref="Root"/> (<c>%APPDATA%\Histq</c>);
-/// <see cref="DataRoot"/> (<c>%LOCALAPPDATA%\HistqData</c>) is kept for caches, nothing is written there yet. Real
-/// avatars are cached apart, in <c>%LOCALAPPDATA%\Histq\Avatars</c> (<c>&lt;dir&gt;\Avatars</c> under a QA state folder;
-/// the App's AvatarStore.Folder). An automated (QA) launch keeps them all under one folder, first match wins: the
+/// <see cref="DataRoot"/> (<c>%LOCALAPPDATA%\HistqData</c>) holds the caches (never under <c>%LOCALAPPDATA%\Histq</c>, the
+/// Velopack root an update replaces): the avatars in <c>DataRoot\Avatars</c> (<c>&lt;dir&gt;\Avatars</c> under a QA state
+/// folder; the App's AvatarStore.Folder) and the WebView2 profiles in <c>DataRoot\WebView2</c> and
+/// <c>DataRoot\WebView2-Terminal</c>. An automated (QA) launch keeps them all under one folder, first match wins: the
 /// <c>-HistqStateDir &lt;dir&gt;</c> launch argument, else the <c>HISTQ_DATA_ROOT</c> variable; <see cref="Root"/> is then
 /// <c>&lt;dir&gt;</c> and <see cref="DataRoot"/> <c>&lt;dir&gt;\data</c>. Resolving creates nothing; only
 /// <see cref="Directory"/> and <see cref="Prepare"/> touch the disk.

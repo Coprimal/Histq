@@ -650,7 +650,8 @@ public sealed class NetworkTokenTests
         var write = GitInvocation.Environment(TokenProfile, box.Base, GitInvocation.Access.Write);
         // Compared first, so a failure never prints an environment that holds a token.
         bool IsWrite(Dictionary<string, string> env) =>
-            env.Count == write.Count && write.All(pair => env.TryGetValue(pair.Key, out var value) && value == pair.Value);
+            env.Count == write.Count + 1 && env["GIT_ALLOW_PROTOCOL"] == "ssh:https:http:git:file"
+            && write.All(pair => env.TryGetValue(pair.Key, out var value) && value == pair.Value);
         bool HoldsToken(Dictionary<string, string> env) =>
             env.Values.Any(value => value.Contains(FakeToken, StringComparison.Ordinal)
                                     || value.Contains(SecondToken, StringComparison.Ordinal));
@@ -678,7 +679,7 @@ public sealed class NetworkTokenTests
             var env = await Env(url);
             var carries = GitInvocationTests.HasCredentialVariable(env) || HoldsToken(env);
             Assert.False(carries, url);
-            Assert.True(IsWrite(env), $"{url}: not the plain write environment");
+            Assert.True(IsWrite(env), $"{url}: not the plain write environment plus GIT_ALLOW_PROTOCOL");
         }
 
         box.WriteGlobal($"[url \"https://other.histq.invalid/\"]\n\tinsteadOf = https://{Host}/\n");

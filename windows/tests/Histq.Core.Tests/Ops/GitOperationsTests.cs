@@ -811,6 +811,26 @@ public sealed class GitOperationsTests
         Assert.Equal(outside, Fixtures.Snapshot(Path.GetDirectoryName(keep)!));
     }
 
+    // Merge tool (security, phase 12): git's backup `<path>.orig` that is a link is refused before git runs, the qa
+    // tool configured; the link's target is not written.
+    [Fact]
+    public async Task MergeToolRefusesAnOrigThatIsALink()
+    {
+        using var fx = await Repo.CreateAsync("conflict");
+        await ConfigureQaToolAsync(fx, "");
+        var folder = Path.Combine(fx.Copy.Folder, "orig-target");
+        Directory.CreateDirectory(folder);
+        var target = Path.Combine(folder, "keep.txt");
+        await File.WriteAllTextAsync(target, "OUTSIDE\n", Token);
+        Fixtures.MakeFolderLink(fx.PathOf("add.txt.orig"), folder);
+        var stages = await fx.GitAsync("ls-files", "-s", "--", "add.txt");
+
+        var error = await Assert.ThrowsAsync<UndoError>(() => fx.Ops.RunMergeToolAsync("add.txt", "qa", Token));
+        Assert.Equal(UndoErrorKind.UnsafePath, error.Kind);
+        Assert.Equal("OUTSIDE\n", await File.ReadAllTextAsync(target, Token));
+        Assert.Equal(stages, await fx.GitAsync("ls-files", "-s", "--", "add.txt"));
+    }
+
     // The merge-tool environment (M7): of the app's environment, only ProgramFiles, ProgramFiles(x86) and ProgramW6432
     // (names in any case) are added, and the Windows base environment of every other git call has none of them.
     [Fact]

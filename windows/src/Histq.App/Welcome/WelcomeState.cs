@@ -177,6 +177,8 @@ internal sealed class WelcomeState
     /// </summary>
     private void OnFinished(CloneFormView form, CloneOutcome? outcome)
     {
+        // Cancel (or a stop before Clone) keeps the URL in the next form, as the Mac's cloneURL stays.
+        string keptUrl = outcome is null or CloneOutcome.Stopped ? form.UrlText : string.Empty;
         form.Detach();
         try
         {
@@ -192,6 +194,8 @@ internal sealed class WelcomeState
         if (_stopped || !ReferenceEquals(form, Form))
             return;
         Form = NewForm();
+        if (keptUrl.Length > 0)
+            Form.RestoreUrl(keptUrl);
         Changed?.Invoke();
     }
 

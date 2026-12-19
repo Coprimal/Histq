@@ -17,7 +17,7 @@ using Microsoft.UI.Xaml.Media;
 namespace Histq.App
 {
     /// <summary>
-    /// <c>-HistqPaletteProbe open|type|file-search|file-filter</c> (M11 gate P1 and the phase 9 filter-50k gate; QA
+    /// <c>-HistqPaletteProbe open|type|refs|file-search|file-filter</c> (M11 gate P1 and the phase 9 filter-50k gate; QA
     /// builds, with <c>-HistqStateDir</c>, alone):
     /// refused (exit 2) without <c>-HistqStateDir</c> or with another case. Once the front window's repo tab has its rows
     /// (<c>type</c>, <c>file-search</c> and <c>file-filter</c> need one, e.g. <c>-HistqOpen &lt;fx-many-refs&gt;</c> or
@@ -35,6 +35,12 @@ namespace Histq.App
     /// call's ms, the ms until its rank is in, the rows, and the largest frame gap from the key until 200 ms after it
     /// or its rank, whichever is later; then what the rows draw, as for <c>open</c> (top-level <c>firstRowTitle</c>,
     /// <c>typeNameShown</c>).</item>
+    /// <item><c>refs</c> (the per-ref rows, M13 task 8.2; needs a repo tab, e.g. <c>-HistqOpen &lt;fx-many-refs&gt;</c>):
+    /// HEAD's commit selected, the palette's whole snapshot built (<see cref="PaletteCommands.Snapshot"/>: the menus
+    /// recorded lazily) and its menu rows counted per source (the working tree's, the commit's, the open file's, the
+    /// stashes', the checked-out and other branches', the remote branches', the tags', the Remotes), against the refs the
+    /// repo has; the rows in the Mac's order, no "Checkout ..." duplicate, the Merge choices of every other branch listed;
+    /// then the "Copy › Branch Name" row of the checked-out branch run and the clipboard read back.</item>
     /// <item><c>file-search</c>: Repository › File History…'s path (the file search in History mode): the placeholder
     /// placed in the opening's call (it shows only once something is typed: INFO), the opening's largest frame gap, the
     /// files' load time and count (INFO), then <see cref="FileQuery"/> typed as above and what its rows draw.</item>
@@ -59,7 +65,7 @@ namespace Histq.App
 
         private const int OpenRounds = 4;
 
-        private static readonly string[] Cases = ["open", "type", "file-search", "file-filter"];
+        private static readonly string[] Cases = ["open", "type", "refs", "file-search", "file-filter"];
         private static readonly TimeSpan Watchdog = TimeSpan.FromMinutes(5);
         private static readonly TimeSpan SettleLimit = TimeSpan.FromSeconds(10);
         private static readonly TimeSpan LoadLimit = TimeSpan.FromSeconds(120);
@@ -161,6 +167,9 @@ namespace Histq.App
                         break;
                     case "file-filter":
                         await FileFilterAsync(window);
+                        break;
+                    case "refs":
+                        await RefsAsync(window);
                         break;
                     default:
                         await FileSearchAsync(window);
@@ -342,6 +351,100 @@ namespace Histq.App
             _step = "close";
             search.Close(restoreFocus: true);
             Step();
+        }
+
+        /// <summary>The palette's whole snapshot with HEAD's commit selected: its per-ref rows counted and checked, then
+        /// the checked-out branch's Copy › Branch Name row run (the refs case).</summary>
+        private async Task RefsAsync(MainWindow window)
+        {
+            _step = "select";
+            if (window.SelectedMenuHost is not RepoLayoutView layout || window.SelectedSession?.ShownRefs is not { } refs)
+                throw new StepFailed("the selected tab has no repo layout");
+            GraphData data = layout.QaGraph.Data ?? throw new StepFailed("the graph has no data");
+            string head = data.Refs?.Head?.Commit ?? throw new StepFailed("HEAD has no commit");
+            if (!layout.QaGraph.Select(new GraphItem(GraphItemKind.Commit, head)))
+                throw new StepFailed("HEAD has no row in the graph");
+            string current = (refs.Head as Head.Branch)?.Name ?? throw new StepFailed("HEAD is not on a branch");
+            Step();
+
+            _step = "snapshot";
+            long start = Stopwatch.GetTimestamp();
+            (_, Task<PaletteSnapshot> full) = PaletteCommands.Snapshot(window);
+            IReadOnlyList<PaletteItem> items = (await full).Items;
+            double snapshotMs = Ms(start);
+            Step();
+
+            _step = "rows";
+            int others = refs.LocalBranches.Count - 1;
+            // Each other local branch has two Merge submenus (X into current, current into X), each remote branch one;
+            // three choices each.
+            // Only the first PaletteCommands.MaxRefMenus refs have menu rows (the checked-out branch counts as one).
+            int localMenus = Math.Min(others, PaletteCommands.MaxRefMenus - 1);
+            int remoteMenus = Math.Min(refs.RemoteBranches.Count, PaletteCommands.MaxRefMenus - 1 - localMenus);
+            int mergeFloor = 3 * (2 * localMenus + remoteMenus);
+            string[] kinds = ["Working tree", "Commit ", "File ", "Stash ", "Branch ", "Remote branch ", "Tag ", "Remotes"];
+            var counts = new int[kinds.Length];
+            int last = -1;
+            bool ordered = true;
+            int merges = 0;
+            int duplicates = 0;
+            PaletteItem? copy = null;
+            foreach (PaletteItem item in items.Where(item => item.Section == PaletteSection.Operations))
+            {
+                int kind = Array.FindIndex(kinds, text => item.Detail.StartsWith(text, StringComparison.Ordinal));
+                if (kind < 0)
+                    throw new StepFailed("an Operations row has an unknown source");
+                counts[kind]++;
+                ordered &= kind >= last;
+                last = kind;
+                if (item.Title.StartsWith("Merge ", StringComparison.Ordinal) && item.Title.EndsWith(')'))
+                    merges++;
+                if (item.Title.StartsWith("Checkout ", StringComparison.Ordinal)
+                    && !item.Title.EndsWith("(Detached)…", StringComparison.Ordinal))
+                    duplicates++;
+                if (item.Title == "Copy › Branch Name" && item.Detail == $"Branch {current}")
+                    copy = item;
+            }
+
+            Step();
+
+            _step = "run";
+            PaletteItem row = copy ?? throw new StepFailed("no Copy › Branch Name row for the checked-out branch");
+            bool ran = false;
+            if (row.IsEnabled)
+            {
+                row.Run();
+                ran = true;
+            }
+
+            bool? copied = await ClipboardIsAsync(current);
+            lock (_gate)
+            {
+                _result.Refs = new RefsProbe(
+                    refs.LocalBranches.Count, refs.RemoteBranches.Count, refs.Tags.Count, data.Snapshot.Stashes.Count,
+                    layout.QaSession.Remotes.Count, items.Count, counts[0], counts[1], counts[2], counts[3],
+                    counts[4], counts[5], counts[6], counts[7], merges, mergeFloor, duplicates, ordered, ran, copied,
+                    snapshotMs);
+            }
+
+            Step();
+        }
+
+        /// <summary>Whether the clipboard's text is <paramref name="expected"/>; null when it cannot be read (another
+        /// app holds it, no focus).</summary>
+        private static async Task<bool?> ClipboardIsAsync(string expected)
+        {
+            try
+            {
+                var content = Windows.ApplicationModel.DataTransfer.Clipboard.GetContent();
+                if (!content.Contains(Windows.ApplicationModel.DataTransfer.StandardDataFormats.Text))
+                    return false;
+                return string.Equals(await content.GetTextAsync(), expected, StringComparison.Ordinal);
+            }
+            catch (Exception)
+            {
+                return null;
+            }
         }
 
         /// <summary>HEAD's Files card: its rows, then <see cref="FileQuery"/> typed into its filter (the file-filter
@@ -528,6 +631,16 @@ namespace Histq.App
         internal sealed record KeyProbe(
             int Typed, double CallMs, double? RankMs, bool Fresh, int Rows, double MaxGapMs, int Frames);
 
+        /// <summary>The refs case's figures: the repo's refs, the snapshot's rows and the menu rows per source (all
+        /// Operations rows), the Merge rows against their floor, the "Checkout ..." duplicates, whether the sources
+        /// follow the Mac's order, and the Copy › Branch Name row run (<c>Copied</c> null: the clipboard was not
+        /// readable).</summary>
+        internal sealed record RefsProbe(
+            int LocalBranches, int RemoteBranches, int Tags, int Stashes, int Remotes, int SnapshotRows, int WipRows,
+            int CommitRows, int FileRows, int StashRows, int BranchRows, int RemoteBranchRows, int TagRows,
+            int RemotesRows, int MergeRows, int MergeRowsFloor, int CheckoutDuplicates, bool OrderOk, bool CopyRan,
+            bool? Copied, double SnapshotMs);
+
         /// <summary>Probes\palette-&lt;case&gt;.json.</summary>
         private sealed class PaletteProbe
         {
@@ -547,6 +660,7 @@ namespace Histq.App
             public bool? PlaceholderPlacedInCall { get; set; }
             public double? FileLoadMs { get; set; }
             public int? Files { get; set; }
+            public RefsProbe? Refs { get; set; }
             public List<KeyProbe>? Keys { get; set; }
             public double? MaxKeyGapMs { get; set; }
             public string? FirstRowTitle { get; set; }

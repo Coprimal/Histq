@@ -2,11 +2,14 @@
 // version, then the credits: the one-line description, "Licensed under GPL-3.0" and the website link. Windows
 // deviations: a ContentDialog in place of the standard About panel; the description says Windows where the Mac's says
 // macOS; the version is the assembly's informational version without its +commit suffix (as the window's footer); the
-// link opens through BrowserLaunch; a "Third-party notices" expander shows the embedded notices file
-// (Terminal/Assets/THIRD-PARTY-NOTICES.txt, the app's notices), read off the UI thread.
+// link opens through BrowserLaunch; an Updates line (the version, the updater's state and a Check button, or "Updates
+// are off in this build.") follows the version; a "Third-party notices" expander shows the embedded notices file
+// (Terminal/Assets/THIRD-PARTY-NOTICES.txt: the app's notices, Velopack's, the .NET and Windows App SDK runtimes'),
+// read off the UI thread.
 using System.Reflection;
 using Histq.App.Settings;
 using Histq.App.Support;
+using Histq.App.Updates;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
@@ -44,6 +47,7 @@ internal sealed partial class AboutDialog : ContentDialog
             Foreground = SettingsRows.Secondary,
             IsTextSelectionEnabled = true,
         });
+        AddUpdatesLine(panel, version);
         panel.Children.Add(new TextBlock
         {
             Text = "A native Windows git client that drives the git you already have.",
@@ -84,6 +88,41 @@ internal sealed partial class AboutDialog : ContentDialog
         });
         Content = panel;
         _ = ShowNoticesAsync(notices);
+    }
+
+    /// <summary>The Updates line: the state text and a Check button, kept current while the dialog is open (the updater's
+    /// events are on the UI thread). Updates off: the Mac's tooltip text and no button.</summary>
+    private void AddUpdatesLine(StackPanel panel, string version)
+    {
+        UpdateService? updates = (Application.Current as App)?.Updates;
+        var text = new TextBlock { Foreground = SettingsRows.Secondary, VerticalAlignment = VerticalAlignment.Center, IsTextSelectionEnabled = true };
+        var check = new Button { Content = "Check" };
+        AutomationProperties.SetName(check, "Check for Updates");
+        var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12 };
+        row.Children.Add(text);
+        panel.Children.Add(row);
+        if (updates is null)
+        {
+            text.Text = UpdateService.OffTooltip;
+            return;
+        }
+
+        void Refresh()
+        {
+            text.Text = !updates.IsEnabled && !updates.UpdateAvailable ? UpdateService.OffTooltip
+                : updates.StatusText is { } status ? $"Updates: v{version}, {status}" : $"Updates: v{version}";
+            check.IsEnabled = updates.CanCheck;
+        }
+
+        Refresh();
+        if (updates.IsEnabled)
+        {
+            row.Children.Add(check);
+            check.Click += (_, _) => updates.CheckNow();
+        }
+
+        updates.Changed += Refresh;
+        Closed += (_, _) => updates.Changed -= Refresh;
     }
 
     /// <summary>Opens the dialog over <paramref name="root"/>'s window; nothing while another dialog is up there.</summary>

@@ -1100,7 +1100,7 @@ public sealed partial class GitOperations
     /// <summary>
     /// The Windows path form of <paramref name="url"/>, by rule, not by list (pure string work, so it runs on any OS):
     /// leading spaces and tabs are trimmed (so they hide no form), a leading <c>file:</c> (any case, those 5 characters
-    /// only) is dropped, then the rest is a <see cref="WindowsLocalUrlForm.Host"/> when it starts with one separator
+    /// only) is dropped (spaces and tabs after it are trimmed too), then the rest is a <see cref="WindowsLocalUrlForm.Host"/> when it starts with one separator
     /// (<c>\</c> or <c>/</c>), <c>??</c> and a separator (the NT object namespace <c>\??\</c>, which Win32 passes
     /// through, so <c>\??\UNC\host\share</c> reaches another machine; <c>\??\C:\x</c> too, the safe side); else a
     /// <see cref="WindowsLocalUrlForm.Drive"/> when it starts with an ASCII letter and <c>:</c>, or with one to three
@@ -1110,7 +1110,9 @@ public sealed partial class GitOperations
     internal static WindowsLocalUrlForm WindowsLocalUrl(string url)
     {
         var trimmed = url.TrimStart(' ', '\t');
-        var rest = trimmed.StartsWith("file:", StringComparison.OrdinalIgnoreCase) ? trimmed[5..] : trimmed;
+        var rest = trimmed.StartsWith("file:", StringComparison.OrdinalIgnoreCase)
+            ? trimmed[5..].TrimStart(' ', '\t')
+            : trimmed;
         if (rest.Length >= 4 && rest[0] is '\\' or '/' && rest[1] == '?' && rest[2] == '?' && rest[3] is '\\' or '/')
         {
             return WindowsLocalUrlForm.Host;

@@ -294,8 +294,9 @@ internal sealed partial class OnboardingCard : Grid
         return panel;
     }
 
-    /// <summary>The tour's intro: why it can't run, a spinner while git makes the demo (faded in after SpinnerDelay; the
-    /// body keeps its shape), the demo open, or git's error (Next then goes on).</summary>
+    /// <summary>The tour's intro: why it can't run, a spinner while git makes the demo and the demo tab opens (faded in
+    /// after SpinnerDelay; the body keeps its shape; "Opening the demo…" for the opening), the demo open, or git's error
+    /// (Next then goes on).</summary>
     private UIElement TourBody()
     {
         var panel = new StackPanel { Spacing = 12, Padding = new Thickness(16) };
@@ -343,9 +344,12 @@ internal sealed partial class OnboardingCard : Grid
                 ?? "The demo repository could not be made, so the tour can't run. Next goes on.";
             note.Visibility = tourNote is not null || failed ? Visibility.Visible : Visibility.Collapsed;
             intro.Visibility = tourNote is null && !failed ? Visibility.Visible : Visibility.Collapsed;
-            statusText.Text = ready ? "The demo is open in its own tab." : "Making the demo repository…";
+            bool opening = ready && _model.TourStarting;
+            statusText.Text = opening ? "Opening the demo…"
+                : ready ? "The demo is open in its own tab."
+                : "Making the demo repository…";
             status.Visibility = creating || ready ? Visibility.Visible : Visibility.Collapsed;
-            PrUi.SetSpinner(spinner, creating);
+            PrUi.SetSpinner(spinner, creating || opening);
             failure.Text = failed ? _model.DemoFailure ?? "" : "";
             failure.Visibility = failed && failure.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
         };

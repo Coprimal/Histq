@@ -332,7 +332,7 @@ public sealed partial class SidebarView : UserControl
     /// call; past it on a background task (<see cref="ShowRefRows"/>).</summary>
     private const int InlineRefs = 2_000;
 
-    private readonly SidebarSections _sections;
+    private SidebarSections _sections;
     private readonly List<Card> _branchCards = [];
     private readonly Card _local;
     private readonly Card _remote;
@@ -342,7 +342,7 @@ public sealed partial class SidebarView : UserControl
     private readonly Card _tags;
 
     /// <summary>The PRs tab's cards.</summary>
-    private readonly PrListSection _prs;
+    private PrListSection _prs;
 
     // The data the cards were last made from.
     private Refs? _refs;
@@ -407,8 +407,7 @@ public sealed partial class SidebarView : UserControl
 
         RestackBranches();
         Stack(TagsCards, [_tags]);
-        _prs = new PrListSection(sections.PullRequestLists, () => _host?.Manager.OpenSettings("integrations"));
-        _prs.ItemInvoked += item => HostedInvoked?.Invoke(item);
+        _prs = MakePrs(sections);
         _prs.Refresh();
         PrsCards.Content = _prs.Root;
         LayOutTabs();
@@ -417,8 +416,81 @@ public sealed partial class SidebarView : UserControl
             TextScale.Changed -= OnTextScaleChanged;
             TextScale.Changed += OnTextScaleChanged;
             OnTextScaleChanged();
+            FollowSections();
         };
-        Unloaded += (_, _) => TextScale.Changed -= OnTextScaleChanged;
+        Unloaded += (_, _) =>
+        {
+            TextScale.Changed -= OnTextScaleChanged;
+            if (_followedManager is not null)
+                _followedManager.SidebarSectionsChanged -= OnSectionsChanged;
+            _followedManager = null;
+        };
+    }
+
+    /// <summary>The manager whose <see cref="WindowManager.SidebarSectionsChanged"/> this sidebar follows while loaded.</summary>
+    private WindowManager? _followedManager;
+
+    private PrListSection MakePrs(SidebarSections sections)
+    {
+        var prs = new PrListSection(sections.PullRequestLists, () => _host?.Manager.OpenSettings("integrations"));
+        prs.ItemInvoked += item => HostedInvoked?.Invoke(item);
+        return prs;
+    }
+
+    /// <summary>Follows the manager's sections while loaded (Settings › Appearance › Sidebar); a change made while the
+    /// sidebar was unloaded (a kept layout) is taken now.</summary>
+    private void FollowSections()
+    {
+        if (_host?.Manager is not { } manager)
+            return;
+        if (!ReferenceEquals(_followedManager, manager))
+        {
+            if (_followedManager is not null)
+                _followedManager.SidebarSectionsChanged -= OnSectionsChanged;
+            _followedManager = manager;
+            manager.SidebarSectionsChanged += OnSectionsChanged;
+        }
+
+        ApplySections(manager.SidebarSections);
+    }
+
+#if HISTQ_QA
+    /// <summary>QA: the tabs whose capsule shows, and the Branches tab's stacked cards' titles in order.</summary>
+    internal (IReadOnlyList<SidebarTab> Tabs, IReadOnlyList<string> BranchCards) QaLayout =>
+        ([.. _sections.Tabs], [.. _branchCards.Select(card => card.Title)]);
+#endif
+
+    private void OnSectionsChanged(object? sender, EventArgs e) =>
+        ApplySections(((WindowManager)sender!).SidebarSections);
+
+    /// <summary>
+    /// Takes new sections now (hidden or moved in Settings): the Branches cards are stacked again, the tab capsules laid
+    /// out again and the shown tab kept, or Branches when it went away; the PRs tab's cards are made again only when its
+    /// lists changed (their selection kept, their collapsed state not). UI thread.
+    /// </summary>
+    internal void ApplySections(SidebarSections sections)
+    {
+        if (ReferenceEquals(sections, _sections))
+            return;
+        bool listsChanged = !sections.PullRequestLists.SequenceEqual(_sections.PullRequestLists);
+        _sections = sections;
+        RestackBranches();
+        LayOutTabs();
+        if (listsChanged)
+        {
+            HostedItem? selected = _prs.Selected;
+            _prs = MakePrs(sections);
+            if (_session is { } session)
+                _prs.Attach(session);
+            else
+                _prs.Refresh();
+            PrsCards.Content = _prs.Root;
+            _prs.ApplyTextScale();
+            _prs.ShowSelection(selected);
+            UpdatePrsTabTitle();
+        }
+
+        ShowTab(Tab);
     }
 
     /// <summary>The text size changed (or the sidebar loaded): the cards' shown rows, group rows and empty texts and the
@@ -2046,25 +2118,33 @@ public sealed partial class SidebarView : UserControl
             return;
         MenuFlyout? menu = RefMenus.Build(actions =>
         {
-            var items = new List<MenuFlyoutItemBase> { actions.Item("Add Remote…", () => _ = AddRemoteAsync(host)) };
-            IReadOnlyList<string> remotes = host.Session.Remotes;
-            if (remotes.Count > 0)
-            {
-                items.Add(new MenuFlyoutSeparator());
-                foreach (string remote in remotes)
-                {
-                    var submenu = new MenuFlyoutSubItem { Text = DisplayText.Sanitize(remote) };
-                    foreach (MenuFlyoutItemBase item in RemoteMenu(remote, host, actions))
-                        submenu.Items.Add(item);
-                    items.Add(submenu);
-                }
-            }
-
+            List<MenuFlyoutItemBase> items = Remotes(host, actions);
             items.Add(new MenuFlyoutSeparator());
             items.AddRange(RefMenus.BranchView(host, actions));
             return items;
         });
         menu?.ShowAt(button);
+    }
+
+    /// <summary>The Remote card's menu without its branch view (RepoMenus.remotes, GraphMenus.swift 983-990 at 888c259):
+    /// Add Remote…, then a submenu per remote (<see cref="RemoteMenu"/>). Also the palette's Remotes rows.</summary>
+    internal static List<MenuFlyoutItemBase> Remotes(IRepoMenuHost host, TabContextMenu.MenuActions actions)
+    {
+        var items = new List<MenuFlyoutItemBase> { actions.Item("Add Remote…", () => _ = AddRemoteAsync(host)) };
+        IReadOnlyList<string> remotes = host.Session.Remotes;
+        if (remotes.Count > 0)
+        {
+            items.Add(new MenuFlyoutSeparator());
+            foreach (string remote in remotes)
+            {
+                var submenu = new MenuFlyoutSubItem { Text = DisplayText.Sanitize(remote) };
+                foreach (MenuFlyoutItemBase item in RemoteMenu(remote, host, actions))
+                    submenu.Items.Add(item);
+                items.Add(submenu);
+            }
+        }
+
+        return items;
     }
 
     /// <summary>
@@ -2152,13 +2232,13 @@ public sealed partial class SidebarView : UserControl
     }
 
     /// <summary>Push Mirror to &lt;name&gt;…: "Push a mirror to &lt;name&gt;?" (destructive), then the push. Of the URL
-    /// only its scheme and host show (<see cref="ConfirmDialog.RemoteShown"/>), none when it gives no host.</summary>
+    /// only its scheme and host show (<see cref="RemoteDisplay.Shown"/>), none when it gives no host.</summary>
     private static async Task PushMirrorAsync(IRepoMenuHost host, string name, string? url)
     {
         try
         {
             DialogText message = new DialogText("Every branch and tag of ").Code(name);
-            if (ConfirmDialog.RemoteShown(url) is { } shown)
+            if (RemoteDisplay.Shown(url) is { } shown)
                 message.Text(" (").Code(shown).Text(")");
             message.Text(" is replaced by this repository's: refs that do not exist here are deleted on ").Code(name).Text(".");
             if (host.XamlRoot is { } root
@@ -2175,14 +2255,14 @@ public sealed partial class SidebarView : UserControl
     }
 
     /// <summary>Remove &lt;name&gt;…: "Remove the remote &lt;name&gt;?" (destructive), then the removal. Of the URL
-    /// only its scheme and host show (<see cref="ConfirmDialog.RemoteShown"/>), "its URL" when it gives no
+    /// only its scheme and host show (<see cref="RemoteDisplay.Shown"/>), "its URL" when it gives no
     /// host.</summary>
     private static async Task RemoveRemoteAsync(IRepoMenuHost host, string name, string? url)
     {
         try
         {
             DialogText message = new DialogText("Its remote-tracking branches are deleted here; the repository at ");
-            if (ConfirmDialog.RemoteShown(url) is { } shown)
+            if (RemoteDisplay.Shown(url) is { } shown)
                 message.Code(shown);
             else
                 message.Text("its URL");
@@ -2291,10 +2371,21 @@ public sealed partial class SidebarView : UserControl
 
     /// <summary>Open in New Tab: the submodule's folder as a repo of its own, in a new tab of this tab's window (no
     /// group: it is another repository).</summary>
-    internal static void OpenSubmodule(IRepoMenuHost host, string path)
+    internal static async void OpenSubmodule(IRepoMenuHost host, string path)
     {
-        if (host.Session.SubmoduleFolder(path) is { } folder && host.Manager.TabOf(host.Session) is { } tab)
-            host.Manager.OpenRepo(tab.Window, folder);
+        try
+        {
+            // The disk check runs off the UI thread; the click already reacted.
+            if (await host.Session.SubmoduleFolderCheckedAsync(path) is { } folder
+                && host.Manager.TabOf(host.Session) is { } tab)
+            {
+                host.Manager.OpenRepo(tab.Window, folder);
+            }
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            CrashLog.Recovered("SidebarView open submodule", error);
+        }
     }
 
     /// <summary>Reveal in File Explorer (the Mac's Reveal in Finder): the submodule's folder selected in Explorer.</summary>

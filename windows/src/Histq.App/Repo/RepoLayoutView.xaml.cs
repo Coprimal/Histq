@@ -437,7 +437,7 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
 
     /// <summary>The keyboard focus goes to what panel 2 shows (the open diff's lines, the open tool's card, else the
     /// graph): the operation banner collapses with the focus inside it.</summary>
-    private void FocusPanel2()
+    internal void FocusPanel2()
     {
         if (_diff is { Visibility: Visibility.Visible } diff)
             diff.Lines.Focus(FocusState.Programmatic);
@@ -2186,6 +2186,14 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
             CrashLog.Recovered("Set Author Emoji (not set)", error);
         }
     }
+
+    /// <summary>What the palette's rows for the graph's menus (the working tree's, the selected commit's, the stashes')
+    /// are built from: the graph's data and selected row, Compare and Discard All Changes… as the row menu runs them; null
+    /// while the graph has no data. UI thread.</summary>
+    internal (GraphData Data, GraphItem? Selected, Action<CompareTarget> Compare, Action DiscardAll)? PaletteMenuInputs =>
+        _closed || _graph.Data is not { } data
+            ? null
+            : (data, _graph.SelectedItem, SelectCompare, () => _ = ConfirmDiscardAllChangesAsync());
 
     /// <summary>A graph row's menu (a right click, the menu key): at the pointer, else at the row. On a badge with a
     /// ref (a branch, a tag), that ref's menu (<see cref="RefMenus.Badge"/>) instead of the row's.</summary>

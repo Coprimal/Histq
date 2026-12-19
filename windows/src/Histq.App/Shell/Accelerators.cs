@@ -233,6 +233,18 @@ internal static class Accelerators
                 }
 
                 break;
+            case ShortcutCommand.CheckForUpdates:
+                // Not refused while the onboarding runs (the Mac's list leaves it out); the Help item's own state decides
+                // whether it does anything (updates off: nothing).
+                if ((Application.Current as App)?.Updates is { } updates)
+                {
+                    if (updates.UpdateAvailable)
+                        updates.ApplyAndRestart();
+                    else
+                        updates.CheckNow();
+                }
+
+                break;
             case ShortcutCommand.NewWindow:
                 manager.NewWindow(window);
                 break;
@@ -382,8 +394,7 @@ internal static class Accelerators
     /// <summary>
     /// The global command <paramref name="combo"/> runs with the focus at <paramref name="focus"/>, or null: from a
     /// terminal page only an app-kept key (M10's set, <see cref="TerminalNames"/>), from text no Ctrl+Alt chord (AltGr).
-    /// <paramref name="wip"/>: only the Commit group (the WIP panel's keys), else everything but it. Hidden commands
-    /// never resolve. Pure: nothing runs (the QA probe asks it too).
+    /// <paramref name="wip"/>: only the Commit group (the WIP panel's keys), else everything but it. Pure: nothing runs (the QA probe asks it too).
     /// </summary>
     internal static ShortcutCommand? Resolve(ShortcutBindings bindings, KeyCombo combo, KeyFocus focus, bool wip = false)
     {
@@ -393,7 +404,7 @@ internal static class Accelerators
             return null;
         foreach (ShortcutCommand command in ShortcutCommands.All)
         {
-            if (command.Scope == ShortcutScope.Global && !command.IsHidden
+            if (command.Scope == ShortcutScope.Global
                 && (command.Group == ShortcutGroup.Commit) == wip && bindings.Combos(command).Contains(combo))
                 return command;
         }

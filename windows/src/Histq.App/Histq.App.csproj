@@ -12,6 +12,9 @@
     <SelfContained>true</SelfContained>
     <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
     <AssemblyName>Histq</AssemblyName>
+    <!-- The one app version (= project.yml MARKETING_VERSION; bump-version.sh writes both). -p:Version overrides it for
+         dev packs only (0.0.<n>-dev). -->
+    <Version>0.8.5</Version>
     <RootNamespace>Histq.App</RootNamespace>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>Assets\Histq.ico</ApplicationIcon>
@@ -20,6 +23,9 @@
     <!-- QA flags compile only in Debug or with -p:HistqQa=true. Appended here, never passed as -p:DefineConstants,
          which would replace DISABLE_XAML_GENERATED_MAIN. -->
     <DefineConstants Condition="'$(Configuration)' == 'Debug' Or '$(HistqQa)' == 'true'">$(DefineConstants);HISTQ_QA</DefineConstants>
+    <!-- The updater's test source: compiled only for a dev pack built with -p:HistqUpdateOverride=true (the gate below
+         refuses it with a non-dev Version). Appended here, never passed as -p:DefineConstants. -->
+    <DefineConstants Condition="'$(HistqUpdateOverride)' == 'true'">$(DefineConstants);UPDATE_URL_OVERRIDE</DefineConstants>
     <!-- Never PublishTrimmed or NativeAOT: CsWin32 classic COM interop (Histq.Platform, phase 7) breaks under trimming and AOT. -->
   </PropertyGroup>
 
@@ -31,6 +37,12 @@
     <HistqGitLabClientId>2b3ce01fe36183b5b9d7bab9da5792350c26c5fcf272686a64ed156826d17c01</HistqGitLabClientId>
     <HistqBitbucketClientId>niJlylklLcAGhUoVOArgjecG2vtpxoZG</HistqBitbucketClientId>
     <HistqAzureClientId>34b16aee-a5ef-44e1-aaaa-4c73db78c499</HistqAzureClientId>
+  </PropertyGroup>
+
+  <!-- The Bitbucket client secret comes from the environment, and only for a release pack (never an argument, never
+       printed). Without it the release has no Bitbucket sign-in. -->
+  <PropertyGroup Condition="'$(HistqRelease)' == 'true' And '$(HistqBitbucketClientSecret)' == ''">
+    <HistqBitbucketClientSecret>$(HISTQ_BITBUCKET_CLIENT_SECRET)</HistqBitbucketClientSecret>
   </PropertyGroup>
 
   <ItemGroup>
@@ -52,6 +64,7 @@
     <PackageReference Include="Microsoft.Graphics.Win2D" />
     <PackageReference Include="Microsoft.Web.WebView2" />
     <PackageReference Include="CommunityToolkit.Mvvm" />
+    <PackageReference Include="Velopack" />
   </ItemGroup>
 
   <ItemGroup>
@@ -72,4 +85,19 @@
     <EmbeddedResource Include="Terminal\Assets\addon-web-links.js" LogicalName="Histq.Terminal.addon-web-links.js" />
     <EmbeddedResource Include="Terminal\Assets\THIRD-PARTY-NOTICES.txt" LogicalName="Histq.Terminal.THIRD-PARTY-NOTICES.txt" />
   </ItemGroup>
+
+  <!-- Whatever the build: the override define can never be compiled into a non-dev Version. -->
+  <Target Name="HistqUpdateOverrideGate" BeforeTargets="CoreCompile" Condition="'$(HistqUpdateOverride)' == 'true'">
+    <Error Condition="!$(Version.EndsWith('-dev'))" Text="HistqUpdateOverride=true needs a -dev Version." />
+  </Target>
+  <!-- A release pack (-p:HistqRelease=true, set by vm-build.ps1 -Pack) must be a Release build without QA flags, with a
+       Version; a -dev Version needs HistqUpdateOverride=true and the override needs a -dev Version. -->
+  <Target Name="HistqReleaseGate" BeforeTargets="CoreCompile" Condition="'$(HistqRelease)' == 'true'">
+    <Error Condition="'$(Configuration)' != 'Release'" Text="HistqRelease needs Configuration=Release." />
+    <Error Condition="'$(HistqQa)' == 'true'" Text="HistqRelease must not set HistqQa=true." />
+    <Error Condition="'$(Version)' == ''" Text="HistqRelease needs a Version." />
+    <Error Condition="$(Version.EndsWith('-dev')) And '$(HistqUpdateOverride)' != 'true'" Text="A -dev Version needs HistqUpdateOverride=true." />
+    <Error Condition="'$(HistqUpdateOverride)' == 'true' And !$(Version.EndsWith('-dev'))" Text="HistqUpdateOverride=true needs a -dev Version." />
+    <Message Condition="'$(HistqBitbucketClientSecret)' == ''" Importance="high" Text="HistqRelease without a Bitbucket client secret: no Bitbucket sign-in in this build." />
+  </Target>
 </Project>
