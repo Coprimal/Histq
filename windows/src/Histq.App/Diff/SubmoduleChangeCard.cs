@@ -331,10 +331,17 @@ internal sealed partial class SubmoduleChangeCard : Grid
 
     /// <summary>Open Submodule: the submodule's folder as a repo of its own in a new tab of this tab's window
     /// (SidebarView.OpenSubmodule: only a folder <see cref="RepoTabSession.SubmoduleFolder"/> accepts).</summary>
-    private void OpenSubmodule(string path)
+    private async void OpenSubmodule(string path)
     {
-        if (_session.SubmoduleFolder(path) is { } folder && _manager.TabOf(_session) is { } tab)
-            _manager.OpenRepo(tab.Window, folder);
+        try
+        {
+            if (await _session.SubmoduleFolderCheckedAsync(path) is { } folder && _manager.TabOf(_session) is { } tab)
+                _manager.OpenRepo(tab.Window, folder);
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            CrashLog.Recovered("SubmoduleChangeCard open submodule", error);
+        }
     }
 
     private void ShowSkeleton()

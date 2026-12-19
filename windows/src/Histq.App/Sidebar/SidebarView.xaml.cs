@@ -2371,10 +2371,21 @@ public sealed partial class SidebarView : UserControl
 
     /// <summary>Open in New Tab: the submodule's folder as a repo of its own, in a new tab of this tab's window (no
     /// group: it is another repository).</summary>
-    internal static void OpenSubmodule(IRepoMenuHost host, string path)
+    internal static async void OpenSubmodule(IRepoMenuHost host, string path)
     {
-        if (host.Session.SubmoduleFolder(path) is { } folder && host.Manager.TabOf(host.Session) is { } tab)
-            host.Manager.OpenRepo(tab.Window, folder);
+        try
+        {
+            // The disk check runs off the UI thread; the click already reacted.
+            if (await host.Session.SubmoduleFolderCheckedAsync(path) is { } folder
+                && host.Manager.TabOf(host.Session) is { } tab)
+            {
+                host.Manager.OpenRepo(tab.Window, folder);
+            }
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            CrashLog.Recovered("SidebarView open submodule", error);
+        }
     }
 
     /// <summary>Reveal in File Explorer (the Mac's Reveal in Finder): the submodule's folder selected in Explorer.</summary>

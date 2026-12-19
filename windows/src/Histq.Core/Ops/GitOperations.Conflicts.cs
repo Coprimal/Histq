@@ -70,6 +70,8 @@ public sealed partial class GitOperations
             await ops.RequireConflictWriteInsideAsync(path).ConfigureAwait(false);
             // The tool writes the file itself: its folders and the file must not be links (nothing is made here).
             RepoPath.SafeFileForRead(ops.Cwd, path);
+            // Git's backup copy lands at `<path>.orig`: a link there would send it elsewhere.
+            RepoPath.SafeFileForRead(ops.Cwd, path + ".orig");
             await ops.ExecAsync(
                     ["--literal-pathspecs", "mergetool", "--no-prompt", .. named ? new[] { $"--tool={tool}" } : [],
                      "--", path],
