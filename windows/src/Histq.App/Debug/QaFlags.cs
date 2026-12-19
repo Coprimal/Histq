@@ -2360,8 +2360,9 @@ namespace Histq.App
     /// open box applied first, the save prompt answered Save Output when conflicts are left), <c>chunks</c> (the save
     /// prompt's Create Conflict Chunks), <c>take:a|b</c> (a binary or too large conflict's Take A or B), <c>keep</c>
     /// (Keep File of a file deleted on one side), <c>delete</c> (its Delete File), <c>mergetool[:&lt;tool&gt;]</c>
-    /// (Open in external merge tool; with a tool, <see cref="PrefKey.MergeTool"/> is set to it for the step and put back
-    /// after) and <c>leave[:save|dont|cancel]</c> (the close button, the leave prompt answered as given, Cancel when not
+    /// (Open in external merge tool; with a tool, the repo's git config <c>merge.tool</c> is set to it for the step and put
+    /// back after, never <see cref="PrefKey.MergeTool"/>, which must be empty and is compared before and after:
+    /// <c>preferenceUnchanged</c>) and <c>leave[:save|dont|cancel]</c> (the close button, the leave prompt answered as given, Cancel when not
     /// given). A write step's entry has <c>write</c> (true), <c>done</c> (the session's write went through),
     /// <c>dirty</c> (unsaved ticks or edits before it), <c>prompted</c> (the save prompt for save, the leave prompt for
     /// leave), <c>answer</c>, <c>tool</c>, <c>stagesBefore</c> and <c>stagesAfter</c> (<c>ls-files -u</c> of the path:
@@ -4712,7 +4713,9 @@ namespace Histq.App
             byte[]? expectedFile = null;
             int saveAsked = ConflictDialogs.QaSaveAsked;
             int leaveAsked = ConflictDialogs.QaLeaveAsked;
-            string? previousTool = null;
+            bool toolScoped = false;
+            string? previousMergeTool = null;
+            string? preferenceBefore = null;
             Task<bool>? write = null;
             switch (step.Kind)
             {
@@ -4764,8 +4767,22 @@ namespace Histq.App
                     expectedStage = 3;
                     if (step.Arg is { } tool)
                     {
-                        previousTool = await Task.Run(() => windows.Preferences.Get<string>(PrefKey.MergeTool)) ?? "";
-                        await windows.SetPreference(PrefKey.MergeTool, tool);
+                        // The tool is scoped to the repo's own git config (merge.tool, put back after the step), never the
+                        // MergeTool preference: a set preference would win over merge.tool, so the step refuses it.
+                        preferenceBefore = await Task.Run(() => windows.Preferences.Get<string>(PrefKey.MergeTool)) ?? "";
+                        if (preferenceBefore.Trim().Length > 0)
+                        {
+                            entry.Error = "the MergeTool preference is set: the scoped merge.tool would not apply";
+                            return;
+                        }
+
+                        GitResult held = await runner.RunAsync(
+                            ["config", "--local", "--get", "merge.tool"], root, environment, allowedExitCodes: [0, 1],
+                            timeout: StepLimit).ConfigureAwait(false);
+                        previousMergeTool = held.ExitCode == 0 ? held.Text.TrimEnd('\n') : null;
+                        await runner.RunAsync(["config", "--local", "merge.tool", tool], root, environment,
+                            timeout: StepLimit).ConfigureAwait(false);
+                        toolScoped = true;
                         entry.Tool = tool;
                     }
 
@@ -4812,8 +4829,17 @@ namespace Histq.App
             {
                 ConflictDialogs.QaNextSave = null;
                 ConflictDialogs.QaNextLeave = null;
-                if (previousTool is not null)
-                    await windows.SetPreference(PrefKey.MergeTool, previousTool);
+                if (toolScoped)
+                {
+                    await (previousMergeTool is null
+                        ? runner.RunAsync(["config", "--local", "--unset", "merge.tool"], root, environment,
+                            allowedExitCodes: [0, 5], timeout: StepLimit)
+                        : runner.RunAsync(["config", "--local", "merge.tool", previousMergeTool], root, environment,
+                            timeout: StepLimit)).ConfigureAwait(false);
+                    entry.PreferenceUnchanged = string.Equals(
+                        preferenceBefore, await Task.Run(() => windows.Preferences.Get<string>(PrefKey.MergeTool)) ?? "",
+                        StringComparison.Ordinal);
+                }
             }
 
             entry.Prompted = step.Kind == ConflictStepKind.Leave
@@ -7882,6 +7908,7 @@ namespace Histq.App
             public bool? Prompted { get; set; }
             public string? Answer { get; set; }
             public string? Tool { get; set; }
+            public bool? PreferenceUnchanged { get; set; }
             public List<string>? StagesBefore { get; set; }
             public List<string>? StagesAfter { get; set; }
             public bool? Unmerged { get; set; }
@@ -11608,6 +11635,7 @@ namespace Histq.App
                 {
                     Check(pull, "pullModeSet", pull.PullModeSet == true);
                     Check(pull, "success", pull.Toasts.Any(toast => toast is { Kind: "Success", Title: "Pull" }));
+                    Check(pull, "detail", PullDetailIs(pull, pull.After?.Remote));
                     Check(pull, "headMoved", pull.Before?.Remote is { } remote && pull.Before.Head != remote
                         && pull.After?.Head == remote);
                     Check(pull, "trackingMoved", pull.After?.Tracking is { } tracking && tracking == pull.Before?.Remote);
@@ -11619,6 +11647,8 @@ namespace Histq.App
                     string? made = push.Made?.FirstOrDefault();
                     Check(push, "success", push.Toasts.Any(toast => toast.Kind == "Success")
                         && push.Toasts.All(toast => toast.Kind == "Success"));
+                    Check(push, "detail", push.Toasts.Any(toast => toast.Detail
+                        == Shown($"Pushed 1 commit to {Remote}/{push.RawBranch}.")));
                     Check(push, "remoteMoved", made is not null && push.Before?.Remote != made && push.After?.Remote == made);
                     Check(push, "trackingMoved", made is not null && push.After?.Tracking == made);
                     CheckClickFrame(push);
@@ -11669,6 +11699,8 @@ namespace Histq.App
                     Check(first, "returned", first.Returned == true);
                     Check(first, "success", first.Toasts.Any(toast => toast.Kind == "Success")
                         && first.Toasts.All(toast => toast.Kind == "Success"));
+                    Check(first, "detail", first.Toasts.Any(toast => toast.Detail
+                        == Shown($"Created {Remote}/{first.RawBranch}.")));
                     Check(first, "remoteCreated", first.Before?.Remote is null && diverged is not null
                         && first.After?.Remote == diverged);
                     Check(first, "upstreamSet", first.Before?.Upstream is null
@@ -11697,6 +11729,7 @@ namespace Histq.App
                     Check(hintPull, "enabledAtClick", hintPull.Timing.EnabledAtClick == true);
                     Check(hintPull, "success", hintPull.Toasts.Any(toast => toast is { Kind: "Success", Title: "Pull" })
                         && hintPull.Toasts.All(toast => toast.Kind == "Success"));
+                    Check(hintPull, "detail", PullDetailIs(hintPull, remoteAgain));
                     Check(hintPull, "noPrompt", hintPull.Prompts.Count == 0);
                     Check(hintPull, "headMoved", remoteAgain is not null && hintPull.After?.Head == remoteAgain
                         && hintPull.After.Branch == remoteAgain);
@@ -11711,6 +11744,12 @@ namespace Histq.App
 
             SyncStep? Find(string id) => _result.Steps.FirstOrDefault(step => step.Id == id);
         }
+
+        /// <summary>The step's "Pull" success toast has the detail "&lt;branch&gt; is now at &lt;7 hex of
+        /// <paramref name="commit"/>&gt;." (a missing detail, or no commit to compare, is a miss).</summary>
+        private static bool PullDetailIs(SyncStep step, string? commit) =>
+            commit is { Length: >= 7 } && step.Toasts.Any(toast => toast is { Kind: "Success", Title: "Pull" }
+                && toast.Detail == Shown($"{step.RawBranch} is now at {commit[..7]}."));
 
         private static void Check(SyncStep step, string check, bool ok)
         {

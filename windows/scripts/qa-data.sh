@@ -2535,7 +2535,7 @@ for step in steps:
         continue
     name = str(step.get("step"))
     fields = " ".join(f"{key}={json.dumps(step.get(key))}" for key in (
-        "done", "dirty", "prompted", "answer", "tool", "unmerged", "indexBlob", "expectedBlob", "indexMatches",
+        "done", "dirty", "prompted", "answer", "tool", "preferenceUnchanged", "unmerged", "indexBlob", "expectedBlob", "indexMatches",
         "worktreeMatches", "fileExists", "editorStillOpen", "shownFile", "shows") if key in step)
     error = f" error: {step.get('error')}" if step.get("error") else ""
     print(f"INFO  {name}: ok={json.dumps(step.get('ok'))} {fields}{error}")
@@ -2548,6 +2548,8 @@ for step in steps:
     if kind in ("save", "take", "keep", "mergetool"):
         check(done and step.get("unmerged") is False and staged is not None and staged == wanted,
               f"{name}: resolved with the expected blob staged ({staged} = {wanted})")
+        if kind == "mergetool" and "preferenceUnchanged" in step:
+            check(step.get("preferenceUnchanged") is True, f"{name}: the MergeTool preference is the same after the step")
     elif kind == "chunks":
         before, after = step.get("stagesBefore"), step.get("stagesAfter")
         check(done and step.get("unmerged") is True and step.get("worktreeMatches") is True
@@ -7157,7 +7159,9 @@ FAKE_USER, FAKE_PASS, FAKE_HOST = os.environ["QA_ASKAI_USER"], os.environ["QA_AS
 FAKE = {"fake token": FAKE_TOKEN, "fake token body": FAKE_TOKEN[4:], "URL credentials": f"{FAKE_USER}:{FAKE_PASS}@",
         "URL password": FAKE_PASS}
 MARKERS += list(FAKE.items())
-FORMS = [(kind, re.compile(re.escape(value), re.IGNORECASE), base64_pieces(value)) for kind, value in MARKERS]
+# The canary's first 8 hex count only as a whole token: inside a longer hex run (a git object id) they are no hit.
+FORMS = [(kind, re.compile(r"(?<![0-9a-fA-F])" + re.escape(value) + r"(?![0-9a-fA-F])" if kind == "first-8"
+                           else re.escape(value), re.IGNORECASE), base64_pieces(value)) for kind, value in MARKERS]
 SECRET = {"canary", "first-8"} | set(FAKE)
 
 
@@ -13566,7 +13570,8 @@ Not checked here (phase 13's Phase verify; record each in its ## Results):
         to... -> confirm -> toast, mirror.git holds every ref.
       - Tag pick-stops: Push pick-stops to origin -> the menu then offers Delete pick-stops from origin... -> confirm
         -> gone from origin (git ls-remote --tags origin).
-      - Local feature-behind > "Delete feature-behind and origin/feature..." -> Delete Both -> both gone.
+      - Local feature-behind > Pull feature-behind > Fast-forward only first (the Delete Both row shows only once the
+        branch equals its upstream), then > "Delete feature-behind and origin/feature..." -> Delete Both -> both gone.
       - Worktrees card > Add Worktree... (new branch from main, folder with a space) -> listed, Open in New Tab.
       - Repository > Clone... of ssh://thi@localhost/C:/HistqQA/m6-exit/clonedialog/remote.git (after the clonedialog
         run; sshd running) into a folder with a space, Clone submodules on -> progress, new tab, submodule sub listed.
@@ -15089,7 +15094,7 @@ GH
   echo "  C4 the build output (README \"Build in the QA VM\"; only after exit-m8 passed and its results are recorded, and only"
   echo "     when no other session builds in $m8_vm): the VM's diskUsedGB (vmpal_get_vm) before and after; NuGet's cache"
   echo "     C:\\Build\\Histq\\nuget stays:"
-  printf '     ps:    %s\n' "Get-ChildItem -Directory -Recurse -Force C:\\Build\\Histq\\src\\windows -Include bin, obj -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue; Remove-Item -Recurse -Force C:\\Build\\Histq\\out -ErrorAction SilentlyContinue; (Get-ChildItem -Directory C:\\Build\\Histq | ForEach-Object { \$_.Name }) -join ', '"
+  printf '     ps:    %s\n' "Get-ChildItem -Directory -Recurse -Force C:\\Build\\Histq\\src\\windows -Include bin, obj -ErrorAction SilentlyContinue | Where-Object { -not (\$_.Attributes -band [IO.FileAttributes]::ReparsePoint) -and \$_.FullName.StartsWith('C:\\Build\\Histq\\src\\windows\\') } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue; Remove-Item -Recurse -Force C:\\Build\\Histq\\out -ErrorAction SilentlyContinue; (Get-ChildItem -Directory C:\\Build\\Histq | ForEach-Object { \$_.Name }) -join ', '"
   echo "  Then rm -rf '$dir-incoming' on the Mac, and tell the user: revoke the Histq grant at"
   echo "  github.com/settings/applications (a local delete does not revoke it); sshd stays installed, Stopped, Manual."
   echo
@@ -15862,7 +15867,7 @@ exit_m9_plan() {
   echo "  C4 the build output (only after exit-m9 passed and its results are recorded, and only when no other session"
   echo "     builds in $m8_vm): the VM's diskUsedGB (vmpal_get_vm) before and after; the package caches under"
   echo "     C:\\Build\\Histq (nuget and the others) stay:"
-  printf '     ps:    %s\n' "${m9_rm}Remove-QaTree @(Get-ChildItem -Directory -Recurse -Force C:\\Build\\Histq\\src\\windows -Include bin, obj -ErrorAction SilentlyContinue | ForEach-Object { \$_.FullName }); Remove-QaTree C:\\Build\\Histq\\out; $m9_build_du; (Get-ChildItem -Directory C:\\Build\\Histq | ForEach-Object { \$_.Name }) -join ', '"
+  printf '     ps:    %s\n' "${m9_rm}Remove-QaTree @(Get-ChildItem -Directory -Recurse -Force C:\\Build\\Histq\\src\\windows -Include bin, obj -ErrorAction SilentlyContinue | Where-Object { -not (\$_.Attributes -band [IO.FileAttributes]::ReparsePoint) -and \$_.FullName.StartsWith('C:\\Build\\Histq\\src\\windows\\') } | ForEach-Object { \$_.FullName }); Remove-QaTree C:\\Build\\Histq\\out; $m9_build_du; (Get-ChildItem -Directory C:\\Build\\Histq | ForEach-Object { \$_.Name }) -join ', '"
   echo "  C5 (Mac) the lock released (rm ~/.vmpal-locks/windows.lock) and the VM stopped (vmpal_stop_vm, not force) if"
   echo "     this session started it; rm -rf '$dir-incoming'; once the numbers are recorded, the captures go too (they"
   echo "     never leave the QA machines for good): find '$dir' -maxdepth 2 -name 'ai-bodies*' -prune -exec rm -rf {} +"
@@ -15999,8 +16004,8 @@ for key, want in planned.items():
     else:
         print(f"qa-data: unknown exit-m9 ident key {key}", file=sys.stderr)
         sys.exit(2)
-    check(same, f"ident: {key} {(v(got) or '(none)') if not leaks else '(withheld: a leak)'} is the planned"
-          f" {v(want) or '(none)'}")
+    shown_got = "(differs)" if not same else (v(got) or "(none)") if not leaks else "(withheld: a leak)"
+    check(same, f"ident: {key} {shown_got} is the planned {v(want) or '(none)'}")
 check(not leaks, "no leak-grep pattern in the probe file" + (": " + ", ".join(leaks) if leaks else ""))
 sys.exit(1 if failed else 0)
 PY
@@ -16612,7 +16617,7 @@ exit_m10_plan() {
   echo "  C4 the build output (only after exit-m10 passed and its results are recorded, and only when no other session"
   echo "     builds in $m8_vm): the VM's diskUsedGB (vmpal_get_vm) before and after; the package caches under"
   echo "     C:\\Build\\Histq (nuget and the others) stay:"
-  printf '     ps:    %s\n' "${m9_rm}Remove-QaTree @(Get-ChildItem -Directory -Recurse -Force C:\\Build\\Histq\\src\\windows -Include bin, obj -ErrorAction SilentlyContinue | ForEach-Object { \$_.FullName }); Remove-QaTree C:\\Build\\Histq\\out; $m9_build_du; (Get-ChildItem -Directory C:\\Build\\Histq | ForEach-Object { \$_.Name }) -join ', '"
+  printf '     ps:    %s\n' "${m9_rm}Remove-QaTree @(Get-ChildItem -Directory -Recurse -Force C:\\Build\\Histq\\src\\windows -Include bin, obj -ErrorAction SilentlyContinue | Where-Object { -not (\$_.Attributes -band [IO.FileAttributes]::ReparsePoint) -and \$_.FullName.StartsWith('C:\\Build\\Histq\\src\\windows\\') } | ForEach-Object { \$_.FullName }); Remove-QaTree C:\\Build\\Histq\\out; $m9_build_du; (Get-ChildItem -Directory C:\\Build\\Histq | ForEach-Object { \$_.Name }) -join ', '"
   echo "  C5 (Mac) the lock released (rm ~/.vmpal-locks/windows.lock) and the VM stopped (vmpal_stop_vm, not force) if"
   echo "     this session started it; rm -rf '$dir-incoming'; once the numbers are recorded, the captures and the Mac's"
   echo "     fixture folders go too (they never leave the QA machines for good):"
@@ -17584,7 +17589,7 @@ exit_m11_plan() {
   echo "  C4 the build output (only after exit-m11 passed and its results are recorded, and only when no other session"
   echo "     builds in $m8_vm): the VM's diskUsedGB (vmpal_get_vm) before and after; the package caches under"
   echo "     C:\\Build\\Histq (nuget and the others) stay:"
-  printf '     ps:    %s\n' "${m9_rm}Remove-QaTree @(Get-ChildItem -Directory -Recurse -Force C:\\Build\\Histq\\src\\windows -Include bin, obj -ErrorAction SilentlyContinue | ForEach-Object { \$_.FullName }); Remove-QaTree C:\\Build\\Histq\\out; $m9_build_du; (Get-ChildItem -Directory C:\\Build\\Histq | ForEach-Object { \$_.Name }) -join ', '"
+  printf '     ps:    %s\n' "${m9_rm}Remove-QaTree @(Get-ChildItem -Directory -Recurse -Force C:\\Build\\Histq\\src\\windows -Include bin, obj -ErrorAction SilentlyContinue | Where-Object { -not (\$_.Attributes -band [IO.FileAttributes]::ReparsePoint) -and \$_.FullName.StartsWith('C:\\Build\\Histq\\src\\windows\\') } | ForEach-Object { \$_.FullName }); Remove-QaTree C:\\Build\\Histq\\out; $m9_build_du; (Get-ChildItem -Directory C:\\Build\\Histq | ForEach-Object { \$_.Name }) -join ', '"
   echo "  C5 (Mac) the lock released (rm ~/.vmpal-locks/windows.lock) and the VM stopped (vmpal_stop_vm, not force) if"
   echo "     this session started it; rm -rf '$dir-incoming'; once the numbers are recorded, the captures and the Mac's"
   echo "     fixture folder go too (they never leave the QA machines for good; the canary file and the L1 baseline stay):"
@@ -18631,7 +18636,7 @@ exit_m12_plan() {
   echo "  C4 the build output (only after exit-m12 passed and its results are recorded, and only when no other session"
   echo "     builds in $m8_vm): the VM's diskUsedGB (vmpal_get_vm) before and after; the package caches under"
   echo "     C:\\Build\\Histq (nuget and the others) stay:"
-  printf '     ps:    %s\n' "${m9_rm}Remove-QaTree @(Get-ChildItem -Directory -Recurse -Force C:\\Build\\Histq\\src\\windows -Include bin, obj -ErrorAction SilentlyContinue | ForEach-Object { \$_.FullName }); Remove-QaTree C:\\Build\\Histq\\out; $m9_build_du; (Get-ChildItem -Directory C:\\Build\\Histq | ForEach-Object { \$_.Name }) -join ', '"
+  printf '     ps:    %s\n' "${m9_rm}Remove-QaTree @(Get-ChildItem -Directory -Recurse -Force C:\\Build\\Histq\\src\\windows -Include bin, obj -ErrorAction SilentlyContinue | Where-Object { -not (\$_.Attributes -band [IO.FileAttributes]::ReparsePoint) -and \$_.FullName.StartsWith('C:\\Build\\Histq\\src\\windows\\') } | ForEach-Object { \$_.FullName }); Remove-QaTree C:\\Build\\Histq\\out; $m9_build_du; (Get-ChildItem -Directory C:\\Build\\Histq | ForEach-Object { \$_.Name }) -join ', '"
   echo "  C5 (Mac) the lock released (rm ~/.vmpal-locks/windows.lock) and the VM stopped (vmpal_stop_vm, not force) if"
   echo "     this session started it; rm -rf '$dir-incoming'; once the numbers are recorded, the captures and the Mac's"
   echo "     fixture folder go too (they never leave the QA machines for good; the canary file stays):"
@@ -19346,7 +19351,7 @@ exit_m13_plan() {
   echo "  C4 the build output (only after exit-m13 passed and its results are recorded, and only when no other session"
   echo "     builds in $m8_vm): the VM's diskUsedGB (vmpal_get_vm) before and after; the package caches and tools under"
   echo "     C:\\Build\\Histq (nuget, tools) stay:"
-  printf '     ps:    %s\n' "${m9_rm}Remove-QaTree @(Get-ChildItem -Directory -Recurse -Force C:\\Build\\Histq\\src\\windows -Include bin, obj -ErrorAction SilentlyContinue | ForEach-Object { \$_.FullName }); Remove-QaTree C:\\Build\\Histq\\out, C:\\Build\\Histq\\releases; $m9_build_du; (Get-ChildItem -Directory C:\\Build\\Histq | ForEach-Object { \$_.Name }) -join ', '"
+  printf '     ps:    %s\n' "${m9_rm}Remove-QaTree @(Get-ChildItem -Directory -Recurse -Force C:\\Build\\Histq\\src\\windows -Include bin, obj -ErrorAction SilentlyContinue | Where-Object { -not (\$_.Attributes -band [IO.FileAttributes]::ReparsePoint) -and \$_.FullName.StartsWith('C:\\Build\\Histq\\src\\windows\\') } | ForEach-Object { \$_.FullName }); Remove-QaTree C:\\Build\\Histq\\out, C:\\Build\\Histq\\releases; $m9_build_du; (Get-ChildItem -Directory C:\\Build\\Histq | ForEach-Object { \$_.Name }) -join ', '"
   echo "  C5 (Mac) the lock released (rm ~/.vmpal-locks/windows.lock) and the VM stopped (vmpal_stop_vm, not force) if"
   echo "     this session started it; rm -rf '$dir-incoming'; once the numbers are recorded, the captures and the Mac's"
   echo "     fixture folder go too (they never leave the QA machines for good; the canary file stays):"

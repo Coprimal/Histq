@@ -38,8 +38,9 @@ public sealed class RegionEditText(
 /// cannot hold or that reorders the text shown as U+FFFD, one for one (as the panes show them). Apply maps the box's
 /// text back: its lines are matched with the lines it opened with by a minimal line diff, and every matched line keeps
 /// the merge's own text and line break, byte for byte, wherever it sits; only the other lines are the box's text,
-/// followed by the file's line break. A changed line that replaces exactly one opened line gets back the hidden
-/// characters at the U+FFFD it still shows at its unchanged start and end. The box's last line ends with the region's
+/// followed by the file's line break. A changed block that replaces as many opened lines as it has lines (k for k, lines
+/// paired by position) gets back, in each line, the hidden characters at the U+FFFD it still shows at its unchanged
+/// start and end; a block with different counts is the box's text. The box's last line ends with the region's
 /// final break (a matched one keeps its own unless the region ends the file without one). The text the box opened with
 /// is no change (null): a box opened and closed never marks a region edited or resolves a conflict. An empty box makes
 /// the region empty; a region of one empty line opens as an empty box, so it cannot be emptied there (an empty box is
@@ -131,15 +132,15 @@ public static class RegionEdit
             }
             else
             {
-                // One opened line replaced by one box line: the next matched pair (or the ends) is one line further on
-                // both sides.
+                // k opened lines replaced by k box lines (a changed block of equal length on both sides of the next
+                // matched pair or the ends): paired by position.
                 int nextBox = i + 1;
                 while (nextBox < n && match[nextBox] < 0)
                     nextBox++;
                 int nextShown = nextBox < n ? match[nextBox] : shown.Count;
-                bool paired = nextBox - lastMatchedBox == 2 && nextShown - lastMatchedShown == 2;
-                result.Append(paired ? Restored(lines[i], shown[lastMatchedShown + 1], opened.Model[lastMatchedShown + 1])
-                    : lines[i]);
+                bool paired = nextBox - lastMatchedBox == nextShown - lastMatchedShown;
+                int partner = lastMatchedShown + 1 + (i - lastMatchedBox - 1);
+                result.Append(paired ? Restored(lines[i], shown[partner], opened.Model[partner]) : lines[i]);
             }
 
             if (i < n - 1)
