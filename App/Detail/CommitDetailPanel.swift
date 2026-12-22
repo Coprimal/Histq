@@ -32,12 +32,15 @@ struct CommitDetailPanel: View {
 
     var body: some View {
         // The cards fill the panel: the info card as tall as its content up to `infoFraction` of the panel (its
-        // message then scrolls inside), the Files card the rest (its list scrolls inside). A header whose files still
-        // load has the same info card, so the Files card does not move when they arrive.
+        // message then scrolls inside, with Show More to give it all but `filesMinHeight`), the Files card the rest (its
+        // list scrolls inside). A header whose files still load has the same info card, so the Files card does not move
+        // when they arrive.
         GeometryReader { proxy in
             VStack(spacing: SectionCardMetrics.spacing) {
                 CommitInfoCard(session: session, commit: commit, token: token, timingDetail: timingDetail,
-                               maxHeight: proxy.size.height * CommitDetailMetrics.infoFraction)
+                               maxHeight: proxy.size.height * CommitDetailMetrics.infoFraction,
+                               expandedMaxHeight: proxy.size.height - SectionCardMetrics.spacing
+                                   - CommitDetailMetrics.filesMinHeight)
                     .layoutPriority(1)
                 CommitFilesCard(count: commit.files?.count, token: token, detail: timingDetail,
                                 state: commit.files == nil ? "pending" : "loaded") { query in
@@ -120,12 +123,16 @@ struct CommitDetailPanel: View {
 
 private enum CommitDetailMetrics {
     /// The info card's share of the panel's height at most; a longer message scrolls inside the card.
-    static let infoFraction: CGFloat = 0.4
-    /// The message's height at least (about two subject lines and its box's padding), even when the card's other
-    /// rows alone pass `infoFraction` (a small window).
-    static let messageMinHeight: CGFloat = 44 + 2 * messagePadding
+    static let infoFraction: CGFloat = 0.5
+    /// The Files card's height left under an expanded message (its header and about three rows).
+    static let filesMinHeight: CGFloat = 130
+    /// A long message's height at least (about two lines, Show More and its box's padding), even when the card's
+    /// other rows alone pass `infoFraction` (a small window).
+    static let messageMinHeight: CGFloat = 66 + 2 * messagePadding
     /// The padding inside the message's box.
     static let messagePadding: CGFloat = 10
+    /// Between the message and Show More.
+    static let expandGap: CGFloat = 6
     /// The inline message editor's height at least (summary, description, the pushed note and the buttons), so it is
     /// never cut in a small window.
     static let editorMinHeight: CGFloat = 220
@@ -552,7 +559,11 @@ private struct CommitInfoCard: View {
     let timingDetail: String
     /// The card's height at most: a longer message scrolls inside it.
     let maxHeight: CGFloat
+    /// The same once Show More is clicked.
+    let expandedMaxHeight: CGFloat
     @AppStorage(PrefKey.dateFormat.rawValue, store: Preferences.defaults) private var dateFormat = "MM/dd/yy @ HH:mm"
+    /// The commit whose message Show More was clicked on: the next commit starts collapsed in its first layout.
+    @State private var expandedHash: String?
     /// The inline message editor (HEAD only) is open, with its draft; `saving` while the edit runs.
     @State private var editing = false
     @State private var summary = ""
@@ -568,42 +579,46 @@ private struct CommitInfoCard: View {
             // The card's body, under its header and above its bottom padding: the message gets what the other rows
             // leave of the card's `maxHeight`.
             CappedMessageLayout(
-                maxHeight: maxHeight - SectionCardMetrics.headerHeight - SectionCardMetrics.accessoryGap
-                    - SettingsMetrics.cardPadding,
+                maxHeight: (expanded ? max(maxHeight, expandedMaxHeight) : maxHeight)
+                    - SectionCardMetrics.headerHeight - SectionCardMetrics.accessoryGap - SettingsMetrics.cardPadding,
                 minMessageHeight: editing ? CommitDetailMetrics.editorMinHeight : CommitDetailMetrics.messageMinHeight,
                 spacing: 10
             ) {
                 // One view either way: the layout needs exactly two.
                 if editing {
                     editor
-                } else {
-                    // As tall as the message up to its cap, then a scroll view of that height.
+                } else if expanded {
+                    // The whole message, then the other rows, as one: past the cap they scroll together, so the rows
+                    // leave the card's height to the message.
                     ViewThatFits(in: .vertical) {
-                        message
-                        CardScrollView {
-                            message
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                        expandedBody
+                        CardScrollView { expandedBody }
+                    }
+                } else {
+                    // As tall as the message up to its cap, then a scroll view of that height. Only a cut message gets
+                    // Show More, so nothing measures the text.
+                    ViewThatFits(in: .vertical) {
+                        editableMessage { message }
+                        VStack(alignment: .leading, spacing: CommitDetailMetrics.expandGap) {
+                            editableMessage {
+                                CardScrollView {
+                                    message
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                                // The scroller stays inside the message's box.
+                                .environment(\.cardTrailingInset, CommitDetailMetrics.messagePadding)
+                            }
+                            // Each commit's message starts at its top.
+                            .id(commit.hash)
+                            expandButton
                         }
-                        // Each commit's message starts at its top.
-                        .id(commit.hash)
                     }
                     .modifier(MessageBox())
-                    .contentShape(Rectangle())
-                    // A double click acts as the header's Edit button.
-                    .simultaneousGesture(TapGesture(count: 2).onEnded {
-                        if (isHeadEditable || isRewordCandidate) && !saving { editTapped() }
-                    })
                 }
-                VStack(alignment: .leading, spacing: 10) {
-                    PersonRow(session: session, role: "Author", name: commit.authorName, email: commit.authorEmail,
-                              date: format(commit.authorDate))
-                    if commit.committerName != commit.authorName || commit.committerEmail != commit.authorEmail {
-                        PersonRow(session: session, role: "Committer", name: commit.committerName,
-                                  email: commit.committerEmail, date: format(commit.committerDate))
-                    }
-                    coAuthorRows
-                    ShaRow(hash: commit.hash)
-                    parentsRow
+                if expanded && !editing {
+                    expandButton
+                } else {
+                    infoRows
                 }
             }
             .padding(.top, SectionCardMetrics.accessoryGap)
@@ -637,8 +652,35 @@ private struct CommitInfoCard: View {
             }
         }
         #if DEBUG
-        .task(id: commit.hash) { await debugEditMessage() }
+        .task(id: commit.hash) {
+            if AppState.launchFlag("-HistqExpandMessage") == "YES" { expandedHash = commit.hash }
+            await debugEditMessage()
+        }
         #endif
+    }
+
+    /// The author, the committer when it is someone else, the co-authors, the sha and the parents.
+    private var infoRows: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            PersonRow(session: session, role: "Author", name: commit.authorName, email: commit.authorEmail,
+                      date: format(commit.authorDate))
+            if commit.committerName != commit.authorName || commit.committerEmail != commit.authorEmail {
+                PersonRow(session: session, role: "Committer", name: commit.committerName,
+                          email: commit.committerEmail, date: format(commit.committerDate))
+            }
+            coAuthorRows
+            ShaRow(hash: commit.hash)
+            parentsRow
+        }
+    }
+
+    /// The card's body once Show More is clicked: the uncut message, then the other rows.
+    private var expandedBody: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            editableMessage { message }
+                .modifier(MessageBox())
+            infoRows
+        }
     }
 
     /// A row per co-author, up to `InfoMetrics.coAuthorRows`; past that, the last row gathers the rest (a squash
@@ -836,6 +878,39 @@ private struct CommitInfoCard: View {
 
     private static var debugEditMessageDone = false
     #endif
+
+    private var expanded: Bool { expandedHash == commit.hash }
+
+    /// The message with the double click that acts as the header's Edit button. Not on the whole box: two quick clicks
+    /// on Show More must not open the editor.
+    private func editableMessage(@ViewBuilder content: () -> some View) -> some View {
+        content()
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .simultaneousGesture(TapGesture(count: 2).onEnded {
+                if (isHeadEditable || isRewordCandidate) && !saving { editTapped() }
+            })
+    }
+
+    /// Show More under a cut message (the card grows over the Files card), Show Less at the card's bottom once it is
+    /// expanded.
+    private var expandButton: some View {
+        Button {
+            expandedHash = expanded ? nil : commit.hash
+        } label: {
+            HStack(spacing: 4) {
+                Text(expanded ? "Show Less" : "Show More")
+                Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                    .font(.system(size: 9, weight: .bold))
+                    .accessibilityHidden(true)
+            }
+            .font(.caption.weight(.medium))
+            .foregroundStyle(Color.accentColor)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(expanded ? "Shrink the message" : "Show more of the message")
+    }
 
     private var message: some View {
         VStack(alignment: .leading, spacing: 6) {

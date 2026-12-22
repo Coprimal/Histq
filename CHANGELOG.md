@@ -4,6 +4,9 @@ All notable changes to Histq are listed here. `scripts/publish-release.sh` uses 
 
 ## [Unreleased]
 
+### Changed
+- The commit card gives a long message more room, and Show More grows the card over the file list to read more of it.
+
 ## [0.8.5] - 2026-12-10
 
 ### Added
