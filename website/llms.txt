@@ -1,8 +1,8 @@
 # Histq
 
-> Histq is a free, open-source (GPLv3) native macOS git client for macOS 15+ on Apple silicon that runs the git command line tool already on your Mac.
+> Histq is a free, open-source (GPLv3) native git client for macOS 15+ (Apple silicon) and Windows 11 (x64 and ARM64) that runs the git command line tool you already have.
 
-Histq works with your existing repositories, git config, SSH keys and hooks. It has a fast commit graph with search, commit details, staging of files, hunks or single lines, a conflict editor, a text editor for working-tree files, interactive rebase without an editor, undo and redo for local operations, worktrees, per-tab profiles (identity, commit signing, SSH key, GitHub account), tabs with session restore, workspaces (saved sets of windows, tabs, tab groups, profiles and graph views in a `.histqws` file), a command palette, GitHub pull requests and issues with a token, optional AI assistance with your own provider key, and a terminal drawer per tab. It updates itself with Sparkle. Install it from the Releases page (DMG) or with Homebrew: `brew install --cask coprimal/tap/histq`.
+Histq works with your existing repositories, git config, SSH keys and hooks. It has a fast commit graph with search, commit details, staging of files, hunks or single lines, a conflict editor, a text editor for working-tree files, interactive rebase without an editor, undo and redo for local operations, worktrees, per-tab profiles (identity, commit signing, SSH key, GitHub account), tabs with session restore, workspaces (saved sets of windows, tabs, tab groups, profiles and graph views in a `.histqws` file), a command palette, GitHub pull requests and issues with a token, optional AI assistance with your own provider key, and a terminal drawer per tab. It updates itself. On macOS, install it from the Releases page (DMG) or with Homebrew: `brew install --cask coprimal/tap/histq`. On Windows, install it from the Releases page (`Histq-win-x64-Setup.exe` or `Histq-win-arm64-Setup.exe`, or the portable zip).
 
 ## Pages
 
