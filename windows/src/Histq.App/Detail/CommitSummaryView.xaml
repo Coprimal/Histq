@@ -2,7 +2,7 @@
 <!--
     The detail panel's info card (ported from the commit info card of CommitDetailPanel.swift at fa39b0c, its header
     part): the kind (Commit, Stash, Changes, Worktree) with the Copy Message and Edit Message buttons, the subject and
-    body (HEAD's message edited in place by the inline editor in their place), the author with the email and date, the
+    body (a long one scrolls in its place, with Show More; see CommitSummaryView.xaml.cs; HEAD's message edited in place by the inline editor in their place), the author with the email and date, the
     committer when another person, the message's Co-authored-by co-authors (coAuthorRows at ee39bcc), the SHA with its
     Copy SHA button, and the parents, each a link to its row. The copy and edit buttons, the avatars and the co-author
     rows are made in code (CommitSummaryView.xaml.cs). Its placeholder
@@ -30,6 +30,10 @@
     </UserControl.Resources>
 
     <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
         <!-- The placeholder: the loaded card's rows as skeleton lines, the spinner over them. -->
         <Grid x:Name="Placeholder" Padding="12,14,12,12">
             <StackPanel Spacing="12">
@@ -68,21 +72,43 @@
                 </Grid>
                 <!-- The message; a double click on it acts as the Edit Message button (the transparent background takes
                      the gesture between the lines too). -->
-                <StackPanel
-                    x:Name="MessagePanel"
-                    Background="Transparent"
-                    Spacing="10">
-                    <TextBlock
-                        x:Name="SubjectText"
-                        FontSize="14"
-                        IsTextSelectionEnabled="True"
-                        TextWrapping="Wrap" />
-                    <TextBlock
-                        x:Name="BodyText"
-                        FontSize="13"
-                        Foreground="{StaticResource GraphSecondaryTextBrush}"
-                        IsTextSelectionEnabled="True"
-                        TextWrapping="Wrap" />
+                <StackPanel x:Name="MessageBlock" Spacing="6">
+                    <!-- As tall as the message up to its cap (LayOutMessage), then it scrolls; the scroll bar is in the
+                         card's side padding. -->
+                    <ScrollViewer x:Name="MessageScroll" Margin="0,0,-12,0">
+                        <StackPanel
+                            x:Name="MessagePanel"
+                            Margin="0,0,12,0"
+                            Background="Transparent"
+                            Spacing="10">
+                            <TextBlock
+                                x:Name="SubjectText"
+                                FontSize="14"
+                                IsTextSelectionEnabled="True"
+                                TextWrapping="Wrap" />
+                            <TextBlock
+                                x:Name="BodyText"
+                                FontSize="13"
+                                Foreground="{StaticResource GraphSecondaryTextBrush}"
+                                IsTextSelectionEnabled="True"
+                                TextWrapping="Wrap" />
+                        </StackPanel>
+                    </ScrollViewer>
+                    <!-- Under a cut message only. -->
+                    <HyperlinkButton
+                        x:Name="ShowMoreButton"
+                        Height="22"
+                        Margin="-4,0,0,0"
+                        Padding="4,0,4,0"
+                        AutomationProperties.Name="Show More"
+                        FontSize="12"
+                        ToolTipService.ToolTip="Show more of the message"
+                        Visibility="Collapsed">
+                        <StackPanel Orientation="Horizontal" Spacing="4">
+                            <TextBlock Text="Show More" />
+                            <FontIcon FontSize="9" Glyph="&#xE70D;" />
+                        </StackPanel>
+                    </HyperlinkButton>
                 </StackPanel>
                 <!-- The inline editor in the message's place (HEAD only): summary and description (one line tall,
                      growing to 3 and 8 lines, then they scroll), the pushed note, the summary's counter, Cancel and
@@ -155,63 +181,83 @@
                         </Button>
                     </Grid>
                 </StackPanel>
-                <StackPanel x:Name="AuthorRow" Spacing="2">
-                    <TextBlock
-                        x:Name="AuthorText"
-                        FontSize="13"
-                        FontWeight="SemiBold"
-                        IsTextSelectionEnabled="True"
-                        TextTrimming="CharacterEllipsis" />
-                    <TextBlock
-                        x:Name="AuthorDetailText"
-                        FontSize="12"
-                        Foreground="{StaticResource GraphSecondaryTextBrush}"
-                        IsTextSelectionEnabled="True"
-                        TextTrimming="CharacterEllipsis" />
-                </StackPanel>
-                <StackPanel x:Name="CommitterRow" Spacing="2">
-                    <TextBlock
-                        x:Name="CommitterText"
-                        FontSize="13"
-                        FontWeight="SemiBold"
-                        IsTextSelectionEnabled="True"
-                        TextTrimming="CharacterEllipsis" />
-                    <TextBlock
-                        x:Name="CommitterDetailText"
-                        FontSize="12"
-                        Foreground="{StaticResource GraphSecondaryTextBrush}"
-                        IsTextSelectionEnabled="True"
-                        TextTrimming="CharacterEllipsis" />
-                </StackPanel>
-                <!-- The co-authors: up to 3 rows, the last one gathering the rest past that (made in code). -->
-                <StackPanel
-                    x:Name="CoAuthorRows"
-                    Spacing="10"
-                    Visibility="Collapsed" />
-                <StackPanel
-                    x:Name="HashRow"
-                    Orientation="Horizontal"
-                    Spacing="8">
-                    <TextBlock Style="{StaticResource SummaryLabelStyle}" Text="SHA" />
-                    <TextBlock
-                        x:Name="HashText"
-                        VerticalAlignment="Center"
-                        AutomationProperties.Name="SHA"
-                        FontFamily="Consolas"
-                        FontSize="13"
-                        IsTextSelectionEnabled="True" />
-                </StackPanel>
-                <StackPanel
-                    x:Name="ParentsRow"
-                    Orientation="Horizontal"
-                    Spacing="8">
-                    <TextBlock x:Name="ParentsLabel" Style="{StaticResource SummaryLabelStyle}" />
+                <!-- The other rows, their height known apart: the message gets what they leave of the card. -->
+                <StackPanel x:Name="InfoRows" Spacing="10">
+                    <StackPanel x:Name="AuthorRow" Spacing="2">
+                        <TextBlock
+                            x:Name="AuthorText"
+                            FontSize="13"
+                            FontWeight="SemiBold"
+                            IsTextSelectionEnabled="True"
+                            TextTrimming="CharacterEllipsis" />
+                        <TextBlock
+                            x:Name="AuthorDetailText"
+                            FontSize="12"
+                            Foreground="{StaticResource GraphSecondaryTextBrush}"
+                            IsTextSelectionEnabled="True"
+                            TextTrimming="CharacterEllipsis" />
+                    </StackPanel>
+                    <StackPanel x:Name="CommitterRow" Spacing="2">
+                        <TextBlock
+                            x:Name="CommitterText"
+                            FontSize="13"
+                            FontWeight="SemiBold"
+                            IsTextSelectionEnabled="True"
+                            TextTrimming="CharacterEllipsis" />
+                        <TextBlock
+                            x:Name="CommitterDetailText"
+                            FontSize="12"
+                            Foreground="{StaticResource GraphSecondaryTextBrush}"
+                            IsTextSelectionEnabled="True"
+                            TextTrimming="CharacterEllipsis" />
+                    </StackPanel>
+                    <!-- The co-authors: up to 3 rows, the last one gathering the rest past that (made in code). -->
                     <StackPanel
-                        x:Name="ParentsPanel"
+                        x:Name="CoAuthorRows"
+                        Spacing="10"
+                        Visibility="Collapsed" />
+                    <StackPanel
+                        x:Name="HashRow"
                         Orientation="Horizontal"
-                        Spacing="4" />
+                        Spacing="8">
+                        <TextBlock Style="{StaticResource SummaryLabelStyle}" Text="SHA" />
+                        <TextBlock
+                            x:Name="HashText"
+                            VerticalAlignment="Center"
+                            AutomationProperties.Name="SHA"
+                            FontFamily="Consolas"
+                            FontSize="13"
+                            IsTextSelectionEnabled="True" />
+                    </StackPanel>
+                    <StackPanel
+                        x:Name="ParentsRow"
+                        Orientation="Horizontal"
+                        Spacing="8">
+                        <TextBlock x:Name="ParentsLabel" Style="{StaticResource SummaryLabelStyle}" />
+                        <StackPanel
+                            x:Name="ParentsPanel"
+                            Orientation="Horizontal"
+                            Spacing="4" />
+                    </StackPanel>
                 </StackPanel>
             </StackPanel>
         </ScrollViewer>
+
+        <!-- At the bottom of the expanded card, under what scrolls. -->
+        <HyperlinkButton
+            x:Name="ShowLessButton"
+            Grid.Row="1"
+            Height="22"
+            Margin="8,0,8,8"
+            Padding="4,0,4,0"
+            AutomationProperties.Name="Show Less"
+            FontSize="12"
+            ToolTipService.ToolTip="Shrink the message"
+            Visibility="Collapsed">
+            <StackPanel Orientation="Horizontal" Spacing="4">
+                <TextBlock Text="Show Less" />
+                <FontIcon FontSize="9" Glyph="&#xE70E;" />
+            </StackPanel>
+        </HyperlinkButton>
     </Grid>
 </UserControl>

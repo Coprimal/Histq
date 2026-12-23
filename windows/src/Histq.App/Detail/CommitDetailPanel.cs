@@ -12,7 +12,7 @@ namespace Histq.App.Detail;
 /// <summary>
 /// The detail panel of a commit or a stash (ported from CommitDetailPanel and CommitFilesCard in
 /// App/Detail/CommitDetailPanel.swift at fa39b0c; the AI button comes with M10), in two cards: the info card (<see cref="Summary"/>: the message with HEAD's inline message
-/// editor, the people (the author, the committer and the message's co-authors, with their avatars), the SHA with Copy SHA, the parents, Copy Message), as tall as its content up to 40% of the panel (its message then scrolls inside), and the Files card filling
+/// editor, the people (the author, the committer and the message's co-authors, with their avatars), the SHA with Copy SHA, the parents, Copy Message), as tall as its content up to half the panel (its message then scrolls inside, with Show More to give it all but <see cref="FilesMinHeight"/>), and the Files card filling
 /// the rest: "Files", the count, the search button (a field over the rows; every word of it in a path) and the paths /
 /// tree switch (the fileListMode preference), over the commit's changed files (<see cref="FilesCard"/>). The WIP row is
 /// <see cref="WipPanel"/>'s; another worktree's row is <see cref="WorktreeChangesPanel"/>'s.
@@ -47,7 +47,11 @@ namespace Histq.App.Detail;
 internal sealed partial class CommitDetailPanel : Grid
 {
     /// <summary>The info card's share of the panel's height at most (CommitDetailMetrics.infoFraction).</summary>
-    private const double InfoFraction = 0.4;
+    private const double InfoFraction = 0.5;
+
+    /// <summary>The Files card's height left under an expanded message: its header and about three rows
+    /// (CommitDetailMetrics.filesMinHeight at 7f41ceb).</summary>
+    private const double FilesMinHeight = 130;
 
     /// <summary>The commits whose files are kept.</summary>
     private const int CachedLists = 64;
@@ -125,6 +129,7 @@ internal sealed partial class CommitDetailPanel : Grid
         Summary.RewordRequested += RewordOlder;
         Summary.CopyRequested += (text, what) => CopyRequested?.Invoke(text, what);
         Summary.ExplainRequested += session.ExplainCommitInChat;
+        Summary.ExpandedChanged += CapInfoCard;
         Summary.ParentClicked += hash => ParentClicked?.Invoke(hash);
         _files.CopyRequested += (text, what) => CopyRequested?.Invoke(text, what);
         _files.RevealRequested += relative => RevealRequested?.Invoke(relative);
@@ -393,14 +398,17 @@ internal sealed partial class CommitDetailPanel : Grid
         CapInfoCard();
     }
 
-    /// <summary>The info card at most <see cref="InfoFraction"/> of the panel beside the Files card; the whole panel
-    /// without it. From the panel's size changes and a selection, never a layout pass.</summary>
+    /// <summary>The info card at most <see cref="InfoFraction"/> of the panel beside the Files card, all but
+    /// <see cref="FilesMinHeight"/> once its message is expanded; the whole panel without it. From the panel's size changes and a selection, never a layout pass.</summary>
     private void CapInfoCard()
     {
         double cap = _filesCard.Visibility == Visibility.Visible && ActualHeight > 0
             ? Math.Max(120, ActualHeight * InfoFraction)
             : double.PositiveInfinity;
+        if (Summary.Expanded)
+            cap = Math.Max(cap, ActualHeight - RepoLayoutMetrics.Gap - FilesMinHeight);
         if (_infoCard.MaxHeight != cap)
             _infoCard.MaxHeight = cap;
+        Summary.SetMaxHeight(cap - _infoCard.BorderThickness.Top - _infoCard.BorderThickness.Bottom);
     }
 }

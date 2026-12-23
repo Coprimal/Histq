@@ -4,6 +4,9 @@ All notable changes to Histq for Windows are listed here. Windows ships in the s
 
 ## [Unreleased]
 
+### Changed
+- The commit card gives a long message more room, and Show More grows the card over the file list to read more of it.
+
 ## [0.9.0] - 2026-12-21
 
 ### Added
