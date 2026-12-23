@@ -162,6 +162,12 @@ internal sealed record CoAuthorLine(string Name, string Email, string RawEmail, 
 /// the rest: their first <see cref="MoreAvatars"/> avatars overlapping, then "+N more co-authors", their names and
 /// emails in the tooltip. Windows: the rows are a fixed pool made once here, shown or collapsed per commit.
 /// </para>
+/// <para>
+/// A long message (CommitInfoCard in CommitDetailPanel.swift at 7f41ceb): it scrolls inside its place when the card's
+/// other rows leave it less than its height, with Show More under it. Show More uncuts it, and the detail panel lets the
+/// card grow over the Files card (<see cref="ExpandedChanged"/>); the message and the rows then scroll as one, with Show
+/// Less at the card's bottom. It holds for that commit: the next one starts collapsed.
+/// </para>
 /// </summary>
 public sealed partial class CommitSummaryView : UserControl
 {
@@ -182,6 +188,10 @@ public sealed partial class CommitSummaryView : UserControl
     /// <summary>The co-authors the gathering row's tooltip and accessible name list at most (a message can name
     /// thousands).</summary>
     private const int MoreListed = 20;
+
+    /// <summary>A cut message's height at least, about two lines, even when the card's other rows alone pass its cap (a
+    /// small window; the whole card then scrolls).</summary>
+    private const double MessageMinHeight = 44;
 
     private readonly DispatcherQueueTimer _spinnerTimer;
     private readonly DispatcherQueueTimer _copiedTimer;
@@ -212,6 +222,12 @@ public sealed partial class CommitSummaryView : UserControl
 
     /// <summary>The summary shown (its raw message and SHA are what the buttons copy); null before the first.</summary>
     private CommitSummary? _shown;
+
+    /// <summary>The commit whose message Show More was clicked on; null for none.</summary>
+    private string? _expandedHash;
+
+    /// <summary>The height the card has for this view at most (<see cref="SetMaxHeight"/>).</summary>
+    private double _maxHeight = double.PositiveInfinity;
 
     /// <summary>New for each <see cref="Show"/>: an older summary is dropped.</summary>
     private int _token;
@@ -284,6 +300,11 @@ public sealed partial class CommitSummaryView : UserControl
         };
         Grid.SetColumn(_explain, 3);
         KindRow.Children.Add(_explain);
+        ShowMoreButton.Click += (_, _) => SetExpanded(true);
+        ShowLessButton.Click += (_, _) => SetExpanded(false);
+        // The message's own height (inside its scroll viewer) and the other rows'. Neither depends on the cap set there.
+        MessagePanel.SizeChanged += (_, _) => LayOutMessage();
+        InfoRows.SizeChanged += (_, _) => LayOutMessage();
         // A selectable text block may take the double tap for itself: the handler hears handled ones too.
         MessagePanel.AddHandler(DoubleTappedEvent, new DoubleTappedEventHandler((_, _) =>
         {
@@ -315,6 +336,20 @@ public sealed partial class CommitSummaryView : UserControl
     /// <summary>Explain was clicked on a commit's or a stash's card: its full SHA and its raw message (a commit's subject,
     /// a blank line and its body; a stash's message).</summary>
     internal event Action<string, string>? ExplainRequested;
+
+    /// <summary>Show More or Show Less was clicked, or another row shown after an expanded one: the card's cap follows
+    /// <see cref="Expanded"/>.</summary>
+    internal event Action? ExpandedChanged;
+
+    /// <summary>The shown commit's message is expanded (Show More).</summary>
+    internal bool Expanded { get; private set; }
+
+    /// <summary>The height the card has for this view at most: a longer message scrolls inside. UI thread.</summary>
+    internal void SetMaxHeight(double height)
+    {
+        _maxHeight = height;
+        LayOutMessage();
+    }
 
     /// <summary>
     /// Shows <paramref name="item"/> of <paramref name="data"/>: the placeholder now, the summary once made off the UI
@@ -420,9 +455,66 @@ public sealed partial class CommitSummaryView : UserControl
     }
 #endif
 
+    /// <summary>Show More and Show Less: the focus stays on the pair, and the message starts at its top.</summary>
+    private void SetExpanded(bool expanded)
+    {
+        _expandedHash = expanded ? _shown?.RawHash : null;
+        ShowExpanded();
+        ScrollToTop();
+        // Once laid out: the other button was collapsed in this call.
+        DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, () =>
+        {
+            Control next = Expanded ? ShowLessButton : ShowMoreButton;
+            if (!_released && next.Visibility == Visibility.Visible)
+                next.Focus(FocusState.Programmatic);
+        });
+    }
+
+    /// <summary>The message as <see cref="_expandedHash"/> says for the shown row; the card's cap follows a
+    /// change.</summary>
+    private void ShowExpanded()
+    {
+        bool expanded = _expandedHash is { } hash && string.Equals(hash, _shown?.RawHash, StringComparison.Ordinal);
+        bool changed = expanded != Expanded;
+        Expanded = expanded;
+        ShowLessButton.Visibility = Shown(expanded && !_editing && SummaryContent.Visibility == Visibility.Visible);
+        LayOutMessage();
+        if (changed)
+            ExpandedChanged?.Invoke();
+    }
+
+    /// <summary>
+    /// The message's cap: what the card's other rows leave of <see cref="_maxHeight"/>, with Show More under it when the
+    /// message is taller; none when it fits or is expanded. From the sizes' and the cap's changes, never a layout pass.
+    /// </summary>
+    private void LayOutMessage()
+    {
+        double button = MessageBlock.Spacing + ShowMoreButton.Height;
+        double room = double.PositiveInfinity;
+        if (!Expanded && !double.IsInfinity(_maxHeight) && InfoRows.ActualHeight > 0)
+        {
+            var stack = (StackPanel)SummaryContent.Content;
+            // At least a cut message's own height: a message is never cut to make the card taller.
+            room = Math.Max(MessageMinHeight + button, _maxHeight - stack.Padding.Top - stack.Padding.Bottom - KindRow.ActualHeight
+                - InfoRows.ActualHeight - 2 * stack.Spacing);
+        }
+
+        // Half a pixel: a message that just fits is not cut by a rounded layout.
+        bool cut = MessagePanel.ActualHeight > room + 0.5;
+        MessageScroll.MaxHeight = cut ? room - button : double.PositiveInfinity;
+        ShowMoreButton.Visibility = Shown(cut);
+    }
+
+    private void ScrollToTop()
+    {
+        MessageScroll.ChangeView(null, 0, null, disableAnimation: true);
+        SummaryContent.ChangeView(null, 0, null, disableAnimation: true);
+    }
+
     private void ShowPlaceholder()
     {
         SummaryContent.Visibility = Visibility.Collapsed;
+        ShowLessButton.Visibility = Visibility.Collapsed;
         Placeholder.Visibility = Visibility.Visible;
         Spinner.IsActive = false;
         Spinner.Opacity = 0;
@@ -465,14 +557,14 @@ public sealed partial class CommitSummaryView : UserControl
     }
 
     /// <summary>Puts <paramref name="avatar"/> before <paramref name="texts"/> (a person's name over their email and
-    /// date) in a line of its own, in the texts' place: in the summary's stack (the scroll viewer's content; a row's
-    /// <c>Parent</c> is still null while the constructor runs).</summary>
+    /// date) in a line of its own, in the texts' place: in <c>InfoRows</c> (a row's <c>Parent</c> is still null while the
+    /// constructor runs).</summary>
     private Grid PersonLine(StackPanel texts, AvatarDisc avatar)
     {
-        var parent = (Panel)SummaryContent.Content;
+        Panel parent = InfoRows;
         int at = parent.Children.IndexOf(texts);
         if (at < 0)
-            throw new InvalidOperationException("A person row is not in the summary's stack.");
+            throw new InvalidOperationException("A person row is not in InfoRows.");
         parent.Children.RemoveAt(at);
         var line = new Grid();
         line.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -621,7 +713,8 @@ public sealed partial class CommitSummaryView : UserControl
         Spinner.Opacity = 0;
         Placeholder.Visibility = Visibility.Collapsed;
         SummaryContent.Visibility = Visibility.Visible;
-        SummaryContent.ChangeView(null, 0, null, disableAnimation: true);
+        ShowExpanded();
+        ScrollToTop();
     }
 
     /// <summary>Explain on the shown commit or stash: its raw SHA and message to <see cref="ExplainRequested"/>.</summary>
@@ -677,8 +770,9 @@ public sealed partial class CommitSummaryView : UserControl
         (_rawSubject, _rawBody) = (subject, body);
         EditSummaryBox.Text = subject;
         EditDescriptionBox.Text = body;
-        MessagePanel.Visibility = Visibility.Collapsed;
+        MessageBlock.Visibility = Visibility.Collapsed;
         MessageEditor.Visibility = Visibility.Visible;
+        ShowExpanded();
         ShowEditorState();
         ShowEditButton();
         // Once the field is laid out (it was collapsed in this call).
@@ -701,7 +795,8 @@ public sealed partial class CommitSummaryView : UserControl
         _saving = false;
         _editingHash = null;
         MessageEditor.Visibility = Visibility.Collapsed;
-        MessagePanel.Visibility = Visibility.Visible;
+        MessageBlock.Visibility = Visibility.Visible;
+        ShowExpanded();
         ShowEditorState();
         ShowEditButton();
         // The focus does not fall to the window when the field holding it goes.
