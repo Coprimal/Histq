@@ -4,10 +4,10 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Histq, git history drawn to be read</title>
-    <meta name="description" content="Histq is a native macOS git client that runs the git you already have: a commit graph you can read, a profile per tab, pull requests in place, four layouts, AI drafts and workspaces you can share." />
+    <meta name="description" content="Histq is a native git client for macOS and Windows that runs the git you already have: a commit graph you can read, a profile per tab, pull requests in place, four layouts, AI drafts and workspaces you can share." />
     <meta property="og:type" content="website" />
     <meta property="og:title" content="Histq, git history drawn to be read" />
-    <meta property="og:description" content="A native macOS git client that runs the git you already have." />
+    <meta property="og:description" content="A native git client for macOS and Windows that runs the git you already have." />
     <meta property="og:image" content="https://histq.coprimal.dev/og.png" />
     <meta name="twitter:card" content="summary_large_image" />
     <link rel="icon" href="logo.png" type="image/png" />
@@ -43,7 +43,7 @@
           <div class="hero__top">
             <div class="hero__text">
               <h1 id="hero-title">Git history, drawn to be read.</h1>
-              <p class="lead">A native macOS git client that runs the git you already have. Branches, tags, stashes, remotes and worktrees in one window, each one click away.</p>
+              <p class="lead">A native git client for macOS and Windows that runs the git you already have. Branches, tags, stashes, remotes and worktrees in one window, each one click away.</p>
             </div>
             <div class="hero__cta">
               <div class="actions">
@@ -51,10 +51,14 @@
                   <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 15V3"/><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/></svg>
                   Download for macOS
                 </a>
-                <a class="btn btn--line" href="https://github.com/Coprimal/Histq">Read the source</a>
+                <a class="btn" href="https://github.com/Coprimal/Histq/releases/latest/download/Histq-win-x64-Setup.exe">
+                  <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 15V3"/><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/></svg>
+                  Download for Windows
+                </a>
               </div>
-              <p class="hero__note">Free and open source · macOS 15+ · Apple silicon</p>
-              <p class="brew">or with Homebrew: <code>brew install --cask coprimal/tap/histq</code></p>
+              <p class="hero__note">macOS 15+ on Apple silicon · Windows 11 on x64 or <a href="https://github.com/Coprimal/Histq/releases/latest/download/Histq-win-arm64-Setup.exe">ARM64</a></p>
+              <p class="brew">macOS with Homebrew: <code>brew install --cask coprimal/tap/histq</code></p>
+              <p class="hero__note">Free and open source. <a href="https://github.com/Coprimal/Histq">Read the source</a></p>
             </div>
           </div>
           <figure class="shot hero__shot" id="every-branch">
@@ -82,7 +86,7 @@
         <div class="container">
           <header class="hosts__head">
             <h2 id="hosts-title">GitHub, GitLab, Bitbucket and Azure&nbsp;DevOps. In the cloud or on your own server.</h2>
-            <p class="lead">Add an account per host to each profile. Its pull requests open in the tab, where you review, reply, resolve and merge. Tokens stay in your Keychain.</p>
+            <p class="lead">Add an account per host to each profile. Its pull requests open in the tab, where you review, reply, resolve and merge. Tokens stay in the macOS Keychain or Windows Credential Manager.</p>
           </header>
           <ul class="hosts__grid">
             <li class="host">
@@ -213,7 +217,7 @@
               <div><dt>SSH key</dt><dd><code class="v v--personal">id_ed25519</code><code class="v v--work">id_work</code></dd></div>
               <div><dt>GitHub</dt><dd><span class="v v--personal">@you</span><span class="v v--work">@you-work</span></dd></div>
             </dl>
-            <p class="tile__note">Tokens stay in your Keychain.</p>
+            <p class="tile__note">Tokens stay in the macOS Keychain or Windows Credential Manager.</p>
           </article>
 
           <article class="tile tile--12 lay" id="layouts" data-layout="classic" data-tabs="top" data-term="off" aria-labelledby="layouts-title">
@@ -329,8 +333,8 @@
       <section class="get" id="download" aria-labelledby="download-title">
         <div class="container get__inner">
           <div>
-            <!-- windows-flip:begin headline -->
-            <h2 id="download-title">Native on macOS. Windows and Linux next.</h2>
+            <!-- windows-flip:done headline -->
+            <h2 id="download-title">Native on macOS and Windows. Linux next.</h2>
             <!-- windows-flip:end headline -->
             <p class="lead">Needs git 2.36 or later. Histq updates itself.</p>
           </div>
@@ -340,12 +344,13 @@
               Download for macOS
             </a>
             <p class="brew">or with Homebrew: <code>brew install --cask coprimal/tap/histq</code></p>
-            <!-- windows-flip:begin downloads -->
+            <!-- windows-flip:done downloads -->
+            <p class="brew">Windows 11: download the installer for <a href="https://github.com/Coprimal/Histq/releases/latest/download/Histq-win-x64-Setup.exe">x64</a> or <a href="https://github.com/Coprimal/Histq/releases/latest/download/Histq-win-arm64-Setup.exe">ARM64</a>. The build is unsigned for now, so SmartScreen may ask you to click "More info", then "Run anyway".</p>
             <!-- windows-flip:end downloads -->
             <ul class="platforms" aria-label="Platforms">
               <li class="is-on">macOS 15+, Apple silicon <b>Available</b></li>
-              <!-- windows-flip:begin platform -->
-              <li>Windows <b>Coming soon</b></li>
+              <!-- windows-flip:done platform -->
+              <li class="is-on">Windows 11, x64 and ARM64 <b>Available</b></li>
               <!-- windows-flip:end platform -->
               <li>Linux <b>Coming soon</b></li>
             </ul>

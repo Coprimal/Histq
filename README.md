@@ -4,11 +4,12 @@
 
 # Histq
 
-**A native macOS git client that drives the git you already have.**
+**A native git client for macOS and Windows that drives the git you already have.**
 
 [![Latest release](https://img.shields.io/github/v/release/Coprimal/Histq)](https://github.com/Coprimal/Histq/releases/latest)
 [![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue)](LICENSE)
 ![macOS 15+](https://img.shields.io/badge/macOS-15%2B-blue)
+![Windows 11](https://img.shields.io/badge/Windows-11-blue)
 
 [Website](https://histq.coprimal.dev) · [Docs](https://histq.coprimal.dev/docs.html) · [Download](https://github.com/Coprimal/Histq/releases/latest) · [Changelog](CHANGELOG.md)
 
@@ -16,15 +17,15 @@
 
 </div>
 
-Histq is written in SwiftUI and AppKit. It runs the `git` on your Mac, so your repositories, config, SSH keys and hooks
-work as they are.
+Histq is written in SwiftUI and AppKit on macOS, and in C# and WinUI 3 on Windows. It runs the `git` you already have,
+so your repositories, config, SSH keys and hooks work as they are.
 
 - Fast commit graph with search
 - Stage files, hunks or lines; a line-by-line conflict editor
-- Edit a working-tree text file in place (Cmd-S saves it, line endings kept)
+- Edit a working-tree text file in place (Cmd-S or Ctrl+S saves it, line endings kept)
 - Interactive rebase, merge (fast-forward only or always a merge commit), and undo/redo for local operations
 - Patch files: copy or save commits, uncommitted changes or a file as a patch, and apply one from a file or the clipboard
-- Worktrees, tabs and a command palette (Cmd-K)
+- Worktrees, tabs and a command palette (Cmd-K or Ctrl+K)
 - Submodules: status in the sidebar, init, update, add, remove, and an automatic update after checkout, pull, merge and rebase
 - Per-tab profiles: identity, commit signing, SSH key, GitHub account
 - GitHub pull requests and issues

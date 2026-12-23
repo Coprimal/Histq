@@ -4,6 +4,25 @@ All notable changes to Histq are listed here. `scripts/publish-release.sh` uses 
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-21
+
+### Added
+- Histq is now also available for Windows 11 (x64 and ARM64), in the same release.
+- The commit card shows the co-authors named in the commit message, with their avatars.
+- AI coding agents show their own logo as the avatar when they author or co-author a commit.
+- The list of loaded AI models can be filtered by typing part of a name.
+
+### Changed
+- Long lines now wrap by default in the diff and the file editor.
+- The commit card gives a long message more room, and Show More grows the card over the file list to read more of it.
+
+### Fixed
+- Fewer freezes: with many branches and tags (sidebar, command palette, graph reload), with very large file lists, while filtering files or typing in a conflict, and at launch.
+- Diffs keep the rows on screen in place when a long diff reloads or a comment box opens, and another file opens at its top.
+- Wrapped lines, including non-ASCII text, get the right row height without blocking the window.
+- The conflict editor's Output keeps its text after dead keys and input method typing.
+- The reaction button in a pull request description header is centered.
+
 ## [0.8.5] - 2026-12-10
 
 ### Added

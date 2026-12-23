@@ -4,6 +4,8 @@ All notable changes to Histq for Windows are listed here. Windows ships in the s
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-21
+
 ### Added
 - The first Windows release: a native WinUI 3 git client for Windows 11 (x64 and ARM64) that drives the Git for Windows you already have, with the same features as the macOS app.
 - A per-user installer for each architecture (`Histq-win-arm64-Setup.exe`, `Histq-win-x64-Setup.exe`, built with Velopack), and a portable zip per architecture.
