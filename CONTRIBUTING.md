@@ -28,6 +28,28 @@ validation. Pass it to every `xcodebuild` call on this project, including `-show
 Never pass `-derivedDataPath` to a local `xcodebuild`: the default DerivedData folder is the one Xcode uses, so a
 command-line build and Cmd-R in Xcode share one cache instead of building twice.
 
+## Cargo build cache
+
+The Rust core (`core/`) builds on an external SSD, never into a `target/` in the checkout. A repo-root
+`.cargo/config.toml` (gitignored, one per machine and per worktree) sets the folder for every build: `cargo test`,
+`cargo clippy`, rust-analyzer and the build scripts. Create it before the first cargo command:
+
+```sh
+cp .cargo/config.toml.example .cargo/config.toml   # set the volume path if it differs
+mkdir -p /Volumes/Thi2TB/cargo-target/Histq
+cargo metadata --no-deps --format-version 1 | jq -r .target_directory   # prints that folder
+```
+
+All worktrees share this folder, so build in one of them at a time. An environment `CARGO_TARGET_DIR` overrides the
+file: leave it unset. `rust-toolchain.toml` pins the Rust version, and rustup installs it on first use. The dev profile
+in the root `Cargo.toml` stays identical to the one in `~/.cargo/config.toml`; otherwise Cargo compiles each dependency
+twice.
+
+- **SSD unplugged:** builds fail, because `/Volumes` belongs to root and Cargo cannot create the folder. Nothing falls
+  back to the internal disk. Plug it in and run again; the cache stays valid.
+- **The SSD mounts as `Thi2TB 1`:** another volume has the same name. Eject that one, then mount the SSD again.
+- **Free space:** run `cargo sweep` in the repository root; it follows the same config.
+
 ## Signing
 
 Debug is signed with Developer ID like Release (team in `project.yml`), so Keychain items (the GitHub token, AI keys)

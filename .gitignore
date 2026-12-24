@@ -43,3 +43,8 @@ windows/**/bin/
 windows/**/obj/
 windows/**/TestResults/
 /docs
+
+# Rust: the config names this machine's SSD (copy .cargo/config.toml.example)
+.cargo/config.toml
+/target
+core/out/

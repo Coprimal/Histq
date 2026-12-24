@@ -1,0 +1,225 @@
+/*
+ * The C interface of Histq's shared core, for Swift and .NET. 64-bit little-endian only.
+ *
+ * MESSAGES. A message is a JSON object plus a section of raw bytes. File contents and git output never go into the
+ * JSON: a byte field there is [offset, length] and points into the byte section. A request names what it wants with its
+ * only key:
+ *
+ *   {"git.run": GIT}        final: {"exit_code":0,"stdout":[0,12],"stderr_tail":""}
+ *   {"git.stream": GIT}     items: {"stdout":[0,65536]} or {"stderr":[0,80]}, up to 64 KB each and cut anywhere;
+ *                                  output waits at most 5 ms for more to join it
+ *                           final: {"exit_code":0,"stderr_tail":""}
+ *   {"log.read": {"git": GIT, "order": "date" | "branch", "coloring": "branch" | "column"}}
+ *                           items: {"version":{"handle":7,"total":500,"complete":false}}, the first page while git
+ *                                  still runs and then the complete log; under 500 commits only the complete one
+ *                           final: {"total_us":1,"first_page_us":1,"index_us":1,"layout_us":1}; first_page_us is null
+ *                                  without a first page
+ *
+ *   GIT = {"program": "/usr/bin/git", "args": ["status"], "cwd": "/repo",
+ *          "env": {"PATH": "/usr/bin"},        the complete environment, nothing is inherited
+ *          "stop_mode": "interrupt" | "kill_tree",    how a cancel or timeout stops git; no "interrupt" on Windows
+ *          "stdin": [0, 5],                    optional
+ *          "timeout_ms": 5000,                 optional
+ *          "allowed_exit_codes": [0, 1],       optional, [0] when left out
+ *          "report_start": true}               optional: ask the host "process_started" first
+ *          "program" and "cwd" must be absolute paths.
+ *          For "log.read" the args come before "log", for -c options.
+ *
+ *   {"log.find": {"handle": 7, "hash": "<40 or 64 lowercase hex digits>"}}    only for hc_call
+ *                           reply: {"row":12}, or {"row":null} when the version has no such commit
+ *
+ * An unknown key is an error, so a misspelled option cannot go unnoticed.
+ *
+ * ERRORS. {"kind":"...","fields":{...}}. The kinds: "cancelled", "timeout", "launch_failed" {message},
+ * "host_failed" {cause}, "git_failed" {exit_code, stdout_tail, stderr_tail}, "invalid_message" {line, column} or
+ * {field}, "no_handle", "no_host", "panic" {at}, and any kind the host itself answers with. The core never puts an
+ * argument, an environment value or stdin into an error; but the two tails, the last 8 KB of each stream, are git's own
+ * text, which may quote its arguments.
+ *
+ * THREADS. Every function may be called from any thread, also from inside a callback. The core holds no lock while a
+ * callback runs. A callback must not throw, unwind or longjmp into the core. Never unload the library.
+ *
+ * MEMORY. What the host passes in is read only during the call. What a callback gets is valid only until it returns:
+ * copy it. The host frees only what hc_call wrote (hc_free) and the handles it was given (hc_release).
+ */
+#ifndef HISTQ_CORE_H
+#define HISTQ_CORE_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#if defined(__clang__)
+#pragma clang assume_nonnull begin
+#define HC_NULLABLE _Nullable
+/* Without it a callback written in main-actor code belongs to the main actor in Swift 6, and traps on our threads. */
+#define HC_SENDABLE __attribute__((swift_attr("@Sendable")))
+#else
+#define HC_NULLABLE
+#define HC_SENDABLE
+#endif
+
+/* Changes with every incompatible change of this file. Compare it with hc_abi_version() before any other call. */
+#define HC_ABI_VERSION 1
+
+/* What a function returns. */
+#define HC_OK 0
+/* hc_call: the reply holds the error. hc_log_rows: a bug in the core. */
+#define HC_FAILED 1
+/* A null, misaligned or repeated argument. */
+#define HC_BAD_ARGUMENT 2
+/* A handle that is unknown, released or of another type. */
+#define HC_NO_HANDLE 3
+#define HC_BUFFER_TOO_SMALL 4
+/* The window passes 4 GB: ask for fewer rows. */
+#define HC_TOO_LARGE 5
+
+/* The kinds of events. An op has any number of items and then exactly one of the other two. */
+#define HC_EVENT_ITEM 0
+#define HC_EVENT_DONE 1
+/* The message is an error. */
+#define HC_EVENT_FAILED 2
+
+typedef struct hc_message {
+    const uint8_t *HC_NULLABLE json; /* UTF-8, no terminating zero. A null pointer only with length 0. */
+    size_t json_len;
+    const uint8_t *HC_NULLABLE bytes; /* A null pointer only with length 0. */
+    size_t bytes_len;
+} hc_message;
+
+uint32_t hc_abi_version(void);
+
+/* {"hash":"...","clean":"...","rustc":"...","profile":"release"} with a terminating zero. The first three are "dev" in a
+ * build without the build script; "profile" is "debug" or "release". Static memory: never free it. */
+const char *hc_build_info(void);
+
+/* Runs a short request on this thread. Writes to `reply`, which the host frees with hc_free: with HC_OK the answer,
+ * with HC_FAILED the error. The old contents of `reply` are overwritten, not freed. A null `reply` gives
+ * HC_BAD_ARGUMENT and nothing runs. */
+int32_t hc_call(const hc_message *request, hc_message *reply);
+
+/* Frees what hc_call wrote to `reply` and empties it, so a second call does nothing. Null does nothing. */
+void hc_free(hc_message *HC_NULLABLE reply);
+
+/* Gets the events of one op, one after another, on threads of the core. `context` is the one given to hc_start. Return
+ * soon: once about 1 MB of output waits for the callback, git waits too, and a timeout is not noticed. */
+typedef void (*hc_event_callback)(void *HC_NULLABLE context, uint64_t op, int32_t kind, const hc_message *message);
+
+/* Starts an op and returns its id, which is never 0 and never used again.
+ *
+ * The first events, even the final one, can arrive BEFORE this function returns, so the callback must find its state
+ * through `context`, not through the id.
+ *
+ * With an id, exactly one final event comes: also for a request that cannot be read, after a cancel and after a panic.
+ * Nothing uses `context` after the final event returned; free it there.
+ *
+ * 0 means that the op did not start: `callback` is null or the system has no thread left. Then no event comes, and the
+ * host frees `context` itself. */
+uint64_t hc_start(const hc_message *request, hc_event_callback HC_NULLABLE callback HC_SENDABLE,
+                  void *HC_NULLABLE context);
+
+/* Asks an op to end, and returns at once. The final event still comes, once git is gone: "cancelled", or the result when
+ * the op had just finished. Any number of calls is fine, also for a finished or unknown op. */
+void hc_cancel(uint64_t op);
+
+/* Asks the host for something on behalf of an op. Runs on a thread of that op, which waits for the answer; so it never
+ * runs after the op's final event. `context` is the one given to hc_set_host, `op_context` the one given to hc_start
+ * (the id may not be known to the host yet, as with events). The message:
+ *
+ *   {"process_started":{"pid":123}}    The pid stays git's until the answer, also when git has already exited. An
+ *                                      exited git counts as started: answer with success. A failure kills git and
+ *                                      its children, and the op fails with "host_failed".
+ *
+ * Answer every request with hc_host_reply, from this callback or later from any thread. When the op is cancelled it no
+ * longer waits. Its final event then says that the host can drop what it still does for the op. */
+typedef void (*hc_host_callback)(void *HC_NULLABLE context, uint64_t request, uint64_t op,
+                                 void *HC_NULLABLE op_context, const hc_message *message);
+
+/* Sets the host's callback, once per process and before the first op that needs it; a second call gives
+ * HC_BAD_ARGUMENT. `context` must stay valid until the process ends. */
+int32_t hc_set_host(hc_host_callback HC_NULLABLE callback HC_SENDABLE, void *HC_NULLABLE context);
+
+/* Answers a request. `status` is HC_OK, or anything else for a failure, whose message is an error as above. Null is an
+ * empty message. An answer to an unknown, answered or cancelled request does nothing. */
+void hc_host_reply(uint64_t request, int32_t status, const hc_message *HC_NULLABLE message);
+
+/* Gives a handle back, and returns at once: the memory is freed on another thread. The host owns every handle an event
+ * brings, also when the op is cancelled or fails later. Releasing twice does nothing; a handle's number is never used
+ * again. */
+void hc_release(uint64_t handle);
+
+/*
+ * A window of graph rows, as hc_log_rows writes it:
+ *
+ *   hc_log_window                       at 0
+ *   hc_log_row[window.count]            at 24
+ *   hc_log_segment[window.segment_count]    behind the rows
+ *   texts and parent hashes             behind the segments, unaligned
+ *
+ * Every hc_range.start is a byte offset from the start of the buffer. All texts are UTF-8 from the repository: show
+ * them, never trust them.
+ */
+typedef struct hc_log_window {
+    uint64_t total;         /*  0  The rows of this version. */
+    uint32_t count;         /*  8  The rows in this window. */
+    uint32_t segment_count; /* 12 */
+    uint32_t lanes;         /* 16  The most lanes a row of this version draws in. */
+    uint32_t complete;      /* 20  0 for a first page, else 1. */
+} hc_log_window;            /* 24 bytes */
+
+typedef struct hc_range {
+    uint32_t start; /*  0 */
+    uint32_t count; /*  4  Bytes for a text, segments for `top` and `bottom`, hashes for `parents`. */
+} hc_range;         /*  8 bytes */
+
+typedef struct hc_log_row {
+    int64_t author_time;    /*   0  Unix seconds. */
+    int64_t committer_time; /*   8 */
+    uint8_t hash[32];       /*  16  Raw bytes; zero behind hash_len. */
+    hc_range parents;       /*  48  Raw hashes of hash_len bytes each, the first parent first. */
+    hc_range author_name;   /*  56 */
+    hc_range author_email;  /*  64 */
+    hc_range subject;       /*  72 */
+    hc_range top;           /*  80  The lines from the row's top edge to its center. */
+    hc_range bottom;        /*  88  The lines from the center to the bottom edge. */
+    uint32_t lane;          /*  96  The node's lane, 0 = leftmost. */
+    uint32_t width;         /* 100  The number of lanes this row draws in. */
+    uint32_t color;         /* 104  The node's palette index. */
+    uint32_t hash_len;      /* 108  20 or 32. */
+} hc_log_row;               /* 112 bytes */
+
+#define HC_SEGMENT_STRAIGHT 0 /* Stays in its lane. */
+#define HC_SEGMENT_BEND_IN 1  /* Top only: comes down lane `from` and bends into the node. */
+#define HC_SEGMENT_BEND_OUT 2 /* Bottom only: leaves the node and bends out to lane `to`. */
+
+typedef struct hc_log_segment {
+    uint32_t from;    /*  0  The lane at the upper end. */
+    uint32_t to;      /*  4  The lane at the lower end. */
+    int32_t owner;    /*  8  The row of the commit the line leaves from, -1 for a row that is no commit. */
+    uint8_t color;    /* 12  The palette index. */
+    uint8_t shape;    /* 13  HC_SEGMENT_... */
+    uint8_t dashed;   /* 14  0 or 1. */
+    uint8_t reserved; /* 15  0. */
+} hc_log_segment;     /* 16 bytes */
+
+_Static_assert(sizeof(hc_message) == 32, "hc_message");
+_Static_assert(sizeof(hc_log_window) == 24, "hc_log_window");
+_Static_assert(sizeof(hc_range) == 8, "hc_range");
+_Static_assert(sizeof(hc_log_row) == 112, "hc_log_row");
+_Static_assert(offsetof(hc_log_row, parents) == 48, "hc_log_row.parents");
+_Static_assert(offsetof(hc_log_row, lane) == 96, "hc_log_row.lane");
+_Static_assert(sizeof(hc_log_segment) == 16, "hc_log_segment");
+
+/* Copies up to `count` rows from row `first` into the host's `buffer`, which must be 8-byte aligned. A window beyond the
+ * end is cut, down to no rows at all: read hc_log_window.count.
+ *
+ * `needed` always gets the size of the window in bytes, 0 when there is an error. With HC_BUFFER_TOO_SMALL nothing was
+ * written: grow the buffer to `needed` and call again. A version never changes, so the second call fits. Keep the
+ * buffer for the next draw. 60 rows usually take 10 to 25 KB. `buffer` may be null when `capacity` is 0. */
+int32_t hc_log_rows(uint64_t handle, uint64_t first, uint32_t count, void *HC_NULLABLE buffer, size_t capacity,
+                    size_t *needed);
+
+#if defined(__clang__)
+#pragma clang assume_nonnull end
+#endif
+
+#endif
