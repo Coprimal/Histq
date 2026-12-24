@@ -48,3 +48,7 @@ windows/**/TestResults/
 .cargo/config.toml
 /target
 core/out/
+core/spike/dotnet/bin/
+core/spike/dotnet/obj/
+# Written by SwiftPM; Packages/HistqCore pins every dependency already.
+core/spike/swift/Package.resolved

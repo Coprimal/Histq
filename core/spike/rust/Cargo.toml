@@ -1,0 +1,16 @@
+[package]
+name = "histq-spike"
+description = "Throwaway ops for the go/no-go gate. Never shipped."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["staticlib", "cdylib", "lib"]
+
+[dependencies]
+histq-core = { path = "../../histq-core" }
+histq-ffi = { path = "../../histq-ffi" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"

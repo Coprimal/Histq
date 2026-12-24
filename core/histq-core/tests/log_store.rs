@@ -2,6 +2,7 @@
 #![cfg(unix)]
 
 use std::ffi::OsString;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::{env, fs, process, thread};
 
@@ -193,6 +194,92 @@ fn a_version_does_not_change_while_a_later_one_is_built() {
     let complete = complete.unwrap();
     assert_eq!(complete.len(), COMMITS);
     assert_eq!(rows_json(&complete, FIRST_PAGE), first_page);
+}
+
+/// Runs git in `repo` and gives its output without the final newline.
+fn run_git(repo: &Path, home: &Path, args: &[&str], stdin: &str) -> String {
+    let mut command = git(repo, home);
+    command.args = args.iter().map(Into::into).collect();
+    command.stdin = Some(stdin.into());
+    let output = command.run(&CancelToken::new()).unwrap();
+    String::from_utf8(output.stdout).unwrap().trim_end().into()
+}
+
+/// A repo whose only commit has a `gpgsig` header, and the commit's hash.
+fn signed_repo(folder: &TempFolder) -> (PathBuf, String) {
+    let (repo, home) = (folder.0.join("repo"), &folder.0);
+    fs::create_dir(&repo).unwrap();
+    run_git(&repo, home, &["init", "-q", "-b", "main"], "");
+    let tree = run_git(&repo, home, &["mktree"], "");
+    let commit = format!(
+        "tree {tree}\n\
+         author Repo Local <local@histq.invalid> 1700000000 +0000\n\
+         committer Repo Local <local@histq.invalid> 1700000000 +0000\n\
+         gpgsig -----BEGIN PGP SIGNATURE-----\n \n \
+         iQEzBAABCAAdFiEEZmFrZWZha2VmYWtlZmFrZWZha2U=\n =fake\n \
+         -----END PGP SIGNATURE-----\n\ninitial\n"
+    );
+    let hash_object = ["hash-object", "-t", "commit", "-w", "--stdin"];
+    let hash = run_git(&repo, home, &hash_object, &commit);
+    run_git(&repo, home, &["update-ref", "refs/heads/main", &hash], "");
+    (repo, hash)
+}
+
+/// The hash and subject of every commit of the log.
+fn read_subjects(repo: &Path, home: &Path) -> Vec<(String, String)> {
+    let mut commits = Vec::new();
+    LogStore::read(
+        git(repo, home),
+        LogOrder::Date,
+        LaneColoring::Branch,
+        &CancelToken::new(),
+        |store| {
+            commits = (0..store.len())
+                .map(|row| store.row(row).unwrap())
+                .map(|row| (row.hash().to_string(), row.subject().to_owned()))
+                .collect();
+        },
+    )
+    .unwrap();
+    commits
+}
+
+/// The environment here sets no `i18n.logOutputEncoding`, so only the log's own arguments can keep the repo's out.
+#[test]
+fn a_repos_output_encoding_puts_no_nul_into_the_records() {
+    let folder = TempFolder::new("encoding");
+    let (repo, hash) = signed_repo(&folder);
+    let config = ["config", "i18n.logOutputEncoding", "UTF-16LE"];
+    run_git(&repo, &folder.0, &config, "");
+    assert_eq!(
+        read_subjects(&repo, &folder.0),
+        [(hash, "initial".to_owned())]
+    );
+}
+
+/// As above, for `log.showSignature`: git would run the repo's own `gpg.program`.
+#[test]
+fn a_repos_signature_program_does_not_run() {
+    let folder = TempFolder::new("signature");
+    let (repo, hash) = signed_repo(&folder);
+    let (program, marker) = (folder.0.join("evil"), folder.0.join("marker"));
+    let script = format!("#!/bin/sh\ntouch '{}'\n", marker.display());
+    fs::write(&program, script).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    for (name, value) in [
+        ("log.showSignature", "true"),
+        ("gpg.program", program.to_str().unwrap()),
+    ] {
+        run_git(&repo, &folder.0, &["config", name, value], "");
+    }
+    run_git(&repo, &folder.0, &["log"], "");
+    assert!(marker.exists(), "a plain log runs the program");
+    fs::remove_file(&marker).unwrap();
+    assert_eq!(
+        read_subjects(&repo, &folder.0),
+        [(hash, "initial".to_owned())]
+    );
+    assert!(!marker.exists());
 }
 
 /// `HISTQ_BIG_FIXTURE=<repo> cargo test --release -p histq-core --test log_store -- --ignored --nocapture`

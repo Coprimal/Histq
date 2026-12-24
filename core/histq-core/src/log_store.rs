@@ -8,6 +8,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
+use std::ops::Deref;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -44,12 +45,17 @@ pub enum LaneColoring {
 
 /// The `git log` command, without the caller's own arguments. `--exclude` comes before `--all`, which it applies to:
 /// stash internals, notes, prefetched refs and a remote's HEAD never become rows. `-z` ends every record with NUL,
-/// which git cannot emit inside a name or message, so no commit text can start a record. The fields are separated by
-/// `\x1f`, which git does not escape: the fixed-format fields come first and the body last, so a stray `\x1f` cannot
-/// shift the hash, parents or dates.
-pub fn log_arguments(order: LogOrder) -> [&'static str; 9] {
+/// which git cannot emit inside a name or message in UTF-8, so no commit text can start a record. The fields are
+/// separated by `\x1f`, which git does not escape: the fixed-format fields come first and the body last, so a stray
+/// `\x1f` cannot shift the hash, parents or dates.
+///
+/// Two options keep a repository's own config out, whatever environment the caller sends: `log.showSignature` would run
+/// its `gpg.program`, and an `i18n.logOutputEncoding` such as UTF-16 would put NULs inside the records.
+pub fn log_arguments(order: LogOrder) -> [&'static str; 11] {
     [
         "log",
+        "--no-show-signature",
+        "--encoding=UTF-8",
         "-z",
         "--exclude=refs/stash",
         "--exclude=refs/notes/*",
@@ -194,32 +200,23 @@ impl LogStore {
     /// Runs `git log` with `git` (its `args` come first, e.g. `-c` options) and hands each version to `publish`: the
     /// first page while git still runs, then the complete log. A log shorter than a page has only the second.
     pub fn read(
-        mut git: GitCommand,
+        git: GitCommand,
         order: LogOrder,
         coloring: LaneColoring,
         cancel: &CancelToken,
         publish: impl FnMut(LogStore),
     ) -> Result<LogTimings, GitError> {
-        git.args
-            .extend(log_arguments(order).iter().map(|&argument| argument.into()));
         let mut reader = Reader {
             start: Instant::now(),
             publish,
             timings: LogTimings::default(),
-            pending: Vec::new(),
-            chunk: CommitChunk::default(),
-            names: NameIds::default(),
             chunks: Chunks::default(),
             rows: Vec::new(),
             index: HashIndex::default(),
             layout: Layout::new(coloring),
         };
-        git.stream(cancel, |source, bytes| {
-            if source == Source::Stdout {
-                reader.feed(bytes);
-            }
-        })?;
-        Ok(reader.finish())
+        let last = parse_log(git, order, cancel, |chunk| reader.chunk(chunk))?;
+        Ok(reader.finish(last))
     }
 
     fn version(&self) -> &Version {
@@ -249,9 +246,8 @@ impl LogStore {
         let version = self.version();
         let (chunk, at) = version.chunks.locate(row)?;
         Some(LogRow {
-            commits: &version.chunks.commits[chunk],
+            commit: version.chunks.commits[chunk].commit(at),
             graph: &version.rows[chunk],
-            at,
         })
     }
 
@@ -262,15 +258,14 @@ impl LogStore {
     }
 }
 
-/// One commit with its graph row, borrowed from a `LogStore`. The texts come from the repository and are untrusted.
+/// One commit. The texts come from the repository and are untrusted.
 #[derive(Clone, Copy)]
-pub struct LogRow<'a> {
+pub struct Commit<'a> {
     commits: &'a CommitChunk,
-    graph: &'a RowChunk,
     at: usize,
 }
 
-impl<'a> LogRow<'a> {
+impl<'a> Commit<'a> {
     pub fn hash(&self) -> Oid {
         self.commits.hash(self.at)
     }
@@ -317,6 +312,28 @@ impl<'a> LogRow<'a> {
         &self.commits.text[subject as usize..body as usize]
     }
 
+    /// Author name and email, committer name and email, as indices into `CommitChunk::names`.
+    pub fn people(&self) -> [u16; 4] {
+        self.commits.people[self.at]
+    }
+}
+
+/// One commit with its graph row, borrowed from a `LogStore`.
+#[derive(Clone, Copy)]
+pub struct LogRow<'a> {
+    commit: Commit<'a>,
+    graph: &'a RowChunk,
+}
+
+impl<'a> Deref for LogRow<'a> {
+    type Target = Commit<'a>;
+
+    fn deref(&self) -> &Commit<'a> {
+        &self.commit
+    }
+}
+
+impl<'a> LogRow<'a> {
     /// The node's lane, 0 = leftmost.
     pub fn lane(&self) -> u32 {
         self.graph.rows[self.at].lane
@@ -347,7 +364,7 @@ impl<'a> LogRow<'a> {
 
 /// The commits of consecutive rows, one entry per commit in each list.
 #[derive(Default)]
-struct CommitChunk {
+pub struct CommitChunk {
     /// Bytes per hash: 20 or 32.
     hash_len: usize,
     hashes: Vec<u8>,
@@ -372,8 +389,25 @@ fn start(ends: &[u32], at: usize) -> usize {
 }
 
 impl CommitChunk {
-    fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.times.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn commits(&self) -> impl ExactSizeIterator<Item = Commit<'_>> {
+        (0..self.len()).map(|at| self.commit(at))
+    }
+
+    /// The different names and emails of these commits; `Commit::people` has their indices.
+    pub fn names(&self) -> impl ExactSizeIterator<Item = &str> {
+        (0..self.name_ends.len()).map(|id| self.name_at(id as u16))
+    }
+
+    fn commit(&self, at: usize) -> Commit<'_> {
+        Commit { commits: self, at }
     }
 
     fn hash(&self, at: usize) -> Oid {
@@ -427,7 +461,7 @@ impl CommitChunk {
         ) else {
             return;
         };
-        if self.len() == 0 {
+        if self.is_empty() {
             self.hash_len = hash.as_bytes().len();
         }
         // A repository has hashes of one length.
@@ -629,28 +663,29 @@ impl HashIndex {
 
 // MARK: - Graph
 
-/// The graph rows of one `CommitChunk`.
+/// The graph rows of consecutive commits.
 #[derive(Default)]
-struct RowChunk {
-    rows: Vec<GraphRow>,
+pub struct RowChunk {
+    pub rows: Vec<GraphRow>,
     /// The segments of all halves. On a straight stretch equal halves of neighbouring rows are the same ones.
-    segments: Vec<GraphSegment>,
+    pub segments: Vec<GraphSegment>,
 }
 
+/// `LogRow` has what the fields mean.
 #[derive(Clone, Copy)]
-struct GraphRow {
-    lane: u32,
-    width: u32,
-    top: Half,
-    bottom: Half,
-    color: u8,
+pub struct GraphRow {
+    pub lane: u32,
+    pub width: u32,
+    pub top: Half,
+    pub bottom: Half,
+    pub color: u8,
 }
 
 /// A range of `RowChunk::segments`.
 #[derive(Clone, Copy, Default)]
-struct Half {
-    from: u32,
-    to: u32,
+pub struct Half {
+    pub from: u32,
+    pub to: u32,
 }
 
 impl RowChunk {
@@ -706,7 +741,7 @@ impl Lane {
 ///
 /// A parent that never gets a row (shallow history, a dropped record) keeps its lane open to the end; a duplicate hash
 /// is laid out as a new tip.
-struct Layout {
+pub struct Layout {
     lanes: Vec<Option<Lane>>,
     coloring: LaneColoring,
     /// The next color `LaneColoring::Branch` hands out.
@@ -722,7 +757,7 @@ struct Layout {
 }
 
 impl Layout {
-    fn new(coloring: LaneColoring) -> Self {
+    pub fn new(coloring: LaneColoring) -> Self {
         Self {
             lanes: Vec::new(),
             coloring,
@@ -735,12 +770,18 @@ impl Layout {
         }
     }
 
-    fn chunk(&mut self, commits: &CommitChunk) -> RowChunk {
+    /// The rows of the next `count` commits, in the log's order: `hash` and `parents` give those of the nth.
+    pub fn append<P: Iterator<Item = Oid>>(
+        &mut self,
+        count: usize,
+        hash: impl Fn(usize) -> Oid,
+        parents: impl Fn(usize) -> P,
+    ) -> RowChunk {
         let mut chunk = RowChunk::default();
-        chunk.rows.reserve_exact(commits.len());
-        chunk.segments.reserve(commits.len());
-        for at in 0..commits.len() {
-            let row = self.place(commits.hash(at), commits.parents(at), &mut chunk);
+        chunk.rows.reserve_exact(count);
+        chunk.segments.reserve(count);
+        for at in 0..count {
+            let row = self.place(hash(at), parents(at), &mut chunk);
             chunk.rows.push(row);
         }
         chunk.segments.shrink_to_fit();
@@ -886,24 +927,58 @@ impl Layout {
 
 // MARK: - Reading
 
-/// Turns git's output into versions.
-struct Reader<P> {
-    start: Instant,
-    publish: P,
-    timings: LogTimings,
+/// Runs `git log` as `LogStore::read` does and hands its commits to `publish` as git writes them, the first `FIRST_PAGE`
+/// early. For a caller that keeps the commits itself: they are not indexed or laid out.
+pub fn read_commits(
+    git: GitCommand,
+    order: LogOrder,
+    cancel: &CancelToken,
+    mut publish: impl FnMut(CommitChunk),
+) -> Result<(), GitError> {
+    let last = parse_log(git, order, cancel, &mut publish)?;
+    if !last.is_empty() {
+        publish(last);
+    }
+    Ok(())
+}
+
+/// Hands every full chunk to `full` while git runs, and returns the last one, which may be empty.
+fn parse_log(
+    mut git: GitCommand,
+    order: LogOrder,
+    cancel: &CancelToken,
+    full: impl FnMut(CommitChunk),
+) -> Result<CommitChunk, GitError> {
+    git.args
+        .extend(log_arguments(order).iter().map(|&argument| argument.into()));
+    let mut parser = Parser {
+        pending: Vec::new(),
+        chunk: CommitChunk::default(),
+        names: NameIds::default(),
+        chunk_rows: FIRST_PAGE,
+        full,
+    };
+    git.stream(cancel, |source, bytes| {
+        if source == Source::Stdout {
+            parser.feed(bytes);
+        }
+    })?;
+    Ok(parser.finish())
+}
+
+/// Turns git's output into chunks of commits.
+struct Parser<F> {
     /// The start of a record whose end has not come yet.
     pending: Vec<u8>,
     /// The chunk being filled, and its names.
     chunk: CommitChunk,
     names: NameIds,
-    /// What the versions are made of.
-    chunks: Chunks,
-    rows: Vec<Arc<RowChunk>>,
-    index: HashIndex,
-    layout: Layout,
+    /// The most rows of the chunk being filled: a page for the first one.
+    chunk_rows: usize,
+    full: F,
 }
 
-impl<P: FnMut(LogStore)> Reader<P> {
+impl<F: FnMut(CommitChunk)> Parser<F> {
     fn feed(&mut self, mut bytes: &[u8]) {
         while let Some(end) = bytes.iter().position(|&byte| byte == 0) {
             if self.pending.is_empty() {
@@ -925,31 +1000,62 @@ impl<P: FnMut(LogStore)> Reader<P> {
 
     fn record(&mut self, record: &[u8]) {
         self.chunk.push(record, &mut self.names);
-        let first = self.chunks.len == 0;
-        if self
-            .chunk
-            .is_full(if first { FIRST_PAGE } else { CHUNK_ROWS })
-        {
-            self.seal();
-            if first {
-                let version = self.version(self.index.clone(), false);
-                self.timings.first_page = Some(self.start.elapsed());
-                (self.publish)(version);
-            }
+        if self.chunk.is_full(self.chunk_rows) {
+            self.chunk_rows = CHUNK_ROWS;
+            let chunk = self.take_chunk();
+            (self.full)(chunk);
         }
     }
 
-    /// Indexes and lays out the filled chunk. It never changes again.
-    fn seal(&mut self) {
+    fn take_chunk(&mut self) -> CommitChunk {
         let mut chunk = std::mem::take(&mut self.chunk);
         self.names.clear();
         chunk.shrink();
+        chunk
+    }
+
+    fn finish(mut self) -> CommitChunk {
+        let last = std::mem::take(&mut self.pending);
+        self.chunk.push(&last, &mut self.names);
+        self.take_chunk()
+    }
+}
+
+/// Turns the chunks into versions.
+struct Reader<P> {
+    start: Instant,
+    publish: P,
+    timings: LogTimings,
+    /// What the versions are made of.
+    chunks: Chunks,
+    rows: Vec<Arc<RowChunk>>,
+    index: HashIndex,
+    layout: Layout,
+}
+
+impl<P: FnMut(LogStore)> Reader<P> {
+    /// Takes a chunk while git still runs; the first one is published.
+    fn chunk(&mut self, chunk: CommitChunk) {
+        let first = self.chunks.len == 0;
+        self.add(chunk);
+        if first {
+            let version = self.version(self.index.clone(), false);
+            self.timings.first_page = Some(self.start.elapsed());
+            (self.publish)(version);
+        }
+    }
+
+    /// Indexes and lays out a chunk.
+    fn add(&mut self, chunk: CommitChunk) {
         let chunk = Arc::new(chunk);
         self.chunks.push(chunk.clone());
         let start = Instant::now();
         self.index.add_last(&self.chunks);
         let indexed = Instant::now();
-        self.rows.push(Arc::new(self.layout.chunk(&chunk)));
+        let rows = self
+            .layout
+            .append(chunk.len(), |at| chunk.hash(at), |at| chunk.parents(at));
+        self.rows.push(Arc::new(rows));
         self.timings.index += indexed - start;
         self.timings.layout += indexed.elapsed();
     }
@@ -964,11 +1070,9 @@ impl<P: FnMut(LogStore)> Reader<P> {
         })))
     }
 
-    fn finish(mut self) -> LogTimings {
-        let last = std::mem::take(&mut self.pending);
-        self.chunk.push(&last, &mut self.names);
-        if self.chunk.len() > 0 {
-            self.seal();
+    fn finish(mut self, last: CommitChunk) -> LogTimings {
+        if !last.is_empty() {
+            self.add(last);
         }
         let index = std::mem::take(&mut self.index);
         let version = self.version(index, true);

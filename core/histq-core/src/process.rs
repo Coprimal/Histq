@@ -20,6 +20,17 @@ const INTERRUPT_GRACE: Duration = Duration::from_secs(3);
 /// hold them for hours.
 const EOF_GRACE: Duration = Duration::from_secs(2);
 const READ_BYTES: usize = 64 * 1024;
+/// How long a reader lets the pipe fill after a small read that came at once. Git writes a log commit by commit, and
+/// spends a quarter more CPU time when every write wakes a reader. macOS takes about 300 us for it, in which a log writes
+/// 12 KB. None on Windows: a pipe holds 4 KB there, which git fills long before a sleep ends.
+const READ_PAUSE: Duration = Duration::from_micros(if cfg!(windows) { 0 } else { 200 });
+/// After a read of this size there is no pause: git fills the pipe fast enough. More than the 12 KB of a log, or only
+/// every second read would get a pause.
+const SMALL_READ: usize = 16 * 1024;
+/// macOS stretches the sleeps of a background app to 2 to 13 ms, while git waits at a full pipe. After a pause longer
+/// than this, the next one comes `LATE_PAUSE_GAP` times its length later.
+const LATE_PAUSE: Duration = Duration::from_millis(1);
+const LATE_PAUSE_GAP: u32 = 20;
 /// Output reads waiting for the caller. A slow caller slows git down instead of growing the memory.
 const QUEUED_READS: usize = 16;
 /// The most reads that can still bring output of git itself once its exit was seen: the queued ones, and for each pipe
@@ -463,10 +474,23 @@ impl Drop for Run<'_> {
 
 fn read_all(mut pipe: sys::Reader, source: Source, sender: &SyncSender<Event>) {
     let mut buffer = vec![0; READ_BYTES];
+    let mut asked = Instant::now();
+    let mut next_pause = asked;
     while let Ok(count @ 1..) = pipe.read(&mut buffer) {
+        let is_burst = count < SMALL_READ && asked.elapsed() < READ_PAUSE;
         let output = Event::Output(source, buffer[..count].to_vec());
         if sender.send(output).is_err() {
             return;
+        }
+        asked = Instant::now();
+        // Only here, with nothing in hand: what was read is on its way, and `READS_LEFT_AT_EXIT` stays right.
+        if is_burst && asked >= next_pause {
+            thread::sleep(READ_PAUSE);
+            let paused = asked.elapsed();
+            asked += paused;
+            if paused > LATE_PAUSE {
+                next_pause = asked + paused * LATE_PAUSE_GAP;
+            }
         }
     }
     let _ = sender.send(Event::Eof);
@@ -888,11 +912,16 @@ mod sys {
     use std::io::{self, PipeReader, PipeWriter, Read, Write};
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::os::windows::process::CommandExt;
-    use std::ptr::null;
-    use std::sync::OnceLock;
+    use std::ptr::{null, null_mut};
+    use std::sync::{Mutex, OnceLock};
     use std::thread::{self, JoinHandle};
     use std::time::Duration;
-    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
+    use windows_sys::Win32::Foundation::{FILETIME, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
     use windows_sys::Win32::System::IO::CancelSynchronousIo;
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
@@ -900,9 +929,13 @@ mod sys {
         SetInformationJobObject, TerminateJobObject,
     };
     use windows_sys::Win32::System::Threading::{
-        CREATE_NO_WINDOW, CREATE_SUSPENDED, GetExitCodeProcess, INFINITE, TerminateProcess,
-        WaitForSingleObject,
+        CREATE_NO_WINDOW, CREATE_SUSPENDED, GetExitCodeProcess, GetProcessTimes, INFINITE,
+        OpenProcess, PROCESS_BASIC_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
     };
+
+    /// The most snapshots one `kill_tree` takes. Two are enough unless a process starts another during the walk.
+    const MAX_WALKS: usize = 8;
 
     // Resumes every thread of a process. `std` does not give out the main thread's handle that `ResumeThread` needs.
     #[link(name = "ntdll", kind = "raw-dylib")]
@@ -912,11 +945,13 @@ mod sys {
 
     /// Git starts suspended and enters its own job only in `proceed`, after the host's hook: Windows refuses to put a
     /// process that already has a job into a host job that holds other processes, while a new job can always nest in
-    /// the host's. As git cannot run before that, none of its children escapes either job.
+    /// the host's. As git cannot run before that, a child is outside the jobs only when it was started to leave them.
     pub struct Process {
         pid: u32,
         handle: OwnedHandle,
         job: OnceLock<OwnedHandle>,
+        /// What `kill_tree` found. Kept for its second call, which then also finds the late children of these.
+        descendants: Mutex<Vec<Descendant>>,
     }
 
     impl Process {
@@ -946,9 +981,17 @@ mod sys {
                 )
             })?;
             // SAFETY: both handles are open.
-            check(unsafe {
+            let assigned = check(unsafe {
                 AssignProcessToJobObject(job.as_raw_handle(), self.handle.as_raw_handle())
-            })?;
+            });
+            if let Err(error) = assigned {
+                // A git that something ended or let run before the hook answered was still started. It has no job.
+                // SAFETY: the handle is open.
+                return match unsafe { WaitForSingleObject(self.handle.as_raw_handle(), 0) } {
+                    WAIT_OBJECT_0 => Ok(()),
+                    _ => Err(error),
+                };
+            }
             let _ = self.job.set(job);
             // SAFETY: the handle is open.
             if unsafe { NtResumeProcess(self.handle.as_raw_handle()) } < 0 {
@@ -957,13 +1000,51 @@ mod sys {
             Ok(())
         }
 
+        /// Ends what descends from git by parent links, then what is left in the job. The links come first, because a
+        /// process that left the job (MSYS starts its children so) is lost once its parent is gone.
         pub fn kill_tree(&self) {
+            let mut descendants = super::lock(&self.descendants);
+            for walk in 0..MAX_WALKS {
+                let known = descendants.len();
+                self.find_descendants(&mut descendants);
+                if walk > 0 && descendants.len() == known {
+                    break;
+                }
+                // Parents first, so that none can replace a child. The next walk finds what one started until now.
+                terminate(&self.handle);
+                for descendant in descendants.iter() {
+                    terminate(&descendant.handle);
+                }
+            }
             if let Some(job) = self.job.get() {
                 // SAFETY: the handle is open.
                 unsafe { TerminateJobObject(job.as_raw_handle(), 1) };
             }
-            // SAFETY: the handle is open.
-            unsafe { TerminateProcess(self.handle.as_raw_handle(), 1) };
+        }
+
+        /// Adds the descendants of git that are not in `found` yet, each one after its parent.
+        fn find_descendants(&self, found: &mut Vec<Descendant>) {
+            let Some(git_created) = creation_time(&self.handle) else {
+                return;
+            };
+            let processes = pids_and_parents();
+            let (mut parent, mut parent_created) = (self.pid, git_created);
+            let mut next = 0;
+            loop {
+                for &(pid, parent_pid) in &processes {
+                    if parent_pid == parent
+                        && !found.iter().any(|known| known.pid == pid)
+                        && let Some(child) = Descendant::open(pid, parent, parent_created)
+                    {
+                        found.push(child);
+                    }
+                }
+                let Some(descendant) = found.get(next) else {
+                    return;
+                };
+                (parent, parent_created) = (descendant.pid, descendant.created);
+                next += 1;
+            }
         }
 
         pub fn wait_for_exit(&self) {
@@ -979,6 +1060,88 @@ mod sys {
             unsafe { GetExitCodeProcess(self.handle.as_raw_handle(), &raw mut code) };
             ExitStatus::Code(code.cast_signed())
         }
+    }
+
+    /// A process that git or another descendant started. The open handle keeps its pid from being reused.
+    struct Descendant {
+        pid: u32,
+        created: u64,
+        handle: OwnedHandle,
+    }
+
+    impl Descendant {
+        /// `None` unless `pid` is a child of `parent`, whose handle the caller holds. Checked on the opened process:
+        /// since the snapshot its pid may have gone to another one, and `parent` may be the reused pid of an older one.
+        fn open(pid: u32, parent: u32, parent_created: u64) -> Option<Self> {
+            let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE;
+            // SAFETY: passes no memory.
+            let handle = unsafe { OpenProcess(access, 0, pid) };
+            if handle.is_null() {
+                return None;
+            }
+            // SAFETY: a new handle that nothing else owns.
+            let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+            let created = creation_time(&handle)?;
+            let is_child = parent_pid(&handle)? == parent as usize && created > parent_created;
+            is_child.then_some(Self {
+                pid,
+                created,
+                handle,
+            })
+        }
+    }
+
+    fn terminate(process: &OwnedHandle) {
+        // SAFETY: the handle is open.
+        unsafe { TerminateProcess(process.as_raw_handle(), 1) };
+    }
+
+    fn creation_time(process: &OwnedHandle) -> Option<u64> {
+        let mut times = [FILETIME::default(); 4];
+        let [created, exited, kernel, user] = &mut times;
+        // SAFETY: the handle is open and the four places are valid for the call.
+        check(unsafe { GetProcessTimes(process.as_raw_handle(), created, exited, kernel, user) })
+            .ok()?;
+        Some(u64::from(created.dwHighDateTime) << 32 | u64::from(created.dwLowDateTime))
+    }
+
+    fn parent_pid(process: &OwnedHandle) -> Option<usize> {
+        let mut info = PROCESS_BASIC_INFORMATION::default();
+        // SAFETY: the handle is open; `info` has the type of this information class and the given size.
+        let status = unsafe {
+            NtQueryInformationProcess(
+                process.as_raw_handle(),
+                ProcessBasicInformation,
+                (&raw mut info).cast(),
+                size_of_val(&info) as u32,
+                null_mut(),
+            )
+        };
+        (status >= 0).then_some(info.InheritedFromUniqueProcessId)
+    }
+
+    /// Every process with the pid of its parent, which may be long gone; empty when Windows gives no snapshot.
+    fn pids_and_parents() -> Vec<(u32, u32)> {
+        let mut processes = Vec::new();
+        // SAFETY: passes no memory.
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snapshot == INVALID_HANDLE_VALUE {
+            return processes;
+        }
+        // SAFETY: a new handle that nothing else owns.
+        let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: the snapshot is open, and `entry` is valid and has its size set.
+        let mut more = unsafe { Process32FirstW(snapshot.as_raw_handle(), &raw mut entry) };
+        while more != 0 {
+            processes.push((entry.th32ProcessID, entry.th32ParentProcessID));
+            // SAFETY: as above.
+            more = unsafe { Process32NextW(snapshot.as_raw_handle(), &raw mut entry) };
+        }
+        processes
     }
 
     fn check(result: i32) -> io::Result<()> {
@@ -1049,6 +1212,7 @@ mod sys {
                 pid: child.id(),
                 handle: child.into(),
                 job: OnceLock::new(),
+                descendants: Mutex::default(),
             },
         )
     }

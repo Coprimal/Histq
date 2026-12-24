@@ -23,6 +23,9 @@
  *          "allowed_exit_codes": [0, 1],       optional, [0] when left out
  *          "report_start": true}               optional: ask the host "process_started" first
  *          "program" and "cwd" must be absolute paths.
+ *          "env" is also what keeps a downloaded repository from running its own programs. For a read, send the whole
+ *          read environment (GitInvocation builds it: core.fsmonitor=false, core.hooksPath=/dev/null, no external diff,
+ *          no filter or diff driver, no transport): "git.run" and "git.stream" add nothing to it.
  *          For "log.read" the args come before "log", for -c options.
  *
  *   {"log.find": {"handle": 7, "hash": "<40 or 64 lowercase hex digits>"}}    only for hc_call

@@ -1,0 +1,124 @@
+{
+  "runs": 3,
+  "S1": {
+    "what": "Rust static library, dylib and Windows DLLs built on this Mac",
+    "limits": {
+      "outputs_linked_exactly": 4,
+      "machine_arm64_exactly": "0xAA64",
+      "machine_x64_exactly": "0x8664",
+      "vc_runtime_imports_exactly": 0,
+      "missing_exports_exactly": 0
+    },
+    "if_it_fails": "install Rust in a Windows VM and build the DLL there; that fails too: STOP"
+  },
+  "S2": {
+    "what": "git log of 1M commits: stream, parse, index, layout",
+    "run_limit_min": 10,
+    "limits": {
+      "commits_exactly": 1000000,
+      "total_ratio_max": 1.10,
+      "index_layout_ms_max": 860,
+      "small_commits_exactly": 50000,
+      "small_total_ms_below": 2000,
+      "rows_equal_exactly": true
+    },
+    "if_it_fails": "fix once, re-measure, then STOP"
+  },
+  "S3": {
+    "what": "peak memory of S2's process",
+    "run_limit_min": 10,
+    "limits": {
+      "peak_ratio_max": 1.10
+    },
+    "if_it_fails": "compact the store once, then STOP"
+  },
+  "S4": {
+    "what": "read a 60-row window at 10,000 random offsets, finished and while the rest streams in",
+    "run_limit_min": 10,
+    "limits": {
+      "reads_exactly": 10000,
+      "window_rows_exactly": 60,
+      "p95_ms_max": 1.0,
+      "first_page_changes_exactly": 0
+    },
+    "if_it_fails": "widen the packed layout, else STOP"
+  },
+  "S5": {
+    "what": "cancel git with a background child, 1,000 times per stop mode",
+    "run_limit_min": 30,
+    "limits": {
+      "rounds_exactly": 1000,
+      "hangs_exactly": 0,
+      "wrong_errors_exactly": 0,
+      "left_exactly": 0,
+      "interrupt_ms_max": 3500,
+      "kill_tree_ms_max": 5000
+    },
+    "if_it_fails": "STOP: no safe async boundary"
+  },
+  "S6": {
+    "what": "Windows: kill the host during a git run; 1,000 git --version runs through onStarted",
+    "run_limit_min": 30,
+    "limits": {
+      "git_ran_exactly": true,
+      "left_exactly": 0,
+      "runs_exactly": 1000,
+      "reported_exactly": 1000,
+      "failed_exactly": 0,
+      "early_exits_above": 0
+    },
+    "if_it_fails": "create the Job Object in Rust, re-test, else STOP"
+  },
+  "S7": {
+    "what": "host HTTP transport: a paged read, an AI stream cancelled midway, 10,000 token callbacks",
+    "run_limit_min": 5,
+    "limits": {
+      "results_equal_exactly": true,
+      "requests_equal_exactly": true,
+      "native_cancel_exactly": true,
+      "stream_stopped_exactly": true,
+      "token_callbacks_exactly": 10000,
+      "leaked_exactly": 0
+    },
+    "if_it_fails": "STOP and ask: a loopback server would change the oracle"
+  },
+  "S8": {
+    "what": "per-line syntax scan of the 2 MB Big.swift through the FFI",
+    "run_limit_min": 5,
+    "limits": {
+      "time_ratio_max": 1.2,
+      "results_equal_exactly": true
+    },
+    "if_it_fails": "not a stop: batch the scan"
+  },
+  "S9": {
+    "what": "1M commits as records, hashes and parents sent back to the layout",
+    "run_limit_min": 10,
+    "limits": {
+      "commits_exactly": 1000000,
+      "total_ratio_max": 1.25,
+      "results_equal_exactly": true
+    },
+    "if_it_fails": "not a stop: phases 10 to 13 become one unit, merged to main only together"
+  },
+  "S10": {
+    "what": "a 1M-line git stream from the Rust runner into today's parser",
+    "run_limit_min": 10,
+    "limits": {
+      "lines_exactly": 1000000,
+      "total_ratio_max": 1.1,
+      "results_equal_exactly": true
+    },
+    "if_it_fails": "not a stop: larger batches; still over: phases 8 to 13 become one unit, merged to main only together"
+  },
+  "S11": {
+    "what": "100,000 echo calls of about 200 bytes",
+    "run_limit_min": 5,
+    "limits": {
+      "calls_exactly": 100000,
+      "message_bytes_exactly": 200,
+      "p95_us_max": 50
+    },
+    "if_it_fails": "not a stop: only batched calls, and M8's window model needs a new design"
+  }
+}
