@@ -43,6 +43,25 @@ public sealed class HeadReach
         _words = history.Ask("""{"graph.head_reach":{}}"""u8, reply => reply.Array<ulong>());
     }
 
+    private HeadReach(int count, ulong[] words)
+    {
+        Count = count;
+        _words = words;
+    }
+
+    /// <summary>The same for the commits of <paramref name="log"/>.</summary>
+    public static HeadReach Of(RepoSnapshot log, string? head, CancellationToken ct = default) =>
+        log.Store is { } store ? Of(store, head, ct) : new HeadReach(log.Commits, log.CommitIndex, head, ct);
+
+    internal static HeadReach Of(LogStore log, string? head, CancellationToken ct) => new(
+        log.Count,
+        ct.IsCancellationRequested
+            ? new ulong[(log.Count + 63) >> 6]
+            : log.Ask(
+                id => CoreMessage.Request(
+                    "graph.head_reach", new { handle = id, tips = new[] { LogStore.HashOrNull(head) } }),
+                reply => reply.Array<ulong>()));
+
     /// <summary>Whether HEAD reaches <c>commits[index]</c>; false outside the log.</summary>
     public bool Contains(int index) =>
         index >= 0 && index < Count && ((_words[index >> 6] >> (index & 63)) & 1) != 0;

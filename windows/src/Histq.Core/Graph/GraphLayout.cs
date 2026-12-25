@@ -184,7 +184,7 @@ public sealed class GraphLayout
     {
         graph = NewGraph(CoreMessage.Request("graph.new", new
         {
-            coloring = coloring == Coloring.Column ? "column" : "branch",
+            coloring = coloring.CoreName,
             pinned = pinned ?? [],
             maxLanes = MaxLanes,
         }));
@@ -272,17 +272,21 @@ public sealed class GraphLayout
         CoreMessage.Request(name, new
         {
             handle = graph.Id,
-            rows = synthetic.Select(row => new
-            {
-                kind = row.Kind switch
-                {
-                    GraphSyntheticRowKind.Wip => "wip",
-                    GraphSyntheticRowKind.Stash => "stash",
-                    _ => "worktree_wip",
-                },
-                @base = row.Base,
-            }),
+            rows = synthetic.Select(PackedSynthetic.Of),
         }).Json;
+
+    /// <summary><c>SYNTHETIC</c> of histq_core.h.</summary>
+    internal sealed record PackedSynthetic(string Kind, string? Base)
+    {
+        public static PackedSynthetic Of(GraphSyntheticRow row) => new(
+            row.Kind switch
+            {
+                GraphSyntheticRowKind.Wip => "wip",
+                GraphSyntheticRowKind.Stash => "stash",
+                _ => "worktree_wip",
+            },
+            row.Base);
+    }
 
     private delegate void Reader(CoreView reply);
 
@@ -299,26 +303,21 @@ public sealed class GraphLayout
         }
         catch (CoreException error) when (error.Kind == "graph_too_wide")
         {
-            throw new GraphTooWideException(
-                CoreMessage.Decode<TooWideError>(Encoding.UTF8.GetBytes(error.Json)).Fields.Lanes);
+            throw GraphTooWideException.From(error);
         }
 
         GC.KeepAlive(graph);
     }
 
-    private sealed record TooWideError(TooWideFields Fields);
-
-    private sealed record TooWideFields(int Lanes);
-
     /// <summary><c>ROW</c> of histq_core.h.</summary>
-    private readonly record struct PackedRow(
+    internal readonly record struct PackedRow(
         int Lane, int Width, int Color, int Reserved, int TopStart, int TopCount, int BottomStart, int BottomCount)
     {
         public const int Size = 32;
     }
 
     /// <summary><c>PLACED</c> of histq_core.h.</summary>
-    private readonly record struct PackedPlaced(int List, int Number, int Above, int IsAtTop, PackedRow Row)
+    internal readonly record struct PackedPlaced(int List, int Number, int Above, int IsAtTop, PackedRow Row)
     {
         public const int Size = 48;
     }
@@ -370,7 +369,7 @@ public sealed class GraphLayout
     }
 
     /// <summary>Makes the rows of one reply, with one array for halves that are the same range of it.</summary>
-    private ref struct Halves(CoreView reply, GraphSegment[] last)
+    internal ref struct Halves(CoreView reply, GraphSegment[] last)
     {
         private readonly CoreView _reply = reply;
 
@@ -426,6 +425,14 @@ public sealed class GraphTooWideException(int lanes)
 {
     /// <summary>How many lanes the row would have needed.</summary>
     public int Lanes { get; } = lanes;
+
+    /// <summary>Of the core's "graph_too_wide".</summary>
+    internal static GraphTooWideException From(CoreException error) =>
+        new(CoreMessage.Decode<TooWide>(Encoding.UTF8.GetBytes(error.Json)).Fields.Lanes);
+
+    private sealed record TooWide(Fields Fields);
+
+    private sealed record Fields(int Lanes);
 }
 
 public static class GraphLayoutColoringExtensions
@@ -434,5 +441,8 @@ public static class GraphLayoutColoringExtensions
     {
         /// <summary>The palette size the indices cycle through.</summary>
         public int ColorCount => coloring == GraphLayout.Coloring.Branch ? 8 : 10;
+
+        /// <summary>As the core calls it.</summary>
+        internal string CoreName => coloring == GraphLayout.Coloring.Column ? "column" : "branch";
     }
 }

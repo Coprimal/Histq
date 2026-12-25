@@ -205,7 +205,8 @@ public sealed partial class GraphFooter : Grid
 
     /// <summary>The list's rows: All Authors, then the first <see cref="MaxRows"/> authors (most commits first) whose
     /// shown title or email holds the search's text (the filtered one alone while the list is being built), with
-    /// "Loading authors…", "No matching authors" or a "refine the search" line above.</summary>
+    /// "Loading authors…" (or that they could not be read), "No matching authors" or a "refine the search" line
+    /// above.</summary>
     private void Fill()
     {
         _searchDelay.Stop();
@@ -233,7 +234,8 @@ public sealed partial class GraphFooter : Grid
             rows.Add(new AuthorRow(candidate));
         }
 
-        string status = filter.Authors is null ? "Loading authors…"
+        string status = filter.DidListFail ? "The authors could not be read"
+            : filter.Authors is null ? "Loading authors…"
             : rows.Count == 1 && query.Length > 0 ? "No matching authors"
             : !more ? string.Empty
             : query.Length == 0 ? string.Create(CultureInfo.CurrentCulture,

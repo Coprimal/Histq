@@ -953,6 +953,72 @@ fn small_reloads_share_most_chunks_and_make_no_tiny_ones() {
     assert!(reload(&store, &longer).is_none(), "a SHA-256 commit");
 }
 
+// MARK: - The index
+
+/// The log of commits with these hashes, each the child of the next one, and how long its index took.
+fn read_hashes(folder: &TempFolder, hashes: &[String]) -> (LogStore, Duration) {
+    let records = hashes.iter().enumerate().map(|(row, hash)| {
+        let parent = hashes.get(row + 1).map_or("", String::as_str);
+        format!("{hash}\x1f{parent}\x1f1\x1f1\x1fAda\x1fa@b\x1fAda\x1fa@b\x1fCommit\x1f\0")
+    });
+    let file = folder.0.join("log");
+    fs::write(&file, records.collect::<String>()).unwrap();
+    let mut git = GitCommand::new("/bin/sh", &folder.0, StopMode::KillTree);
+    git.args = vec!["-c".into(), "exec /bin/cat \"$0\"".into(), file.into()];
+    let layout = || Ok::<_, ()>(input(LaneColoring::Branch));
+    let mut store = None;
+    let publish = |version| store = Some(version);
+    let timings = LogStore::read(git, &query(LogOrder::Date), layout, &never(), publish).unwrap();
+    (store.unwrap(), timings.index)
+}
+
+fn never() -> CancelToken {
+    CancelToken::new()
+}
+
+fn check_rows(store: &LogStore, hashes: &[String]) {
+    let find = |hash: &String| store.find(&Oid::from_hex(hash.as_bytes()).unwrap());
+    let rows: Vec<_> = hashes.iter().map(find).collect();
+    assert!(rows.into_iter().eq((0..hashes.len()).map(Some)));
+}
+
+/// A hostile repository can have such hashes made.
+#[test]
+#[cfg(unix)]
+fn hashes_with_the_same_low_bits_are_indexed_as_fast_as_others() {
+    let folder = TempFolder::new("low-bits");
+    // The first four bytes are a little-endian number: its low half is the same in all of the first ones, and different
+    // in the others.
+    let alike = (0..1 << 16).map(|row| format!("abcd{row:04x}{row:032x}"));
+    let others = (0..1 << 16).map(|row| format!("{row:04x}abcd{row:032x}"));
+    let [alike, others] = [alike.collect(), others.collect()].map(|hashes: Vec<_>| {
+        let times = [(); 3].map(|()| {
+            let (store, index) = read_hashes(&folder, &hashes);
+            let start = Instant::now();
+            check_rows(&store, &hashes);
+            index + start.elapsed()
+        });
+        times.into_iter().min().unwrap()
+    });
+    assert!(alike < others * 20, "{alike:?}, others {others:?}");
+}
+
+#[test]
+#[cfg(unix)]
+fn hashes_with_the_same_first_bytes_are_told_apart() {
+    let folder = TempFolder::new("first-bytes");
+    let hash = |row: usize| match row % 3 {
+        0 => format!("{row:040x}").chars().rev().collect(),
+        _ => format!("abcdef01{row:032x}"),
+    };
+    let hashes: Vec<String> = (1..=3000).map(hash).collect();
+    let (store, _) = read_hashes(&folder, &hashes);
+    check_rows(&store, &hashes);
+    let missing = format!("abcdef01{:032x}", 3001);
+    let missing = Oid::from_hex(missing.as_bytes()).unwrap();
+    assert_eq!(store.find(&missing), None);
+}
+
 // MARK: - The parents as rows
 
 /// Whether the version has them: then not even a cancelled call fails.
@@ -973,11 +1039,17 @@ fn check_parent_rows(store: &LogStore) -> *const i32 {
     let of = |log: &dyn Fn(usize) -> Vec<Option<usize>>| -> Vec<_> {
         (0..store.len()).map(log).collect()
     };
+    let has_none_over_the_end = || {
+        let mut over = [store.len(), store.len() + 1, usize::MAX].into_iter();
+        over.all(|row| History::parents(store, row).next().is_none())
+    };
     assert_eq!(of(&|row| History::parents(store, row).collect()), expected);
+    assert!(has_none_over_the_end());
     let parents = store.parent_rows(&CancelToken::new()).unwrap();
     assert_eq!(parents.count(), store.len());
     assert_eq!(of(&|row| parents.parents(row).collect()), expected);
     assert_eq!(of(&|row| History::parents(store, row).collect()), expected);
+    assert!(has_none_over_the_end());
     assert!(has_parent_rows(store));
     parents.parents.as_ptr()
 }

@@ -1,5 +1,7 @@
 // The Rust core (core/) as C# sees it: a short call, an op as a Task, and an op with items as an IAsyncEnumerable. The
 // contract is core/histq-ffi/include/histq_core.h; the Swift side is HistqCore's Interop/CoreBridge.swift.
+using System.Buffers;
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
@@ -60,30 +62,105 @@ public static partial class NativeCore
         }
     }
 
+    /// <summary>The same for a request about <paramref name="handle"/>, made of its number.</summary>
+    internal static T Call<T>(CoreHandle handle, Func<ulong, CoreMessage> request, Func<CoreView, T> read)
+    {
+        using var open = handle.Open();
+        return Call(request(open.Id), read);
+    }
+
+    /// <summary>Reads up to <paramref name="count"/> graph rows of the version <paramref name="log"/> from
+    /// <paramref name="first"/> on. <paramref name="read"/> gets the <c>hc_log_window</c>. It takes a second call when
+    /// that has more than <paramref name="size"/> bytes.</summary>
+    internal static unsafe T LogRows<T>(CoreHandle log, int first, int count, int size, Func<CoreView, T> read)
+    {
+        CheckAbi();
+        using var version = log.Open();
+        while (true)
+        {
+            // Numbers of 8 bytes, because the core wants the buffer aligned to them.
+            var buffer = ArrayPool<ulong>.Shared.Rent((size + 7) / 8);
+            try
+            {
+                int status;
+                nuint needed;
+                fixed (ulong* start = buffer)
+                {
+                    status = hc_log_rows(
+                        version.Id, (ulong)first, (uint)count, start, (nuint)buffer.Length * 8, &needed);
+                }
+
+                size = checked((int)needed);
+                if (status == Ok)
+                    return read(new CoreView([], MemoryMarshal.AsBytes(buffer.AsSpan())[..size]));
+                if (status != BufferTooSmall)
+                    throw new CoreException($"hc_log_rows gave {status}");
+            }
+            finally
+            {
+                ArrayPool<ulong>.Shared.Return(buffer);
+            }
+        }
+    }
+
     /// <summary>Runs one op to its final event, which comes once git and the like are gone. Cancelling
     /// <paramref name="ct"/> cancels the op, and then this throws <see cref="OperationCanceledException"/>.
     /// <paramref name="onItem"/> gets the items, all before this ends, also after a cancel;
     /// <paramref name="onHostRequest"/> what the core asks the host for the op. Both run on threads of the core, and what
     /// they throw ends the op and comes out here.</summary>
-    internal static async Task<CoreMessage> RunAsync(
+    internal static Task<CoreMessage> RunAsync(
         CoreMessage request, CancellationToken ct = default, Action<CoreView>? onItem = null,
-        Action<CoreView>? onHostRequest = null)
+        Action<CoreView>? onHostRequest = null) =>
+        RunAsync(request, message => message, ct, onItem, onHostRequest);
+
+    /// <summary>The same for an op that brings a handle: <paramref name="read"/> makes the value that owns it, also when
+    /// the token was cancelled or an item failed meanwhile. That value is then disposed, and the handle with it.
+    /// <paramref name="logLayout"/> answers "log_layout".</summary>
+    internal static async Task<T> RunAsync<T>(
+        CoreMessage request, Func<CoreMessage, T> read, CancellationToken ct = default,
+        Action<CoreView>? onItem = null, Action<CoreView>? onHostRequest = null, LogLayoutAnswer? logLayout = null)
     {
         ct.ThrowIfCancellationRequested();
         // Asynchronously: the caller must not go on on the core's thread.
-        var done = new TaskCompletionSource<CoreMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var op = Op.Start(request, onItem, onHostRequest, (message, error) =>
-        {
-            if (error is null)
-                done.SetResult(message!);
-            else
-                done.SetException(error);
-        });
+        var done = new TaskCompletionSource<(CoreMessage? Result, Exception? Error)>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var op = Op.Start(
+            request, onItem, onHostRequest, logLayout, (message, error) => done.SetResult((message, error)));
+        CoreMessage? result;
+        Exception? error;
         // A token cancelled since the check above cancels the op right here.
         using (ct.UnsafeRegister(static op => ((Op)op!).Cancel(), op))
         {
-            return await CancelFirstAsync(done.Task, ct).ConfigureAwait(false);
+            (result, error) = await done.Task.ConfigureAwait(false);
         }
+
+        T? value = default;
+        try
+        {
+            if (result is not null)
+                value = read(result);
+        }
+        catch (Exception failure)
+        {
+            error ??= failure;
+        }
+
+        // The cancel wins: the op may have finished or failed just before it, and the caller asked for it all the same.
+        if (error is null && !ct.IsCancellationRequested)
+            return value!;
+        (value as IDisposable)?.Dispose();
+        ct.ThrowIfCancellationRequested();
+        ExceptionDispatchInfo.Throw(error!);
+        return value!;
+    }
+
+    /// <summary>The same for a request about <paramref name="handle"/>, made of its number.</summary>
+    internal static async Task<T> RunAsync<T>(
+        CoreHandle handle, Func<ulong, CoreMessage> request, Func<CoreMessage, T> read, CancellationToken ct,
+        Action<CoreView>? onItem = null, Action<CoreView>? onHostRequest = null, LogLayoutAnswer? logLayout = null)
+    {
+        using var open = handle.Open();
+        return await RunAsync(request(open.Id), read, ct, onItem, onHostRequest, logLayout).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -91,13 +168,17 @@ public static partial class NativeCore
     /// core. The op starts on the first <c>MoveNextAsync</c>. Leaving the loop early cancels it, and so does cancelling
     /// <paramref name="ct"/> (or the enumerator's token), which throws <see cref="OperationCanceledException"/>; neither
     /// waits until git is gone. <paramref name="onItem"/> still gets the items that come after that, but then its writer
-    /// takes nothing more. <paramref name="onHostRequest"/> is as for <see cref="RunAsync"/>, and
-    /// <paramref name="mapError"/> makes the caller's error of the op's.
+    /// takes nothing more. An element that owns a handle and is not read gives it back once the garbage collector finds
+    /// it. <paramref name="onHostRequest"/> is as for
+    /// <see cref="RunAsync(CoreMessage, CancellationToken, Action{CoreView}, Action{CoreView})"/>,
+    /// <paramref name="logLayout"/> answers "log_layout", and <paramref name="mapError"/> makes the caller's error of the
+    /// op's.
     /// </summary>
     internal static async IAsyncEnumerable<T> StreamAsync<T>(
         CoreMessage request, Action<CoreView, ChannelWriter<T>> onItem,
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct = default,
-        Action<CoreView>? onHostRequest = null, Func<Exception, Exception>? mapError = null)
+        Action<CoreView>? onHostRequest = null, Func<Exception, Exception>? mapError = null,
+        LogLayoutAnswer? logLayout = null)
     {
         ct.ThrowIfCancellationRequested();
         var channel = Channel.CreateUnbounded<T>(new UnboundedChannelOptions { SingleReader = true });
@@ -117,7 +198,7 @@ public static partial class NativeCore
             }
         }
 
-        var op = Op.Start(request, Item, onHostRequest, (_, error) => End(error));
+        var op = Op.Start(request, Item, onHostRequest, logLayout, (_, error) => End(error));
         try
         {
             while (await CancelFirstAsync(channel.Reader.WaitToReadAsync(ct).AsTask(), ct).ConfigureAwait(false))
@@ -153,15 +234,30 @@ public static partial class NativeCore
             throw new InvalidOperationException($"The Rust core has the ABI {LinkedAbi.Value}, not {AbiVersion}.");
     }
 
-    /// <summary>The core asks for something on behalf of an op and waits: answered here, exactly once. An exception must
-    /// not leave it.</summary>
+    /// <summary>Gives the <c>LAYOUT</c> of histq_core.h. The token is cancelled with the op, and when the op ends without
+    /// the answer. What it throws is the op's error.</summary>
+    internal delegate Task<CoreMessage> LogLayoutAnswer(CancellationToken ct);
+
+    /// <summary>The core asks for something on behalf of an op and waits: answered exactly once. An exception must not
+    /// leave it.</summary>
     [UnmanagedCallersOnly]
-    private static unsafe void OnHostRequest(void* context, ulong request, ulong op, void* opContext, HcMessage* message)
+    private static unsafe void OnHostRequest(
+        void* context, ulong request, ulong op, void* opContext, HcMessage* message) =>
+        GCHandle<Op>.FromIntPtr((nint)opContext).Target.HostRequest(request, message);
+
+    private static unsafe void Reply(ulong request, int status, CoreMessage? answer = null)
     {
-        var isDone = GCHandle<Op>.FromIntPtr((nint)opContext).Target.HostRequest(message);
-        // Why it failed stays on this side: the op ends with that exception.
-        hc_host_reply(request, isDone ? Ok : Failed, null);
+        fixed (byte* json = answer?.Json, bytes = answer?.Bytes)
+        {
+            var message = new HcMessage(json, answer?.Json.Length ?? 0, bytes, answer?.Bytes.Length ?? 0);
+            hc_host_reply(request, status, &message);
+        }
     }
+
+    /// <summary>The <c>kind</c> of the error that stands for a layout's exception on its way through the core.</summary>
+    private const string LayoutFailed = "log_layout_failed";
+
+    private static readonly CoreMessage LayoutFailure = CoreMessage.Of(new { kind = LayoutFailed, fields = new { } });
 
     /// <summary>One running op: what the callback finds through <c>context</c>. It needs no lock: the id is set before
     /// anyone but the callback has the op, and the callback gets the id itself.</summary>
@@ -169,6 +265,10 @@ public static partial class NativeCore
     {
         private readonly Action<CoreView>? _onItem;
         private readonly Action<CoreView>? _onHostRequest;
+        private readonly LogLayoutAnswer? _logLayout;
+
+        /// <summary>For <see cref="_logLayout"/>; null without it.</summary>
+        private readonly CancellationTokenSource? _layoutCancel;
 
         /// <summary>Gets the result or the error, exactly once.</summary>
         private readonly Action<CoreMessage?, Exception?> _onEnd;
@@ -178,21 +278,28 @@ public static partial class NativeCore
         /// <summary>What an item or a request of the core threw first. It becomes the result.</summary>
         private Exception? _failure;
 
+        /// <summary>What <see cref="_logLayout"/> threw.</summary>
+        private Exception? _layoutError;
+
         private Op(
-            Action<CoreView>? onItem, Action<CoreView>? onHostRequest, Action<CoreMessage?, Exception?> onEnd) =>
-            (_onItem, _onHostRequest, _onEnd) = (onItem, onHostRequest, onEnd);
+            Action<CoreView>? onItem, Action<CoreView>? onHostRequest, LogLayoutAnswer? logLayout,
+            Action<CoreMessage?, Exception?> onEnd)
+        {
+            (_onItem, _onHostRequest, _logLayout, _onEnd) = (onItem, onHostRequest, logLayout, onEnd);
+            _layoutCancel = logLayout is null ? null : new CancellationTokenSource();
+        }
 
         /// <summary><paramref name="onItem"/> gets the items, one at a time, on a thread of the core, and so do
         /// <paramref name="onHostRequest"/> the core's requests and <paramref name="onEnd"/> the end. All can run before
         /// this returns.</summary>
         public static unsafe Op Start(
             CoreMessage request, Action<CoreView>? onItem, Action<CoreView>? onHostRequest,
-            Action<CoreMessage?, Exception?> onEnd)
+            LogLayoutAnswer? logLayout, Action<CoreMessage?, Exception?> onEnd)
         {
             CheckAbi();
             if (HostSet.Value != Ok)
                 throw new InvalidOperationException("The Rust core has another host.");
-            var op = new Op(onItem, onHostRequest, onEnd);
+            var op = new Op(onItem, onHostRequest, logLayout, onEnd);
             // The final event frees it.
             var context = new GCHandle<Op>(op);
             fixed (byte* json = request.Json, bytes = request.Bytes)
@@ -211,22 +318,62 @@ public static partial class NativeCore
         }
 
         /// <summary>Any number of times, from any thread. The final event still comes.</summary>
-        public void Cancel() => hc_cancel(_id);
+        public void Cancel() => Cancel(_id);
 
-        /// <summary>False when the host could not do what the core asked for; true also when nobody here wants to
-        /// know.</summary>
-        public unsafe bool HostRequest(HcMessage* message)
+        private void Cancel(ulong id)
         {
+            hc_cancel(id);
+            CancelLayout();
+        }
+
+        /// <summary>Not on this thread, which can be the core's or the UI's: the token runs its callbacks.</summary>
+        private void CancelLayout() => _ = _layoutCancel?.CancelAsync();
+
+        /// <summary>Answers <paramref name="request"/>: a layout later, all else before this returns, with success also
+        /// when nobody here wants to know.</summary>
+        public unsafe void HostRequest(ulong request, HcMessage* message)
+        {
+            var status = Ok;
             try
             {
-                _onHostRequest?.Invoke(new CoreView(message));
-                return true;
+                var view = new CoreView(message);
+                if (_logLayout is not null && view.Decode<Asked>().LogLayout is not null)
+                {
+                    // Not here: the thread is the op's.
+                    _ = Task.Run(() => AnswerLayoutAsync(request, _logLayout, _layoutCancel!.Token));
+                    return;
+                }
+
+                _onHostRequest?.Invoke(view);
             }
             catch (Exception error)
             {
-                _failure ??= error;
-                return false;
+                // Why it failed stays on this side: the op ends with that exception.
+                Interlocked.CompareExchange(ref _failure, error, null);
+                status = Failed;
             }
+
+            Reply(request, status);
+        }
+
+        private sealed record Asked(object? LogLayout);
+
+        private async Task AnswerLayoutAsync(ulong request, LogLayoutAnswer logLayout, CancellationToken ct)
+        {
+            CoreMessage answer;
+            var status = Ok;
+            try
+            {
+                answer = await logLayout(ct).ConfigureAwait(false);
+            }
+            catch (Exception error)
+            {
+                _layoutError = error;
+                (answer, status) = (LayoutFailure, Failed);
+            }
+
+            // Does nothing when the op has ended.
+            Reply(request, status, answer);
         }
 
         /// <summary>An exception must not leave it: nothing above could catch it.</summary>
@@ -262,8 +409,8 @@ public static partial class NativeCore
             }
             catch (Exception error)
             {
-                _failure ??= error;
-                hc_cancel(id);
+                Interlocked.CompareExchange(ref _failure, error, null);
+                Cancel(id);
             }
         }
 
@@ -278,12 +425,15 @@ public static partial class NativeCore
                     result = new CoreMessage(view.Json.ToArray(), view.Bytes.ToArray());
                 else
                     error ??= CoreException.From(view.Json);
+                if (error is CoreException { Kind: LayoutFailed })
+                    error = _layoutError ?? error;
             }
             catch (Exception failure)
             {
                 error ??= failure;
             }
 
+            CancelLayout();
             _onEnd(result, error);
         }
     }
@@ -293,6 +443,7 @@ public static partial class NativeCore
     private const uint AbiVersion = 1;
     private const int Ok = 0;
     private const int Failed = 1;
+    private const int BufferTooSmall = 4;
     private const int EventItem = 0;
     private const int EventDone = 1;
     private const int EventFailed = 2;
@@ -341,34 +492,98 @@ public static partial class NativeCore
 
     [LibraryImport(Library), DefaultDllImportSearchPaths(Beside)]
     internal static partial void hc_release(ulong handle);
+
+    [LibraryImport(Library), DefaultDllImportSearchPaths(Beside)]
+    private static unsafe partial int hc_log_rows(
+        ulong handle, ulong first, uint count, void* buffer, nuint capacity, nuint* needed);
 }
 
 /// <summary>Owns a handle of the core and gives it back once: when disposed, or else when the garbage collector finds
 /// it.</summary>
 internal sealed class CoreHandle : SafeHandle
 {
-    public CoreHandle(ulong id)
-        : base(0, ownsHandle: true) => SetHandle((nint)id);
+    private long _memory;
 
-    /// <summary>For a request. Keep this object alive until the core has read it.</summary>
+    /// <summary>The base class knows it only once nothing has it open any more.</summary>
+    private volatile bool _isDisposed;
+
+    /// <param name="memory">See <see cref="AddMemory"/>.</param>
+    public CoreHandle(ulong id, long memory = 0)
+        : base(0, ownsHandle: true)
+    {
+        SetHandle((nint)id);
+        AddMemory(memory);
+    }
+
+    /// <summary>For a request. Keep this object alive until the core has read it, or use <see cref="Open"/>.</summary>
     public ulong Id => (ulong)handle;
 
     public override bool IsInvalid => handle == 0;
 
+    /// <summary>Tells the garbage collector about how many bytes the core keeps for this handle, until it is given back:
+    /// the collector sees only this small object, and would let one after the other pile up. Before others have
+    /// this.</summary>
+    public void AddMemory(long bytes)
+    {
+        if (bytes <= 0)
+            return;
+        GC.AddMemoryPressure(bytes);
+        _memory += bytes;
+    }
+
+    /// <summary>The handle for requests until the result is disposed: it is not given back meanwhile, whoever disposes this
+    /// object. Throws <see cref="ObjectDisposedException"/> when that has happened.</summary>
+    public Use Open()
+    {
+        ObjectDisposedException.ThrowIf(_isDisposed, this);
+        return new Use(this);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        _isDisposed = true;
+        base.Dispose(disposing);
+    }
+
     protected override bool ReleaseHandle()
     {
         NativeCore.hc_release(Id);
+        if (_memory > 0)
+            GC.RemoveMemoryPressure(_memory);
         return true;
+    }
+
+    /// <summary><see cref="Open"/>. Dispose it once.</summary>
+    public readonly struct Use : IDisposable
+    {
+        private readonly CoreHandle _owner;
+
+        public Use(CoreHandle owner)
+        {
+            var isAdded = false;
+            owner.DangerousAddRef(ref isAdded);
+            _owner = owner;
+        }
+
+        public ulong Id => _owner.Id;
+
+        public void Dispose() => _owner.DangerousRelease();
     }
 }
 
 /// <summary>A message of the core. Its memory is valid only during the call that gave it, which a ref struct cannot
 /// outlive: copy what must stay.</summary>
-internal readonly unsafe ref struct CoreView(NativeCore.HcMessage* message)
+internal readonly unsafe ref struct CoreView(ReadOnlySpan<byte> json, ReadOnlySpan<byte> bytes)
 {
-    public ReadOnlySpan<byte> Json { get; } = new(message->Json, checked((int)message->JsonLength));
+    public CoreView(NativeCore.HcMessage* message)
+        : this(new(message->Json, checked((int)message->JsonLength)),
+            new(message->Bytes, checked((int)message->BytesLength)))
+    {
+    }
 
-    public ReadOnlySpan<byte> Bytes { get; } = new(message->Bytes, checked((int)message->BytesLength));
+    public ReadOnlySpan<byte> Json { get; } = json;
+
+    public ReadOnlySpan<byte> Bytes { get; } = bytes;
 
     public T Decode<T>() => CoreMessage.Decode<T>(Json);
 
@@ -408,7 +623,13 @@ internal sealed class CoreMessage(byte[] json, byte[] bytes)
     public static CoreMessage Request<T>(string name, T value, byte[]? bytes = null) =>
         new(JsonSerializer.SerializeToUtf8Bytes(new Dictionary<string, T> { [name] = value }, Options), bytes ?? []);
 
+    /// <summary>An answer to the core.</summary>
+    public static CoreMessage Of<T>(T value) => new(JsonSerializer.SerializeToUtf8Bytes(value, Options), []);
+
     public T Decode<T>() => Decode<T>(Json);
+
+    /// <summary>For its byte section, which a view reads.</summary>
+    public CoreView View => new(Json, Bytes);
 
     internal static T Decode<T>(ReadOnlySpan<byte> json) =>
         JsonSerializer.Deserialize<T>(json, Options) ?? throw new JsonException("null instead of a message");

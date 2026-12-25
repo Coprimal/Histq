@@ -1,8 +1,10 @@
 // HEAD and its first parents in the loaded log, walked through the log's index only as deep as a question needs: where
 // an interactive rebase can start (down to the first merge) and what a squash folds. In C# on purpose: it reads a few
-// rows of the caller's list, and the Rust core would first need a copy of the log. The one for a log the core holds is
-// there (`graph.first_parents`).
+// rows of the caller's list, and the Rust core would first need a copy of the log. A log the core holds is walked there
+// (`Places`, core/histq-core/src/graph/reach.rs).
 // Ported from FirstParentLine.swift at 52c12c9.
+using System.Runtime.InteropServices;
+
 namespace Histq.Core;
 
 public sealed class FirstParentLine
@@ -110,6 +112,41 @@ public sealed class FirstParentLine
     /// Needs <see cref="Walk"/> past it with <c>toMerge</c> first.
     /// </summary>
     public int? LinePositionOf(int index) => PlaceOf(index) is Place.LinePlace line ? line.Position : null;
+
+    /// <summary>
+    /// Where the commits at <paramref name="rows"/> of <paramref name="log"/> lie from the line of
+    /// <paramref name="head"/>, one place for each. The line is walked down to the lowest of them; with
+    /// <paramref name="toMerge"/> only to its first merge, so a commit below that is <see cref="Place.Off"/> or
+    /// <see cref="Place.PastMerge"/>. The log keeps the line of the last head, so the next question goes on where the walk
+    /// stopped.
+    /// </summary>
+    public static IReadOnlyList<Place> Places(
+        IReadOnlyList<int> rows, string head, RepoSnapshot log, bool toMerge = false)
+    {
+        if (log.Store is not { } store)
+        {
+            var line = new FirstParentLine(head);
+            line.Walk(rows.DefaultIfEmpty(-1).Max(), log.Commits, log.CommitIndex, toMerge);
+            return [.. rows.Select(line.PlaceOf)];
+        }
+
+        if (LogStore.HashOrNull(head) is null)
+        {
+            return [.. rows.Select(_ => Place.Off)];
+        }
+
+        var asked = rows.Select(row => row >= 0 && row < store.Count ? row : -1).ToArray();
+        return NativeCore.Call(
+            store.FirstParents(head),
+            id => CoreMessage.Request(
+                "graph.places", new { line = id, toMerge }, MemoryMarshal.AsBytes(asked.AsSpan()).ToArray()),
+            reply => Array.ConvertAll(reply.Array<int>(), place => place switch
+            {
+                -2 => Place.PastMerge,
+                -1 => Place.Off,
+                _ => Place.Line(place),
+            }));
+    }
 
     /// <summary>The last position walked; -1 before the walk.</summary>
     private int Last => _chain.Count > 0 ? _chain[^1] : -1;

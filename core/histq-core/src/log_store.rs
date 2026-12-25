@@ -6,6 +6,7 @@
 //!
 //! Commits and graph rows are separate chunks: a reload can keep the commits it has and lay out the rows again.
 
+use std::hash::{BuildHasher, RandomState};
 use std::ops::Deref;
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, OnceLock};
@@ -618,28 +619,53 @@ impl ParentRows {
         Ok(Self { starts, parents })
     }
 
+    /// None for a row over the end.
     fn of(&self, at: usize) -> &[i32] {
-        &self.parents[self.starts[at] as usize..self.starts[at + 1] as usize]
+        let rest = self.starts.get(at..).unwrap_or_default();
+        let Some(&[start, end]) = rest.first_chunk() else {
+            return &[];
+        };
+        &self.parents[start as usize..end as usize]
     }
 }
 
 /// A hash table from commit to row with open addressing. A slot holds the first four bytes of the hash, which also give
 /// its place, above the row; the full hash is compared in the chunks.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct HashIndex {
     /// A power of two of them, at most half used.
     slots: Vec<u64>,
     used: usize,
+    /// Odd and random: else a repository could have hashes made to share a place, and each would walk past all others.
+    multiplier: u64,
+}
+
+impl Default for HashIndex {
+    fn default() -> Self {
+        Self {
+            slots: Vec::new(),
+            used: 0,
+            multiplier: RandomState::new().hash_one(0) | 1,
+        }
+    }
 }
 
 const EMPTY: u64 = u64::MAX;
 
 impl HashIndex {
+    /// Where the search for `tag` starts among `count` slots: the high bits of the product, on which all bits of the tag
+    /// have a say.
+    fn place(&self, tag: u32, count: usize) -> usize {
+        let product = u64::from(tag).wrapping_mul(self.multiplier);
+        // In two steps, for a single slot takes none of the 64 bits.
+        (product >> (count as u64).leading_zeros() >> 1) as usize
+    }
+
     /// The slot of `hash`, or the empty one where it belongs. There must be slots.
     fn slot(&self, hash: &Oid, chunks: &Chunks) -> usize {
         let mask = self.slots.len() - 1;
         let tag = hash.tag();
-        let mut at = tag as usize & mask;
+        let mut at = self.place(tag, self.slots.len());
         while self.slots[at] != EMPTY {
             let slot = self.slots[at];
             if (slot >> 32) as u32 == tag && chunks.hash(slot as u32 as usize) == Some(*hash) {
@@ -677,7 +703,7 @@ impl HashIndex {
         }
         let mut slots = vec![EMPTY; size];
         for &slot in self.slots.iter().filter(|&&slot| slot != EMPTY) {
-            let mut at = (slot >> 32) as usize & (size - 1);
+            let mut at = self.place((slot >> 32) as u32, size);
             while slots[at] != EMPTY {
                 at = (at + 1) & (size - 1);
             }

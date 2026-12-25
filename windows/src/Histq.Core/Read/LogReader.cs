@@ -111,10 +111,10 @@ public static class LogReader
     private sealed record ArgumentsReply(IReadOnlyList<string> Arguments);
 
     /// <summary>The <c>QUERY</c> of histq_core.h.</summary>
-    private sealed record LogQuery(
+    internal sealed record LogQuery(
         string Order, IReadOnlyList<string> Hidden, IReadOnlyList<string> Solo, IReadOnlyList<string> AlsoFrom);
 
-    private static LogQuery Query(
+    internal static LogQuery Query(
         IReadOnlyList<string>? hidden, IReadOnlyList<string>? solo, IReadOnlyList<string>? alsoFrom, Order order) =>
         new(order == Order.Date ? "date" : "branch", hidden ?? [], solo ?? [], alsoFrom ?? []);
 
@@ -373,7 +373,7 @@ public static class LogReader
     private sealed record NewCommitsReply(bool Complete);
 
     /// <summary>The <c>COMMITS</c> of histq_core.h.</summary>
-    private readonly ref struct PackedCommits
+    internal readonly ref struct PackedCommits
     {
         private const int HeaderSize = 16;
         private const int CommitSize = 64;
@@ -427,7 +427,7 @@ public static class LogReader
         int AuthorName, int AuthorEmail, int CommitterName, int CommitterEmail);
 
     /// <summary>The <c>RANGE</c> of histq_core.h.</summary>
-    private readonly record struct PackedRange(int Start, int Count);
+    internal readonly record struct PackedRange(int Start, int Count);
 }
 
 /// <summary>

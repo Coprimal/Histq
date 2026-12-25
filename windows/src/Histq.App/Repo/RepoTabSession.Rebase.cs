@@ -39,27 +39,13 @@ internal sealed partial class RepoTabSession
     /// between never has its todo deleted.</summary>
     private int _rebaseGeneration;
 
-    /// <summary>HEAD's first-parent line in a log the menus asked about, kept per snapshot and HEAD so the questions of
-    /// one menu walk it once (the chain holds that snapshot's indices). UI thread.</summary>
-    private (RepoSnapshot Snapshot, string Head, FirstParentLine Line)? _firstParentLine;
-
-    /// <summary>The <see cref="FirstParentLine"/> of <paramref name="data"/>'s HEAD walked on past commit
-    /// <paramref name="index"/> (only to the first merge with <paramref name="toMerge"/>); null without HEAD's commit.
-    /// UI thread.</summary>
-    private FirstParentLine? FirstParentLineOf(GraphData data, int index, bool toMerge = false)
-    {
-        if ((data.Refs ?? ShownRefs)?.Head?.Commit is not { } head)
-            return null;
-        if (_firstParentLine is not { } cached || !ReferenceEquals(cached.Snapshot, data.Snapshot)
-            || !string.Equals(cached.Head, head, StringComparison.Ordinal))
-        {
-            cached = (data.Snapshot, head, new FirstParentLine(head));
-            _firstParentLine = cached;
-        }
-
-        cached.Line.Walk(index, data.Snapshot.Commits, data.Snapshot.CommitIndex, toMerge);
-        return cached.Line;
-    }
+    /// <summary>Where the commits at <paramref name="indices"/> of <paramref name="data"/>'s log lie from HEAD's
+    /// first-parent line (<see cref="FirstParentLine.Places"/>, only down to the first merge with
+    /// <paramref name="toMerge"/>); none without HEAD's commit. UI thread.</summary>
+    private IReadOnlyList<FirstParentLine.Place> Places(IReadOnlyList<int> indices, GraphData data, bool toMerge = false) =>
+        (data.Refs ?? ShownRefs)?.Head?.Commit is { } head
+            ? FirstParentLine.Places(indices, head, data.Snapshot, toMerge)
+            : [];
 
     /// <summary>An operation in progress keeps every rebase item off (its reason); null otherwise. UI thread.</summary>
     private string? RebaseOperationReason =>
@@ -72,9 +58,8 @@ internal sealed partial class RepoTabSession
         if (RebaseOperationReason is { } busy)
             return busy;
         FirstParentLine.Place? place = data.Snapshot.CommitIndex.TryGetValue(commit, out int index)
-            && index < data.Snapshot.Commits.Count
-                ? FirstParentLineOf(data, index)?.PlaceOf(index)
-                : null;
+            ? Places([index], data).FirstOrDefault()
+            : null;
         return place switch
         {
             FirstParentLine.Place.LinePlace => null,
@@ -95,12 +80,8 @@ internal sealed partial class RepoTabSession
             return (selected, new RebaseTodoError(RebaseTodoErrorKind.SelectionTooSmall).Message);
         if (RebaseOperationReason is { } busy)
             return (selected, busy);
-        RepoSnapshot snapshot = data.Snapshot;
-        List<int> indices = [.. selected
-            .Select(hash => snapshot.CommitIndex.TryGetValue(hash, out int at) && at < snapshot.Commits.Count ? at : -1)
-            .Where(at => at >= 0)];
-        FirstParentLine? line = indices.Count > 0 ? FirstParentLineOf(data, indices.Max(), toMerge: true) : null;
-        List<int> positions = [.. indices.Select(at => line?.LinePositionOf(at)).OfType<int>()];
+        List<int> positions = [.. Places(data.Snapshot.IndicesOf(selected), data, toMerge: true)
+            .OfType<FirstParentLine.Place.LinePlace>().Select(place => place.Position)];
         return positions.Count == selected.Count && positions.Max() - positions.Min() + 1 == selected.Count
             ? (selected, null)
             : (selected, new RebaseTodoError(RebaseTodoErrorKind.NonContiguousSelection).Message);

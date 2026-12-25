@@ -263,6 +263,7 @@ internal sealed partial class CommitDetailPanel : Grid
     internal void Release()
     {
         _editCheck++;
+        _data = null;
         _manager.GraphLookChanged -= OnGraphLookChanged;
         _files.Release();
         Summary.Release();
@@ -283,8 +284,12 @@ internal sealed partial class CommitDetailPanel : Grid
     internal bool ShowOpenFileMenu() => _files.ShowSelectedMenu();
 
     /// <summary>The panel is hidden (another detail panel shows): the files read in flight is cancelled (its git
-    /// killed); the next <see cref="Show"/> reads again. UI thread.</summary>
-    internal void Cancel() => _files.Cancel();
+    /// killed) and the log let go; the next <see cref="Show"/> reads again. UI thread.</summary>
+    internal void Cancel()
+    {
+        _data = null;
+        _files.Cancel();
+    }
 
     // Files
 

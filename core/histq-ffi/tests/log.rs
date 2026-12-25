@@ -769,6 +769,7 @@ fn a_failed_layout_is_not_used_again() {
 #[cfg(unix)]
 mod unix {
     use std::ffi::c_void;
+    use std::ops::Range;
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
     use std::sync::mpsc::channel;
@@ -1362,6 +1363,39 @@ mod unix {
         let expected = (1, picked(1, 1), expected.concat());
         assert_eq!(ask_op(&json!({"log.catch_up": fields}), &bytes), expected);
 
+        // All 70 reach a candidate, so the core looks at them in two groups.
+        let tips: Vec<_> = (0..70).map(|tip| &hashes[tip % 4]).collect();
+        let on = |rows: &[usize], tips: Range<usize>| -> Vec<u8> {
+            let bits = |word: usize| {
+                let tips = tips.clone().filter(|tip| rows.contains(&(tip % 4)));
+                let tips = tips.filter(|tip| tip / 64 == word);
+                tips.map(|tip| 1 << (tip % 64)).sum()
+            };
+            u64s(&[bits(0), bits(1)])
+        };
+        let mut fields =
+            json!({"handle": store, "candidates": {"first": 4}, "tips": tips, "cap": 4});
+        let expected = [
+            on(&[0, 1, 2, 3], 0..70),
+            on(&[0], 0..70),
+            on(&[1], 0..70),
+            on(&[0, 2], 0..70),
+            on(&[1, 3], 0..70),
+            i32s([0, 1, 2, 3]),
+        ];
+        let expected = (1, picked(4, 4), expected.concat());
+        assert_eq!(ask_op(&json!({"log.catch_up": fields}), &[]), expected);
+        // Only one of the second group.
+        fields["checked"] = json!([65]);
+        let expected = [
+            on(&[0, 1, 2, 3], 0..70),
+            on(&[1], 65..66),
+            on(&[1], 65..66),
+            i32s([1, 3]),
+        ];
+        let expected = (1, picked(2, 2), expected.concat());
+        assert_eq!(ask_op(&json!({"log.catch_up": fields}), &[]), expected);
+
         // Without tips, candidates or a cap there is less to say.
         for (candidates, tips, cap, total, expected) in [
             (4, &tips[..0], 9, 4, i32s([0, 1, 2, 3])),
@@ -1373,6 +1407,59 @@ mod unix {
             let expected = (1, picked(total, total.min(cap)), expected);
             assert_eq!(ask_op(&request, &[]), expected);
         }
+        hc_release(store);
+    }
+
+    /// Cancels the op after growing parts of the time it takes. It ends as ever when a cancel comes too late, but one must
+    /// come in time.
+    fn check_cancels(request: &Value, bytes: &[u8]) {
+        let start = Instant::now();
+        let expected = ask_op(request, bytes);
+        let mut time = start.elapsed();
+        assert_eq!(expected.0, 1, "{}", expected.1);
+        let (mut cancelled, mut step) = (0, 0);
+        while step < 8 || cancelled == 0 {
+            assert!(step < 2000, "no cancel came in time");
+            let probe = Probe::default().leak();
+            let start = Instant::now();
+            let op = start_op(&request.to_string(), bytes, probe);
+            let tenths = step % 8 + 1;
+            thread::sleep(time * tenths / 10);
+            hc_cancel(op);
+            let (kind, json) = probe.end();
+            if kind == 2 {
+                assert_eq!(json, CANCELLED);
+                // An early one can come before the op has started to answer.
+                cancelled += u32::from(tenths > 3);
+            } else {
+                let bytes = probe.events.lock().unwrap()[0].bytes.clone();
+                assert!((kind, json, bytes) == expected, "another answer");
+                // The first one can have been slow.
+                time = time.min(start.elapsed());
+            }
+            step += 1;
+        }
+    }
+
+    #[test]
+    fn a_cancel_ends_a_question_that_is_being_answered() {
+        let folder = TempFolder::new("question-cancels");
+        let file = folder.0.join("log");
+        fs::write(&file, records(100_000)).unwrap();
+        let layout = json!({"coloring": "branch"});
+        let (store, _) = read_store(&listing(&file), &json!({"order": "date"}), &layout);
+        check_cancels(&json!({"log.authors": {"handle": store}}), &[]);
+        let authors = pack_authors(&[["Ada 7", "a@b"], ["Ada 9", "a@b"]]);
+        let span = json!([0, authors.len()]);
+        check_cancels(
+            &json!({"log.rows_by": {"handle": store, "authors": span}}),
+            &authors,
+        );
+        let tips = (0..200).map(|tip| commits_at(store, tip * 500, 1)[0].hashes[0].clone());
+        let tips: Vec<_> = tips.collect();
+        let request = json!({"log.catch_up": {"handle": store, "candidates": {"first": 100_000},
+            "tips": tips, "authors": span, "cap": 400}});
+        check_cancels(&request, &authors);
         hc_release(store);
     }
 
@@ -1530,7 +1617,7 @@ mod unix {
         hc_release(graph);
     }
 
-    /// The op finds what the call does; a cancelled one ends as one or the other, and adds all commits or none.
+    /// The op finds what the call does. A cancelled one adds all commits or none; one must be cancelled in time.
     #[test]
     fn a_log_is_added_to_a_search_by_an_op() {
         let folder = TempFolder::new("search-op");
@@ -1557,13 +1644,15 @@ mod unix {
             hc_release(by_call);
         }
 
-        for step in 0..20 {
+        let (mut cancelled, mut step) = (0, 0);
+        while step < 20 || cancelled == 0 {
+            assert!(step < 2000, "no cancel came in time");
             let new = json!({"search.new": {"rules": "canonical"}});
             let search = json_of(&new)["handle"].as_u64().unwrap();
             let probe = Probe::default().leak();
             let request = json!({"search.add_log": {"handle": search, "log": store}});
             let op = start_op(&request.to_string(), &[], probe);
-            thread::sleep(Duration::from_micros(step * 100));
+            thread::sleep(Duration::from_micros(step % 20 * 100));
             hc_cancel(op);
             let find = json!({"search.find": {"handle": search, "query": "b"}});
             let found = match probe.end() {
@@ -1573,11 +1662,14 @@ mod unix {
                 }
                 end => {
                     assert_eq!(end, (2, CANCELLED.into()));
+                    // One at once comes before the op runs.
+                    cancelled += usize::from(step % 20 != 0);
                     0
                 }
             };
             assert_eq!(bytes_of(&find, &[]).len(), found * 4);
             hc_release(search);
+            step += 1;
         }
         hc_release(store);
     }

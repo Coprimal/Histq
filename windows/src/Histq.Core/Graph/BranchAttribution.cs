@@ -43,9 +43,7 @@ public static class BranchAttribution
         index ??= BuildIndex(commits);
         if (PackedHistory.Of(commits, index, ct: ct) is not { } history)
         {
-            var none = new int[commits.Count];
-            Array.Fill(none, -1);
-            return ([], none);
+            return None(commits.Count);
         }
 
         foreach (var branch in refs.LocalBranches)
@@ -58,14 +56,42 @@ public static class BranchAttribution
             history.Add(branch.Commit, index);
         }
 
-        var request = CoreMessage.Request("graph.claims", new
+        return history.Ask(Request(refs).Json, Read);
+    }
+
+    /// <summary>The same for the commits of <paramref name="log"/>.</summary>
+    public static (IReadOnlyList<string> Names, int[] Claims) Claims(
+        RepoSnapshot log, Refs refs, CancellationToken ct = default)
+    {
+        if (log.Store is not { } store)
+        {
+            return Claims(log.Commits, refs, log.CommitIndex, ct);
+        }
+
+        var tips = refs.LocalBranches.Select(branch => branch.Commit)
+            .Concat(refs.RemoteBranches.Select(branch => branch.Commit)).Select(LogStore.HashOrNull);
+        return ct.IsCancellationRequested ? None(store.Count) : store.Ask(id => Request(refs, id, tips), Read);
+    }
+
+    private static CoreMessage Request(Refs refs, ulong? handle = null, IEnumerable<string?>? tips = null) =>
+        CoreMessage.Request("graph.claims", new
         {
             head = refs.Head is Head.Branch head ? head.Name : null,
             locals = refs.LocalBranches.Select(branch => branch.Name),
             remotes = refs.RemoteBranches.Select(branch => branch.Name),
             rules = NativeCore.TextRules,
+            handle,
+            tips,
         });
-        return history.Ask(request.Json, reply => (reply.Decode<ClaimsReply>().Names, reply.Array<int>()));
+
+    private static (IReadOnlyList<string> Names, int[] Claims) Read(CoreView reply) =>
+        (reply.Decode<ClaimsReply>().Names, reply.Array<int>());
+
+    private static (IReadOnlyList<string> Names, int[] Claims) None(int count)
+    {
+        var none = new int[count];
+        Array.Fill(none, -1);
+        return ([], none);
     }
 
     /// <summary>The JSON of the reply to <c>graph.claims</c>.</summary>

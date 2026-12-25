@@ -4,6 +4,7 @@
 // fade, as under a search (`GraphDimming`). No filtering: the lanes stay whole.
 import Foundation
 import HistqCore
+import os
 
 /// An author of the log's commits: one per `AvatarStore.identity(email:name:)`, whatever names its commits use.
 struct GraphAuthor: Sendable, Hashable {
@@ -28,6 +29,8 @@ final class GraphAuthorFilter {
     var isPickerOpen = false
     /// The log's authors, most commits first; nil until built, and while being built.
     private(set) var authors: [GraphAuthor]?
+    /// The last build of `authors` failed; opening the picker builds them again.
+    private(set) var didListFail = false
     /// What the graph dims: every commit not by `author`, every stash, WIP and worktree row. With no commit by the
     /// author, every row dims.
     private(set) var dimming = GraphDimming()
@@ -36,10 +39,13 @@ final class GraphAuthorFilter {
     @ObservationIgnored weak var session: RepoSession?
 
     private typealias LogKey = GraphSearch.LogKey
+    private typealias Pairs = Task<[LogStore.Author], any Error>
+
+    private static let logger = Logger(subsystem: "com.math2it.histq", category: "graph")
 
     /// The names and emails of a log snapshot's commits, asked for once for its list and its marks. Who of them are one
     /// author `AvatarStore.identity` says.
-    @ObservationIgnored private var pairs: (key: LogKey, task: Task<[LogStore.Author], any Error>)?
+    @ObservationIgnored private var pairs: (key: LogKey, task: Pairs)?
 
     /// The log snapshot `dimming` was (or is being) computed for.
     @ObservationIgnored private var marked: LogKey?
@@ -106,14 +112,20 @@ final class GraphAuthorFilter {
         let key = LogKey(log)
         guard key != listed else { return }
         listed = key
+        didListFail = false
         listTask?.cancel()
         dropAuthors()
         let pairs = pairs(of: log)
         listTask = Task.detached(priority: .userInitiated) { [weak self] in
-            guard let pairs = try? await pairs.value, !Task.isCancelled else { return }
-            let list = Self.authors(of: pairs)
-            let byID = Dictionary(list.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-            await self?.adopt(list, byID: byID, key: key)
+            do {
+                let all = try await pairs.value
+                try Task.checkCancellation()
+                let list = Self.authors(of: all)
+                let byID = Dictionary(list.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+                await self?.adopt(list, byID: byID, key: key)
+            } catch {
+                await self?.listFailed(error, pairs)
+            }
         }
     }
 
@@ -141,7 +153,7 @@ final class GraphAuthorFilter {
     // MARK: Building
 
     /// `log`'s `pairs`, being asked for or there already.
-    private func pairs(of log: LogSnapshot) -> Task<[LogStore.Author], any Error> {
+    private func pairs(of log: LogSnapshot) -> Pairs {
         let key = LogKey(log)
         if let pairs, pairs.key == key { return pairs.task }
         pairs?.task.cancel()
@@ -162,14 +174,37 @@ final class GraphAuthorFilter {
         marked = key
         let pairs = pairs(of: log)
         markTask = Task.detached(priority: .userInitiated) { [weak self] in
-            // Fails only when cancelled.
-            guard let pairs = try? await pairs.value,
-                  let matched = try? await log.store.rows(by: pairs.filter {
-                      AvatarStore.identity(email: $0.email, name: $0.name) == id
-                  })
-            else { return }
-            await self?.adopt(matched, key: key, generation: generation)
+            do {
+                let matched = try await log.store.rows(by: pairs.value.filter {
+                    AvatarStore.identity(email: $0.email, name: $0.name) == id
+                })
+                await self?.adopt(matched, key: key, generation: generation)
+            } catch {
+                await self?.markFailed(error, pairs)
+            }
         }
+    }
+
+    /// The picker says so until it is opened again, which builds the list again.
+    private func listFailed(_ error: any Error, _ pairs: Pairs) {
+        guard isFailure(error, pairs) else { return }
+        listed = nil
+        didListFail = true
+    }
+
+    /// Without its marks the filter would show what an older one dims, or nothing. So there is none, and choosing the
+    /// author again marks again.
+    private func markFailed(_ error: any Error, _ pairs: Pairs) {
+        if isFailure(error, pairs) { clear() }
+    }
+
+    /// Whether `error` ended the running task and is no cancel. It is logged then, and the core is asked anew for `pairs`.
+    private func isFailure(_ error: any Error, _ pairs: Pairs) -> Bool {
+        // A task that a later one replaced is cancelled, on the main actor as this is.
+        guard !(error is CancellationError), !Task.isCancelled else { return false }
+        Self.logger.error("author filter failed: \(error, privacy: .public)")
+        if self.pairs?.task == pairs { self.pairs = nil }
+        return true
     }
 
     private func adopt(_ matched: [Bool], key: LogKey, generation: Int) {

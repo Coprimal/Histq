@@ -15,6 +15,29 @@ namespace Histq.Core;
 /// </summary>
 public sealed record RepoSnapshot
 {
+    /// <summary>
+    /// The log as the Rust core holds it, which a load gives: <see cref="Commits"/>, <see cref="Rows"/> and
+    /// <see cref="CommitIndex"/> then read it, a window of rows or one hash at a time. Null for a snapshot made from
+    /// arrays. For a question about many commits ask the methods here and those that take a snapshot
+    /// (<see cref="HeadReach.Of(RepoSnapshot, string?, CancellationToken)"/> and the like), which answer for both: a loop
+    /// over all commits makes every one of them again.
+    /// </summary>
+    internal LogStore? Store
+    {
+        get;
+        init
+        {
+            field = value;
+            if (value is null)
+            {
+                return;
+            }
+
+            (Commits, Rows, CommitIndex) = (value.Commits, value.Rows, value.CommitIndex);
+            (SyntheticRows, Hung, Lanes) = (value.SyntheticRows, value.Hung, value.Lanes);
+        }
+    }
+
     public IReadOnlyList<Commit> Commits { get; init; } = [];
 
     public IReadOnlyList<GraphRow> Rows { get; init; } = [];
@@ -44,7 +67,11 @@ public sealed record RepoSnapshot
     /// Once the log is complete, the hashes of its commits no other commit lists as a parent
     /// (<see cref="LogReader.Tips"/>): an incremental reload reads only what is new since them.
     /// </summary>
-    public IReadOnlyList<string> Tips { get; init; } = [];
+    public IReadOnlyList<string> Tips
+    {
+        get => field ??= Store?.Tips ?? [];
+        init;
+    }
 
     /// <summary>
     /// The most lanes a row of <see cref="SyntheticRows"/>, <see cref="Rows"/> or <see cref="Hung"/> draws in
@@ -82,6 +109,47 @@ public sealed record RepoSnapshot
     /// <summary>The working tree's status the WIP row was laid out from; null before it was read.</summary>
     public WorkingStatus? Status { get; init; }
 
+    /// <summary>Whether <paramref name="other"/> has the same commits in the same places, so that what was found out about
+    /// them holds for both: after a reload without new commits, or for another graph. False can also mean that nobody
+    /// looked. Then <see cref="Commits"/> is the same object too.</summary>
+    public bool HasSameCommits(RepoSnapshot other) => ReferenceEquals(Commits, other.Commits);
+
+    /// <summary>The hashes of the commits at <paramref name="indices"/>, in their order: one call to the core for any
+    /// number.</summary>
+    public IReadOnlyList<string> HashesAt(IReadOnlyList<int> indices) =>
+        Store?.HashesAt(indices) ?? [.. indices.Select(index => Commits[index].Hash)];
+
+    /// <summary>The index of each of <paramref name="hashes"/> in <see cref="Commits"/>, -1 for one that is not there: one
+    /// call to the core for any number.</summary>
+    public IReadOnlyList<int> IndicesOf(IReadOnlyList<string> hashes) =>
+        Store?.IndicesOf(hashes) ?? [.. hashes.Select(hash => CommitIndex.TryGetValue(hash, out var index) ? index : -1)];
+
+    /// <summary>The authors of all commits, each name with an email once, in the order of their first commit. Throws
+    /// <see cref="OperationCanceledException"/> when <paramref name="ct"/> is cancelled.</summary>
+    public async Task<IReadOnlyList<LogAuthor>> AuthorsAsync(CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        return Store is { } store
+            ? await store.AuthorsAsync(null, ct).ConfigureAwait(false)
+            : [.. Commits.GroupBy(commit => (commit.AuthorName, commit.AuthorEmail))
+                .Select(group => new LogAuthor(group.Key.AuthorName, group.Key.AuthorEmail, group.Count()))];
+    }
+
+    /// <summary><c>result[i]</c>: <c>Commits[i]</c> is by one of <paramref name="authors"/>, of <see cref="AuthorsAsync"/>;
+    /// their counts do not matter. Throws <see cref="OperationCanceledException"/> when <paramref name="ct"/> is
+    /// cancelled.</summary>
+    public async Task<bool[]> RowsByAsync(IReadOnlyList<LogAuthor> authors, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (Store is { } store)
+        {
+            return await store.RowsByAsync(authors, ct).ConfigureAwait(false);
+        }
+
+        var names = authors.Select(author => (author.Name, author.Email)).ToHashSet();
+        return [.. Commits.Select(commit => names.Contains((commit.AuthorName, commit.AuthorEmail)))];
+    }
+
     /// <summary>The graph's rows: the top rows (<see cref="SyntheticRows"/>), then the commits with the hung rows
     /// between them.</summary>
     public long RowCount => (long)SyntheticRows.Count + Hung.Count + Commits.Count;
@@ -100,9 +168,28 @@ public sealed record RepoSnapshot
             return top.Node.SyntheticRow is { } synthetic ? new RepoRowEntry(synthetic, top, -1) : null;
         }
 
+        var (hungAt, index) = PlaceOf(row - SyntheticRows.Count);
+        if (hungAt >= 0)
+        {
+            var hung = Hung[hungAt];
+            return new RepoRowEntry(hung.Synthetic, hung.Row, -1);
+        }
+
+        return index >= 0 ? new RepoRowEntry(null, Rows[index], index) : null;
+    }
+
+    /// <summary>The index in <see cref="Commits"/> of the commit graph row <paramref name="row"/> shows; -1 for another
+    /// row and outside the rows. As <see cref="EntryAt"/>, but it reads no graph row, so a loop over many rows is
+    /// cheap.</summary>
+    public int CommitIndexAt(long row) =>
+        row < SyntheticRows.Count || row >= RowCount ? -1 : PlaceOf(row - SyntheticRows.Count).CommitIndex;
+
+    /// <summary>What sits at <paramref name="position"/> among the rows below the top ones: the hung row
+    /// <c>Hung[HungAt]</c>, or the commit <c>Commits[CommitIndex]</c>; the other one is -1.</summary>
+    private (int HungAt, int CommitIndex) PlaceOf(long position)
+    {
         // The hung row k sits at position Hung[k].Above + k among the rows below the top ones (strictly increasing):
         // the hung rows at or above `position` are found by binary search.
-        var position = row - SyntheticRows.Count;
         int low = 0, high = Hung.Count;
         while (low < high)
         {
@@ -119,12 +206,11 @@ public sealed record RepoSnapshot
 
         if (low > 0 && (long)Hung[low - 1].Above + low - 1 == position)
         {
-            var hung = Hung[low - 1];
-            return new RepoRowEntry(hung.Synthetic, hung.Row, -1);
+            return (low - 1, -1);
         }
 
         var index = position - low;
-        return index < Commits.Count ? new RepoRowEntry(null, Rows[(int)index], (int)index) : null;
+        return (-1, index < Commits.Count ? (int)index : -1);
     }
 
     /// <summary>The graph row of <c>Commits[index]</c>.</summary>

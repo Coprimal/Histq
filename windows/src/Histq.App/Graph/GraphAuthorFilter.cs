@@ -3,6 +3,7 @@
 // lines, nodes and badges of the branches without a commit of theirs fade, as under a search (GraphDimming). No
 // filtering: the lanes stay whole.
 using System.Globalization;
+using Histq.App.Shell;
 using Histq.Core;
 using Microsoft.UI.Dispatching;
 
@@ -32,6 +33,10 @@ internal sealed class GraphAuthorFilter(DispatcherQueue dispatcher)
 
     private RepoSnapshot? _snapshot;
 
+    /// <summary>The names and emails of a snapshot's commits, asked for once for its list and its marks, and that call's
+    /// cancellation. Who of them are one author <see cref="AvatarRenderer.Identity"/> says.</summary>
+    private (LogKey Key, Task<IReadOnlyList<LogAuthor>> Task, CancellationTokenSource Cancel)? _pairs;
+
     /// <summary>The snapshot <see cref="Dimming"/> was (or is being) marked for, and that marking's cancellation.</summary>
     private LogKey? _marked;
     private CancellationTokenSource? _markCancel;
@@ -55,6 +60,10 @@ internal sealed class GraphAuthorFilter(DispatcherQueue dispatcher)
 
     /// <summary>The log's authors, most commits first; null until built, and while being built.</summary>
     public IReadOnlyList<GraphAuthor>? Authors { get; private set; }
+
+    /// <summary>The last build of <see cref="Authors"/> failed; opening the picker, or a new snapshot, builds them
+    /// again.</summary>
+    public bool DidListFail { get; private set; }
 
     /// <summary>The footer's author picker is open (the footer stays while it is).</summary>
     public bool IsPickerOpen { get; private set; }
@@ -129,12 +138,15 @@ internal sealed class GraphAuthorFilter(DispatcherQueue dispatcher)
             return;
         _snapshot = snapshot;
         var key = new LogKey(snapshot);
+        if (_pairs is { } asked && asked.Key != key)
+            DropPairs();
         if (key != _listed)
         {
-            if (_listed is not null)
+            if (_listed is not null || DidListFail)
             {
                 StopListing();
                 Authors = null;
+                DidListFail = false;
                 Changed?.Invoke();
             }
 
@@ -161,6 +173,41 @@ internal sealed class GraphAuthorFilter(DispatcherQueue dispatcher)
         _released = true;
         StopMarking();
         StopListing();
+        DropPairs();
+        _snapshot = null;
+    }
+
+    /// <summary>The <see cref="_pairs"/> of <paramref name="snapshot"/>, there already or asked for now.</summary>
+    private Task<IReadOnlyList<LogAuthor>> Pairs(RepoSnapshot snapshot)
+    {
+        var key = new LogKey(snapshot);
+        if (_pairs is { } asked && asked.Key == key)
+            return asked.Task;
+        DropPairs();
+        var cancel = new CancellationTokenSource();
+        CancellationToken ct = cancel.Token;
+        Task<IReadOnlyList<LogAuthor>> task = Task.Run(() => snapshot.AuthorsAsync(ct), CancellationToken.None);
+        _pairs = (key, task, cancel);
+        return task;
+    }
+
+    private void DropPairs()
+    {
+        _pairs?.Cancel.Cancel();
+        _pairs?.Cancel.Dispose();
+        _pairs = null;
+    }
+
+    /// <summary>Whether <paramref name="error"/> ended a run that <paramref name="ct"/> has not cancelled. It is logged
+    /// then, and the core is asked anew for <paramref name="pairs"/>. UI thread.</summary>
+    private bool IsFailure(Exception error, Task<IReadOnlyList<LogAuthor>> pairs, CancellationToken ct)
+    {
+        if (_released || ct.IsCancellationRequested || error is OperationCanceledException)
+            return false;
+        CrashLog.Recovered("GraphAuthorFilter (no list or no filter)", error);
+        if (_pairs is { } asked && ReferenceEquals(asked.Task, pairs))
+            DropPairs();
+        return true;
     }
 
     /// <summary>Builds the log's author list off the UI thread, unless it is built or being built for this
@@ -174,23 +221,35 @@ internal sealed class GraphAuthorFilter(DispatcherQueue dispatcher)
             return;
         StopListing();
         Authors = null;
+        DidListFail = false;
         _listed = key;
         var cancel = new CancellationTokenSource();
         CancellationToken ct = cancel.Token;
         _listCancel = cancel;
-        IReadOnlyList<Commit> commits = snapshot.Commits;
-        _ = Task.Run(() =>
+        Task<IReadOnlyList<LogAuthor>> pairs = Pairs(snapshot);
+        _ = Task.Run(async () =>
         {
             try
             {
-                if (List(commits, ct) is { } list)
-                    dispatcher.TryEnqueue(() => AdoptList(list, key));
+                List<GraphAuthor> list = List(await pairs.ConfigureAwait(false));
+                ct.ThrowIfCancellationRequested();
+                dispatcher.TryEnqueue(() => AdoptList(list, key));
             }
             catch (Exception error)
             {
-                System.Diagnostics.Debug.WriteLine($"GraphAuthorFilter: author list failed: {error.Message}");
+                dispatcher.TryEnqueue(() => ListFailed(error, pairs, ct));
             }
         }, CancellationToken.None);
+    }
+
+    /// <summary>The picker says so until the list is built again.</summary>
+    private void ListFailed(Exception error, Task<IReadOnlyList<LogAuthor>> pairs, CancellationToken ct)
+    {
+        if (!IsFailure(error, pairs, ct))
+            return;
+        StopListing();
+        DidListFail = true;
+        Changed?.Invoke();
     }
 
     private void AdoptList(List<GraphAuthor> list, LogKey key)
@@ -216,20 +275,32 @@ internal sealed class GraphAuthorFilter(DispatcherQueue dispatcher)
         var cancel = new CancellationTokenSource();
         CancellationToken ct = cancel.Token;
         _markCancel = cancel;
-        IReadOnlyList<Commit> commits = snapshot.Commits;
+        Task<IReadOnlyList<LogAuthor>> pairs = Pairs(snapshot);
         string id = author.Id;
-        _ = Task.Run(() =>
+        _ = Task.Run(async () =>
         {
             try
             {
-                if (Matched(commits, id, ct) is { } matched)
-                    dispatcher.TryEnqueue(() => AdoptMarks(matched, key, generation));
+                IReadOnlyList<LogAuthor> all = await pairs.ConfigureAwait(false);
+                bool[] matched = await snapshot.RowsByAsync(
+                    [.. all.Where(pair => string.Equals(
+                        AvatarRenderer.Identity(pair.Email, pair.Name), id, StringComparison.Ordinal))],
+                    ct).ConfigureAwait(false);
+                dispatcher.TryEnqueue(() => AdoptMarks(matched, key, generation));
             }
             catch (Exception error)
             {
-                System.Diagnostics.Debug.WriteLine($"GraphAuthorFilter: marking failed: {error.Message}");
+                dispatcher.TryEnqueue(() => MarkFailed(error, pairs, ct));
             }
         }, CancellationToken.None);
+    }
+
+    /// <summary>Without its marks the filter would show what an older one dims, or nothing. So there is none, and choosing
+    /// the author again marks again.</summary>
+    private void MarkFailed(Exception error, Task<IReadOnlyList<LogAuthor>> pairs, CancellationToken ct)
+    {
+        if (IsFailure(error, pairs, ct))
+            Clear();
     }
 
     private void AdoptMarks(bool[] matched, LogKey key, int generation)
@@ -267,41 +338,20 @@ internal sealed class GraphAuthorFilter(DispatcherQueue dispatcher)
 
     // Building (off the UI thread)
 
-    /// <summary><c>matched[i]</c>: <c>commits[i]</c> is by the author <paramref name="id"/>; null when cancelled.</summary>
-    private static bool[]? Matched(IReadOnlyList<Commit> commits, string id, CancellationToken ct)
+    /// <summary>The authors of <paramref name="pairs"/> (newest commit first), most commits first, then by name, each with
+    /// the name its commits use most.</summary>
+    private static List<GraphAuthor> List(IReadOnlyList<LogAuthor> pairs)
     {
-        var identities = new Dictionary<string, string>(StringComparer.Ordinal);
-        var matched = new bool[commits.Count];
-        for (int i = 0; i < matched.Length; i++)
-        {
-            if ((i & 0xFFFF) == 0 && ct.IsCancellationRequested)
-                return null;
-            matched[i] = string.Equals(IdentityOf(commits[i], identities), id, StringComparison.Ordinal);
-        }
-
-        return matched;
-    }
-
-    /// <summary>The commits' authors, most commits first, then by name, each with the name its commits use most; null
-    /// when cancelled.</summary>
-    private static List<GraphAuthor>? List(IReadOnlyList<Commit> commits, CancellationToken ct)
-    {
-        var identities = new Dictionary<string, string>(StringComparer.Ordinal);
         var tallies = new Dictionary<string, (string Email, int Count, Dictionary<string, int> Names)>(StringComparer.Ordinal);
-        for (int i = 0; i < commits.Count; i++)
+        foreach (LogAuthor pair in pairs)
         {
-            if ((i & 0xFFFF) == 0 && ct.IsCancellationRequested)
-                return null;
-            Commit commit = commits[i];
-            string id = IdentityOf(commit, identities);
+            string id = AvatarRenderer.Identity(pair.Email, pair.Name);
             if (!tallies.TryGetValue(id, out var tally))
-                tally = (commit.AuthorEmail, 0, new Dictionary<string, int>(StringComparer.Ordinal));
-            tally.Names[commit.AuthorName] = tally.Names.GetValueOrDefault(commit.AuthorName) + 1;
-            tallies[id] = (tally.Email, tally.Count + 1, tally.Names);
+                tally = (pair.Email, 0, new Dictionary<string, int>(StringComparer.Ordinal));
+            tally.Names[pair.Name] = tally.Names.GetValueOrDefault(pair.Name) + pair.Count;
+            tallies[id] = (tally.Email, tally.Count + pair.Count, tally.Names);
         }
 
-        if (ct.IsCancellationRequested)
-            return null;
         var list = new List<GraphAuthor>(tallies.Count);
         foreach ((string id, var tally) in tallies)
         {
@@ -327,21 +377,6 @@ internal sealed class GraphAuthorFilter(DispatcherQueue dispatcher)
             return order != 0 ? order : string.CompareOrdinal(a.Id, b.Id);
         });
         return list;
-    }
-
-    /// <summary><see cref="AvatarRenderer.Identity"/> of the commit's author, made once per email.</summary>
-    private static string IdentityOf(Commit commit, Dictionary<string, string> identities)
-    {
-        string email = commit.AuthorEmail;
-        if (string.IsNullOrWhiteSpace(email))
-            return AvatarRenderer.Identity(email, commit.AuthorName);
-        if (!identities.TryGetValue(email, out string? id))
-        {
-            id = AvatarRenderer.Identity(email, commit.AuthorName);
-            identities[email] = id;
-        }
-
-        return id;
     }
 
     /// <summary>A snapshot as far as its commits go: its load and how many it has (the marks and the list do not depend

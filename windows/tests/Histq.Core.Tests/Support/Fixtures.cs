@@ -50,28 +50,62 @@ internal static class Fixtures
         return ResolveLinks(path);
     }
 
-    /// <summary>Deletes <paramref name="path"/> and everything in it; best effort (git objects are read-only on Windows).</summary>
+    /// <summary>What <see cref="RemoveTempDirectory"/> could not delete: tried again when the test process exits.</summary>
+    private static readonly System.Collections.Concurrent.ConcurrentBag<string> Leftovers = [];
+
+    static Fixtures() => AppDomain.CurrentDomain.ProcessExit += (_, _) =>
+    {
+        foreach (var path in Leftovers)
+        {
+            TryRemove(path);
+        }
+    };
+
+    /// <summary>Deletes <paramref name="path"/> and everything in it; best effort. On Windows a file stays while a process
+    /// that is just ending still has it open, so there it is tried a few times, and once more at the end.</summary>
     public static void RemoveTempDirectory(string path)
+    {
+        var tries = OperatingSystem.IsWindows() ? 5 : 1;
+        while (!TryRemove(path))
+        {
+            if (--tries == 0)
+            {
+                Leftovers.Add(path);
+                return;
+            }
+
+            Thread.Sleep(100);
+        }
+    }
+
+    private static bool TryRemove(string path)
     {
         try
         {
             if (!Directory.Exists(path))
             {
-                return;
+                return true;
             }
 
             if (OperatingSystem.IsWindows())
             {
-                foreach (var file in Directory.EnumerateFiles(path, "*", SearchOption.AllDirectories))
+                // Git's objects are read-only. Not through links: a broken one would end the loop.
+                var files = new EnumerationOptions
+                {
+                    RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint, IgnoreInaccessible = true,
+                };
+                foreach (var file in Directory.EnumerateFiles(path, "*", files))
                 {
                     File.SetAttributes(file, FileAttributes.Normal);
                 }
             }
 
             Directory.Delete(path, recursive: true);
+            return true;
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
+            return false;
         }
     }
 
@@ -265,7 +299,7 @@ internal static class Fixtures
         var script = FindScript();
         var bash = await BashAsync().ConfigureAwait(false);
         var root = MakeTempDirectory("HistqFixtures");
-        AppDomain.CurrentDomain.ProcessExit += (_, _) => RemoveTempDirectory(root);
+        Leftovers.Add(root);
         var home = MakeTempDirectory("HistqFixturesHome");
         try
         {

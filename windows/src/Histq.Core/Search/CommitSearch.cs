@@ -25,18 +25,20 @@ public static class CommitSearch
     /// <summary>The most characters of the messages of one call. A longer message goes alone.</summary>
     private const int ChunkLength = 1 << 22;
 
+    /// <summary>About what the core keeps for a commit of a log it holds itself: the messages, folded, and the hash. In
+    /// bytes, for the garbage collector.</summary>
+    private const int CommitMemory = 100;
+
     /// <summary>
     /// A log's messages (subject and body) folded (lowercase, no diacritics, each run of separators one space), and its
     /// hashes, in the core. Build it once per log snapshot, off the UI thread. Searches on it can run at the same time.
+    /// Dispose it when it is replaced, which waits for no search; one that starts later throws
+    /// <see cref="ObjectDisposedException"/>.
     /// </summary>
-    public sealed class Index
+    public sealed class Index : IDisposable
     {
         /// <summary>The core's search; null when the build was cancelled.</summary>
         internal CoreHandle? Search { get; }
-
-        /// <summary>About what the core's search takes. The garbage collector is told of it: it sees only this small
-        /// object, and would let one index after the other pile up while a log is loading.</summary>
-        private readonly long _pressure;
 
         /// <summary>The commits indexed: the first <see cref="Count"/> of the log.</summary>
         public int Count { get; }
@@ -52,13 +54,54 @@ public static class CommitSearch
         /// indexed up to the last commit that fits (<see cref="IsTruncated"/>); building never throws for size.
         /// </summary>
         public Index(IReadOnlyList<Commit> commits, CancellationToken ct = default)
+            : this(NewSearch(), new Added(0, false), commits, ct)
         {
-            var search = NativeCore.Call(
-                CoreMessage.Request("search.new", new { rules = NativeCore.TextRules, limit = FoldedLimit }),
-                reply => new CoreHandle(reply.Decode<NewSearch>().Handle));
-            var request = CoreMessage.Request("search.add", new { handle = search.Id }).Json;
+        }
+
+        /// <summary>
+        /// Indexes the commits of <paramref name="log"/>, then <paramref name="others"/>, such as the stashes: their
+        /// positions come after the log's. A cancelled token and a log too big are as in the constructor.
+        /// </summary>
+        public static async Task<Index> CreateAsync(
+            RepoSnapshot log, IReadOnlyList<Commit> others, CancellationToken ct = default)
+        {
+            if (log.Store is not { } store)
+            {
+                return new Index([.. log.Commits, .. others], ct);
+            }
+
+            var search = NewSearch();
+            try
+            {
+                using var open = search.Open();
+                var id = open.Id;
+                var added = await store.AskAsync(
+                    version => CoreMessage.Request("search.add_log", new { handle = id, log = version }),
+                    reply => reply.Decode<Added>(), ct).ConfigureAwait(false);
+                search.AddMemory((long)added.Len * CommitMemory);
+                return new Index(search, added, others, ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                search.Dispose();
+                return new Index([], ct);
+            }
+            catch
+            {
+                search.Dispose();
+                throw;
+            }
+        }
+
+        /// <summary>Adds <paramref name="commits"/> to <paramref name="search"/>, which has what
+        /// <paramref name="added"/> says.</summary>
+        private Index(CoreHandle search, Added added, IReadOnlyList<Commit> commits, CancellationToken ct)
+        {
+            using var open = search.Open();
+            var request = CoreMessage.Request("search.add", new { handle = open.Id }).Json;
             var texts = new ArrayBufferWriter<byte>();
             var size = 0L;
+            (Count, IsTruncated) = (added.Len, added.Truncated);
             for (var start = 0; start < commits.Count && !IsTruncated;)
             {
                 if (ct.IsCancellationRequested)
@@ -75,30 +118,24 @@ public static class CommitSearch
                     break;
                 }
 
-                var added = NativeCore.Call(request, texts.WrittenSpan, reply => reply.Decode<Added>());
+                added = NativeCore.Call(request, texts.WrittenSpan, reply => reply.Decode<Added>());
                 (Count, IsTruncated) = (added.Len, added.Truncated);
                 size += texts.WrittenCount;
                 start = end;
             }
 
-            // Also keeps the handle alive until here.
+            search.AddMemory(size);
             Search = search;
-            if (size > 0)
-            {
-                GC.AddMemoryPressure(size);
-                _pressure = size;
-            }
         }
 
-        ~Index()
-        {
-            if (_pressure > 0)
-            {
-                GC.RemoveMemoryPressure(_pressure);
-            }
-        }
+        /// <summary>Frees the messages once no search on them runs any more. Any number of times.</summary>
+        public void Dispose() => Search?.Dispose();
 
-        private sealed record NewSearch(ulong Handle);
+        private static CoreHandle NewSearch() => NativeCore.Call(
+            CoreMessage.Request("search.new", new { rules = NativeCore.TextRules, limit = FoldedLimit }),
+            reply => new CoreHandle(reply.Decode<Created>().Handle));
+
+        private sealed record Created(ulong Handle);
 
         private sealed record Added(int Len, bool Truncated);
 
@@ -162,11 +199,8 @@ public static class CommitSearch
     /// </summary>
     public static int[] Matches(IReadOnlyList<Commit> commits, string query, CancellationToken ct = default)
     {
-        var index = new Index(commits, ct);
-        using (index.Search)
-        {
-            return Matches(index, query, ct);
-        }
+        using var index = new Index(commits, ct);
+        return Matches(index, query, ct);
     }
 
     /// <summary><see cref="Matches(IReadOnlyList{Commit}, string, CancellationToken)"/> on an index of the commits.</summary>
@@ -178,8 +212,7 @@ public static class CommitSearch
         }
 
         var found = NativeCore.Call(
-            CoreMessage.Request("search.find", new { handle = search.Id, query }), reply => reply.Array<int>());
-        GC.KeepAlive(search);
+            search, id => CoreMessage.Request("search.find", new { handle = id, query }), reply => reply.Array<int>());
         return ct.IsCancellationRequested ? [] : found;
     }
 

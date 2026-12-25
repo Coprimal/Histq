@@ -286,7 +286,9 @@ struct LogStoreTests {
         let layout = repo.layout()
         let first = Mutex<LogStore?>(nil)
         let go = repo.sandbox.root.appending(path: "go")
-        let slow = try repo.slowRunner("until [ -e '\(go.path)' ]; do sleep 0.01; done")
+        // At least 60 s, then git fails.
+        let slow = try repo.slowRunner(
+            "n=0; until [ -e '\(go.path)' ]; do [ $((n += 1)) -le 6000 ] || exit 1; sleep 0.01; done")
         let log = try await LogStore.read(
             runner: slow, cwd: repo.url, env: repo.readEnv, order: .date, layout: { layout },
             firstPage: { page in
@@ -370,7 +372,7 @@ struct LogStoreTests {
         let repo = try await Repo(commits: 700, seed: 1)
         defer { repo.remove() }
         let pidFile = repo.sandbox.root.appending(path: "pid")
-        let runner = try repo.slowRunner("echo $$ > '\(pidFile.path)'; exec sleep 3600")
+        let runner = try repo.slowRunner("echo $$ > '\(pidFile.path)'; exec sleep 60")
         let (pages, page) = AsyncStream.makeStream(of: Int.self)
         let task = Task {
             try await LogStore.read(
@@ -385,10 +387,13 @@ struct LogStoreTests {
             try await Task.sleep(for: .milliseconds(10))
         }
         let pid = try #require(pid_t(String(contentsOf: pidFile, encoding: .utf8).filter(\.isNumber)))
-        task.cancel()
-        await #expect(throws: CancellationError.self) { try await task.value }
-        // The read does not wait for git's end, but the test does, or it could leave git behind.
-        while kill(pid, 0) == 0 { try await Task.sleep(for: .milliseconds(10)) }
+        let time = try await ContinuousClock().measure {
+            task.cancel()
+            await #expect(throws: CancellationError.self) { try await task.value }
+            // The read does not wait for git's end, but the test does, or it could leave git behind.
+            while kill(pid, 0) == 0 { try await Task.sleep(for: .milliseconds(10)) }
+        }
+        #expect(time < .seconds(30), "git ended by itself")
     }
 
     // MARK: - Windows and lists
@@ -589,6 +594,72 @@ struct LogStoreTests {
             await #expect(throws: CancellationError.self) { try await log.rows(by: []) }
             await #expect(throws: CancellationError.self) { try await log.laidOut(.init()) }
         }.value
+    }
+
+    /// Cancels `ask` after growing parts of the time it takes. It has the right answer when a cancel comes too late, but
+    /// one must come in time.
+    private static func expectCancels(
+        of what: String, _ ask: @escaping @Sendable () async throws -> some Equatable & Sendable
+    ) async throws {
+        let clock = ContinuousClock()
+        var start = clock.now
+        let expected = try await ask()
+        var time = clock.now - start
+        var (cancelled, step) = (0, 0)
+        while step < 8 || cancelled == 0 {
+            try #require(step < 2000, "\(what): no cancel came in time")
+            let (started, begin) = AsyncStream.makeStream(of: Void.self)
+            let task = Task {
+                begin.yield()
+                return try await ask()
+            }
+            for await _ in started { break }
+            start = clock.now
+            // Never at once: a task that is cancelled before it asks does not reach the core.
+            try await Task.sleep(for: time * (step % 8 + 1) / 10)
+            task.cancel()
+            do {
+                let answer = try await task.value
+                #expect(answer == expected, "\(what)")
+                // The first one can have been slow.
+                time = min(time, clock.now - start)
+            } catch is CancellationError {
+                cancelled += 1
+            }
+            step += 1
+        }
+    }
+
+    @Test("a cancel ends a question that the core is answering", .timeLimit(.minutes(5)))
+    func cancelledInTheCore() async throws {
+        let sandbox = try await Sandbox()
+        defer { sandbox.remove() }
+        // So many commits that a question takes some milliseconds.
+        let script = sandbox.root.appending(path: "bin/long-git")
+        try Fixtures.writeScript(#"""
+            exec /usr/bin/perl -e 'for my $i (1..200_000) {
+                printf "%08x%032x\x1f%08x%032x\x1f1\x1f1\x1fAda %d\x1fa\@b\x1fAda\x1fa\@b\x1fNo. %d\x1f\0",
+                    $i, $i, $i + 1, $i + 1, $i % 50, $i;
+            }'
+            """#, to: script)
+        let log = try await LogStore.read(
+            runner: GitRunner(executable: script), cwd: sandbox.root, env: [:], layout: { .init() })
+        #expect(log.count == 200_000)
+        try await Self.expectCancels(of: "authors") { try await log.authors() }
+        let some = Array(try await log.authors().prefix(9))
+        try await Self.expectCancels(of: "rows(by:)") { try await log.rows(by: some) }
+        try await Self.expectCancels(of: "laidOut") { try await log.laidOut(.init(coloring: .column)).count }
+        let tips = (0..<200).map { number in
+            CatchUp.BranchTip(
+                name: "\(number)", refName: "refs/heads/\(number)", hash: log.commits[number * 900].hash,
+                isHead: number == 0)
+        }
+        try await Self.expectCancels(of: "CatchUp.select") {
+            let selection = try await CatchUp.select(
+                log: log, candidates: .first(200_000), tips: tips, hidden: [], solo: [], checkedBranches: nil,
+                checkedAuthors: nil, authorKey: { _, name in name })
+            return selection.commits
+        }
     }
 
     @Test("the search finds the same in both logs, with the stashes behind them")

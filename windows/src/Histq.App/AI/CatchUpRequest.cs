@@ -1,6 +1,6 @@
 // Catch Up's sheet model: the candidate commits captured at the click (the rows above a commit, or the selected ones),
 // the branches and authors that reach them with their check state, and the hidden context the send path sends. Each
-// filter change rebuilds it off the UI thread (`CatchUp.Select`, the numstat of the capped commits not read yet,
+// filter change rebuilds it off the UI thread (`CatchUp.SelectAsync`, the numstat of the capped commits not read yet,
 // `.aiignore`, `AIPrompts.ChatCatchUpContext`), so the estimate is of the exact text sent. Ported from
 // CatchUpRequest.swift at ee39bcc.
 //
@@ -41,8 +41,8 @@ internal sealed class CatchUpRequest
 
     /// <summary>What a build reads, captured at the click.</summary>
     private sealed record Source(
-        IReadOnlyList<Commit> Commits, IReadOnlyDictionary<string, int> CommitIndex, IReadOnlyList<int> Candidates,
-        Refs? Refs, IReadOnlySet<string> Hidden, IReadOnlyList<string> Solo);
+        RepoSnapshot Log, CatchUp.Candidates Candidates, Refs? Refs, IReadOnlySet<string> Hidden,
+        IReadOnlyList<string> Solo);
 
     private readonly Source _source;
     private readonly RepoTabSession _session;
@@ -61,15 +61,14 @@ internal sealed class CatchUpRequest
     private bool _started;
     private bool _cancelled;
 
-    /// <summary><paramref name="candidates"/> are indices into <paramref name="snapshot"/>'s commits
-    /// (<c>0..&lt;clicked</c> for From Here, or the selected commits'); <paramref name="snapshot"/> and
+    /// <summary><paramref name="candidates"/> are commits of <paramref name="snapshot"/> (those above the clicked one for
+    /// From Here, or the selected ones); <paramref name="snapshot"/> and
     /// <paramref name="refs"/> are the ones shown at the click. The stats are read by
     /// <paramref name="session"/>.</summary>
-    internal CatchUpRequest(RepoSnapshot snapshot, Refs? refs, IReadOnlyList<int> candidates, RepoTabSession session)
+    internal CatchUpRequest(RepoSnapshot snapshot, Refs? refs, CatchUp.Candidates candidates, RepoTabSession session)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
-        _source = new Source(
-            snapshot.Commits, snapshot.CommitIndex, candidates, refs, snapshot.Filter.Hidden, snapshot.Filter.Solo);
+        _source = new Source(snapshot, candidates, refs, snapshot.Filter.Hidden, snapshot.Filter.Solo);
         _session = session;
     }
 
@@ -235,7 +234,7 @@ internal sealed class CatchUpRequest
             ReadsRepository = readsRepository;
             Source source = _source;
             (CatchUp.Selection selection, IReadOnlyDictionary<string, IReadOnlyList<string>> names) =
-                await Task.Run(() => Select(source, checkedBranches, checkedAuthors), ct);
+                await Task.Run(() => SelectAsync(source, checkedBranches, checkedAuthors, ct), ct);
             if (generation != _generation)
                 return;
             Branches = selection.Branches;
@@ -271,11 +270,13 @@ internal sealed class CatchUpRequest
         Changed?.Invoke();
     }
 
-    /// <summary><see cref="CatchUp.Select"/> on the captured log, with the branch tips of the refs (local then remote;
+    /// <summary><see cref="CatchUp.SelectAsync"/> on the captured log, with the branch tips of the refs (local then remote;
     /// the checked-out one is HEAD), and the ref names at each commit for the commit list: branches and tags
     /// (<c>tag: v1</c>), hidden ones left out. Off the UI thread.</summary>
-    private static (CatchUp.Selection Selection, IReadOnlyDictionary<string, IReadOnlyList<string>> Names) Select(
-        Source source, IReadOnlySet<string>? checkedBranches, IReadOnlySet<string>? checkedAuthors)
+    private static async Task<(CatchUp.Selection Selection, IReadOnlyDictionary<string, IReadOnlyList<string>> Names)>
+        SelectAsync(
+            Source source, IReadOnlySet<string>? checkedBranches, IReadOnlySet<string>? checkedAuthors,
+            CancellationToken ct)
     {
         var tips = new List<CatchUp.BranchTip>();
         var names = new Dictionary<string, List<string>>(StringComparer.Ordinal);
@@ -304,9 +305,9 @@ internal sealed class CatchUpRequest
             }
         }
 
-        CatchUp.Selection selection = CatchUp.Select(
-            source.Commits, source.Candidates, tips, source.Hidden, source.Solo, checkedBranches, checkedAuthors,
-            AvatarRenderer.Identity, commitIndex: source.CommitIndex);
+        CatchUp.Selection selection = await CatchUp.SelectAsync(
+            source.Log, source.Candidates, tips, source.Hidden, source.Solo, checkedBranches, checkedAuthors,
+            AvatarRenderer.Identity, ct: ct).ConfigureAwait(false);
         return (selection, names.ToDictionary(
             each => each.Key, IReadOnlyList<string> (each) => each.Value, StringComparer.Ordinal));
     }

@@ -3168,9 +3168,9 @@ namespace Histq.App
 
             if (hash is null && rev.Length >= 4)
             {
-                List<Commit> matches = [.. data.Snapshot.Commits
-                    .Where(commit => commit.Hash.StartsWith(rev, StringComparison.OrdinalIgnoreCase)).Take(2)];
-                hash = matches.Count == 1 ? matches[0].Hash : null;
+                List<string> matches = [.. data.Snapshot.CommitIndex.Keys
+                    .Where(each => each.StartsWith(rev, StringComparison.OrdinalIgnoreCase)).Take(2)];
+                hash = matches.Count == 1 ? matches[0] : null;
             }
 
             return hash is not null && data.Snapshot.CommitIndex.ContainsKey(hash) ? hash : null;
@@ -3257,8 +3257,8 @@ namespace Histq.App
             GraphView graph = layout.QaGraph;
             GraphData data = graph.Data ?? throw new InvalidOperationException("the graph has no data");
             string wanted = email.Trim();
-            Commit commit = data.Snapshot.Commits.FirstOrDefault(
-                    c => string.Equals(c.AuthorEmail.Trim(), wanted, StringComparison.OrdinalIgnoreCase))
+            LogAuthor author = (await data.Snapshot.AuthorsAsync()).FirstOrDefault(
+                    a => string.Equals(a.Email.Trim(), wanted, StringComparison.OrdinalIgnoreCase))
                 ?? throw new ArgumentException($"{AuthorFilterFlag}: no loaded commit has the author email '{email}'");
             bool marked = false;
             void OnMarked() => marked = graph.Authors.Dimming is not null;
@@ -3266,11 +3266,11 @@ namespace Histq.App
             try
             {
                 ShadeResult result = await MeasureShadeAsync(
-                    graph, () => graph.Authors.Set(commit.AuthorEmail, commit.AuthorName), () => marked,
+                    graph, () => graph.Authors.Set(author.Email, author.Name), () => marked,
                     () => graph.QaHasClaims);
                 result.Claims = graph.QaHasClaims;
-                result.Email = commit.AuthorEmail;
-                result.Name = commit.AuthorName;
+                result.Email = author.Email;
+                result.Name = author.Name;
                 return result;
             }
             finally
@@ -20941,7 +20941,7 @@ namespace Histq.App.Graph
         internal bool QaFocusLine(string hash)
         {
             if (_source is not { } source || !source.Data.Snapshot.CommitIndex.TryGetValue(hash, out int index)
-                || LineThrough(hash) is not { } line)
+                || LaneLine.Commits(index, source.Data.Snapshot) is not { Count: > 0 } line)
             {
                 return false;
             }

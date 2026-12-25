@@ -2,10 +2,12 @@
 #![cfg(unix)]
 
 use std::collections::{HashMap, HashSet};
-use std::fmt::Write as _;
+use std::fmt::{Debug, Write as _};
+use std::hash::{BuildHasher, RandomState};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
-use std::{env, fs, process, thread};
+use std::{env, fs, thread};
 
 use histq_core::TextRules;
 use histq_core::commit_search::CommitSearch;
@@ -38,12 +40,22 @@ fn mixed(number: u64) -> u64 {
     mixed ^ mixed >> 31
 }
 
-/// A file of this test, removed at its end.
-struct TempFile(PathBuf);
+/// A folder that only this user can open, removed at its end.
+struct TempFolder(PathBuf);
 
-impl Drop for TempFile {
+impl TempFolder {
+    fn new() -> Self {
+        let number = RandomState::new().hash_one(0);
+        let path = env::temp_dir().join(format!("histq-queries-{number:016x}"));
+        // Fails when there is something with that name.
+        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TempFolder {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -81,23 +93,27 @@ fn random_log(random: &mut Random, count: usize) -> Vec<Commit> {
 }
 
 fn read(commits: &[Commit]) -> LogStore {
+    read_with(commits, hash)
+}
+
+/// `hash_of` gives the hash of a row.
+fn read_with(commits: &[Commit], hash_of: impl Fn(usize) -> String) -> LogStore {
     let mut records = String::new();
     for (row, commit) in commits.iter().enumerate() {
         let parents: Vec<_> = commit.parents.iter().map(|&parent| hash(parent)).collect();
         let (parents, name, email) = (parents.join(" "), &commit.name, &commit.email);
-        let hash = hash(row);
+        let hash = hash_of(row);
         write!(
             records,
             "{hash}\x1f{parents}\x1f1\x1f1\x1f{name}\x1f{email}\x1fAda\x1fa@b\x1fCommit {row}\x1f\0"
         )
         .unwrap();
     }
-    let thread = thread::current();
-    let name = format!("histq-queries-{}-{:?}", process::id(), thread.id());
-    let file = TempFile(env::temp_dir().join(name));
-    fs::write(&file.0, records).unwrap();
+    let folder = TempFolder::new();
+    let file = folder.0.join("log");
+    fs::write(&file, records).unwrap();
     let mut git = GitCommand::new("/bin/sh", "/", StopMode::KillTree);
-    git.args = vec!["-c".into(), "exec /bin/cat \"$0\"".into(), (&file.0).into()];
+    git.args = vec!["-c".into(), "exec /bin/cat \"$0\"".into(), file.into()];
     let query = LogQuery {
         hidden: Vec::new(),
         solo: Vec::new(),
@@ -347,6 +363,50 @@ fn check_authors(
     assert!(found.iter().eq(by_them), "{what}");
 }
 
+/// A damaged repository can list a hash twice. Each of the rows is a commit of its own, and the hash, also as a parent,
+/// is the later one.
+#[test]
+fn a_hash_that_comes_twice_is_the_later_commit() {
+    let mut random = Random(5);
+    for count in [70, 700, 1500] {
+        // The row whose hash each row has: its own, or that of a later one.
+        let mut named: Vec<_> = (0..count).collect();
+        for row in (0..count - 9).rev() {
+            if random.is_one_in(4) {
+                named[row] = named[row + 1 + random.below(8)];
+            }
+        }
+        let mut commits = random_log(&mut random, count);
+        for parent in commits.iter_mut().flat_map(|commit| &mut commit.parents) {
+            *parent = named.get(*parent).copied().unwrap_or(*parent);
+        }
+        let store = read_with(&commits, |row| hash(named[row]));
+        for (row, &later) in named.iter().enumerate() {
+            let hash = store.hash(row).unwrap();
+            assert_eq!(hash, store.hash(later).unwrap());
+            assert_eq!(store.find(&hash), Some(later));
+        }
+
+        let all = Bits::new(count, 0..count);
+        let list: Vec<_> = (0..count as i32).collect();
+        for case in 0..12 {
+            let what = format!("{count} commits, case {case}");
+            let authors = random_authors(&mut random, &commits);
+            check_authors(&store, &commits, &all, |_| true, &authors, &what);
+            let tips = (0..70).map(|_| named[random.below(count)]);
+            let tips: Vec<_> = tips.collect();
+            let some_tips: Vec<_> = (0..70).filter(|_| random.is_one_in(9)).collect();
+            for checked in [None, Some(&some_tips[..])] {
+                for authors in [None, Some(&authors)] {
+                    let expected = select(&commits, &list, &tips, checked, authors, 400);
+                    let found = catch_up(&store, &all, &tips, checked, authors, 400);
+                    assert_eq!(found, expected, "{what}");
+                }
+            }
+        }
+    }
+}
+
 /// Two branches from one root, a commit that only a tag has, and a branch below everything.
 #[test]
 fn a_catch_up_counts_what_no_branch_has_while_all_are_checked() {
@@ -403,6 +463,59 @@ fn a_cancel_ends_every_question() {
     let found = store.catch_up(&rows, &tips, None, None, 9, &cancel);
     assert_eq!(found, Err(Cancelled));
     assert_eq!(store.tips_of(&[5], &tips, &cancel), Err(Cancelled));
+}
+
+/// Cancels `ask` after growing parts of the time it takes. It has the right answer when a cancel comes too late, but one
+/// must come in time.
+fn check_cancels<T: Debug + PartialEq>(
+    what: &str,
+    ask: impl Fn(&CancelToken) -> Result<T, Cancelled>,
+) {
+    let start = Instant::now();
+    let expected = ask(&never()).unwrap();
+    let mut time = start.elapsed();
+    let (mut cancelled, mut step) = (0, 0);
+    while step < 8 || cancelled == 0 {
+        assert!(step < 2000, "{what}: no cancel came in time");
+        let cancel = never();
+        let tenths = step % 8 + 1;
+        let wait = time * tenths / 10;
+        let (answer, took) = thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(wait);
+                cancel.cancel();
+            });
+            let start = Instant::now();
+            (ask(&cancel), start.elapsed())
+        });
+        match answer {
+            Ok(answer) => {
+                assert_eq!(answer, expected, "{what}");
+                // The first one can have been slow.
+                time = time.min(took);
+            }
+            // A look at the start would do for an early one.
+            Err(Cancelled) => cancelled += u32::from(tenths > 3),
+        }
+        step += 1;
+    }
+}
+
+#[test]
+fn a_cancel_ends_a_question_that_is_being_answered() {
+    let mut random = Random(6);
+    let commits = random_log(&mut random, 100_000);
+    let store = read(&commits);
+    let rows = Bits::new(store.len(), 0..store.len());
+    check_cancels("authors", |cancel| store.authors(&rows, cancel));
+    let some = random_authors(&mut random, &commits);
+    check_cancels("rows_by", |cancel| store.rows_by(&some, &rows, cancel));
+    let tips: Vec<_> = (0..200).map(|tip| Some(tip * 500)).collect();
+    check_cancels("catch_up", |cancel| {
+        store.catch_up(&rows, &tips, None, Some(&some), 9, cancel)
+    });
+    let list: Vec<_> = rows.iter().collect();
+    check_cancels("tips_of", |cancel| store.tips_of(&list, &tips, cancel));
 }
 
 /// Wherever the cancel comes, all of the log is added or nothing.

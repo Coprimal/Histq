@@ -4,8 +4,11 @@
 // work: it folds the messages once into one buffer (`Index`, built once per log), and each query is a scan of it.
 // Synchronous, so the app runs it off the main actor.
 import Foundation
+import os
 
 public enum CommitSearch {
+    private static let logger = Logger(subsystem: "com.math2it.histq", category: "search")
+
     /// The shortest query that also matches part of a hash: shorter hex strings hit too many messages' words and hashes.
     public static let minimumHashPrefix = 4
 
@@ -13,7 +16,7 @@ public enum CommitSearch {
     /// hashes, in the core. Build it once per log snapshot, off the main actor. A copy shares them, and searches can run
     /// at the same time.
     public struct Index: Sendable {
-        /// The core's search; nil when the build was cancelled.
+        /// The core's search; nil when the build was cancelled or failed.
         fileprivate let search: CoreHandle?
 
         /// The commits indexed.
@@ -38,7 +41,7 @@ public enum CommitSearch {
         }
 
         /// Indexes the commits of `log`, then `others`, such as the stashes: their positions come after the log's. A
-        /// cancelled task gets an empty index.
+        /// cancelled task gets an empty index, and so does one whose op fails, such as when no thread is left.
         public init(_ log: LogStore, then others: [Commit] = []) async {
             struct Request: Encodable {
                 let handle: UInt64
@@ -51,7 +54,9 @@ public enum CommitSearch {
                     "search.add_log", { Request(handle: search.id, log: $0) }) { try $0.decode() }
                 added = Self.add(others, to: search, after: ofLog ?? Added())
             } catch {
-                precondition(error is CancellationError, "the Rust core refused a request: \(error)")
+                if !(error is CancellationError) {
+                    logger.error("search index failed: \(error, privacy: .public)")
+                }
             }
             self.search = added == nil ? nil : search
             count = added?.len ?? 0

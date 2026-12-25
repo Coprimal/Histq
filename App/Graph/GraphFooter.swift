@@ -30,7 +30,8 @@ struct GraphFooter: View {
                     guard let author = filter.author(id: id) else { return id }
                     return author.email.isEmpty ? author.name : "\(author.name) <\(author.email)>"
                 },
-                loadingText: filter.authors == nil ? "Loading authors…" : nil,
+                loadingText: filter.didListFail ? "The authors could not be read"
+                    : filter.authors == nil ? "Loading authors…" : nil,
                 systemImage: "person")
             if filter.author != nil {
                 Button { filter.clear() } label: {

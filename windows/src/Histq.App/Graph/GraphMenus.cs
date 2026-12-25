@@ -248,8 +248,8 @@ internal static class GraphMenus
         List<string> commits = [.. selection.Where(item => item.Kind == GraphItemKind.Commit).Select(item => item.Id)];
         if (commits.Count != selection.Count)
             return (commits, "Only commits make a patch: the selection has a stash or the working tree.");
-        bool hasMerge = commits.Exists(hash => snapshot.CommitIndex.TryGetValue(hash, out int index)
-            && index < snapshot.Commits.Count && snapshot.Commits[index].Parents.Count > 1);
+        bool hasMerge = snapshot.IndicesOf(commits).Any(
+            index => index >= 0 && snapshot.Commits[index].Parents.Count > 1);
         return (commits, hasMerge ? MergeHasNoPatch + " Leave it out of the selection." : null);
     }
 
@@ -376,6 +376,13 @@ internal static class GraphMenus
         ];
     }
 
+    /// <summary>Those of <paramref name="hashes"/> that are commits of <paramref name="log"/>, in their order.</summary>
+    internal static List<string> Found(IReadOnlyList<string> hashes, RepoSnapshot log)
+    {
+        IReadOnlyList<int> indices = log.IndicesOf(hashes);
+        return [.. hashes.Where((_, i) => indices[i] >= 0)];
+    }
+
     /// <summary>A Catch Up item of the AI submenu: its title, its click, and why it is off (null: it is not).</summary>
     internal sealed record CatchUpEntry(string Title, Action Open, string? Reason = null);
 
@@ -390,10 +397,10 @@ internal static class GraphMenus
     internal static List<CatchUpEntry> CatchUpEntries(string hash, IReadOnlyList<string> selected, IRepoMenuHost host)
     {
         RepoTabSession session = host.Session;
-        IReadOnlyDictionary<string, int>? commitIndex = session.ShownSnapshot?.CommitIndex;
+        RepoSnapshot? log = session.ShownSnapshot;
         int index = -1;
-        string? reason = commitIndex is null ? "The graph is still loading."
-            : !commitIndex.TryGetValue(hash, out index) ? "This commit is not in the loaded graph."
+        string? reason = log is null ? "The graph is still loading."
+            : !log.CommitIndex.TryGetValue(hash, out index) ? "This commit is not in the loaded graph."
             : index == 0 ? "No newer commits above this one."
             : null;
         List<CatchUpEntry> entries =
@@ -404,9 +411,9 @@ internal static class GraphMenus
                     session.OpenCatchUp(root, hash);
             }, reason),
         ];
-        if (selected.Count >= 2 && selected.Contains(hash, StringComparer.Ordinal) && commitIndex is not null)
+        if (selected.Count >= 2 && selected.Contains(hash, StringComparer.Ordinal) && log is not null)
         {
-            List<string> found = [.. selected.Where(commitIndex.ContainsKey)];
+            List<string> found = Found(selected, log);
             if (found.Count >= 2)
             {
                 string count = found.Count.ToString(System.Globalization.CultureInfo.CurrentCulture);
@@ -516,33 +523,24 @@ internal static class GraphMenus
     {
         if (selection.Count < 2)
             return null;
-        var indices = new List<int>(selection.Count);
-        foreach (GraphItem item in selection)
+        if (selection.All(item => item.Kind == GraphItemKind.Commit))
         {
-            if (item.Kind != GraphItemKind.Commit || !snapshot.CommitIndex.TryGetValue(item.Id, out int index)
-                || index >= snapshot.Commits.Count
-                || !string.Equals(snapshot.Commits[index].Hash, item.Id, StringComparison.Ordinal))
+            int[] indices = [.. snapshot.IndicesOf([.. selection.Select(item => item.Id)])];
+            Array.Sort(indices);
+            if (indices[0] >= 0)
             {
-                break;
+                Commit newest = snapshot.Commits[indices[0]], oldest = newest;
+                bool chain = true;
+                for (int i = 1; i < indices.Length && chain; i++)
+                {
+                    Commit next = snapshot.Commits[indices[i]];
+                    chain = oldest.Parents.Count > 0 && string.Equals(oldest.Parents[0], next.Hash, StringComparison.Ordinal);
+                    oldest = next;
+                }
+
+                if (chain && oldest.Parents.Count > 0 && GitOperations.IsObjectID(oldest.Parents[0]))
+                    return (CompareTarget.Of(oldest.Parents[0], newest.Hash), true);
             }
-
-            indices.Add(index);
-        }
-
-        if (indices.Count == selection.Count)
-        {
-            indices.Sort();
-            bool chain = true;
-            for (int i = 0; i + 1 < indices.Count && chain; i++)
-            {
-                IReadOnlyList<string> parents = snapshot.Commits[indices[i]].Parents;
-                chain = parents.Count > 0
-                    && string.Equals(parents[0], snapshot.Commits[indices[i + 1]].Hash, StringComparison.Ordinal);
-            }
-
-            Commit oldest = snapshot.Commits[indices[^1]];
-            if (chain && oldest.Parents.Count > 0 && GitOperations.IsObjectID(oldest.Parents[0]))
-                return (CompareTarget.Of(oldest.Parents[0], snapshot.Commits[indices[0]].Hash), true);
         }
 
         return ComparePair(selection, snapshot) is { } pair ? (pair, false) : null;

@@ -6,6 +6,22 @@ namespace Histq.Core;
 
 public static class LaneLine
 {
+    /// <summary>The positions of the commits on the line through commit <paramref name="through"/> of
+    /// <paramref name="log"/>, see the other overload. Asks the core once, so also the UI thread can.</summary>
+    public static HashSet<int> Commits(int through, RepoSnapshot log)
+    {
+        if (log.Store is not { } store)
+        {
+            return Commits(through, log.Commits, log.Rows, log.CommitIndex);
+        }
+
+        return through < 0 || through >= store.Count
+            ? []
+            : store.Ask(
+                id => CoreMessage.Request("graph.lane_line", new { at = through, handle = id }),
+                reply => new HashSet<int>(reply.Array<int>()));
+    }
+
     /// <summary>
     /// The <paramref name="commits"/> positions on the line through <c>commits[through]</c>: the first-parent edges
     /// that stay in its lane, up and down, as <see cref="GraphLayout"/> draws them (the first parent continues the

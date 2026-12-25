@@ -30,4 +30,20 @@ public static class WorktreeReach
 
         return history.Ask("""{"graph.worktree_masks":{}}"""u8, reply => reply.Array<ulong>());
     }
+
+    /// <summary>The same for the commits of <paramref name="log"/>.</summary>
+    public static ulong[] Masks(RepoSnapshot log, IReadOnlyList<string?> tips, CancellationToken ct = default)
+    {
+        if (log.Store is not { } store)
+        {
+            return Masks(log.Commits, log.CommitIndex, tips, ct);
+        }
+
+        return ct.IsCancellationRequested
+            ? new ulong[store.Count]
+            : store.Ask(
+                id => CoreMessage.Request(
+                    "graph.worktree_masks", new { handle = id, tips = tips.Take(MaxTips).Select(LogStore.HashOrNull) }),
+                reply => reply.Array<ulong>());
+    }
 }
