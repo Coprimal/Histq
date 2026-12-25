@@ -7409,7 +7409,7 @@ final class RepoSession: Identifiable {
             case .invalidPort(let port): "\(port) is not a valid port."
             case .noKeys(let host): "\(host) sent no SSH host key."
             case .toolNotFound(let tool): "\(tool) was not found."
-            case .fingerprintFailed(let detail): "The key could not be fingerprinted: \(detail)"
+            case .keyChanged(let host): "known_hosts already has a different key for \(host); it is not replaced."
             }
         case let error as GitExecutableError:
             switch error {

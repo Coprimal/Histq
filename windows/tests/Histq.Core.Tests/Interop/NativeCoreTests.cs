@@ -16,7 +16,8 @@ public sealed class NativeCoreTests
 
     /// <summary>The <c>GIT</c> of histq_core.h.</summary>
     private sealed record Git(
-        string Program, string[] Args, string Cwd, IReadOnlyDictionary<string, string> Env, string StopMode = "kill_tree");
+        string Program, string[] Args, string Cwd, IReadOnlyDictionary<string, string> Env, string StopMode = "kill_tree",
+        bool ReportStart = false);
 
     private sealed record Reply(int ExitCode, int[] Stdout);
 
@@ -126,6 +127,25 @@ public sealed class NativeCoreTests
             var error = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run.WaitAsync(Limit, Token));
             Assert.Equal(cancel.Token, error.CancellationToken);
             Assert.True(await IsSilent(beats), "the script still runs after the final event");
+        }
+        finally
+        {
+            Fixtures.RemoveTempDirectory(folder);
+        }
+    }
+
+    // The core waits for an answer to what it asks the host: it gets one also when nobody here wants to know.
+    [Fact]
+    public async Task AHostRequestIsAnsweredWithoutAHandler()
+    {
+        var folder = Fixtures.MakeTempDirectory();
+        try
+        {
+            var git = new Git(
+                await Fixtures.BashAsync(), ["-c", "exit 0"], folder, Fixtures.HermeticEnvironment(folder),
+                ReportStart: true);
+            var message = await NativeCore.RunAsync(CoreMessage.Request("git.run", git), Token).WaitAsync(Limit, Token);
+            Assert.Equal(0, message.Decode<Reply>().ExitCode);
         }
         finally
         {

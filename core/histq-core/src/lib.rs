@@ -1,6 +1,8 @@
 //! Histq's shared core: drives the installed git and holds the history.
 
+pub mod base;
 pub mod fuzzy;
+pub mod hostkey;
 pub mod icons;
 pub mod log_store;
 pub mod process;

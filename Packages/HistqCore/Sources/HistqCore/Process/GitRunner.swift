@@ -1,6 +1,6 @@
-// Runs git as a child process: an argv array (never a shell), stdout and stderr drained concurrently,
-// a bounded stderr tail, cancellation with SIGINT then SIGTERM, optional timeouts and a serialized
-// lane for writes. The child-process plumbing is ported from SegDownCore's `ProcessIO`/`runProcess`.
+// Runs git in the Rust core (core/histq-core/src/process): an argv array (never a shell), a bounded stderr tail,
+// cancellation with SIGINT then SIGTERM, optional timeouts and a serialized lane for writes.
+// `ChildProcess`, at the end, is the runner that came before; only `GitExecutable` still uses it.
 import Foundation
 
 /// The outcome of a git command that exited with an allowed code.
@@ -8,7 +8,7 @@ public struct GitResult: Sendable {
     public let exitCode: Int32
     /// Everything the command wrote to stdout.
     public let stdout: Data
-    /// The last 8 KB of stderr.
+    /// The last 8 KB of stderr, without the user part of every URL.
     public let stderrTail: String
 
     /// `stdout` decoded as UTF-8 (invalid bytes replaced).
@@ -16,7 +16,7 @@ public struct GitResult: Sendable {
 }
 
 /// Why a git command failed. Every case but `.timeout`, `.launchFailed` and `.autostashKept` carries the exit code
-/// (128 + the signal number when a signal killed git) and the last 8 KB of stderr.
+/// (128 + the signal number when a signal killed git) and the last 8 KB of stderr, without the user part of every URL.
 public enum GitError: Error, Equatable, Sendable {
     case auth(exit: Int32, stderrTail: String)
     case hostKey(exit: Int32, stderrTail: String)
@@ -54,28 +54,56 @@ public enum GitError: Error, Equatable, Sendable {
     /// Classifies a failed command from its stderr tail and the end of its stdout
     /// (merge, rebase and stash report `CONFLICT (...)` on stdout).
     static func classify(exit: Int32, stderrTail: String, stdoutTail: String) -> GitError {
-        let err = stderrTail.lowercased()
-        let all = err + "\n" + stdoutTail.lowercased()
-        let has = { (needles: [String], text: String) in needles.contains { text.contains($0) } }
-        if has(["host key verification failed", "remote host identification has changed", "no matching host key"], err) {
-            return .hostKey(exit: exit, stderrTail: stderrTail)
+        struct Reply: Decodable { let `class`: String }
+        let reply = RustCore.must {
+            try RustCore.call(CoreMessage("git.classify", ["stderr_tail": stderrTail, "stdout_tail": stdoutTail])) {
+                try $0.decode(Reply.self)
+            }
         }
-        if err.contains("index.lock"), err.contains("file exists") {
-            return .indexLock(exit: exit, stderrTail: stderrTail)
+        return GitError(class: reply.class, exit: exit, stderrTail: stderrTail)
+    }
+
+    /// `name` is a `CLASS` of histq_core.h.
+    private init(class name: String, exit: Int32, stderrTail: String) {
+        self = switch name {
+        case "host_key": .hostKey(exit: exit, stderrTail: stderrTail)
+        case "index_lock": .indexLock(exit: exit, stderrTail: stderrTail)
+        case "non_fast_forward": .nonFastForward(exit: exit, stderrTail: stderrTail)
+        case "conflict": .conflict(exit: exit, stderrTail: stderrTail)
+        case "auth": .auth(exit: exit, stderrTail: stderrTail)
+        default: .other(exit: exit, stderrTail: stderrTail)
         }
-        if has(["non-fast-forward", "[rejected]", "updates were rejected", "not possible to fast-forward",
-                "diverging branches can't be fast-forwarded"], err) {
-            return .nonFastForward(exit: exit, stderrTail: stderrTail)
+    }
+
+    /// The error for one of an op that runs a process. Its text never holds an argument or an environment value: the
+    /// core puts none into an error.
+    private init(_ failure: CoreFailure) {
+        struct Reply: Decodable {
+            struct Fields: Decodable {
+                let `class`: String?
+                let exit_code: Int32?
+                let stderr_tail: String?
+                let message: String?
+                let field: String?
+            }
+            let fields: Fields
         }
-        if has(["conflict (", "automatic merge failed", "could not apply", "unmerged files", "unmerged paths",
-                "needs merge"], all) {
-            return .conflict(exit: exit, stderrTail: stderrTail)
+        let fields = (try? JSONDecoder().decode(Reply.self, from: failure.json))?.fields
+        switch failure.kind {
+        case "timeout":
+            self = .timeout
+        case "git_failed":
+            self.init(
+                class: fields?.class ?? "other", exit: fields?.exit_code ?? -1, stderrTail: fields?.stderr_tail ?? "")
+        default:
+            let reason = fields?.message ?? fields?.field.map { "\($0) is not valid" } ?? failure.kind
+            self = .launchFailed("The program could not be run: \(reason).")
         }
-        if has(["permission denied (publickey", "authentication failed", "could not read username",
-                "could not read password", "terminal prompts disabled", "invalid username or password"], err) {
-            return .auth(exit: exit, stderrTail: stderrTail)
-        }
-        return .other(exit: exit, stderrTail: stderrTail)
+    }
+
+    /// Errors of the core as a `GitError`, any other as it is.
+    static func from(_ error: any Error) -> any Error {
+        (error as? CoreFailure).map { GitError($0) } ?? error
     }
 }
 
@@ -100,8 +128,15 @@ public actor GitRunner {
         _ verb: String, _ ms: Double, _ repo: String, _ exit: Int32, _ signal: Int32?) -> Void)?
 
     public let executable: URL
-    /// The tail of the `mutate` lane: the last queued write, finished or not.
-    private var lane: Task<Void, Never>?
+    /// The queue of `mutate`. Many runners never write, so the first write makes it.
+    private lazy var lane: CoreHandle = {
+        struct Reply: Decodable { let lane: UInt64 }
+        return RustCore.must {
+            try RustCore.call(CoreMessage("lane.new", [String: String]())) {
+                try CoreHandle($0.decode(Reply.self).lane)
+            }
+        }
+    }()
 
     public init(executable: URL) {
         self.executable = executable
@@ -114,19 +149,26 @@ public actor GitRunner {
         _ args: [String], cwd: URL, env: [String: String], stdin: Data? = nil, timeout: Duration? = nil,
         allowedExitCodes: Set<Int32> = [0]
     ) async throws -> GitResult {
-        try Task.checkCancellation()
-        let child = ChildProcess(
-            executable: executable, arguments: args, cwd: cwd, environment: env, stdin: stdin, timeout: timeout,
-            delimiter: nil, onLine: nil)
-        try Self.launch(child)
-        let outcome = await withTaskCancellationHandler {
-            await child.wait()
-        } onCancel: {
-            child.stop()
+        let observer = Self.processObserver
+        let request = GitRequest(
+            program: executable.path, args: args, cwd: cwd.path, env: env, stdin: stdin.map { [0, $0.count] },
+            timeout_ms: timeout.map(Self.milliseconds), allowed_exit_codes: allowedExitCodes,
+            report_finish: observer != nil)
+        let reply: CoreMessage
+        do {
+            reply = try await RustCore.run(CoreMessage("git.run", request, bytes: stdin ?? Data())) { item in
+                if let observer { try Self.report(item, to: observer) }
+            }
+        } catch {
+            throw GitError.from(error)
         }
-        if Task.isCancelled { throw CancellationError() }
-        if let error = outcome.error(allowing: allowedExitCodes) { throw error }
-        return GitResult(exitCode: outcome.status, stdout: outcome.stdout, stderrTail: outcome.stderrText)
+        struct Done: Decodable {
+            let exit_code: Int32
+            let stderr_tail: String
+        }
+        let done: Done = try reply.decode()
+        // The byte section is stdout and nothing else.
+        return GitResult(exitCode: done.exit_code, stdout: reply.bytes, stderrTail: done.stderr_tail)
     }
 
     /// Runs `git <args>` in `cwd` and yields its output line by line as it arrives. The stream finishes
@@ -139,55 +181,112 @@ public actor GitRunner {
         _ args: [String], cwd: URL, env: [String: String], stdin: Data? = nil, timeout: Duration? = nil,
         delimiter: UInt8 = UInt8(ascii: "\n"), maxLineBytes: Int? = nil
     ) -> AsyncThrowingStream<Line, Error> {
-        let (stream, continuation) = AsyncThrowingStream.makeStream(of: Line.self)
-        let child = ChildProcess(
-            executable: executable, arguments: args, cwd: cwd, environment: env, stdin: stdin, timeout: timeout,
-            delimiter: delimiter, onLine: { continuation.yield($0) }, maxLineBytes: maxLineBytes)
-        // Not inline: the stream calls this under its own lock while the pipe reader may hold the child's
-        // lock and wait in `yield` for the stream's (lock-order deadlock on cancel).
-        continuation.onTermination = { _ in DispatchQueue.global().async { child.stop() } }
-        do {
-            try Self.launch(child)
-        } catch {
-            continuation.finish(throwing: error)
-            return stream
-        }
-        Task {
-            let outcome = await child.wait()
-            if let error = outcome.error(allowing: [0]) {
-                continuation.finish(throwing: error)
-            } else {
-                continuation.finish()
+        let observer = Self.processObserver
+        let request = GitRequest(
+            program: executable.path, args: args, cwd: cwd.path, env: env, stdin: stdin.map { [0, $0.count] },
+            timeout_ms: timeout.map(Self.milliseconds), report_finish: observer != nil, delimiter: delimiter,
+            max_line_bytes: maxLineBytes.map(UInt32.init(clamping:)))
+        // Strings and numbers always encode.
+        let message = RustCore.must { try CoreMessage("git.stream", request, bytes: stdin ?? Data()) }
+        return RustCore.stream(message, of: Line.self, mapError: GitError.from) { item, lines in
+            // Every line has a header, so only the report has no bytes.
+            if !item.bytes.isEmpty {
+                Self.forEachLine(in: item) { lines.yield($0) }
+            } else if let observer {
+                try Self.report(item, to: observer)
             }
         }
-        return stream
     }
 
     /// Runs `body` after every write queued before it has finished, so writes in one repository run one at
-    /// a time, in call order. A failing or cancelled body does not block the lane. Never call `mutate`
-    /// from inside a `mutate` body of the same runner: the inner call waits for the outer one (deadlock).
+    /// a time, in call order. A failing or cancelled body does not block the lane. A task cancelled while it waits
+    /// throws `CancellationError` at once, and its `body` never runs. Never call `mutate` from inside a `mutate` body
+    /// of the same runner: the inner call waits for the outer one (deadlock).
     public func mutate<T: Sendable>(_ body: @escaping @Sendable () async throws -> T) async throws -> T {
-        let previous = lane
-        let work = Task<T, Error> {
-            await previous?.value
+        // Nothing suspends before this, so the order of the calls is the order of the writes.
+        let (ticket, isReady) = enterLane()
+        // Every path ends the turn or leaves the lane here, and none before `body` has ended.
+        defer { withExtendedLifetime(ticket) {} }
+        if isReady {
             try Task.checkCancellation()
-            return try await body()
+        } else {
+            do {
+                _ = try await RustCore.run(CoreMessage("lane.wait", ["ticket": ticket.id]))
+            } catch {
+                throw GitError.from(error)
+            }
         }
-        lane = Task { _ = await work.result }
-        return try await withTaskCancellationHandler {
-            try await work.value
-        } onCancel: {
-            work.cancel()
+        return try await body()
+    }
+
+    /// Takes the place behind all other writes; `isReady` when there are none.
+    private func enterLane() -> (ticket: CoreHandle, isReady: Bool) {
+        struct Reply: Decodable {
+            let ticket: UInt64
+            let ready: Bool
+        }
+        return RustCore.must {
+            try RustCore.call(CoreMessage("lane.enter", ["lane": lane.id])) {
+                let reply: Reply = try $0.decode()
+                return (CoreHandle(reply.ticket), reply.ready)
+            }
         }
     }
 
-    private static func launch(_ child: ChildProcess) throws {
-        do {
-            try child.start()
-        } catch {
-            throw GitError.launchFailed(error.localizedDescription)
+    /// Any timeout fits after the cut: it is 30,000 years.
+    private static func milliseconds(_ timeout: Duration) -> UInt64 {
+        UInt64(min(max(timeout / .milliseconds(1), 0), 1e15).rounded(.up))
+    }
+
+    /// Decodes `LINES` of histq_core.h right from the core's memory: a log has a million of them.
+    private static func forEachLine(in item: CoreView, _ body: (Line) -> Void) {
+        var start = 0
+        while start < item.bytes.count {
+            let text = start + 8
+            let end = text + item.u32(at: start)
+            precondition(end <= item.bytes.count, "a line ends after its item")
+            body(Line(
+                source: item.bytes[start + 4] == 0 ? .stdout : .stderr,
+                text: String(decoding: UnsafeRawBufferPointer(rebasing: item.bytes[text..<end]), as: UTF8.self),
+                truncated: item.bytes[start + 5] != 0))
+            start = end
         }
     }
+
+    /// Hands the `FINISHED` of histq_core.h to `observer`. It comes before the final event, so also before the caller of
+    /// the command goes on.
+    private static func report(
+        _ item: CoreView, to observer: @Sendable (String, Double, String, Int32, Int32?) -> Void
+    ) throws {
+        struct Item: Decodable {
+            struct Finished: Decodable {
+                let verb: String
+                let ms: Double
+                let folder: String
+                let exit_code: Int32
+                let signal: Int32?
+            }
+            let finished: Finished
+        }
+        let finished = try item.decode(Item.self).finished
+        observer(
+            finished.verb, finished.ms, finished.folder, finished.signal ?? finished.exit_code, finished.signal)
+    }
+}
+
+/// The `GIT` of histq_core.h.
+private struct GitRequest: Encodable {
+    let program: String
+    let args: [String]
+    let cwd: String
+    let env: [String: String]
+    let stop_mode = "interrupt"
+    let stdin: [Int]?
+    let timeout_ms: UInt64?
+    var allowed_exit_codes: Set<Int32>?
+    let report_finish: Bool
+    var delimiter: UInt8?
+    var max_line_bytes: UInt32?
 }
 
 /// One child process with both pipes drained concurrently (so neither can fill up and block it).

@@ -1,9 +1,11 @@
 // Key feature tests for the process layer (task 2.5): a failing git command surfaces its exit code and
 // stderr tail, cancelling a stream really stops the child process, a stream cuts an over-long line (yielded
 // before EOF) and resumes at the next one, and GitExecutable rejects a git older than 2.36 while accepting
-// 2.36 itself.
+// 2.36 itself. A git that never reads its stdin cannot end the app, no password leaves with stderr, arguments arrive
+// as they are, and writes keep their order.
 import Foundation
 import HistqCore
+import Synchronization
 import Testing
 
 struct GitRunnerTests {
@@ -113,7 +115,94 @@ struct GitRunnerTests {
         #expect(accepted.url.path == current.path)
     }
 
+    @Test("a git that exits without reading 10 MB of stdin gives its exit code, and this process lives")
+    func childExitsBeforeReadingStdin() async throws {
+        let folder = try Fixtures.makeTempDirectory()
+        defer { Fixtures.removeTempDirectory(folder) }
+        let fakeGit = folder.appending(path: "bin/git")
+        try Fixtures.writeScript("exit 3", to: fakeGit)
+        let env = Fixtures.hermeticEnvironment(home: folder)
+        let stdin = Data(repeating: UInt8(ascii: "x"), count: 10_000_000)
+
+        let runner = GitRunner(executable: fakeGit)
+        let error = try await #require(throws: GitError.self) {
+            try await runner.run(["apply"], cwd: folder, env: env, stdin: stdin, timeout: .seconds(30))
+        }
+        #expect(error == .other(exit: 3, stderrTail: ""))
+        let result = try await runner.run(
+            ["apply"], cwd: folder, env: env, stdin: stdin, timeout: .seconds(30), allowedExitCodes: [3])
+        #expect(result.exitCode == 3)
+    }
+
+    @Test("the stderr tail of an error and of a result has no user part of a URL")
+    func stderrTailHidesURLCredentials() async throws {
+        let folder = try Fixtures.makeTempDirectory()
+        defer { Fixtures.removeTempDirectory(folder) }
+        let fakeGit = folder.appending(path: "bin/git")
+        try Fixtures.writeScript(
+            "echo \"fatal: unable to access 'https://ann:s3cret@example.com/a.git/'\" >&2; exit \"$1\"", to: fakeGit)
+        let env = Fixtures.hermeticEnvironment(home: folder)
+
+        let runner = GitRunner(executable: fakeGit)
+        let error = try await #require(throws: GitError.self) {
+            try await runner.run(["1"], cwd: folder, env: env, timeout: .seconds(30))
+        }
+        let result = try await runner.run(["0"], cwd: folder, env: env, timeout: .seconds(30))
+        for tail in [error.stderrTail, result.stderrTail] {
+            #expect(tail.contains("example.com/a.git"))
+            #expect(!tail.contains("ann") && !tail.contains("s3cret"), "stderr tail: \(tail)")
+        }
+    }
+
+    @Test("a non-ASCII argument reaches git as it is, not decomposed")
+    func nonASCIIArgumentIsUnchanged() async throws {
+        let folder = try Fixtures.makeTempDirectory()
+        defer { Fixtures.removeTempDirectory(folder) }
+        let env = Fixtures.hermeticEnvironment(home: folder)
+        let runner = GitRunner(executable: Fixtures.git)
+        func git(_ args: [String], stdin: String? = nil) async throws -> String {
+            try await runner.run(args, cwd: folder, env: env, stdin: stdin.map { Data($0.utf8) }, timeout: .seconds(30))
+                .text.trimmingCharacters(in: .newlines)
+        }
+        let path = "b\u{ED}-m\u{1EAD}t/key.txt"
+        _ = try await git(["init", "-q"])
+        let blob = try await git(["hash-object", "-w", "--stdin"], stdin: "key")
+        // Through stdin, so that the tree has the composed form whatever happens to arguments.
+        _ = try await git(["update-index", "--index-info"], stdin: "100644 \(blob)\t\(path)\n")
+        _ = try await git(["-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-q", "-m", "key"])
+        #expect(try await git(["rev-parse", "HEAD:\(path)"]) == blob)
+    }
+
+    @Test("queued writes run in call order; one cancelled while it waits throws at once and blocks nobody")
+    func mutateKeepsOrderPastACancelledWrite() async throws {
+        let runner = GitRunner(executable: Fixtures.git)
+        let (gate, openGate) = AsyncStream<Void>.makeStream()
+        let ran = Ran()
+        let writes = await runner.queueWrites(40) { index in
+            if index == 0 { for await _ in gate {} }
+            ran.indices.withLock { $0.append(index) }
+            if index == 10 { throw Refused() }
+        }
+        await runner.passTurn()
+
+        writes[20].cancel()
+        // The first write still holds the lane, so this does not wait for it.
+        await #expect(throws: CancellationError.self) { try await writes[20].value }
+        #expect(ran.indices.withLock { $0 } == [])
+        openGate.finish()
+        for (index, write) in writes.enumerated() where index != 10 && index != 20 { try await write.value }
+        await #expect(throws: Refused.self) { try await writes[10].value }
+        #expect(ran.indices.withLock { $0 } == Array(0..<40).filter { $0 != 20 })
+    }
+
     // MARK: - Helpers
+
+    private struct Refused: Error {}
+
+    /// The writes that ran, in order.
+    private final class Ran: Sendable {
+        let indices = Mutex<[Int]>([])
+    }
 
     /// True while a process whose command line matches `pattern` exists (`pgrep -f`, scoped to the
     /// test's unique script path, never a broad name such as `git`).
@@ -134,4 +223,16 @@ struct GitRunnerTests {
         }
         return try await condition()
     }
+}
+
+extension GitRunner {
+    /// Calls `mutate` `count` times, in order: the tasks belong to this actor, which takes them one after another.
+    fileprivate func queueWrites(
+        _ count: Int, _ body: @escaping @Sendable (Int) async throws -> Void
+    ) -> [Task<Void, any Error>] {
+        (0..<count).map { index in Task { try await self.mutate { try await body(index) } } }
+    }
+
+    /// Returns once the actor has taken every call made before.
+    fileprivate func passTurn() {}
 }

@@ -1,18 +1,13 @@
 // Backs the "Trust host" action: ssh runs with `BatchMode=yes`, so an unknown host key fails with a HostKey GitError
-// instead of prompting. HostKeyTrust finds the host (from the error or the remote URL), scans its keys with
-// `ssh-keyscan`, fingerprints them (SHA256 of the key blob, as `ssh-keygen -lf` prints it) for the user to compare,
-// and only when the user confirms appends exactly those lines to known_hosts. It never edits or removes a line, and it
-// refuses to add a key when known_hosts already holds a different key of the same type for that host (a changed key
-// may be an attack: the user must sort it out by hand). A known_hosts that is a link (a symlink or junction) is refused;
-// a missing one is created owner-only. The ssh-keyscan path comes from SshTools (tests pass their own). Ported from
-// HostKeyTrust.swift at 24127bc; unlike the Mac, fingerprints are computed here (no `ssh-keygen -lf -` per key) and
-// trust checks known_hosts for a changed key.
+// instead of prompting. The Rust core (core/histq-core/src/hostkey.rs) finds the host (from the error or the remote
+// URL), scans its keys with `ssh-keyscan`, fingerprints them for the user to compare, and makes the bytes to append to
+// known_hosts. It refuses a key when known_hosts already holds a different key of the same type for that host (a changed
+// key may be an attack: the user must sort it out by hand). Only when the user confirms does this file append those
+// bytes; it never edits or removes a line. A known_hosts that is a link (a symlink or junction) is refused; a missing one
+// is created owner-only. The ssh-keyscan path comes from SshTools (tests pass their own).
 using System.Globalization;
 using System.Runtime.Versioning;
 using System.Security.AccessControl;
-using System.Security.Cryptography;
-using System.Text;
-using System.Text.RegularExpressions;
 
 namespace Histq.Core;
 
@@ -86,7 +81,7 @@ public sealed class HostKeyTrustError : Exception, IEquatable<HostKeyTrustError>
 /// <summary>Scans a host's keys and appends them to known_hosts once the user trusts them.</summary>
 /// <param name="environment">The complete environment of ssh-keyscan (nothing is inherited).</param>
 /// <param name="tools">The SSH tools; <see cref="SshTools.Default"/> when null.</param>
-public sealed partial class HostKeyTrust(IReadOnlyDictionary<string, string> environment, SshTools? tools = null)
+public sealed class HostKeyTrust(IReadOnlyDictionary<string, string> environment, SshTools? tools = null)
 {
     /// <param name="Port">null = the default port 22.</param>
     public sealed record Host(string Name, int? Port = null)
@@ -115,14 +110,6 @@ public sealed partial class HostKeyTrust(IReadOnlyDictionary<string, string> env
 
     public sealed record Scan(Host Host, IReadOnlyList<Key> Keys);
 
-    /// <summary>The key types asked for, in <c>ssh-keyscan -t</c> order.</summary>
-    internal const string ScanTypes = "ed25519,ecdsa,rsa";
-
-    internal static readonly HashSet<string> AllowedKeyTypes = new(StringComparer.Ordinal)
-    {
-        "ssh-ed25519", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521", "ssh-rsa",
-    };
-
     private readonly SshTools _tools = tools ?? SshTools.Default;
 
     /// <summary><c>%USERPROFILE%\.ssh\known_hosts</c> (<c>~/.ssh/known_hosts</c> off Windows).</summary>
@@ -136,97 +123,30 @@ public sealed partial class HostKeyTrust(IReadOnlyDictionary<string, string> env
     /// ...</c>, <c>Host key for &lt;host&gt; has changed ...</c>); null for other errors or when ssh did not name it (use
     /// the remote URL then).
     /// </summary>
-    public static Host? HostFromGitError(GitError error)
-    {
-        if (error.Kind != GitErrorKind.HostKey)
-        {
-            return null;
-        }
-
-        foreach (var pattern in new[] { KnownForPattern(), ChangedPattern() })
-        {
-            var match = pattern.Match(error.StderrTail);
-            if (match.Success)
-            {
-                return ParseHostToken(match.Groups[1].Value);
-            }
-        }
-
-        return null;
-    }
+    public static Host? HostFromGitError(GitError error) => ReadError(error)?.Host;
 
     /// <summary>True when ssh reported a changed key (a possible attack): the UI must warn instead of offering a plain
     /// "Trust host".</summary>
-    public static bool IsKeyChanged(GitError error) =>
+    public static bool IsKeyChanged(GitError error) => ReadError(error)?.KeyChanged ?? false;
+
+    private static ErrorReply? ReadError(GitError error) =>
         error.Kind == GitErrorKind.HostKey
-        && (error.StderrTail.Contains("REMOTE HOST IDENTIFICATION HAS CHANGED", StringComparison.Ordinal)
-            || error.StderrTail.Contains("has changed and you have", StringComparison.Ordinal));
+            ? NativeCore.Call(
+                CoreMessage.Request("hostkey.from_error", new { error.StderrTail }), reply => reply.Decode<ErrorReply>())
+            : null;
+
+    private sealed record ErrorReply(Host? Host, bool KeyChanged);
 
     /// <summary>
     /// The ssh host of a remote URL: <c>ssh://[user@]host[:port]/path</c> (also <c>git+ssh://</c>, <c>ssh+git://</c>,
     /// <c>[v6]</c> hosts) or scp-like <c>[user@]host:path</c>. Null for other transports and local paths.
     /// </summary>
-    public static Host? HostFromRemoteUrl(string url)
-    {
-        foreach (var scheme in new[] { "ssh://", "git+ssh://", "ssh+git://" })
-        {
-            if (!url.StartsWith(scheme, StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
+    public static Host? HostFromRemoteUrl(string url) =>
+        // A drive letter starts a path on every OS here, not only on Windows.
+        NativeCore.Call(
+            CoreMessage.Request("hostkey.from_url", new { url, drives = true }), reply => reply.Decode<UrlReply>()).Host;
 
-            var rest = url[scheme.Length..];
-            var slash = rest.IndexOf('/', StringComparison.Ordinal);
-            if (slash >= 0)
-            {
-                rest = rest[..slash];
-            }
-
-            var at = rest.LastIndexOf('@');
-            return ParseAuthority(at >= 0 ? rest[(at + 1)..] : rest);
-        }
-
-        if (url.Contains("://", StringComparison.Ordinal))
-        {
-            return null;
-        }
-
-        // scp-like: a colon before any slash; `./a:b`, `/a:b` and a one-letter drive (`C:\x`, `C:/x`) are paths.
-        // A bracketed host (`git@[::1]:path`) holds colons of its own: the path starts after its `]`. The part after
-        // the host is a path, never a port (git reads `host:2222` as the folder 2222).
-        var colon = ScpColon(url);
-        if (colon < 0 || url.AsSpan(0, colon).Contains('/') || RemoteUrl.IsDriveLetter(url, colon))
-        {
-            return null;
-        }
-
-        var authority = url[..colon];
-        var userAt = authority.LastIndexOf('@');
-        if (userAt >= 0)
-        {
-            authority = authority[(userAt + 1)..];
-        }
-
-        if (authority.Length >= 2 && authority.StartsWith('[') && authority.EndsWith(']'))
-        {
-            authority = authority[1..^1];
-        }
-
-        return authority.Length == 0 ? null : new Host(authority.ToLowerInvariant());
-    }
-
-    /// <summary>The index of the colon that ends the host of an scp-like URL: the first one, or the first after the
-    /// closing <c>]</c> of a bracketed host (the one in the user part is skipped); -1 when there is none.</summary>
-    private static int ScpColon(string url)
-    {
-        var start = url.LastIndexOf('@', Math.Max(url.IndexOf(':', StringComparison.Ordinal), 0)) + 1;
-        if (start < url.Length && url[start] == '[' && url.IndexOf(']', start) is var close and > 0)
-        {
-            return url.IndexOf(':', close);
-        }
-
-        return url.IndexOf(':', StringComparison.Ordinal);
-    }
+    private sealed record UrlReply(Host? Host);
 
     /// <summary>
     /// Throws unless <paramref name="host"/> is safe to pass to ssh-keyscan and to write into known_hosts. Only host-name
@@ -236,16 +156,13 @@ public sealed partial class HostKeyTrust(IReadOnlyDictionary<string, string> env
     /// </summary>
     public static void Validate(Host host)
     {
-        var name = host.Name;
-        if (name.Length == 0 || name.StartsWith('-')
-            || !name.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '-' or '_' or ':'))
+        try
         {
-            throw HostKeyTrustError.InvalidHost(name);
+            NativeCore.Call(CoreMessage.Request("hostkey.check", new { host.Name, host.Port }), _ => true);
         }
-
-        if (host.Port is { } port && port is < 1 or > 65535)
+        catch (CoreException error)
         {
-            throw HostKeyTrustError.InvalidPort(port);
+            throw From(error, host);
         }
     }
 
@@ -256,21 +173,28 @@ public sealed partial class HostKeyTrust(IReadOnlyDictionary<string, string> env
     {
         Validate(host);
         var keyscan = _tools.Keyscan ?? throw HostKeyTrustError.ToolNotFound(SshTools.FileName(SshTool.Keyscan));
-        List<string> args = ["-T", "5"];
-        if (host.Port is { } port)
+        GitRunner.RequireLaunchable(keyscan, environment);
+        CoreMessage reply;
+        try
         {
-            args.AddRange(["-p", port.ToString(CultureInfo.InvariantCulture)]);
+            reply = await NativeCore.RunAsync(CoreMessage.Request("hostkey.scan", new
+            {
+                program = keyscan,
+                cwd = Path.GetTempPath(),
+                env = environment,
+                stopMode = "kill_tree",
+                host = new { host.Name, host.Port },
+            }), ct).ConfigureAwait(false);
+        }
+        catch (CoreException error)
+        {
+            throw From(error, host);
         }
 
-        args.AddRange(["-t", ScanTypes, "--", host.Name]);
-        var output = await new GitRunner(keyscan).RunAsync(
-            args, Path.GetTempPath(), environment, timeout: TimeSpan.FromSeconds(20), allowedExitCodes: [0, 1],
-            maxStdoutBytes: 1024 * 1024, ct: ct).ConfigureAwait(false);
-        var keys = KeyLines(output.Text, host)
-            .Select(line => new Key(line.Line, line.Type, Fingerprint(line.Line.Split(' ')[2])))
-            .ToList();
-        return keys.Count > 0 ? new Scan(host, keys) : throw HostKeyTrustError.NoKeys(host.KnownHostsName);
+        return new Scan(host, reply.Decode<ScanReply>().Keys);
     }
+
+    private sealed record ScanReply(Key[] Keys);
 
     /// <summary>
     /// Appends the scan's lines to <paramref name="knownHosts"/> (<see cref="DefaultKnownHosts"/> when null), creating it
@@ -280,16 +204,12 @@ public sealed partial class HostKeyTrust(IReadOnlyDictionary<string, string> env
     /// </summary>
     public static void Trust(Scan scan, string? knownHosts = null)
     {
-        Validate(scan.Host);
-        if (scan.Keys.Count == 0)
+        // A Scan can be built by hand. The core checks its host, that it has keys, and that each line is one key of the
+        // host: here already, so that a wrong scan creates no file. The type beside a line is not in it.
+        Addition(scan, []);
+        if (scan.Keys.Any(key => key.Line.Split(' ')[1] != key.Type))
         {
-            throw HostKeyTrustError.NoKeys(scan.Host.KnownHostsName);
-        }
-
-        // A Scan can be built by hand: each line must still be one key line for this host, as ScanAsync keeps them.
-        if (scan.Keys.Any(key => KeyLines(key.Line, scan.Host) is not [var line] || line != (key.Line, key.Type)))
-        {
-            throw new ArgumentException("A key is not a known_hosts line for the scanned host.", nameof(scan));
+            throw new ArgumentException(NotALine, nameof(scan));
         }
 
         var path = knownHosts ?? DefaultKnownHosts;
@@ -316,165 +236,41 @@ public sealed partial class HostKeyTrust(IReadOnlyDictionary<string, string> env
         using var stream = OpenOrCreateOwnerOnly(path);
         var existing = new byte[stream.Length];
         stream.ReadExactly(existing);
-        if (HasChangedKey(Encoding.UTF8.GetString(existing), scan))
-        {
-            throw HostKeyTrustError.KeyChanged(scan.Host.KnownHostsName);
-        }
-
-        var text = string.Join('\n', scan.Keys.Select(key => key.Line)) + "\n";
-        if (existing.Length > 0 && existing[^1] != (byte)'\n')
-        {
-            text = "\n" + text;
-        }
-
-        stream.Write(Encoding.UTF8.GetBytes(text));
+        stream.Write(Addition(scan, existing));
     }
 
     // Helpers.
 
-    /// <summary>
-    /// The lines of ssh-keyscan output naming exactly <paramref name="host"/> with an allowed key type and a base64 key,
-    /// with their type; comments and anything else are dropped. Lines end at <c>\n</c> or <c>\r</c> (Windows' tools may
-    /// print CRLF).
-    /// </summary>
-    internal static IReadOnlyList<(string Line, string Type)> KeyLines(string output, Host host)
+    private const string NotALine = "A key is not a known_hosts line for the scanned host.";
+
+    /// <summary>What to append to a known_hosts that holds <paramref name="existing"/>.</summary>
+    private static byte[] Addition(Scan scan, byte[] existing)
     {
-        var result = new List<(string, string)>();
-        foreach (var raw in output.Split(['\n', '\r'], StringSplitOptions.RemoveEmptyEntries))
-        {
-            var fields = raw.Split(' ');
-            if (fields.Length == 3 && string.Equals(fields[0], host.KnownHostsName, StringComparison.OrdinalIgnoreCase)
-                && AllowedKeyTypes.Contains(fields[1]) && IsBase64(fields[2]))
-            {
-                result.Add((raw, fields[1]));
-            }
-        }
-
-        return result;
-    }
-
-    /// <summary><c>SHA256:</c> and the unpadded base64 of the SHA-256 of the key blob, as <c>ssh-keygen -lf</c> prints it.</summary>
-    internal static string Fingerprint(string blob) =>
-        "SHA256:" + Convert.ToBase64String(SHA256.HashData(Convert.FromBase64String(blob))).TrimEnd('=');
-
-    /// <summary>
-    /// Whether a line of <paramref name="knownHosts"/> names the scan's host (a plain or <c>*</c>/<c>?</c> pattern, case
-    /// ignored, <c>!</c> negations honoured, or a hashed <c>|1|salt|hash</c> entry) with one of the scanned key types and
-    /// a different key: ssh would then report the host key as changed. Marker lines (<c>@cert-authority</c>,
-    /// <c>@revoked</c>) and comments are skipped.
-    /// </summary>
-    internal static bool HasChangedKey(string knownHosts, Scan scan)
-    {
-        var name = scan.Host.KnownHostsName.ToLowerInvariant();
-        foreach (var raw in knownHosts.Split('\n'))
-        {
-            var fields = raw.Split([' ', '\t', '\r'], StringSplitOptions.RemoveEmptyEntries);
-            if (fields.Length < 3 || fields[0].StartsWith('#') || fields[0].StartsWith('@') || !HostsMatch(fields[0], name))
-            {
-                continue;
-            }
-
-            if (scan.Keys.Any(key => string.Equals(key.Type, fields[1], StringComparison.Ordinal)
-                                     && !string.Equals(key.Blob, fields[2], StringComparison.Ordinal)))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    /// <summary>Whether the comma-separated <paramref name="patterns"/> of a known_hosts line match the lower-case
-    /// <paramref name="name"/>: one positive pattern matches and no negated one does.</summary>
-    private static bool HostsMatch(string patterns, string name)
-    {
-        var matched = false;
-        foreach (var pattern in patterns.Split(','))
-        {
-            if (pattern.StartsWith("|1|", StringComparison.Ordinal))
-            {
-                matched |= HashedMatch(pattern, name);
-                continue;
-            }
-
-            var negated = pattern.StartsWith('!');
-            if (!GlobMatch(negated ? pattern[1..].ToLowerInvariant() : pattern.ToLowerInvariant(), name))
-            {
-                continue;
-            }
-
-            if (negated)
-            {
-                return false;
-            }
-
-            matched = true;
-        }
-
-        return matched;
-    }
-
-    /// <summary>A hashed entry <c>|1|&lt;salt&gt;|&lt;hash&gt;</c>: HMAC-SHA1 of the name keyed with the salt.</summary>
-    private static bool HashedMatch(string pattern, string name)
-    {
-        var parts = pattern.Split('|');
-        if (parts.Length != 4)
-        {
-            return false;
-        }
-
         try
         {
-            var salt = Convert.FromBase64String(parts[2]);
-            var hash = Convert.FromBase64String(parts[3]);
-            return CryptographicOperations.FixedTimeEquals(HMACSHA1.HashData(salt, Encoding.UTF8.GetBytes(name)), hash);
+            return NativeCore.Call(
+                CoreMessage.Request("hostkey.addition", new
+                {
+                    host = new { scan.Host.Name, scan.Host.Port },
+                    lines = scan.Keys.Select(key => key.Line),
+                }, existing),
+                reply => reply.Bytes.ToArray());
         }
-        catch (FormatException)
+        catch (CoreException error)
         {
-            return false;
+            throw error.Kind == "invalid_message" ? new ArgumentException(NotALine, nameof(scan)) : From(error, scan.Host);
         }
     }
 
-    /// <summary>Whether <paramref name="text"/> matches <paramref name="pattern"/>, where <c>*</c> is any run and
-    /// <c>?</c> any one character.</summary>
-    private static bool GlobMatch(string pattern, string text)
+    /// <summary>The core's error as one of this file; one of the scan's process is a <see cref="GitError"/>.</summary>
+    private static Exception From(CoreException error, Host host) => error.Kind switch
     {
-        int p = 0, t = 0, star = -1, resume = 0;
-        while (t < text.Length)
-        {
-            if (p < pattern.Length && pattern[p] == '*')
-            {
-                star = p++;
-                resume = t;
-            }
-            else if (p < pattern.Length && (pattern[p] == '?' || pattern[p] == text[t]))
-            {
-                p++;
-                t++;
-            }
-            else if (star >= 0)
-            {
-                p = star + 1;
-                t = ++resume;
-            }
-            else
-            {
-                return false;
-            }
-        }
-
-        while (p < pattern.Length && pattern[p] == '*')
-        {
-            p++;
-        }
-
-        return p == pattern.Length;
-    }
-
-    /// <summary>Plain base64 (letters, digits, <c>+</c>, <c>/</c>, padding): no whitespace, which the decoders skip.</summary>
-    private static bool IsBase64(string text) =>
-        text.Length > 0 && text.All(c => char.IsAsciiLetterOrDigit(c) || c is '+' or '/' or '=')
-        && System.Buffers.Text.Base64.IsValid(text);
+        "invalid_host" => HostKeyTrustError.InvalidHost(host.Name),
+        "invalid_port" => HostKeyTrustError.InvalidPort(host.Port ?? 22),
+        "no_keys" => HostKeyTrustError.NoKeys(host.KnownHostsName),
+        "key_changed" => HostKeyTrustError.KeyChanged(host.KnownHostsName),
+        _ => GitError.From(error),
+    };
 
     /// <summary>Opens <paramref name="path"/> to read and append, creating it owner-only when missing (in one step: the
     /// access list or mode is set as the file is made).</summary>
@@ -499,44 +295,4 @@ public sealed partial class HostKeyTrust(IReadOnlyDictionary<string, string> env
         new FileInfo(path).Create(
             FileMode.OpenOrCreate, FileSystemRights.Read | FileSystemRights.Write, FileShare.Read, 4096, FileOptions.None,
             OwnerOnlyFile.Security());
-
-    /// <summary><c>host</c>, <c>[host]:port</c>, or <c>host:port</c> (one colon only: a bare IPv6 address has several).
-    /// The name is lower case, as ssh matches known_hosts.</summary>
-    private static Host? ParseHostToken(string token)
-    {
-        if (token.StartsWith('[') && token.IndexOf(']', StringComparison.Ordinal) is var close and > 0)
-        {
-            var name = token[1..close];
-            var rest = token[(close + 1)..];
-            int? port = rest.StartsWith(':') && int.TryParse(rest.AsSpan(1), NumberStyles.None, CultureInfo.InvariantCulture, out var value)
-                ? value
-                : null;
-            return name.Length == 0 ? null : new Host(name.ToLowerInvariant(), port);
-        }
-
-        return ParseAuthority(token);
-    }
-
-    /// <summary><c>host</c>, <c>host:port</c> or <c>[v6]:port</c> (the authority of an ssh URL), lower case.</summary>
-    private static Host? ParseAuthority(string authority)
-    {
-        if (authority.StartsWith('[') && authority.Contains(']', StringComparison.Ordinal))
-        {
-            return ParseHostToken(authority);
-        }
-
-        var parts = authority.Split(':');
-        if (parts.Length == 2 && int.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out var port))
-        {
-            return parts[0].Length == 0 ? null : new Host(parts[0].ToLowerInvariant(), port);
-        }
-
-        return authority.Length == 0 ? null : new Host(authority.ToLowerInvariant());
-    }
-
-    [GeneratedRegex(@"host key is known for (\S+) and")]
-    private static partial Regex KnownForPattern();
-
-    [GeneratedRegex(@"Host key for (\S+) has changed")]
-    private static partial Regex ChangedPattern();
 }

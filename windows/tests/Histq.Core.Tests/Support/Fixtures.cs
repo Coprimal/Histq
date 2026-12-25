@@ -183,6 +183,39 @@ internal static class Fixtures
             .Order(StringComparer.Ordinal)
             .ToArray();
 
+    private static readonly Lock ObserverLock = new();
+
+    /// <summary>Gives <paramref name="observer"/> the verb, the exit code and the signal of every git process that
+    /// finishes in a folder named <paramref name="folder"/>, until disposed. <see cref="GitRunner.ProcessObserver"/> is
+    /// one for all tests, which run side by side, so each needs a folder name of its own.</summary>
+    public static IDisposable ObserveProcesses(string folder, Action<string, int, int?> observer)
+    {
+        Action<string, double, string, int, int?> own = (verb, _, name, exitCode, signal) =>
+        {
+            if (name == folder)
+            {
+                observer(verb, exitCode, signal);
+            }
+        };
+        lock (ObserverLock)
+        {
+            GitRunner.ProcessObserver += own;
+        }
+
+        return new Observation(own);
+    }
+
+    private sealed class Observation(Action<string, double, string, int, int?> own) : IDisposable
+    {
+        public void Dispose()
+        {
+            lock (ObserverLock)
+            {
+                GitRunner.ProcessObserver -= own;
+            }
+        }
+    }
+
     /// <summary>Writes a <c>#!/bin/sh</c> script, executable off Windows.</summary>
     public static void WriteScript(string body, string path)
     {

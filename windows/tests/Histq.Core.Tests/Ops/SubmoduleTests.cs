@@ -994,14 +994,17 @@ public sealed class SubmoduleTests
         if (whenRmStarts)
         {
             var made = false;
-            runner = new GitRunner(sandbox.Runner.Executable, process =>
+            runner = new GitRunner(sandbox.Runner.Executable)
             {
-                if (!made && process.StartInfo.ArgumentList.Contains("rm"))
+                OnCommand = (args, _) =>
                 {
-                    made = true;
-                    Fixtures.MakeFolderLink(link, outside);
-                }
-            });
+                    if (!made && args.Contains("rm"))
+                    {
+                        made = true;
+                        Fixtures.MakeFolderLink(link, outside);
+                    }
+                },
+            };
         }
         else
         {
@@ -1116,17 +1119,19 @@ public sealed class SubmoduleTests
         }
 
         var fromUser = new List<string?>();
-        var runner = new GitRunner(sandbox.Runner.Executable, process =>
+        var runner = new GitRunner(sandbox.Runner.Executable)
         {
-            if (process.StartInfo.ArgumentList.Contains("update"))
+            OnCommand = (args, env) =>
             {
-                lock (fromUser)
+                if (args.Contains("update"))
                 {
-                    fromUser.Add(process.StartInfo.Environment.TryGetValue("GIT_PROTOCOL_FROM_USER", out var value)
-                        ? value : null);
+                    lock (fromUser)
+                    {
+                        fromUser.Add(env.TryGetValue("GIT_PROTOCOL_FROM_USER", out var value) ? value : null);
+                    }
                 }
-            }
-        });
+            },
+        };
         var ops = new GitOperations(runner, repo, (Profile?)null, sandbox.Base);
 
         var failure = await Assert.ThrowsAsync<SubmoduleUpdateFailure>(
@@ -1375,16 +1380,15 @@ public sealed class SubmoduleTests
     {
         using var sandbox = await Sandbox.CreateAsync();
         var source = await sandbox.MakeRepoAsync("sub-source");
-        var repo = await sandbox.MakeRepoAsync("super");
+        var repo = await sandbox.MakeRepoAsync("super-deinit");
         var sub = await sandbox.AddSubmoduleAsync(source, "sub", repo);
         var outside = Path.Combine(sandbox.Root, "outside");
         Directory.CreateDirectory(outside);
         await File.WriteAllTextAsync(Path.Combine(outside, "keep.txt"), "OUTSIDE\n", Token);
         var outsideBefore = Fixtures.Snapshot(outside);
         var link = Path.Combine(sub, "junc");
-        var ops = new GitOperations(
-            AfterExitOf("deinit", sandbox, () => Fixtures.MakeFolderLink(link, outside)), repo,
-            Fixtures.FileProtocolEnvironment(sandbox.Base));
+        using var after = new AfterExitOf("deinit", sandbox, repo, () => Fixtures.MakeFolderLink(link, outside));
+        var ops = new GitOperations(after.Runner, repo, Fixtures.FileProtocolEnvironment(sandbox.Base));
 
         await ExpectRefusedAsync("sub/junc", () => ops.RemoveSubmoduleAsync("sub", force: true, Token));
         Assert.StartsWith("160000 ", await sandbox.GitAsync(["ls-files", "-s", "--", "sub"], repo), StringComparison.Ordinal);
@@ -1400,12 +1404,12 @@ public sealed class SubmoduleTests
     {
         using var sandbox = await Sandbox.CreateAsync();
         var source = await sandbox.MakeRepoAsync("sub-source");
-        var repo = await sandbox.MakeRepoAsync("super");
+        var repo = await sandbox.MakeRepoAsync("super-rm");
         await sandbox.AddSubmoduleAsync(source, "sub", repo);
         var outside = Path.Combine(sandbox.Root, "outside-modules");
-        var ops = new GitOperations(
-            AfterExitOf("rm", sandbox, () => Fixtures.ReplaceWithFolderLink(Path.Combine(repo, ".git", "modules"), outside)),
-            repo, Fixtures.FileProtocolEnvironment(sandbox.Base));
+        using var after = new AfterExitOf(
+            "rm", sandbox, repo, () => Fixtures.ReplaceWithFolderLink(Path.Combine(repo, ".git", "modules"), outside));
+        var ops = new GitOperations(after.Runner, repo, Fixtures.FileProtocolEnvironment(sandbox.Base));
 
         Assert.Equal(
             new SubmoduleOperationError(SubmoduleOperationErrorKind.InvalidName, "sub"),
@@ -1415,34 +1419,45 @@ public sealed class SubmoduleTests
 
     /// <summary>A runner that records the arguments of every git process it starts in <paramref name="started"/>.</summary>
     private static GitRunner Recording(Sandbox sandbox, List<string[]> started) =>
-        new(sandbox.Runner.Executable, process =>
+        new(sandbox.Runner.Executable)
         {
-            lock (started)
+            OnCommand = (args, _) =>
             {
-                started.Add([.. process.StartInfo.ArgumentList]);
-            }
-        });
+                lock (started)
+                {
+                    started.Add([.. args]);
+                }
+            },
+        };
 
-    /// <summary>A runner that, the first time a git process with the argument <paramref name="argument"/> starts, waits
-    /// for it to exit and then runs <paramref name="act"/>, before the operation reads its result.</summary>
-    private static GitRunner AfterExitOf(string argument, Sandbox sandbox, Action act)
+    /// <summary>A runner that runs <c>act</c> once, when the first git process with the argument <c>argument</c> has
+    /// exited in <c>repo</c>, before the operation reads its result. No other test may use a folder of that name.</summary>
+    private sealed class AfterExitOf : IDisposable
     {
-        var done = false;
-        return new GitRunner(sandbox.Runner.Executable, process =>
+        private readonly IDisposable _observation;
+        private bool _isRunning;
+        private bool _isDone;
+
+        public AfterExitOf(string argument, Sandbox sandbox, string repo, Action act)
         {
-            if (done || !process.StartInfo.ArgumentList.Contains(argument))
+            // The runner's hook for a started process cannot wait for its exit: on Windows git does not run before.
+            Runner = new GitRunner(sandbox.Runner.Executable)
             {
-                return;
-            }
-
-            done = true;
-            if (!process.WaitForExit(TimeSpan.FromSeconds(60)))
+                OnCommand = (args, _) => _isRunning = !_isDone && args.Contains(argument),
+            };
+            _observation = Fixtures.ObserveProcesses(Path.GetFileName(repo), (_, _, _) =>
             {
-                throw new TimeoutException($"git {argument} did not exit.");
-            }
+                if (_isRunning)
+                {
+                    (_isRunning, _isDone) = (false, true);
+                    act();
+                }
+            });
+        }
 
-            act();
-        });
+        public GitRunner Runner { get; }
+
+        public void Dispose() => _observation.Dispose();
     }
 
     /// <summary>Records a new commit of the submodule at <paramref name="path"/> in the parent (committed), leaving its

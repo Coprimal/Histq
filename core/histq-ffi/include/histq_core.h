@@ -6,14 +6,16 @@
  * only key:
  *
  *   {"git.run": GIT}        final: {"exit_code":0,"stdout":[0,12],"stderr_tail":""}
- *   {"git.stream": GIT}     items: {"stdout":[0,65536]} or {"stderr":[0,80]}, up to 64 KB each and cut anywhere;
- *                                  output waits at most 5 ms for more to join it
+ *   {"git.stream": GIT}     items: {"lines":3} and LINES, up to 64 KB each, or one longer line; output waits at most
+ *                                  5 ms for more to join it
  *                           final: {"exit_code":0,"stderr_tail":""}
  *   {"log.read": {"git": GIT, "order": "date" | "branch", "coloring": "branch" | "column"}}
  *                           items: {"version":{"handle":7,"total":500,"complete":false}}, the first page while git
  *                                  still runs and then the complete log; under 500 commits only the complete one
  *                           final: {"total_us":1,"first_page_us":1,"index_us":1,"layout_us":1}; first_page_us is null
  *                                  without a first page
+ *   {"lane.wait": {"ticket": 9}}    final: {}, see THE WRITE LANE
+ *   {"hostkey.scan": SCAN}          final: {"keys":[HOST_KEY]}, see HOST KEYS
  *
  *   GIT = {"program": "/usr/bin/git", "args": ["status"], "cwd": "/repo",
  *          "env": {"PATH": "/usr/bin"},        the complete environment, nothing is inherited
@@ -21,15 +23,42 @@
  *          "stdin": [0, 5],                    optional
  *          "timeout_ms": 5000,                 optional
  *          "allowed_exit_codes": [0, 1],       optional, [0] when left out
- *          "report_start": true}               optional: ask the host "process_started" first
+ *          "report_start": true,               optional: ask the host "process_started" first
+ *          "report_finish": true,              optional: FINISHED is the last item
+ *          "max_stdout_bytes": 1000000,        optional, only for "git.run": over it git is stopped, and the op fails
+ *                                              with "stdout_too_large"
+ *          "delimiter": 0,                     optional, only for "git.stream": the byte that ends a line of stdout,
+ *                                              10 when left out
+ *          "max_line_bytes": 4096}             optional, only for "git.stream": how much of a line of stdout is sent,
+ *                                              4 GB when left out
  *          "program" and "cwd" must be absolute paths.
  *          "env" is also what keeps a downloaded repository from running its own programs. For a read, send the whole
  *          read environment (GitInvocation builds it: core.fsmonitor=false, core.hooksPath=/dev/null, no external diff,
  *          no filter or diff driver, no transport): "git.run" and "git.stream" add nothing to it.
  *          For "log.read" the args come before "log", for -c options.
+ *          Without "stdin" git reads an empty one.
+ *
+ *   LINES = { u32 length | u8 source: 0 stdout, 1 stderr | u8 1 when cut, else 0 | u16 0 | the line }[...], as many as
+ *           the JSON says, little-endian, without padding between them, and without their ends. In the order they
+ *           arrived, over both streams.
+ *           stdout ends a line at "delimiter" and keeps empty ones. A line over "max_line_bytes" comes at once as its
+ *           first "max_line_bytes" bytes, marked as cut, and its rest is dropped. stderr ends a line at \n and at \r;
+ *           empty lines and those over 64 KB are dropped. A last line without an end comes too, also when git failed.
+ *           After a cancel no more lines come.
+ *           These are git's own bytes, not always UTF-8, and nothing is taken out of them: a line of stderr can hold a
+ *           URL with a password. Redact it before it is shown or logged.
+ *
+ *   FINISHED = {"finished":{"verb":"status","ms":12.3,"folder":"repo","exit_code":0,"signal":null}}
+ *           Once for every git that ran, right before the final event: also after a failure, a cancel or a timeout, but
+ *           not with "launch_failed" or for a cancel before the start. "verb" is the first argument behind git's own
+ *           options (for "log.read" always "log") and the only one that is told; "ms" the time from the start to the
+ *           end; "folder" the last part of "cwd", "-" for a root; "exit_code" 128 + "signal" when a signal ended git,
+ *           else "signal" is null.
  *
  *   {"log.find": {"handle": 7, "hash": "<40 or 64 lowercase hex digits>"}}    only for hc_call
  *                           reply: {"row":12}, or {"row":null} when the version has no such commit
+ *   {"git.classify": {"stderr_tail": "...", "stdout_tail": "..."}}            only for hc_call
+ *                           reply: {"class":"auth"}, a CLASS, for a git that did not run here
  *
  *   The calls on text (syntax colours, fuzzy ranking) stand further down, at TEXT CALLS, and those on tabs, shortcuts
  *   and tab icons at MODEL CALLS.
@@ -37,17 +66,27 @@
  * An unknown key is an error, so a misspelled option cannot go unnoticed.
  *
  * ERRORS. {"kind":"...","fields":{...}}. The kinds: "cancelled", "timeout", "launch_failed" {message},
- * "host_failed" {cause}, "git_failed" {exit_code, stdout_tail, stderr_tail}, "invalid_message" {line, column} or
- * {field}, "too_large", "no_handle", "no_host", "panic" {at}, and any kind the host itself answers with. The answer to
- * "process_started" is different: "no_host" or the host's own kind is then the cause of a "host_failed". The core never
- * puts an argument, an environment value or stdin into an error; but the two tails, the last 8 KB of each stream, are
- * git's own text, which may quote its arguments.
+ * "host_failed" {cause}, "git_failed" {class, exit_code, signal, stderr_tail}, "stdout_too_large" {limit, exit_code},
+ * "invalid_message" {line, column} or {field}, "too_large", "no_handle", "no_host", "panic" {at}, those of HOST KEYS,
+ * and any kind the host itself answers with. The answer to "process_started" is different: "no_host" or the host's own
+ * kind is then the cause of a "host_failed".
+ *
+ *   CLASS = "host_key" | "index_lock" | "non_fast_forward" | "conflict" | "auth" | "other"
+ *           What git ran into, read from the last 8 KB of both streams. The end of stdout stays in the core.
+ *   "exit_code" is 128 + "signal" when a signal ended git; else "signal" is null, on Windows always.
+ *   "stderr_tail", here and in a result, is the last 8 KB of stderr without the user part of every URL. When stderr
+ *   filled them, its first line is left out: it can be the rest of such a URL. It is still git's own text, which may
+ *   quote its arguments, and tokens outside of URLs are the host's to redact.
+ *
+ * The core itself never puts an argument, an environment value or stdin into an error; a wrong path or option is named
+ * by its field.
  *
  * THREADS. Every function may be called from any thread, also from inside a callback. The core holds no lock while a
  * callback runs. A callback must not throw, unwind or longjmp into the core. Never unload the library.
  *
  * MEMORY. What the host passes in is read only during the call. What a callback gets is valid only until it returns:
- * copy it. The host frees only what hc_call wrote (hc_free) and the handles it was given (hc_release).
+ * copy it. The host frees only what hc_call wrote (hc_free) and the handles it was given (hc_release): the versions of
+ * "log.read", the lanes and the tickets.
  */
 #ifndef HISTQ_CORE_H
 #define HISTQ_CORE_H
@@ -65,7 +104,8 @@
 #define HC_SENDABLE
 #endif
 
-/* Changes with every incompatible change of this file. Compare it with hc_abi_version() before any other call. */
+/* Once an app has shipped with the core, changes with every incompatible change of this file. Compare it with
+ * hc_abi_version() before any other call. */
 #define HC_ABI_VERSION 1
 
 /* What a function returns. */
@@ -226,6 +266,53 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *             | {"size_out_of_range":{"width":8,"height":513}}
  */
 
+/*
+ * THE WRITE LANE. One lane for each repository runs its writes one at a time, in the order they entered.
+ *
+ *   {"lane.new": {}}                    hc_call, reply: {"lane":3}
+ *   {"lane.enter": {"lane": 3}}         hc_call, reply: {"ticket":9,"ready":true}
+ *       Takes the place behind all others, at once, so the order of the calls is the order of the writes. When "ready"
+ *       is true the ticket has its turn already, and there is nothing to wait for.
+ *   {"lane.wait": {"ticket": 9}}        hc_start, final: {}, when the ticket has its turn
+ *       "cancelled" after hc_cancel, also when the turn came at the same moment. The ticket keeps its place, so
+ *       release it.
+ *       "no_handle" when the ticket is released, before or during the wait.
+ *
+ * The ticket is the host's from "lane.enter" on, whatever became of the wait. hc_release gives it back, in any state: a
+ * ticket that waits leaves the lane, one that has its turn ends it, and the next one gets its turn. A ticket that is
+ * never released blocks the lane for good. Release it when the write has ended (after its final event), once and on
+ * every path. A lane can be released while it has tickets: they keep their order.
+ */
+
+/*
+ * HOST KEYS, for "Trust Host". The host reads and writes known_hosts itself.
+ *
+ *   HOST = {"name":"example.com","port":2222}    "port" is null, or left out in a request, for the default. It may come
+ *                                                from a URL: untrusted until "hostkey.check".
+ *   SCAN = {"program": "/usr/bin/ssh-keyscan", "cwd": "/", "env": {...}, "stop_mode": "kill_tree", "host": HOST}
+ *          The first four as in GIT. The core adds the arguments and a limit of 20 s and 1 MB.
+ *   HOST_KEY = {"line":"[example.com]:2222 ssh-ed25519 AAAA...","type":"ssh-ed25519","fingerprint":"SHA256:..."}
+ *
+ *   {"hostkey.from_error": {"stderr_tail": "..."}}
+ *       reply: {"host":HOST,"key_changed":false}
+ *       The host that ssh names, or null: then ask "hostkey.from_url". "key_changed" says that known_hosts has another
+ *       key, which can be an attack: warn, never offer to trust it.
+ *   {"hostkey.from_url": {"url": "git@example.com:a/b.git", "drives": false}}
+ *       reply: {"host":HOST}, or {"host":null} for a remote without ssh
+ *       With "drives", as on Windows, C: starts a path; else it is the host "c".
+ *   {"hostkey.check": HOST}
+ *       reply: {"known_hosts_name":"[example.com]:2222"}, how known_hosts names it
+ *   {"hostkey.scan": SCAN}              for hc_start
+ *       final: {"keys":[HOST_KEY]}, at least one. Checks the host first. Show the fingerprints for the user to compare.
+ *   {"hostkey.addition": {"host": HOST, "lines": ["..."]}}
+ *       bytes: the present content of known_hosts, empty without a file. "lines" are those the user trusts.
+ *       reply: no JSON; the bytes to append to the file. Checks the host and every line again.
+ *
+ * The errors, none with fields: "invalid_host", "invalid_port", "no_keys", and "key_changed" when known_hosts has
+ * another key of the same type for the host. A line that is no key of the host is an "invalid_message" with the field
+ * "lines".
+ */
+
 /* Frees what hc_call wrote to `reply` and empties it, so a second call does nothing. Null does nothing. */
 void hc_free(hc_message *HC_NULLABLE reply);
 
@@ -247,10 +334,8 @@ uint64_t hc_start(const hc_message *request, hc_event_callback HC_NULLABLE callb
                   void *HC_NULLABLE context);
 
 /* Asks an op to end, and does not wait until it has. The final event still comes, once git is gone: "cancelled", or the
- * result when the op had just finished. Any number of calls is fine, also for a finished or unknown op.
- *
- * On Windows this call itself ends git's process tree, with at least two snapshots of all processes: never make it on
- * the UI thread there. */
+ * result when the op had just finished. Any number of calls is fine, also for a finished or unknown op. It returns at
+ * once, so it may be called on the UI thread: the processes are ended on another thread. */
 void hc_cancel(uint64_t op);
 
 /* Asks the host for something on behalf of an op. Runs on a thread of that op, which waits for the answer; so it never
@@ -276,9 +361,9 @@ int32_t hc_set_host(hc_host_callback HC_NULLABLE callback HC_SENDABLE, void *HC_
  * empty message. An answer to an unknown, answered or cancelled request does nothing. */
 void hc_host_reply(uint64_t request, int32_t status, const hc_message *HC_NULLABLE message);
 
-/* Gives a handle back, and returns at once: the memory is freed on another thread. The host owns every handle an event
- * brings, also when the op is cancelled or fails later. Releasing twice does nothing; a handle's number is never used
- * again. */
+/* Gives a handle back, and returns at once: a log version is freed on another thread; a ticket leaves its lane at once.
+ * The host owns every handle an event or a reply brings, also when the op is cancelled or fails later. Releasing twice
+ * does nothing; a handle's number is never used again. */
 void hc_release(uint64_t handle);
 
 /*

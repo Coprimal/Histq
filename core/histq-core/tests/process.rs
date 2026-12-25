@@ -1,9 +1,14 @@
 //! The process contracts of `design/ffi.md`, with small shell scripts as the "git".
 
+use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 use std::{env, process, thread};
 
-use histq_core::process::{CancelToken, GitCommand, GitError, Source, StopMode};
+#[cfg(unix)]
+use histq_core::process::GitOutput;
+use histq_core::process::{
+    CancelToken, FailureClass, Finished, GitCommand, GitError, Source, StopMode,
+};
 
 /// `sh` running `script`, with the hermetic environment of `Support/Fixtures.swift`.
 #[cfg(unix)]
@@ -405,4 +410,328 @@ fn pids_in_own_job() -> Vec<usize> {
     let result = unsafe { QueryInformationJobObject(null_mut(), class, place, size, null_mut()) };
     assert_ne!(result, 0, "{}", std::io::Error::last_os_error());
     list.pids[..list.listed as usize].to_vec()
+}
+
+// MARK: - Results
+
+/// A failed host key also fails the read, and a merge writes its conflicts to stdout.
+#[test]
+fn a_failure_is_classified_by_the_first_class_that_fits() {
+    use FailureClass::{Auth, Conflict, HostKey, IndexLock, NonFastForward, Other};
+    let auth = "fatal: Authentication failed for 'https://h/'";
+    let lock = "Unable to create '/r/.git/index.lock': File exists.";
+    for (stderr, stdout, class) in [
+        ("Host key verification failed.\r\n", "", HostKey),
+        ("REMOTE HOST IDENTIFICATION HAS CHANGED!", "", HostKey),
+        ("no matching host key type found.", "", HostKey),
+        (lock, "", IndexLock),
+        ("cannot open index.lock", "", Other),
+        ("main -> main (non-fast-forward)", "", NonFastForward),
+        ("! [rejected] main -> main", "", NonFastForward),
+        ("Updates were rejected because", "", NonFastForward),
+        ("Not possible to fast-forward", "", NonFastForward),
+        (
+            "Diverging branches can't be fast-forwarded",
+            "",
+            NonFastForward,
+        ),
+        ("", "CONFLICT (content): Merge conflict in a", Conflict),
+        ("", "Automatic merge failed; fix conflicts", Conflict),
+        ("error: could not apply 1234567", "", Conflict),
+        ("you have unmerged files", "", Conflict),
+        ("Unmerged paths:", "", Conflict),
+        ("a: needs merge", "", Conflict),
+        (auth, "", Auth),
+        ("git@h: Permission denied (publickey).", "", Auth),
+        ("could not read Username for 'https://h'", "", Auth),
+        ("could not read Password for 'https://h'", "", Auth),
+        ("terminal prompts disabled", "", Auth),
+        ("remote: Invalid username or password.", "", Auth),
+        ("fatal: Unable to get password from user", "", Auth),
+        // Only the conflicts count on stdout.
+        ("", auth, Other),
+        ("", "Host key verification failed.", Other),
+        ("", "", Other),
+    ] {
+        let found = FailureClass::of(stderr, stdout);
+        assert_eq!(found, class, "{stderr:?} {stdout:?}");
+    }
+    // Each one hides those before it.
+    let mut stderr = String::new();
+    for (line, class) in [
+        ("nothing known", Other),
+        (auth, Auth),
+        ("needs merge", Conflict),
+        ("[rejected]", NonFastForward),
+        (lock, IndexLock),
+        ("Host key verification failed.", HostKey),
+    ] {
+        stderr = format!("{stderr}{line}\n");
+        assert_eq!(FailureClass::of(&stderr, ""), class);
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn a_failure_has_its_code_and_its_signal() {
+    let run = |script| {
+        let mut command = fake_git(script, StopMode::Interrupt);
+        // A signal is never a result, whatever number it makes.
+        command.allowed_exit_codes = vec![0, 137];
+        command.run(&CancelToken::new())
+    };
+    let failed = |class, exit_code, signal, stderr_tail: &str| GitError::Failed {
+        class,
+        exit_code,
+        signal,
+        stderr_tail: stderr_tail.into(),
+    };
+    assert_eq!(run("exit 137").unwrap().exit_code, 137);
+    assert_eq!(
+        run("kill -KILL $$").unwrap_err(),
+        failed(FailureClass::Other, 137, Some(9), "")
+    );
+    assert_eq!(
+        run("echo 'CONFLICT (content)'; echo oops >&2; exit 1").unwrap_err(),
+        failed(FailureClass::Conflict, 1, None, "oops\n")
+    );
+}
+
+/// Git writes `$HEAD`, dots, and a line with a URL to stderr, `$BYTES` in all.
+#[cfg(unix)]
+fn run_with_stderr(head: &str, bytes: usize, exit_code: i32) -> Result<GitOutput, GitError> {
+    let script = r#"
+        my $last = "fatal: \x27https://user:pa/ss\@host/\x27 x\n";
+        print STDERR $ENV{HEAD}, "." x ($ENV{BYTES} - length($ENV{HEAD}) - length($last)), $last;
+        exit $ENV{EXIT}"#;
+    let mut command = fake_git("", StopMode::Interrupt);
+    command.program = "/usr/bin/perl".into();
+    command.args = vec!["-e".into(), script.into()];
+    command.env = vec![
+        ("HEAD".into(), head.into()),
+        ("BYTES".into(), bytes.to_string().into()),
+        ("EXIT".into(), exit_code.to_string().into()),
+    ];
+    command.run(&CancelToken::new())
+}
+
+/// The class still comes from what is taken out of the tail.
+#[test]
+#[cfg(unix)]
+fn a_stderr_tail_shows_no_url_credentials() {
+    const TAIL_BYTES: usize = 8192;
+    let shown = "fatal: 'https://host/' x\n";
+    let fail = |head, bytes| match run_with_stderr(head, bytes, 1) {
+        Err(GitError::Failed {
+            class, stderr_tail, ..
+        }) => (class, stderr_tail),
+        other => panic!("{other:?}"),
+    };
+    // A full tail may start inside the user part of a URL.
+    let head = "s3cr/et@h: Authentication failed\n";
+    let (class, tail) = fail(head, TAIL_BYTES);
+    assert_eq!(class, FailureClass::Auth);
+    assert!(tail.starts_with("...") && tail.ends_with(shown), "{tail}");
+    // The end of a longer one: a single line, so all of it could be a user part.
+    assert_eq!(
+        fail(head, 3 * TAIL_BYTES),
+        (FailureClass::Other, String::new())
+    );
+    // Also in a result.
+    let tail = run_with_stderr("s3cret\r", TAIL_BYTES, 0)
+        .unwrap()
+        .stderr_tail;
+    assert!(tail.starts_with("...") && tail.ends_with(shown), "{tail}");
+    // Not full, so nothing is missing before it.
+    let tail = run_with_stderr("whole\n", TAIL_BYTES - 1, 0)
+        .unwrap()
+        .stderr_tail;
+    assert!(tail.starts_with("whole\n.") && tail.ends_with(shown));
+}
+
+/// The exit code and the signal of a killed git.
+const KILLED: (i32, Option<i32>) = if cfg!(windows) {
+    (1, None)
+} else {
+    (137, Some(9))
+};
+
+/// Prints without an end.
+const ENDLESS: &str = if cfg!(windows) {
+    "for /l %i in (0,0,1) do @echo yes"
+} else {
+    "exec /usr/bin/yes"
+};
+
+#[test]
+fn too_much_stdout_stops_git() {
+    let mut command = fake_git(ENDLESS, StopMode::KillTree);
+    command.max_stdout_bytes = Some(10_000);
+    let mut delivered = 0;
+    let result = command.stream(&CancelToken::new(), |_, bytes| delivered += bytes.len());
+    let too_much = |limit| GitError::TooMuchOutput {
+        limit,
+        exit_code: KILLED.0,
+    };
+    assert_eq!(result.unwrap_err(), too_much(10_000));
+    assert!(delivered <= 10_000, "{delivered}");
+
+    // The limit itself is fine, and stderr does not count.
+    let run = |limit| {
+        let script = "echo to stderr 1>&2 && echo 12345";
+        let mut command = fake_git(script, StopMode::KillTree);
+        command.max_stdout_bytes = Some(limit);
+        command.run(&CancelToken::new())
+    };
+    // `cmd` ends a line with two characters.
+    let length = run(1000).unwrap().stdout.len();
+    assert_eq!(run(length).unwrap().stdout.len(), length);
+    let error = run(length - 1).unwrap_err();
+    let limit = length - 1;
+    // Git may have ended by itself before it was stopped.
+    assert!(matches!(error, GitError::TooMuchOutput { limit: at, .. } if at == limit));
+}
+
+#[test]
+#[cfg(unix)]
+fn too_much_stdout_interrupts_git() {
+    let mut command = fake_git(ENDLESS, StopMode::Interrupt);
+    command.max_stdout_bytes = Some(10_000);
+    let error = command.run(&CancelToken::new()).unwrap_err();
+    let expected = GitError::TooMuchOutput {
+        limit: 10_000,
+        exit_code: 128 + libc::SIGINT,
+    };
+    assert_eq!(error, expected);
+}
+
+/// Runs this test again as git.
+#[test]
+fn an_empty_stdin_is_at_its_end() {
+    use std::io::{Read, stdin};
+    const INNER: &str = "HISTQ_TEST_STDIN";
+    if env::var_os(INNER).is_some() {
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            unsafe extern "system" {
+                fn GetFileType(file: *mut std::ffi::c_void) -> u32;
+            }
+            // Not a character device, which `isatty` takes for a terminal.
+            const FILE_TYPE_PIPE: u32 = 3;
+            // SAFETY: the handle is open.
+            let file_type = unsafe { GetFileType(stdin().as_raw_handle()) };
+            assert_eq!(file_type, FILE_TYPE_PIPE);
+        }
+        assert_eq!(stdin().read_to_end(&mut Vec::new()).unwrap(), 0);
+        return;
+    }
+    let mut command = fake_git("", StopMode::KillTree);
+    command.program = env::current_exe().unwrap();
+    command.args = ["--exact", "an_empty_stdin_is_at_its_end"]
+        .map(Into::into)
+        .into();
+    command.env.push((INNER.into(), "1".into()));
+    command.timeout = Some(Duration::from_secs(20));
+    assert_eq!(command.run(&CancelToken::new()).unwrap().exit_code, 0);
+}
+
+// MARK: - The finished report
+
+/// Runs `command` and gives its error and its reports.
+fn run_reported(
+    mut command: GitCommand,
+    cancel: &CancelToken,
+    on_output: impl FnMut(Source, &[u8]),
+) -> (Option<GitError>, Vec<Finished>) {
+    let (sender, reports) = channel();
+    command.on_finished = Some(Box::new(move |report| sender.send(report).unwrap()));
+    let result = command.stream(cancel, on_output);
+    (result.err(), reports.try_iter().collect())
+}
+
+#[test]
+fn a_command_that_started_reports_its_finish_once() {
+    let end = |reports: &[Finished]| match reports {
+        [report] => (report.exit_code, report.signal),
+        _ => panic!("{reports:?}"),
+    };
+    let new = CancelToken::new;
+    let git = |script| fake_git(script, StopMode::KillTree);
+
+    let (error, reports) = run_reported(git("exit 0"), &new(), |_, _| {});
+    assert_eq!((error, end(&reports)), (None, (0, None)));
+    let folder = env::temp_dir();
+    let folder = folder.file_name().unwrap().to_str().unwrap();
+    assert_eq!(reports[0].folder, folder);
+
+    let (error, reports) = run_reported(git("exit 3"), &new(), |_, _| {});
+    assert!(matches!(error, Some(GitError::Failed { exit_code: 3, .. })));
+    assert_eq!(end(&reports), (3, None));
+
+    let cancel = new();
+    let (error, reports) = run_reported(git(ENDLESS), &cancel, |_, _| cancel.cancel());
+    assert_eq!((error, end(&reports)), (Some(GitError::Cancelled), KILLED));
+
+    let mut command = git(ENDLESS);
+    command.timeout = Some(Duration::from_millis(300));
+    let (error, reports) = run_reported(command, &new(), |_, _| {});
+    assert_eq!((error, end(&reports)), (Some(GitError::Timeout), KILLED));
+    let time = reports[0].time;
+    assert!(time >= Duration::from_millis(300), "{time:?}");
+
+    let mut command = git(ENDLESS);
+    command.max_stdout_bytes = Some(10);
+    let (error, reports) = run_reported(command, &new(), |_, _| {});
+    let expected = Some(GitError::TooMuchOutput {
+        limit: 10,
+        exit_code: KILLED.0,
+    });
+    assert_eq!((error, end(&reports)), (expected, KILLED));
+
+    let mut command = git(ENDLESS);
+    command.on_started = Some(Box::new(|_| Err("no".into())));
+    let (error, reports) = run_reported(command, &new(), |_, _| {});
+    let expected = Some(GitError::HostFailed("no".into()));
+    assert_eq!((error, end(&reports)), (expected, KILLED));
+
+    // Never started.
+    let (error, reports) = run_reported(git(ENDLESS), &cancel, |_, _| {});
+    assert_eq!((error, reports), (Some(GitError::Cancelled), Vec::new()));
+    let mut command = git(ENDLESS);
+    command.program = env::temp_dir().join("histq-no-such-program");
+    let (error, reports) = run_reported(command, &new(), |_, _| {});
+    assert!(matches!(error, Some(GitError::LaunchFailed(_))));
+    assert_eq!(reports, Vec::new());
+}
+
+#[test]
+#[cfg(unix)]
+fn a_report_names_only_the_verb() {
+    let verb = |args: &[&str]| {
+        let mut command = fake_git("", StopMode::Interrupt);
+        command.program = "/usr/bin/true".into();
+        command.cwd = "/".into();
+        command.args = args.iter().map(Into::into).collect();
+        let (_, reports) = run_reported(command, &CancelToken::new(), |_, _| {});
+        assert_eq!(reports[0].folder, "-");
+        reports[0].verb.clone()
+    };
+    assert_eq!(verb(&["status", "-z"]), "status");
+    let options = [
+        "-c",
+        "a=secret",
+        "--no-pager",
+        "-C",
+        "/secret",
+        "--git-dir=/secret",
+    ];
+    let fetch = [&options[..], &["fetch", "https://secret"]].concat();
+    assert_eq!(verb(&fetch), "fetch");
+    // Without a verb: the first option, but not its value.
+    assert_eq!(verb(&options), "-c");
+    assert_eq!(verb(&["--version"]), "--version");
+    assert_eq!(verb(&["--exec-path=/secret"]), "--exec-path");
+    assert_eq!(verb(&["-c"]), "-c");
+    assert_eq!(verb(&[]), "");
 }

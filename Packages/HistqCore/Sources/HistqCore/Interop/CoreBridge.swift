@@ -47,10 +47,12 @@ public enum RustCore {
     static let textRules = "canonical"
 
     /// Runs one op to its final event, which comes once git and the like are gone. Cancelling the task cancels the op,
-    /// and then this throws `CancellationError`.
-    static func run(_ request: CoreMessage) async throws -> CoreMessage {
+    /// and then this throws `CancellationError`. `onItem` gets the items, all before this returns.
+    static func run(
+        _ request: CoreMessage, onItem: @escaping @Sendable (CoreView) throws -> Void = { _ in }
+    ) async throws -> CoreMessage {
         try Task.checkCancellation()
-        let op = CoreOp()
+        let op = CoreOp(onItem: onItem)
         let result = await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 op.start(request) { continuation.resume(returning: $0) }
@@ -65,9 +67,10 @@ public enum RustCore {
 
     /// The items of an op as a stream; `onItem` makes any number of elements of one. A consumer that stops early cancels
     /// the op. As with every `AsyncThrowingStream`, the loop of a cancelled task ends without an error: call
-    /// `try Task.checkCancellation()` behind it.
+    /// `try Task.checkCancellation()` behind it. `mapError` makes the caller's error of the op's.
     static func stream<Element: Sendable>(
         _ request: CoreMessage, of: Element.Type = Element.self,
+        mapError: @escaping @Sendable (any Error) -> any Error = { $0 },
         onItem: @escaping @Sendable (CoreView, AsyncThrowingStream<Element, any Error>.Continuation) throws -> Void
     ) -> AsyncThrowingStream<Element, any Error> {
         let (stream, continuation) = AsyncThrowingStream.makeStream(of: Element.self)
@@ -79,7 +82,7 @@ public enum RustCore {
         op.start(request) { result in
             switch result {
             case .success: continuation.finish()
-            case .failure(let error): continuation.finish(throwing: error)
+            case .failure(let error): continuation.finish(throwing: mapError(error))
             }
         }
         return stream
@@ -164,6 +167,21 @@ struct CoreFailure: Error, CustomStringConvertible {
         struct Kind: Decodable { let kind: String }
         let kind = (try? view.decode(Kind.self))?.kind ?? "unreadable"
         return kind == "cancelled" ? CancellationError() : CoreFailure(kind: kind, json: Data(view.json))
+    }
+}
+
+// MARK: - Handles
+
+/// Owns a handle of the core and gives it back with its last reference.
+final class CoreHandle: Sendable {
+    let id: UInt64
+
+    init(_ id: UInt64) {
+        self.id = id
+    }
+
+    deinit {
+        hc_release(id)
     }
 }
 

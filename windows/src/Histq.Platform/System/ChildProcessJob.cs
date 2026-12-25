@@ -20,9 +20,8 @@ namespace Histq.Platform.SystemServices;
 /// fsmonitor daemon started without the flag) stays in the job.
 /// </para>
 /// <para>
-/// Residual gap: a process is assigned after <see cref="Process.Start()"/> returns, so a child it starts before
-/// <see cref="Assign"/> runs stays outside the job. Closing it needs a suspended start or a job list given at process
-/// creation, which <see cref="Process"/> cannot do.
+/// The Rust core starts git suspended and lets it run only once <see cref="Assign"/> has returned, so git has no child
+/// that is outside the job.
 /// </para>
 /// </summary>
 /// <remarks>

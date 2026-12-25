@@ -7,24 +7,24 @@
 //! can pass a request it does not know on to `run_op` (or `run_call`).
 
 mod model;
+mod process;
 mod text;
 
 use std::any::Any;
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::ffi::{CString, c_char, c_void};
 use std::mem::offset_of;
 use std::panic::{self, AssertUnwindSafe};
-use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, Once, OnceLock, PoisonError};
 use std::time::Duration;
 use std::{ptr, slice, thread};
 
 use histq_core::log_store::{GraphSegment, LaneColoring, LogOrder, LogStore, Oid};
-use histq_core::process::{CancelToken, GitCommand, GitError, GitOutput, Source, StopMode};
+use histq_core::process::CancelToken;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -205,25 +205,6 @@ impl Error {
 
     pub fn invalid_field(field: &str) -> Self {
         Self::new("invalid_message").with("field", field)
-    }
-}
-
-impl From<GitError> for Error {
-    fn from(error: GitError) -> Self {
-        match error {
-            GitError::Cancelled => Self::cancelled(),
-            GitError::Timeout => Self::new("timeout"),
-            GitError::LaunchFailed(message) => Self::new("launch_failed").with("message", message),
-            GitError::HostFailed(cause) => Self::new("host_failed").with("cause", cause),
-            GitError::Failed {
-                exit_code,
-                stdout_tail,
-                stderr_tail,
-            } => Self::new("git_failed")
-                .with("exit_code", exit_code)
-                .with("stdout_tail", stdout_tail)
-                .with("stderr_tail", stderr_tail),
-        }
     }
 }
 
@@ -474,39 +455,21 @@ unsafe fn answer(reply: *mut HcMessage, run: impl FnOnce() -> Result<Message, Er
 #[serde(deny_unknown_fields)]
 enum StartRequest {
     #[serde(rename = "git.run")]
-    GitRun(Git),
+    GitRun(process::Git),
     #[serde(rename = "git.stream")]
-    GitStream(Git),
+    GitStream(process::Git),
     #[serde(rename = "log.read")]
     LogRead(LogRead),
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Git {
-    program: String,
-    args: Vec<String>,
-    cwd: String,
-    env: BTreeMap<String, String>,
-    stop_mode: StopModeName,
-    stdin: Option<Span>,
-    timeout_ms: Option<u64>,
-    allowed_exit_codes: Option<Vec<i32>>,
-    #[serde(default)]
-    report_start: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum StopModeName {
-    Interrupt,
-    KillTree,
+    #[serde(rename = "lane.wait")]
+    LaneWait(process::WaitInLane),
+    #[serde(rename = "hostkey.scan")]
+    HostkeyScan(process::ScanHost),
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LogRead {
-    git: Git,
+    git: process::Git,
     order: Order,
     coloring: Coloring,
 }
@@ -528,27 +491,11 @@ enum Coloring {
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Item {
-    Stdout(Span),
-    Stderr(Span),
     Version {
         handle: u64,
         total: usize,
         complete: bool,
     },
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "snake_case")]
-enum HostRequest {
-    ProcessStarted { pid: u32 },
-}
-
-#[derive(Serialize)]
-struct GitDone {
-    exit_code: i32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    stdout: Option<Span>,
-    stderr_tail: String,
 }
 
 #[derive(Serialize)]
@@ -559,165 +506,13 @@ struct LogDone {
     layout_us: u64,
 }
 
-impl Git {
-    fn command(self, op: &Op, request: &Message) -> Result<GitCommand, Error> {
-        let stop_mode = match self.stop_mode {
-            StopModeName::KillTree => StopMode::KillTree,
-            #[cfg(unix)]
-            StopModeName::Interrupt => StopMode::Interrupt,
-            #[cfg(not(unix))]
-            StopModeName::Interrupt => return Err(Error::invalid_field("stop_mode")),
-        };
-        // A relative one could find a program that the opened repository brings along.
-        for (field, path) in [("program", &self.program), ("cwd", &self.cwd)] {
-            if !Path::new(path).is_absolute() {
-                return Err(Error::invalid_field(field));
-            }
-        }
-        let mut command = GitCommand::new(self.program, self.cwd, stop_mode);
-        command.args = self.args.into_iter().map(Into::into).collect();
-        command.env = self
-            .env
-            .into_iter()
-            .map(|(name, value)| (name.into(), value.into()))
-            .collect();
-        command.stdin = match self.stdin {
-            Some(span) => Some(request.span(span)?.to_vec()),
-            None => None,
-        };
-        command.timeout = self.timeout_ms.map(Duration::from_millis);
-        if let Some(allowed) = self.allowed_exit_codes {
-            command.allowed_exit_codes = allowed;
-        }
-        if self.report_start {
-            let host = op.host().clone();
-            command.on_started = Some(Box::new(move |pid| {
-                match host.ask(&HostRequest::ProcessStarted { pid }, &[]) {
-                    Ok(_) => Ok(()),
-                    Err(error) => Err(error.kind.into_owned()),
-                }
-            }));
-        }
-        Ok(command)
-    }
-}
-
-/// The most output in one item.
-const BATCH_BYTES: usize = 64 * 1024;
-/// How long output waits for more. Git writes a log line by line into a pipe, and a host pays more for an item than for a
-/// line.
-const BATCH_TIME: Duration = Duration::from_millis(5);
-/// The batches waiting for the host. A slow host slows git down instead of growing the memory.
-const QUEUED_BATCHES: usize = 16;
-
-/// Git's output on its way from the thread that runs git to the one that calls the host.
-#[derive(Default)]
-struct Batches {
-    state: Mutex<BatchState>,
-    changed: Condvar,
-}
-
-#[derive(Default)]
-struct BatchState {
-    queue: VecDeque<(Source, Vec<u8>)>,
-    is_ended: bool,
-}
-
-impl Batches {
-    fn add(&self, source: Source, bytes: &[u8]) {
-        let is_full = |state: &mut BatchState| state.queue.len() >= QUEUED_BATCHES;
-        let mut state = self
-            .changed
-            .wait_while(lock(&self.state), is_full)
-            .unwrap_or_else(PoisonError::into_inner);
-        match state.queue.back_mut() {
-            Some((last, batch)) if *last == source && batch.len() + bytes.len() <= BATCH_BYTES => {
-                batch.extend_from_slice(bytes);
-            }
-            _ => {
-                state.queue.push_back((source, bytes.to_vec()));
-                self.changed.notify_all();
-            }
-        }
-    }
-
-    /// The next batch, once it is full or old enough; `None` at the end.
-    fn next(&self) -> Option<(Source, Vec<u8>)> {
-        let is_empty = |state: &mut BatchState| state.queue.is_empty() && !state.is_ended;
-        let state = self
-            .changed
-            .wait_while(lock(&self.state), is_empty)
-            .unwrap_or_else(PoisonError::into_inner);
-        let can_grow = |state: &mut BatchState| {
-            state.queue.len() == 1 && state.queue[0].1.len() < BATCH_BYTES && !state.is_ended
-        };
-        let (mut state, _) = self
-            .changed
-            .wait_timeout_while(state, BATCH_TIME, can_grow)
-            .unwrap_or_else(PoisonError::into_inner);
-        let batch = state.queue.pop_front();
-        self.changed.notify_all();
-        batch
-    }
-}
-
-/// Ends the batches also when the thread that adds them panics.
-struct EndBatches<'a>(&'a Batches);
-
-impl Drop for EndBatches<'_> {
-    fn drop(&mut self) {
-        lock(&self.0.state).is_ended = true;
-        self.0.changed.notify_all();
-    }
-}
-
-/// Runs `command` and sends its output as items. All of them are sent when it returns; after a cancel no more are.
-fn stream(op: &Op, command: GitCommand) -> Result<GitOutput, Error> {
-    let batches = Batches::default();
-    let send = || {
-        while let Some((source, bytes)) = batches.next() {
-            let span = Span(0, bytes.len() as u64);
-            let item = match source {
-                Source::Stdout => Item::Stdout(span),
-                Source::Stderr => Item::Stderr(span),
-            };
-            if !op.cancel().is_cancelled() {
-                op.item(&item, &bytes);
-            }
-        }
-    };
-    thread::scope(|scope| {
-        let _end = EndBatches(&batches);
-        thread::Builder::new()
-            .name("histq-op-items".into())
-            .spawn_scoped(scope, send)
-            .map_err(|error| GitError::LaunchFailed(error.to_string()))?;
-        Ok(command.stream(op.cancel(), |source, bytes| batches.add(source, bytes))?)
-    })
-}
-
 /// The ops of `hc_start`.
 pub fn run_op(op: &Op, request: Message) -> Result<Message, Error> {
     match request.parse()? {
-        StartRequest::GitRun(git) => {
-            let output = git.command(op, &request)?.run(op.cancel())?;
-            let done = GitDone {
-                exit_code: output.exit_code,
-                stdout: Some(Span(0, output.stdout.len() as u64)),
-                stderr_tail: output.stderr_tail,
-            };
-            Ok(Message::new(&done, output.stdout))
-        }
-        StartRequest::GitStream(git) => {
-            let command = git.command(op, &request)?;
-            let output = stream(op, command)?;
-            let done = GitDone {
-                exit_code: output.exit_code,
-                stdout: None,
-                stderr_tail: output.stderr_tail,
-            };
-            Ok(Message::new(&done, Vec::new()))
-        }
+        StartRequest::GitRun(git) => git.run(op, &request),
+        StartRequest::GitStream(git) => git.stream(op, &request),
+        StartRequest::LaneWait(wait) => wait.run(op),
+        StartRequest::HostkeyScan(scan) => scan.run(op),
         StartRequest::LogRead(LogRead {
             git,
             order,
@@ -731,8 +526,9 @@ pub fn run_op(op: &Op, request: Message) -> Result<Message, Error> {
                 Coloring::Branch => LaneColoring::Branch,
                 Coloring::Column => LaneColoring::Column,
             };
-            let command = git.command(op, &request)?;
-            let timings = LogStore::read(command, order, coloring, op.cancel(), |store| {
+            git.refuse_run_options()?;
+            git.refuse_stream_options()?;
+            let publish = |store: LogStore| {
                 let (total, complete) = (store.len(), store.is_complete());
                 let handle = new_handle(store);
                 let version = Item::Version {
@@ -741,6 +537,10 @@ pub fn run_op(op: &Op, request: Message) -> Result<Message, Error> {
                     complete,
                 };
                 op.item(&version, &[]);
+            };
+            let timings = git.run_with(op, &request, |command| {
+                let cancel = op.cancel();
+                Ok(LogStore::read(command, order, coloring, cancel, publish)?)
             })?;
             let microseconds = |time: Duration| time.as_micros() as u64;
             let done = LogDone {
@@ -759,6 +559,20 @@ pub fn run_op(op: &Op, request: Message) -> Result<Message, Error> {
 enum CallRequest<'a> {
     #[serde(rename = "log.find")]
     LogFind(LogFind),
+    #[serde(rename = "git.classify", borrow)]
+    GitClassify(process::Classify<'a>),
+    #[serde(rename = "lane.new")]
+    LaneNew {},
+    #[serde(rename = "lane.enter")]
+    LaneEnter(process::EnterLane),
+    #[serde(rename = "hostkey.from_error", borrow)]
+    HostkeyFromError(process::ReadError<'a>),
+    #[serde(rename = "hostkey.from_url", borrow)]
+    HostkeyFromUrl(process::ReadUrl<'a>),
+    #[serde(rename = "hostkey.check")]
+    HostkeyCheck(process::Host),
+    #[serde(rename = "hostkey.addition", borrow)]
+    HostkeyAddition(process::Addition<'a>),
     #[serde(rename = "syntax.languages")]
     SyntaxLanguages {},
     #[serde(rename = "syntax.language", borrow)]
@@ -828,6 +642,13 @@ pub fn run_call(request: Message) -> Result<Message, Error> {
 fn run_call_on(json: &[u8], bytes: &[u8]) -> Result<Message, Error> {
     match from_json(json)? {
         CallRequest::LogFind(request) => log_find(request),
+        CallRequest::GitClassify(request) => Ok(request.run()),
+        CallRequest::LaneNew {} => Ok(process::new_lane()),
+        CallRequest::LaneEnter(request) => request.run(),
+        CallRequest::HostkeyFromError(request) => Ok(request.run()),
+        CallRequest::HostkeyFromUrl(request) => Ok(request.run()),
+        CallRequest::HostkeyCheck(host) => host.check(),
+        CallRequest::HostkeyAddition(request) => request.run(bytes),
         CallRequest::SyntaxLanguages {} => Ok(text::languages()),
         CallRequest::SyntaxLanguage(request) => Ok(request.run()),
         CallRequest::SyntaxScan(request) => request.run(bytes),
