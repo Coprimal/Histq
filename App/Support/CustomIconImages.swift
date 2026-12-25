@@ -3,8 +3,8 @@
 // thread with ImageIO and posts `didChange` once the image (or its absence) is known. A reference that does not parse
 // or names a missing or undecodable file is recorded as missing once and never retried per draw, until an upload of
 // the same image clears it. Uploads, removals and the listing of the folder go through `CustomIcon.Library`. An SVG
-// is drawn by AppKit into a bitmap of `svgPixels` on its longer side; an uploaded SVG that AppKit cannot draw is
-// deleted again and refused.
+// is drawn by AppKit into a bitmap of `svgPixels` on its longer side. The library reads only the header of an upload,
+// so one that cannot be decoded or drawn is deleted again and refused.
 import AppKit
 import HistqCore
 import ImageIO
@@ -102,10 +102,10 @@ private enum IconFiles {
     /// The longer side, in pixels, an SVG is drawn at: sharp at every size a tab icon or thumbnail takes.
     static let svgPixels: CGFloat = 128
 
-    /// Stores the image at `url` and returns its reference; an SVG that cannot be drawn is deleted and refused.
+    /// Stores the image at `url` and returns its reference; one that cannot be decoded is deleted and refused.
     static func add(_ url: URL) throws -> String {
         let ref = try library.add(contentsOf: url)
-        if ref.hasSuffix("." + CustomIcon.svgExtension), decode(ref) == nil {
+        if decode(ref) == nil {
             library.remove(ref: ref)
             throw CustomIcon.Problem.unreadable
         }
@@ -113,13 +113,16 @@ private enum IconFiles {
     }
 
     /// The first frame of the image `ref` names, decoded now; nil for an invalid reference or a missing or
-    /// undecodable file.
+    /// undecodable file. Also nil for a bitmap whose size, as ImageIO reads it, is not in `CustomIcon.sides`: the
+    /// core's header reader could have read another one.
     static func decode(_ ref: String) -> Decoded? {
         guard let url = library.url(for: ref) else { return nil }
         if url.pathExtension == CustomIcon.svgExtension { return drawSVG(url) }
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
-            return nil
-        }
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = properties[kCGImagePropertyPixelWidth] as? Int,
+              let height = properties[kCGImagePropertyPixelHeight] as? Int,
+              CustomIcon.sides.contains(width), CustomIcon.sides.contains(height) else { return nil }
         let options = [kCGImageSourceShouldCacheImmediately: true] as CFDictionary
         return CGImageSourceCreateImageAtIndex(source, 0, options).map(Decoded.init)
     }

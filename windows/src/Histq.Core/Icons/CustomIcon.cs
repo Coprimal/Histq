@@ -2,41 +2,42 @@
 // `<name>` is the lowercase hex SHA-256 of the image's bytes plus the extension of its detected type. The images live
 // in one folder (Library). Uploads and the references read from session and workspace files are untrusted: a reference
 // is parsed strictly before it names a file, so it never leaves the folder, and an upload is size-checked before it is
-// read. Its type comes from its first bytes (PNG, JPEG, WebP) and its pixel size from its header, never from its name;
-// nothing is decoded here. An SVG is recognised by its root element `<svg>`, read with XmlReader with DTDs prohibited
-// and no resolver (so no entity expansion and no external reference), and has no pixel size to check; the app draws
-// it, but only a self-contained one (IsSelfContainedSvg: no script, image, foreign object or style sheet, no reference
-// outside the document), checked at upload and again before each draw of a stored file. A file is read with a bounded
-// read (ReadFile), never past MaxBytes + 1 bytes. Ported from CustomIcon.swift at 6fa6d40, where ImageIO sniffs and
-// measures the image.
-using System.Buffers.Binary;
+// read. The rules are the Rust core's (core/histq-core/src/icons.rs): it takes the type and size of a bitmap from its
+// header, never from its name, and decodes nothing. An SVG is recognised here, by its root element `<svg>`, read with
+// XmlReader with DTDs prohibited and no resolver (so no entity expansion and no external reference), and has no pixel
+// size to check; the app draws it, but only a self-contained one (IsSelfContainedSvg: no script, image, foreign object or
+// style sheet, no reference outside the document), checked at upload and again before each draw of a stored file. A file
+// is read with a bounded read (ReadFile), never past MaxBytes + 1 bytes. The Swift side is HistqCore's
+// Icons/CustomIcon.swift.
 using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
 using System.Xml;
 
 namespace Histq.Core;
 
 public static class CustomIcon
 {
+    private static readonly Lazy<Rules> CoreRules = new(() =>
+        NativeCore.Call(CoreMessage.Request("icons.rules", new { }), reply => reply.Decode<Rules>()));
+
     /// <summary>The largest file accepted, in bytes.</summary>
-    public const int MaxBytes = 512 * 1024;
+    public static int MaxBytes => CoreRules.Value.MaxBytes;
 
     /// <summary>The smallest accepted width and height, in pixels.</summary>
-    public const int MinSide = 16;
+    public static uint MinSide => CoreRules.Value.MinSide;
 
     /// <summary>The largest accepted width and height, in pixels.</summary>
-    public const int MaxSide = 512;
+    public static uint MaxSide => CoreRules.Value.MaxSide;
 
     /// <summary>The marker that starts a reference.</summary>
-    public const string Prefix = "icon:";
+    public static string Prefix => CoreRules.Value.Prefix;
 
     /// <summary>The extension an SVG is stored with.</summary>
-    public const string SvgExtension = "svg";
+    public static string SvgExtension => CoreRules.Value.SvgExtension;
 
     /// <summary>The deepest element nesting accepted in an SVG (a renderer may recurse once per level).</summary>
     public const int MaxSvgDepth = 64;
-
-    /// <summary>The extensions the accepted bitmap types (PNG, JPEG, WebP) are stored with.</summary>
-    internal static readonly string[] ImageExtensions = ["png", "jpg", "webp"];
 
     /// <summary>SVG elements that run code, load another resource, bring a style sheet or change an attribute as they
     /// animate (which could set an outside <c>href</c>); refused wherever they are.</summary>
@@ -50,33 +51,16 @@ public static class CustomIcon
     public static string Ref(string fileName) => Prefix + fileName;
 
     /// <summary>The file name a reference names, or null when the value is not a valid reference.</summary>
-    public static string? FileName(string reference)
-    {
-        if (!reference.StartsWith(Prefix, StringComparison.Ordinal))
-        {
-            return null;
-        }
-
-        var name = reference[Prefix.Length..];
-        return IsValidFileName(name) ? name : null;
-    }
+    public static string? FileName(string reference) =>
+        NativeCore.Call(
+            """{"icons.file_name":{}}"""u8, Encoding.UTF8.GetBytes(reference),
+            reply => reply.Bytes.IsEmpty ? null : Encoding.UTF8.GetString(reply.Bytes));
 
     /// <summary>Whether the value is a valid reference.</summary>
     public static bool IsRef(string? value) => value is not null && FileName(value) is not null;
 
     /// <summary>Exactly 64 lowercase hex digits, a dot and one accepted extension: nothing that can leave the folder.</summary>
-    public static bool IsValidFileName(string name)
-    {
-        var parts = name.Split('.');
-        if (parts.Length != 2
-            || !(ImageExtensions.Contains(parts[1], StringComparer.Ordinal)
-                 || string.Equals(parts[1], SvgExtension, StringComparison.Ordinal)))
-        {
-            return false;
-        }
-
-        return parts[0].Length == 64 && parts[0].All(c => c is (>= '0' and <= '9') or (>= 'a' and <= 'f'));
-    }
+    public static bool IsValidFileName(string name) => IsRef(Ref(name));
 
     /// <summary>Whether <paramref name="data"/> is an XML document whose root element is <c>svg</c> (by local name).
     /// Only the start of the document is read; a DTD, malformed XML or anything else is not an SVG.</summary>
@@ -276,163 +260,20 @@ public static class CustomIcon
         flavor == PathFlavor.Windows && path.Length >= 4
         && path[0] is '\\' or '/' && path[1] is '\\' or '/' && path[2] is '.' or '?' && path[3] is '\\' or '/';
 
-    /// <summary>
-    /// The stored extension and pixel size of a PNG, JPEG or WebP image, from its first bytes and header. Throws
-    /// <see cref="Problem"/>: <see cref="ProblemKind.UnsupportedType"/> for any other bytes,
-    /// <see cref="ProblemKind.Unreadable"/> for a known type whose header is cut short or malformed.
-    /// </summary>
-    internal static (string Extension, int Width, int Height) Sniff(ReadOnlySpan<byte> data)
-    {
-        if (data.StartsWith((ReadOnlySpan<byte>)[0x89, (byte)'P', (byte)'N', (byte)'G', 0x0D, 0x0A, 0x1A, 0x0A]))
-        {
-            return PngSize(data) is { } size ? ("png", size.Width, size.Height) : throw Problem.Unreadable();
-        }
-
-        if (data.StartsWith((ReadOnlySpan<byte>)[0xFF, 0xD8, 0xFF]))
-        {
-            return JpegSize(data) is { } size ? ("jpg", size.Width, size.Height) : throw Problem.Unreadable();
-        }
-
-        if (data.Length >= 12 && data[..4].SequenceEqual("RIFF"u8) && data[8..12].SequenceEqual("WEBP"u8))
-        {
-            return WebPSize(data) is { } size ? ("webp", size.Width, size.Height) : throw Problem.Unreadable();
-        }
-
-        throw Problem.UnsupportedType();
-    }
+    /// <summary>The type and size of a bitmap from its header, and why the core refuses it: "unsupported_type",
+    /// "unreadable", or an object when a side is out of range.</summary>
+    private static Sniffed Sniff(ReadOnlySpan<byte> data) =>
+        NativeCore.Call("""{"icons.sniff":{}}"""u8, data, reply => reply.Decode<Sniffed>());
 
     /// <summary>
     /// Whether the stored raster file <paramref name="file"/> holds what an upload of it would have been stored as: its
-    /// bytes sniff as PNG, JPEG or WebP (<see cref="Sniff"/>), that type's extension is the file's own, and each side is
+    /// bytes sniff as PNG, JPEG or WebP, that type's extension is the file's own, and each side is
     /// <see cref="MinSide"/>–<see cref="MaxSide"/> px. Checked before a stored file reaches a decoder, so a file put in
     /// the folder by hand or by a sync (a GIF, a TIFF, any other codec's format) never does.
     /// </summary>
-    public static bool IsStoredRaster(string file, byte[] data)
-    {
-        try
-        {
-            var (extension, width, height) = Sniff(data);
-            return string.Equals(System.IO.Path.GetExtension(file), "." + extension, StringComparison.Ordinal)
-                   && width is >= MinSide and <= MaxSide && height is >= MinSide and <= MaxSide;
-        }
-        catch (Problem)
-        {
-            return false;
-        }
-    }
-
-    /// <summary>The IHDR chunk's width and height, which must come first.</summary>
-    private static (int Width, int Height)? PngSize(ReadOnlySpan<byte> data)
-    {
-        if (data.Length < 24 || !data[12..16].SequenceEqual("IHDR"u8))
-        {
-            return null;
-        }
-
-        var width = BinaryPrimitives.ReadInt32BigEndian(data[16..]);
-        var height = BinaryPrimitives.ReadInt32BigEndian(data[20..]);
-        return width > 0 && height > 0 ? (width, height) : null;
-    }
-
-    /// <summary>The size in the first start-of-frame segment, walking the segments from the start.</summary>
-    private static (int Width, int Height)? JpegSize(ReadOnlySpan<byte> data)
-    {
-        var index = 2;
-        while (index < data.Length)
-        {
-            if (data[index] != 0xFF)
-            {
-                return null;
-            }
-
-            while (index < data.Length && data[index] == 0xFF)
-            {
-                index++;
-            }
-
-            if (index >= data.Length)
-            {
-                return null;
-            }
-
-            var marker = data[index++];
-            if (marker is 0x01 or 0xD8 or (>= 0xD0 and <= 0xD7))
-            {
-                continue; // A marker without a length.
-            }
-
-            if (marker is 0xD9 or 0xDA || index + 2 > data.Length)
-            {
-                return null; // End of image or start of scan before any frame, or cut short.
-            }
-
-            var length = BinaryPrimitives.ReadUInt16BigEndian(data[index..]);
-            if (length < 2)
-            {
-                return null;
-            }
-
-            if (marker is >= 0xC0 and <= 0xCF and not (0xC4 or 0xC8 or 0xCC))
-            {
-                if (length < 7 || index + 7 > data.Length)
-                {
-                    return null;
-                }
-
-                int height = BinaryPrimitives.ReadUInt16BigEndian(data[(index + 3)..]);
-                int width = BinaryPrimitives.ReadUInt16BigEndian(data[(index + 5)..]);
-                return width > 0 && height > 0 ? (width, height) : null;
-            }
-
-            index += length;
-        }
-
-        return null;
-    }
-
-    /// <summary>The canvas size of the first chunk: lossy (<c>VP8 </c>), lossless (<c>VP8L</c>) or extended (<c>VP8X</c>).</summary>
-    private static (int Width, int Height)? WebPSize(ReadOnlySpan<byte> data)
-    {
-        if (data.Length < 20)
-        {
-            return null;
-        }
-
-        var chunk = data[12..16];
-        if (chunk.SequenceEqual("VP8 "u8))
-        {
-            if (data.Length < 30 || data[23] != 0x9D || data[24] != 0x01 || data[25] != 0x2A)
-            {
-                return null;
-            }
-
-            return (BinaryPrimitives.ReadUInt16LittleEndian(data[26..]) & 0x3FFF,
-                BinaryPrimitives.ReadUInt16LittleEndian(data[28..]) & 0x3FFF);
-        }
-
-        if (chunk.SequenceEqual("VP8L"u8))
-        {
-            if (data.Length < 25 || data[20] != 0x2F)
-            {
-                return null;
-            }
-
-            var bits = BinaryPrimitives.ReadUInt32LittleEndian(data[21..]);
-            return ((int)(bits & 0x3FFF) + 1, (int)((bits >> 14) & 0x3FFF) + 1);
-        }
-
-        if (chunk.SequenceEqual("VP8X"u8))
-        {
-            if (data.Length < 30)
-            {
-                return null;
-            }
-
-            return (1 + (data[24] | (data[25] << 8) | (data[26] << 16)), 1 + (data[27] | (data[28] << 8) | (data[29] << 16)));
-        }
-
-        return null;
-    }
+    public static bool IsStoredRaster(string file, byte[] data) =>
+        Sniff(data) is { Problem: null, Bitmap: { } bitmap }
+        && string.Equals(System.IO.Path.GetExtension(file), "." + bitmap.Extension, StringComparison.Ordinal);
 
     /// <summary>Why an image was refused.</summary>
     public enum ProblemKind
@@ -469,21 +310,22 @@ public static class CustomIcon
         public int Height { get; }
 
         public static Problem TooLarge(int bytes) =>
-            new(ProblemKind.TooLarge, bytes, 0, 0,
-                $"The image is {((long)bytes + 1023) / 1024} KB; the limit is {MaxBytes / 1024} KB.");
+            new(ProblemKind.TooLarge, bytes, 0, 0, MessageOf(new { tooLarge = new { bytes } }));
 
         public static Problem UnsupportedType() =>
-            new(ProblemKind.UnsupportedType, 0, 0, 0, "The file is not a supported image. Use a PNG, JPEG, WebP or SVG image.");
+            new(ProblemKind.UnsupportedType, 0, 0, 0, MessageOf("unsupported_type"));
 
         public static Problem SizeOutOfRange(int width, int height) =>
-            new(ProblemKind.SizeOutOfRange, 0, width, height,
-                $"The image is {width} × {height} px; each side must be {MinSide}–{MaxSide} px.");
+            new(ProblemKind.SizeOutOfRange, 0, width, height, MessageOf(new { sizeOutOfRange = new { width, height } }));
 
-        public static Problem Unreadable() => new(ProblemKind.Unreadable, 0, 0, 0, "The image could not be read.");
+        public static Problem Unreadable() => new(ProblemKind.Unreadable, 0, 0, 0, MessageOf("unreadable"));
 
         public static Problem NotSelfContained() =>
             new(ProblemKind.NotSelfContained, 0, 0, 0,
                 "The SVG has scripts, images, style sheets or links to other files. Use a self-contained SVG.");
+
+        private static string MessageOf<T>(T problem) =>
+            NativeCore.Call(CoreMessage.Request("icons.message", problem), reply => reply.Decode<ProblemText>()).Message;
 
         public bool Equals(Problem? other) =>
             other is not null && Kind == other.Kind && Bytes == other.Bytes && Width == other.Width && Height == other.Height;
@@ -492,6 +334,14 @@ public static class CustomIcon
 
         public override int GetHashCode() => HashCode.Combine(Kind, Bytes, Width, Height);
     }
+
+    private sealed record Rules(int MaxBytes, uint MinSide, uint MaxSide, string Prefix, string SvgExtension);
+
+    private sealed record Sniffed(Bitmap? Bitmap, JsonElement? Problem);
+
+    private sealed record Bitmap(string Extension, int Width, int Height);
+
+    private sealed record ProblemText(string Message);
 
     /// <summary>The folder of uploaded images, one file per distinct image.</summary>
     public sealed class Library(string directory)
@@ -511,13 +361,15 @@ public static class CustomIcon
                 return IsSelfContainedSvg(data) ? Store(data, SvgExtension) : throw Problem.NotSelfContained();
             }
 
-            var (extension, width, height) = Sniff(data);
-            if (width is < MinSide or > MaxSide || height is < MinSide or > MaxSide)
+            var (bitmap, problem) = Sniff(data);
+            if (bitmap is null)
             {
-                throw Problem.SizeOutOfRange(width, height);
+                throw problem?.GetString() == "unsupported_type" ? Problem.UnsupportedType() : Problem.Unreadable();
             }
 
-            return Store(data, extension);
+            return problem is null
+                ? Store(data, bitmap.Extension)
+                : throw Problem.SizeOutOfRange(bitmap.Width, bitmap.Height);
         }
 
         /// <summary>The references of the stored images, newest first; empty when the folder does not exist.</summary>

@@ -1,6 +1,9 @@
 // The keyboard shortcut registry: key combos, the command catalog with its default keys, and the user's overrides with
 // the rules that refuse or flag a new key. One source for the main menu, the commit panel, the graph and diff tables,
-// the Settings page and every on-screen hint. AppKit-free: the app maps its events and menu items in and out.
+// the Settings page and every on-screen hint. The catalog and the rules are the Rust core's
+// (core/histq-core/src/shortcuts.rs), with its table for macOS. Here is what AppKit needs, without AppKit itself: the
+// app maps its events and menu items in and out.
+import Synchronization
 
 /// The modifier keys of a combo.
 public struct KeyModifiers: OptionSet, Hashable, Sendable, Codable {
@@ -25,22 +28,48 @@ public struct KeyModifiers: OptionSet, Hashable, Sendable, Codable {
 public struct KeyCombo: Hashable, Sendable {
     public let modifiers: KeyModifiers
     public let key: String
+    /// How the key reads in menus, hints and Settings: ⌃⌥⇧⌘ then the key ("⇧⌘N", "⌃⇥", "⌘↩", "F5").
+    public let display: String
+    /// The plist form: modifier prefix `^` ⌃, `~` ⌥, `$` ⇧, `@` ⌘ in that order, then the token ("$@n", "^tab").
+    public let stored: String
 
-    /// Every combo goes through here: rejects unknown tokens and drops `.shift` on a non-letter character.
+    fileprivate init(_ combo: Combo) {
+        modifiers = combo.modifiers
+        key = combo.key
+        display = combo.display
+        stored = combo.stored
+    }
+
+    public static func == (one: KeyCombo, other: KeyCombo) -> Bool {
+        one.modifiers == other.modifiers && one.key == other.key
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(modifiers)
+        hasher.combine(key)
+    }
+
+    /// A combo made from characters, or that there is none for them.
+    private struct Made {
+        let token: String
+        let modifiers: KeyModifiers
+        let combo: KeyCombo?
+    }
+
+    /// The last one: a view compares each key event with several commands.
+    private static let last = Mutex<Made?>(nil)
+
+    /// Rejects unknown tokens and drops `.shift` on a non-letter character.
     private init?(token: String, modifiers: KeyModifiers) {
-        var modifiers = modifiers
-        if Self.named.contains(where: { $0.token == token }) {
-            self.key = token
-            self.modifiers = modifiers
-            return
+        var made = Self.last.withLock { $0 }
+        // Not `==`, which takes "é" in one and in two code points for the same: `key` is the token as it came.
+        if made?.modifiers != modifiers || made?.token.utf8.elementsEqual(token.utf8) != true {
+            let combo = Request(combo: .init(modifiers: modifiers, key: token)).combo("key")
+            made = Made(token: token, modifiers: modifiers, combo: combo)
+            Self.last.withLock { $0 = made }
         }
-        guard token.count == 1, token == token.lowercased(), let scalar = token.unicodeScalars.first,
-              !(0xF700...0xF8FF).contains(scalar.value),
-              !token.unicodeScalars.contains(where: { $0.properties.isWhitespace || $0.properties.generalCategory == .control })
-        else { return nil }
-        if token.uppercased() == token { modifiers.remove(.shift) }
-        self.key = token
-        self.modifiers = modifiers
+        guard let combo = made?.combo else { return nil }
+        self = combo
     }
 
     /// From an event's `charactersIgnoringModifiers` and modifiers. An uppercase letter becomes lowercase plus ⇧;
@@ -87,38 +116,12 @@ public struct KeyCombo: Hashable, Sendable {
         isNamed ? modifiers : modifiers.subtracting(.shift)
     }
 
-    /// How the key reads in menus, hints and Settings: ⌃⌥⇧⌘ then the key ("⇧⌘N", "⌃⇥", "⌘↩", "F5").
-    public var display: String {
-        var text = ""
-        for (modifier, glyph) in Self.modifierGlyphs where modifiers.contains(modifier) {
-            text += glyph
-        }
-        return text + (Self.named.first { $0.token == key }?.glyph ?? key.uppercased())
-    }
-
-    /// The plist form: modifier prefix `^` ⌃, `~` ⌥, `$` ⇧, `@` ⌘ in that order, then the token ("$@n", "^tab").
-    public var stored: String {
-        var text = ""
-        for (modifier, prefix) in Self.storedPrefixes where modifiers.contains(modifier) {
-            text.append(prefix)
-        }
-        return text + key
-    }
-
     /// Parses `stored`. The prefix characters are also key characters ("@" alone is the @ key), so a prefix is taken
     /// only while more than one character remains and the prefixes come in canonical order without repeats; the rest
     /// must be a token. Nil for an empty string or an unknown token.
     public init?(stored: String) {
-        var rest = Substring(stored)
-        var modifiers: KeyModifiers = []
-        var next = 0
-        while rest.count > 1, let first = rest.first,
-              let index = Self.storedPrefixes[next...].firstIndex(where: { $0.prefix == first }) {
-            modifiers.insert(Self.storedPrefixes[index].modifier)
-            next = index + 1
-            rest = rest.dropFirst()
-        }
-        self.init(token: String(rest), modifiers: modifiers)
+        guard let combo = Request(stored: stored).combo("parse") else { return nil }
+        self = combo
     }
 
     /// ⌘ or ⌃: such a combo works from any focus, so it must be unique across the app.
@@ -134,50 +137,31 @@ public struct KeyCombo: Hashable, Sendable {
         key.count > 1
     }
 
-    private static let modifierGlyphs: [(KeyModifiers, String)] = [
-        (.control, "⌃"), (.option, "⌥"), (.shift, "⇧"), (.command, "⌘"),
-    ]
-
-    private static let storedPrefixes: [(modifier: KeyModifiers, prefix: Character)] = [
-        (.control, "^"), (.option, "~"), (.shift, "$"), (.command, "@"),
-    ]
-
-    /// Named keys with AppKit's character for each (arrows and F-keys are its private-use function-key characters).
-    private static let named: [(token: String, scalar: UInt32, glyph: String)] = [
-        ("return", 0x0D, "↩"), ("tab", 0x09, "⇥"), ("delete", 0x08, "⌫"), ("escape", 0x1B, "⎋"),
-        ("space", 0x20, "Space"), ("up", 0xF700, "↑"), ("down", 0xF701, "↓"), ("left", 0xF702, "←"),
-        ("right", 0xF703, "→"),
-    ] + (1...19).map { ("f\($0)", 0xF703 + UInt32($0), "F\($0)") }
+    /// AppKit's character for each named key (arrows and F-keys are its private-use function-key characters).
+    private static let named: [(token: String, scalar: UInt32)] = [
+        ("return", 0x0D), ("tab", 0x09), ("delete", 0x08), ("escape", 0x1B), ("space", 0x20),
+        ("up", 0xF700), ("down", 0xF701), ("left", 0xF702), ("right", 0xF703),
+    ] + (1...19).map { ("f\($0)", 0xF703 + UInt32($0)) }
 }
 
 /// Where a command's key works: a menu chord from any focus, a key of the focused graph or diff table, or a fixed key
 /// of one view, listed read-only.
 public enum ShortcutScope: Sendable {
     case global, table, context
+
+    /// By their names in the core.
+    fileprivate static let named: [String: ShortcutScope] = ["global": .global, "table": .table, "context": .context]
 }
 
 /// The Settings page sections.
 public enum ShortcutGroup: String, CaseIterable, Sendable {
     case app, file, edit, view, tabs, repository, graph, commit, help, context
 
-    public var title: String {
-        switch self {
-        case .app: "App"
-        case .file: "File"
-        case .edit: "Edit"
-        case .view: "View"
-        case .tabs: "Tabs"
-        case .repository: "Repository"
-        case .graph: "Graph"
-        case .commit: "Commit"
-        case .help: "Help"
-        case .context: "In Context"
-        }
-    }
+    public var title: String { Catalog.shared.groupTitles[self]! }
 }
 
 /// Every command a key can trigger. Raw values are the stored ids: never rename them, overrides are keyed by them.
-/// The case order is the Settings row order.
+/// The case order is the Settings row order. The ids and their order are the core's, too.
 public enum ShortcutCommand: String, CaseIterable, Sendable {
     case settings, keyboardShortcuts, commandPalette
     case newWindow, newTab, open, clone, applyPatch, applyClipboardPatch, newWorkspace, openWorkspace, saveWorkspaceAs,
@@ -193,169 +177,38 @@ public enum ShortcutCommand: String, CaseIterable, Sendable {
     case contextEscape, contextCommentSubmit, contextAmendMessage, contextPreviousMatch
 
     /// Combos no command may take: macOS's own (Quit, Hide, Minimize) and the text editing keys every field needs.
-    public static let reserved: [KeyCombo] = ["@q", "@h", "~@h", "@m", "@x", "@c", "@v", "@a", "@z", "$@z", "@y"]
-        .map(combo)
+    public static var reserved: [KeyCombo] { Catalog.shared.reserved }
 
-    public var title: String {
-        switch self {
-        case .settings: "Settings…"
-        case .keyboardShortcuts: "Keyboard Shortcuts"
-        case .commandPalette: "Command Palette…"
-        case .newWindow: "New Window"
-        case .newTab: "New Tab"
-        case .open: "Open…"
-        case .clone: "Clone…"
-        case .applyPatch: "Apply Patch…"
-        case .applyClipboardPatch: "Apply Patch from Clipboard"
-        case .newWorkspace: "New Workspace"
-        case .openWorkspace: "Open Workspace…"
-        case .saveWorkspaceAs: "Save Workspace As…"
-        case .closeWorkspace: "Close Workspace"
-        case .save: "Save"
-        case .closeTab: "Close Tab"
-        case .reopenClosedTab: "Reopen Closed Tab"
-        case .closeWindow: "Close Window"
-        case .find: "Find…"
-        case .toggleTerminal: "Toggle Terminal"
-        case .toggleSidebar: "Toggle Sidebar"
-        case .toggleDetail: "Toggle Detail"
-        case .toggleTabPosition: "Toggle Tab Position"
-        case .layoutClassic: "Classic Layout"
-        case .layoutStacked: "Stacked Layout"
-        case .layoutColumns: "Columns Layout"
-        case .layoutFocus: "Focus Layout"
-        case .resetLayout: "Reset Layout"
-        case .zoomIn: "Zoom In"
-        case .zoomOut: "Zoom Out"
-        case .actualSize: "Actual Size"
-        case .nextTab: "Select Next Tab"
-        case .previousTab: "Select Previous Tab"
-        case .tab1, .tab2, .tab3, .tab4, .tab5, .tab6, .tab7, .tab8, .tab9: "Select Tab \(rawValue.dropFirst(3))"
-        case .fetchAll: "Fetch All"
-        case .pull: "Pull"
-        case .push: "Push"
-        case .createBranch: "Create Branch…"
-        case .stash: "Stash"
-        case .popStash: "Pop Stash"
-        case .fileHistory: "File History…"
-        case .openInTerminal: "Open in Terminal"
-        case .showInFinder: "Show in Finder"
-        case .nextCommit: "Next Commit"
-        case .previousCommit: "Previous Commit"
-        case .firstCommit: "First Commit"
-        case .lastCommit: "Last Commit"
-        case .commit: "Commit"
-        case .stageAllAndCommit: "Stage All & Commit"
-        case .stageAll: "Stage All"
-        case .unstageAll: "Unstage All"
-        case .focusCommitMessage: "Focus Commit Message"
-        case .stageFile: "Stage File"
-        case .unstageFile: "Unstage File"
-        case .showOnboarding: "Show Onboarding…"
-        case .checkForUpdates: "Check for Updates…"
-        case .contextEscape: "Close or Go Back"
-        case .contextCommentSubmit: "Send Reply / Save Comment"
-        case .contextAmendMessage: "Update Commit Message"
-        case .contextPreviousMatch: "Previous Match"
-        }
-    }
-
-    public var group: ShortcutGroup {
-        switch self {
-        case .settings, .keyboardShortcuts, .commandPalette: .app
-        case .newWindow, .newTab, .open, .clone, .applyPatch, .applyClipboardPatch, .newWorkspace, .openWorkspace,
-             .saveWorkspaceAs, .closeWorkspace, .save, .closeTab, .reopenClosedTab, .closeWindow: .file
-        case .find: .edit
-        case .toggleTerminal, .toggleSidebar, .toggleDetail, .toggleTabPosition, .layoutClassic, .layoutStacked,
-             .layoutColumns, .layoutFocus, .resetLayout, .zoomIn, .zoomOut, .actualSize: .view
-        case .nextTab, .previousTab, .tab1, .tab2, .tab3, .tab4, .tab5, .tab6, .tab7, .tab8, .tab9: .tabs
-        case .fetchAll, .pull, .push, .createBranch, .stash, .popStash, .fileHistory, .openInTerminal,
-             .showInFinder: .repository
-        case .nextCommit, .previousCommit, .firstCommit, .lastCommit: .graph
-        case .commit, .stageAllAndCommit, .stageAll, .unstageAll, .focusCommitMessage, .stageFile, .unstageFile: .commit
-        case .showOnboarding, .checkForUpdates: .help
-        case .contextEscape, .contextCommentSubmit, .contextAmendMessage, .contextPreviousMatch: .context
-        }
-    }
-
-    public var scope: ShortcutScope {
-        switch group {
-        case .graph: .table
-        case .context: .context
-        default: self == .stageFile || self == .unstageFile ? .table : .global
-        }
-    }
+    public var title: String { entry.title }
+    public var group: ShortcutGroup { entry.group }
+    public var scope: ShortcutScope { entry.scope }
 
     /// The keys a command has with no override: the first is the one shown, the rest are hidden alternates.
-    public var defaults: [KeyCombo] {
-        let stored: [String] = switch self {
-        case .settings: ["@,"]
-        case .keyboardShortcuts: ["@/"]
-        case .commandPalette: ["@k", "@p"]
-        case .newWindow: ["$@n"]
-        case .newTab: ["@t", "@n"]
-        case .open: ["@o"]
-        case .save: ["@s"]
-        case .closeTab: ["@w"]
-        case .reopenClosedTab: ["$@t"]
-        case .closeWindow: ["$@w"]
-        case .find: ["@f"]
-        case .toggleTerminal: ["^`"]
-        case .toggleSidebar: ["@j"]
-        case .toggleDetail: ["~@j"]
-        case .layoutFocus: ["~@f"]
-        case .zoomIn: ["@=", "@+"]
-        case .zoomOut: ["@-"]
-        case .actualSize: ["@0"]
-        case .nextTab: ["^tab"]
-        case .previousTab: ["^$tab"]
-        case .tab1, .tab2, .tab3, .tab4, .tab5, .tab6, .tab7, .tab8, .tab9: ["@" + rawValue.dropFirst(3)]
-        case .fetchAll: ["@l"]
-        case .createBranch: ["@b"]
-        case .fileHistory: ["$@h"]
-        case .openInTerminal: ["~@t"]
-        case .showInFinder: ["~@o"]
-        case .nextCommit: ["j"]
-        case .previousCommit: ["k"]
-        case .firstCommit: ["@up"]
-        case .lastCommit: ["@down"]
-        case .commit: ["@return"]
-        case .stageAllAndCommit: ["$@return"]
-        case .stageAll: ["$@s"]
-        case .unstageAll: ["$@u"]
-        case .focusCommitMessage: ["$@m"]
-        case .stageFile: ["s"]
-        case .unstageFile: ["u"]
-        case .contextEscape: ["escape"]
-        case .contextCommentSubmit, .contextAmendMessage: ["@return"]
-        case .contextPreviousMatch: ["$return"]
-        default: []
-        }
-        return stored.map(Self.combo)
-    }
+    public var defaults: [KeyCombo] { entry.defaults }
 
-    /// The registry's own literals, so a typo traps at once (the core tests read every default).
-    private static func combo(_ stored: String) -> KeyCombo {
-        guard let combo = KeyCombo(stored: stored) else { preconditionFailure("Bad shortcut literal \(stored)") }
-        return combo
-    }
+    private var entry: Catalog.Command { Catalog.shared.commands[self]! }
 }
 
 /// The user's key overrides over the defaults, as stored in the plist: command id → stored combos. A missing id keeps
 /// the defaults; an empty list means the user cleared the command's keys.
 public struct ShortcutBindings: Equatable, Sendable {
-    public private(set) var overrides: [String: [String]]
+    /// By command id, with the combos ready: a view asks for them in every draw.
+    private var kept: [String: Override]
+
+    public var overrides: [String: [String]] {
+        kept.mapValues(\.stored)
+    }
 
     /// Drops unknown ids and malformed combos (a file from a newer or hand-edited build). An id left with no combo
     /// only because all of its entries were malformed falls back to the defaults; an explicitly empty list stays.
     public init(overrides: [String: [String]] = [:]) {
-        var kept: [String: [String]] = [:]
-        for (id, list) in overrides where ShortcutCommand(rawValue: id) != nil {
-            let valid = list.compactMap(KeyCombo.init(stored:)).map(\.stored)
-            if valid.isEmpty, !list.isEmpty { continue }
-            kept[id] = valid
-        }
-        self.overrides = kept
+        struct Reply: Decodable { let overrides: [String: Override.Reply] }
+        let reply: Reply = Request(overrides: overrides).send("load")
+        kept = reply.overrides.mapValues(Override.init)
+    }
+
+    public static func == (one: ShortcutBindings, other: ShortcutBindings) -> Bool {
+        one.overrides == other.overrides
     }
 
     public var plist: [String: [String]] {
@@ -363,21 +216,18 @@ public struct ShortcutBindings: Equatable, Sendable {
     }
 
     public func combos(_ command: ShortcutCommand) -> [KeyCombo] {
-        guard let list = overrides[command.rawValue] else { return command.defaults }
-        return list.compactMap(KeyCombo.init(stored:))
+        kept[command.rawValue]?.combos ?? command.defaults
     }
 
     public func isOverridden(_ command: ShortcutCommand) -> Bool {
-        overrides[command.rawValue] != nil
+        kept[command.rawValue] != nil
     }
 
     /// Stores `combos` for the command; keys equal to the defaults drop the override, so later default changes reach it.
     public mutating func set(_ combos: [KeyCombo], for command: ShortcutCommand) {
-        if combos == command.defaults {
-            overrides.removeValue(forKey: command.rawValue)
-        } else {
-            overrides[command.rawValue] = combos.map(\.stored)
-        }
+        struct Reply: Decodable { let `override`: Override.Reply? }
+        let reply: Reply = Request(command: command.rawValue, combos: combos.map(Request.Key.init)).send("set")
+        kept[command.rawValue] = reply.override.map(Override.init)
     }
 
     public mutating func clear(_ command: ShortcutCommand) {
@@ -385,31 +235,125 @@ public struct ShortcutBindings: Equatable, Sendable {
     }
 
     public mutating func reset(_ command: ShortcutCommand) {
-        overrides.removeValue(forKey: command.rawValue)
+        kept.removeValue(forKey: command.rawValue)
     }
 
     public mutating func resetAll() {
-        overrides.removeAll()
+        kept.removeAll()
     }
 
     /// Why `combo` can't be given to `command`, or nil when it can. A menu chord needs ⌘, ⌃ or an F-key, else it
     /// would type into text fields; a table key may be bare since it only works with the graph or diff focused.
     public func refusal(for combo: KeyCombo, command: ShortcutCommand) -> String? {
-        if command.scope == .context { return "This key can't be changed." }
-        if ShortcutCommand.reserved.contains(combo) { return "\(combo.display) is reserved by macOS." }
-        if command.scope == .global, !combo.hasCommandOrControl, !combo.isFunctionKey { return "Add ⌘ or ⌃ to this key." }
-        return nil
+        struct Reply: Decodable { let refusal: String? }
+        let reply: Reply = Request(command: command.rawValue, combo: .init(combo)).send("refusal")
+        return reply.refusal
     }
 
     /// The command that already has `combo`, other than `excluding`. A ⌘/⌃/F-key combo fires from any focus, so it
     /// collides across all scopes; a bare key only works in the tables, so it collides only among table commands.
     /// Read-only context rows never collide: their keys only work inside their own view.
     public func conflict(for combo: KeyCombo, excluding: ShortcutCommand) -> ShortcutCommand? {
-        let anywhere = combo.hasCommandOrControl || combo.isFunctionKey
-        if !anywhere, excluding.scope != .table { return nil }
-        return ShortcutCommand.allCases.first { command in
-            command != excluding && command.scope != .context && (anywhere || command.scope == .table)
-                && combos(command).contains(combo)
+        struct Reply: Decodable { let command: String? }
+        let request = Request(command: excluding.rawValue, combo: .init(combo), overrides: overrides)
+        let reply: Reply = request.send("conflict")
+        return reply.command.flatMap(ShortcutCommand.init(rawValue:))
+    }
+}
+
+// MARK: - The calls "shortcuts.*" of histq_core.h
+
+/// What a call sends: "table", and of the others only its own.
+private struct Request: Encodable {
+    struct Key: Encodable {
+        let modifiers: KeyModifiers
+        let key: String
+    }
+
+    let table = "macos"
+    var command: String?
+    var stored: String?
+    var combo: Key?
+    var combos: [Key]?
+    var overrides: [String: [String]]?
+
+    func send<Reply: Decodable>(_ call: String) -> Reply {
+        RustCore.must { try RustCore.call(CoreMessage("shortcuts." + call, self)) { try $0.decode() } }
+    }
+
+    func combo(_ call: String) -> KeyCombo? {
+        struct Reply: Decodable { let combo: Combo? }
+        let reply: Reply = send(call)
+        return reply.combo.map(KeyCombo.init)
+    }
+}
+
+extension Request.Key {
+    fileprivate init(_ combo: KeyCombo) {
+        self.init(modifiers: combo.modifiers, key: combo.key)
+    }
+}
+
+private struct Combo: Decodable {
+    let modifiers: KeyModifiers
+    let stored: String
+    let display: String
+    let key: String
+}
+
+/// The keys of a command that has no longer its defaults.
+private struct Override {
+    struct Reply: Decodable {
+        let stored: [String]
+        let combos: [Combo]
+    }
+
+    let stored: [String]
+    let combos: [KeyCombo]
+
+    init(_ reply: Reply) {
+        stored = reply.stored
+        combos = reply.combos.map(KeyCombo.init)
+    }
+}
+
+/// What never changes, so it is loaded once.
+private struct Catalog {
+    struct Command {
+        let title: String
+        let group: ShortcutGroup
+        let scope: ShortcutScope
+        let defaults: [KeyCombo]
+    }
+
+    static let shared = Catalog()
+
+    let groupTitles: [ShortcutGroup: String]
+    let commands: [ShortcutCommand: Command]
+    let reserved: [KeyCombo]
+
+    private init() {
+        struct Reply: Decodable {
+            struct Group: Decodable { let id, title: String }
+            struct Command: Decodable {
+                let id, title, group, scope: String
+                let defaults: [Combo]
+            }
+
+            let groups: [Group]
+            let commands: [Command]
+            let reserved: [Combo]
         }
+        let reply: Reply = Request().send("catalog")
+        guard reply.groups.map(\.id) == ShortcutGroup.allCases.map(\.rawValue),
+              reply.commands.map(\.id) == ShortcutCommand.allCases.map(\.rawValue)
+        else { fatalError("ShortcutGroup and ShortcutCommand need the ids of the Rust core's catalog, in its order") }
+        groupTitles = Dictionary(uniqueKeysWithValues: zip(ShortcutGroup.allCases, reply.groups.map(\.title)))
+        let commands = reply.commands.map {
+            Command(title: $0.title, group: ShortcutGroup(rawValue: $0.group)!, scope: ShortcutScope.named[$0.scope]!,
+                    defaults: $0.defaults.map(KeyCombo.init))
+        }
+        self.commands = Dictionary(uniqueKeysWithValues: zip(ShortcutCommand.allCases, commands))
+        reserved = reply.reserved.map(KeyCombo.init)
     }
 }

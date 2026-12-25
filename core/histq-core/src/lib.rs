@@ -1,9 +1,12 @@
 //! Histq's shared core: drives the installed git and holds the history.
 
 pub mod fuzzy;
+pub mod icons;
 pub mod log_store;
 pub mod process;
+pub mod shortcuts;
 pub mod syntax;
+pub mod tabs;
 
 /// How text is compared, where the two apps have always differed. The host chooses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -339,7 +339,7 @@ public sealed class TabGroupSpans
     /// <summary>The tab indices of <paramref name="unit"/> (always neighbors); null when it has none. A box is every tab
     /// of its repo, as TabArrangement's: the archive's box (the archived tab first) included, ported from
     /// TabArrangement.swift at 888c259 (the Mac's TabGroupLayout.range at 888c259 still skips the archived tab; keep
-    /// this one in step with TabArrangement.Members).</summary>
+    /// this one in step with <c>taken_out</c> in core/histq-core/src/tabs.rs).</summary>
     public static (int First, int Last)? RangeOf(TabArrangement.Unit unit, IReadOnlyList<TabArrangement.Entry> entries)
     {
         bool Holds(TabArrangement.Entry entry) => unit switch

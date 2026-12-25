@@ -103,8 +103,14 @@ struct CoreView {
     }
 
     /// The number at `offset` of the byte section, where numbers are not aligned.
-    func u32(at offset: Int) -> Int { Int(bytes.loadUnaligned(fromByteOffset: offset, as: UInt32.self)) }
-    func u64(at offset: Int) -> UInt64 { bytes.loadUnaligned(fromByteOffset: offset, as: UInt64.self) }
+    func u32(at offset: Int) -> Int { Int(number(at: offset, as: UInt32.self)) }
+    func u64(at offset: Int) -> UInt64 { number(at: offset, as: UInt64.self) }
+
+    /// Release builds do not check `loadUnaligned`.
+    private func number<T: BitwiseCopyable>(at offset: Int, as type: T.Type) -> T {
+        precondition(offset >= 0 && offset <= bytes.count - MemoryLayout<T>.size, "a number outside the core's reply")
+        return bytes.loadUnaligned(fromByteOffset: offset, as: type)
+    }
 }
 
 /// A message with its own memory: a request, or a copy of what the core sent.

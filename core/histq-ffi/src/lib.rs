@@ -6,6 +6,7 @@
 //! that hands `start` (or `call`) a closure. The closure gets the same `Op` and the same guarantees as the ops here, and
 //! can pass a request it does not know on to `run_op` (or `run_call`).
 
+mod model;
 mod text;
 
 use std::any::Any;
@@ -772,6 +773,38 @@ enum CallRequest<'a> {
     FuzzyScore(text::Score<'a>),
     #[serde(rename = "fuzzy.keywords", borrow)]
     FuzzyKeywords(text::Keywords<'a>),
+    #[serde(rename = "tabs.normalized")]
+    TabsNormalized {},
+    #[serde(rename = "tabs.segments")]
+    TabsSegments {},
+    #[serde(rename = "tabs.destinations")]
+    TabsDestinations {},
+    #[serde(rename = "tabs.move")]
+    TabsMove {},
+    #[serde(rename = "tabs.archive")]
+    TabsArchive {},
+    #[serde(rename = "shortcuts.catalog")]
+    ShortcutsCatalog(model::Catalog),
+    #[serde(rename = "shortcuts.parse", borrow)]
+    ShortcutsParse(model::ParseCombo<'a>),
+    #[serde(rename = "shortcuts.key", borrow)]
+    ShortcutsKey(model::MakeCombo<'a>),
+    #[serde(rename = "shortcuts.load", borrow)]
+    ShortcutsLoad(model::Load<'a>),
+    #[serde(rename = "shortcuts.set", borrow)]
+    ShortcutsSet(model::Set<'a>),
+    #[serde(rename = "shortcuts.refusal", borrow)]
+    ShortcutsRefusal(model::Refusal<'a>),
+    #[serde(rename = "shortcuts.conflict", borrow)]
+    ShortcutsConflict(model::Conflict<'a>),
+    #[serde(rename = "icons.rules")]
+    IconsRules {},
+    #[serde(rename = "icons.file_name")]
+    IconsFileName {},
+    #[serde(rename = "icons.sniff")]
+    IconsSniff {},
+    #[serde(rename = "icons.message")]
+    IconsMessage(model::IconProblem),
 }
 
 #[derive(Deserialize)]
@@ -802,6 +835,22 @@ fn run_call_on(json: &[u8], bytes: &[u8]) -> Result<Message, Error> {
         CallRequest::FuzzyRank(request) => request.run(bytes),
         CallRequest::FuzzyScore(request) => Ok(request.run()),
         CallRequest::FuzzyKeywords(request) => Ok(request.run()),
+        CallRequest::TabsNormalized {} => model::normalized(bytes),
+        CallRequest::TabsSegments {} => model::segments(bytes),
+        CallRequest::TabsDestinations {} => model::destinations(bytes),
+        CallRequest::TabsMove {} => model::moved(bytes),
+        CallRequest::TabsArchive {} => model::archive(bytes),
+        CallRequest::ShortcutsCatalog(request) => Ok(request.run()),
+        CallRequest::ShortcutsParse(request) => Ok(request.run()),
+        CallRequest::ShortcutsKey(request) => request.run(),
+        CallRequest::ShortcutsLoad(request) => Ok(request.run()),
+        CallRequest::ShortcutsSet(request) => request.run(),
+        CallRequest::ShortcutsRefusal(request) => request.run(),
+        CallRequest::ShortcutsConflict(request) => request.run(),
+        CallRequest::IconsRules {} => Ok(model::icon_rules()),
+        CallRequest::IconsFileName {} => Ok(model::icon_file_name(bytes)),
+        CallRequest::IconsSniff {} => Ok(model::sniff_icon(bytes)),
+        CallRequest::IconsMessage(problem) => Ok(problem.message()),
     }
 }
 

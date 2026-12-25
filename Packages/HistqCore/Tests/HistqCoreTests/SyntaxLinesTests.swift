@@ -11,7 +11,8 @@ struct SyntaxLinesTests {
         let swift = try #require(LanguageTable.language(forPath: "a.swift"))
         let c = try #require(LanguageTable.language(forPath: "a.c"))
         var item = ""
-        for i in 0 ..< 40 {
+        // Longer than the window behind an edit after which `rescan` cuts the text.
+        for i in 0 ..< 400 {
             item += "struct Item\(i) {\n    let name = \"item-\(i)\" // its name\n    /* a block comment\n"
                 + "       over two lines */\n    func total() -> Int { \(i) * 2 }\n}\r\n\n"
         }
@@ -33,6 +34,7 @@ struct SyntaxLinesTests {
             [(.before("func total() -> Int { 1 *"), 0, "\"\"\"\n")], // opens a multi-line string (Swift)
             [(.before("struct Item2 "), 0, "y")], // types inside it
             [(.before("    let name = \"item-2\""), 0, "\"\"\"\n")], // and closes it
+            [(.before("struct Item399 "), 0, "z")], // near the end, where nothing is left to cut
         ]
         // The token kind the full scan gives at the first occurrence of a text (plus an offset) after a step: the
         // string edits did open (or close) a string.

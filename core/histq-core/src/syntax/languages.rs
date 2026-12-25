@@ -449,8 +449,8 @@ static LANGUAGES: LazyLock<Vec<Language>> = LazyLock::new(|| {
         Language {
             name: "Markdown",
             block_comments: vec![comment("<!--", "-->")],
-            strings: vec![// Fenced code blocks. No `'` or `"`, which prose uses as apostrophes and quotes.
- quotes("```").raw().multiline(), BACKTICK.raw()],
+            // Fenced code blocks. No `'` or `"`, which prose uses as apostrophes and quotes.
+            strings: vec![quotes("```").raw().multiline(), BACKTICK.raw()],
             line_prefixes: &[("#", TokenKind::Keyword), (">", TokenKind::Comment)],
             highlights_numbers: false,
             highlights_punctuation: false,

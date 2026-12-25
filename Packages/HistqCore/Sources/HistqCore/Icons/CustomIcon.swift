@@ -2,29 +2,34 @@
 // `<name>` is the lowercase hex SHA-256 of the image's bytes plus the extension of its detected type. The images live
 // in one folder (`Library`). Uploads and the references read from session and workspace files are untrusted: a
 // reference is parsed strictly before it names a file, so it never leaves the folder, and an upload is size-checked
-// before it is read and decoded only by ImageIO. An SVG, which ImageIO does not read, is recognised by its root
-// element `<svg>` (parsed without resolving external entities) and has no pixel size to check; the app draws it.
+// before it is read. The rules are the Rust core's (core/histq-core/src/icons.rs): it takes the type and size of a
+// bitmap from its header and decodes nothing, so only the app, which draws the image, finds a damaged one. An SVG is
+// recognised here, by its root element `<svg>` (parsed without resolving external entities), and has no pixel size to
+// check.
 import CryptoKit
 import Foundation
-import ImageIO
-import UniformTypeIdentifiers
 
 public enum CustomIcon {
-    /// The largest file accepted, in bytes.
-    public static let maxBytes = 512 * 1024
-    /// The accepted width and height, in pixels.
-    public static let sides = 16...512
-    /// The marker that starts a reference.
-    public static let prefix = "icon:"
+    private struct Rules: Decodable {
+        let max_bytes: Int
+        let min_side: Int
+        let max_side: Int
+        let prefix: String
+        let svg_extension: String
+    }
 
-    /// The accepted image types (UTI) and the extension each is stored with.
-    static let extensions: [String: String] = [
-        UTType.png.identifier: "png",
-        UTType.jpeg.identifier: "jpg",
-        UTType.webP.identifier: "webp",
-    ]
+    private static let rules: Rules = RustCore.must {
+        try RustCore.call(CoreMessage("icons.rules", [String: String]())) { try $0.decode() }
+    }
+
+    /// The largest file accepted, in bytes.
+    public static let maxBytes = rules.max_bytes
+    /// The accepted width and height, in pixels.
+    public static let sides = rules.min_side...rules.max_side
+    /// The marker that starts a reference.
+    public static let prefix = rules.prefix
     /// The extension an SVG is stored with.
-    public static let svgExtension = "svg"
+    public static let svgExtension = rules.svg_extension
 
     /// The reference for a stored file name.
     public static func ref(fileName: String) -> String {
@@ -33,10 +38,18 @@ public enum CustomIcon {
 
     /// The file name a reference names, or nil when the value is not a valid reference.
     public static func fileName(ref: String) -> String? {
-        guard ref.hasPrefix(prefix) else { return nil }
-        let name = String(ref.dropFirst(prefix.count))
-        return isValidFileName(name) ? name : nil
+        var ref = ref
+        return ref.withUTF8 { ref in
+            RustCore.must {
+                try RustCore.call(fileNameCall, UnsafeRawBufferPointer(ref)) {
+                    $0.bytes.isEmpty ? nil : String(decoding: $0.bytes, as: UTF8.self)
+                }
+            }
+        }
     }
+
+    /// The JSON never changes, and a tab asks for its icon in every draw.
+    private static let fileNameCall = Data(#"{"icons.file_name":{}}"#.utf8)
 
     /// Whether the value is a valid reference.
     public static func isRef(_ value: String?) -> Bool {
@@ -45,12 +58,7 @@ public enum CustomIcon {
 
     /// Exactly 64 lowercase hex digits, a dot and one accepted extension: nothing that can leave the folder.
     public static func isValidFileName(_ name: String) -> Bool {
-        let parts = name.split(separator: ".", omittingEmptySubsequences: false)
-        guard parts.count == 2, extensions.values.contains(String(parts[1])) || parts[1] == svgExtension else {
-            return false
-        }
-        let hash = parts[0].utf8
-        return hash.count == 64 && hash.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+        fileName(ref: ref(fileName: name)) != nil
     }
 
     /// Why an image was refused.
@@ -62,15 +70,15 @@ public enum CustomIcon {
 
         /// A user-facing explanation.
         public var message: String {
-            switch self {
-            case let .tooLarge(bytes):
-                "The image is \((bytes + 1023) / 1024) KB; the limit is \(CustomIcon.maxBytes / 1024) KB."
-            case .unsupportedType:
-                "The file is not a supported image. Use a PNG, JPEG, WebP or SVG image."
-            case let .sizeOutOfRange(width, height):
-                "The image is \(width) × \(height) px; each side must be \(CustomIcon.sides.lowerBound)–\(CustomIcon.sides.upperBound) px."
-            case .unreadable:
-                "The image could not be read."
+            struct Reply: Decodable { let message: String }
+            let problem: any Encodable = switch self {
+            case let .tooLarge(bytes): ["too_large": ["bytes": bytes]]
+            case .unsupportedType: "unsupported_type"
+            case let .sizeOutOfRange(width, height): ["size_out_of_range": ["width": width, "height": height]]
+            case .unreadable: "unreadable"
+            }
+            return RustCore.must {
+                try RustCore.call(CoreMessage("icons.message", problem)) { try $0.decode(Reply.self).message }
             }
         }
     }
@@ -96,6 +104,41 @@ public enum CustomIcon {
         }
     }
 
+    /// The extension to store a bitmap with; throws the `Problem` its header shows.
+    private static func bitmapExtension(of data: Data) throws -> String {
+        struct Reply: Decodable {
+            struct Bitmap: Decodable {
+                let `extension`: String
+                let width: Int
+                let height: Int
+            }
+
+            /// Nil for "size_out_of_range", an object, whose numbers are those of `bitmap`.
+            struct Refusal: Decodable {
+                let name: String?
+
+                init(from decoder: any Decoder) throws {
+                    name = try? decoder.singleValueContainer().decode(String.self)
+                }
+            }
+
+            let bitmap: Bitmap?
+            let problem: Refusal?
+        }
+        let reply: Reply = RustCore.must {
+            try data.withUnsafeBytes { data in
+                try RustCore.call(Data(#"{"icons.sniff":{}}"#.utf8), data) { try $0.decode() }
+            }
+        }
+        guard let bitmap = reply.bitmap else {
+            throw reply.problem?.name == "unsupported_type" ? Problem.unsupportedType : .unreadable
+        }
+        guard reply.problem == nil else {
+            throw Problem.sizeOutOfRange(width: bitmap.width, height: bitmap.height)
+        }
+        return bitmap.extension
+    }
+
     /// The folder of uploaded images, one file per distinct image.
     public struct Library: Sendable {
         public let directory: URL
@@ -106,23 +149,14 @@ public enum CustomIcon {
 
         /// Checks the image at `url`, stores it unless the same image is already stored (then marks it as the newest)
         /// and returns its reference. Throws a `Problem` for a refused image, or the error of a failed write.
+        /// Only a bitmap's header is checked: the caller must decode the stored file and remove one that fails.
         public func add(contentsOf url: URL) throws -> String {
             guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize else { throw Problem.unreadable }
             guard size <= CustomIcon.maxBytes else { throw Problem.tooLarge(bytes: size) }
             guard let data = try? Data(contentsOf: url) else { throw Problem.unreadable }
             guard data.count <= CustomIcon.maxBytes else { throw Problem.tooLarge(bytes: data.count) }
             if CustomIcon.isSVG(data) { return try store(data, ext: CustomIcon.svgExtension) }
-            guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { throw Problem.unreadable }
-            guard let type = CGImageSourceGetType(source) as String?, let ext = CustomIcon.extensions[type] else {
-                throw Problem.unsupportedType
-            }
-            guard let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-                  let width = properties[kCGImagePropertyPixelWidth] as? Int,
-                  let height = properties[kCGImagePropertyPixelHeight] as? Int
-            else { throw Problem.unreadable }
-            guard CustomIcon.sides.contains(width), CustomIcon.sides.contains(height) else {
-                throw Problem.sizeOutOfRange(width: width, height: height)
-            }
+            let ext = try CustomIcon.bitmapExtension(of: data)
             return try store(data, ext: ext)
         }
 

@@ -1,6 +1,6 @@
 // The order rules of a window's tabs: worktree tabs of one repo sit side by side in a box, manual groups hold whole
 // boxes and plain tabs, pinned tabs come first and are never grouped, and the archive's tabs (the popped-out archived
-// tab, then every tab of its repo, one box) stay last.
+// tab, then every tab of its repo, one box) stay last. The rules are the Rust core's (core/histq-core/src/tabs.rs).
 // Works on plain values, so the app maps its tabs in and reads the order, groups and pins back out.
 import Foundation
 
@@ -50,74 +50,33 @@ public enum TabArrangement {
     /// first grouped tab. Each group's boxes and tabs gather right after its first one. Pinned tabs lose their group
     /// and come first, each side keeping its order.
     public static func normalized(_ tabs: [Entry]) -> Arrangement {
-        let out = archiveIDs(tabs)
-        let at = tabs.firstIndex(where: \.archived) ?? tabs.count
-        let others = tabs[at...].filter { out.contains($0.id) && !$0.archived }
-            + tabs[..<at].filter { out.contains($0.id) }
-        let archived = (tabs.filter(\.archived) + others).map { entry in
-            var entry = entry
-            entry.group = nil
-            entry.pinned = false
-            return entry
-        }
-        let rest = tabs.filter { !out.contains($0.id) }
-
-        // Boxes: a repo's tabs at its first tab; a tab with no repo is a unit of its own.
-        var units: [[Entry]] = []
-        var placed = Set<String>()
-        for entry in rest {
-            guard let repo = entry.repo else {
-                units.append([entry])
-                continue
-            }
-            guard placed.insert(repo).inserted else { continue }
-            units.append(rest.filter { $0.repo == repo })
-        }
-
-        // A box is pinned whole, or takes the group of its first grouped tab.
-        units = units.map { unit in
-            let pinned = unit.contains(where: \.pinned)
-            let group = pinned ? nil : unit.first(where: { $0.group != nil })?.group
-            return unit.map { entry in
-                var entry = entry
-                entry.pinned = pinned
-                entry.group = group
-                return entry
-            }
-        }
-
-        // Groups: a group's units at its first unit.
-        let unpinned = units.filter { !$0[0].pinned }
-        var gathered: [[Entry]] = []
-        var seen = Set<UUID>()
-        for unit in unpinned {
-            guard let group = unit[0].group else {
-                gathered.append(unit)
-                continue
-            }
-            guard seen.insert(group).inserted else { continue }
-            gathered += unpinned.filter { $0[0].group == group }
-        }
-
-        let ordered = units.filter { $0[0].pinned }.flatMap { $0 } + gathered.flatMap { $0 } + archived
-        return Arrangement(tabs: ordered, groups: Set(ordered.compactMap(\.group)))
+        var request = Request()
+        request.add(tabs)
+        return request.arrangement(normalizedCall, of: tabs)
     }
 
     /// The row's parts in order, read from neighbors only (pass tabs in `normalized` order): a run of two or more tabs
     /// of one repo is a box (the archive's tabs too, the archived tab first), a run of one group's boxes and tabs is a
     /// group. Pinned and archived tabs are in no group.
     public static func segments(_ tabs: [Entry]) -> [Segment] {
-        var segments: [Segment] = []
-        var start = 0
-        while start < tabs.count {
-            let group = groupOf(tabs[start])
-            var end = start
-            while end + 1 < tabs.count, groupOf(tabs[end + 1]) == group { end += 1 }
-            let parts = boxes(tabs[start...end])
-            if let group { segments.append(.group(group, parts)) } else { segments += parts }
-            start = end + 1
+        var request = Request()
+        request.add(tabs)
+        return request.send(segmentsCall) { reply in
+            var segments: [Segment] = []
+            var parts: [Segment] = []
+            var start = 0
+            for at in stride(from: 0, to: reply.bytes.count, by: 8) {
+                let group = reply.u32(at: at)
+                let run = tabs[start ..< start + reply.u32(at: at + 4)]
+                parts.append(run.count > 1 ? .box(run[start].repo!, run.map(\.id)) : .tab(run[start].id))
+                start = run.endIndex
+                // The next part may be of the same group.
+                if at + 8 < reply.bytes.count, reply.u32(at: at + 8) == group { continue }
+                segments += request.groups.value(group).map { [.group($0, parts)] } ?? parts
+                parts = []
+            }
+            return segments
         }
-        return segments
     }
 
     /// What a drag moves: one tab, a whole worktree box (the tabs of its repo), or a whole manual group.
@@ -135,33 +94,11 @@ public enum TabArrangement {
     /// unit, a box tab's own unit and a `.group` unit (always among top-level places), and when the move leaves the
     /// target group with no other tab (the unit then keeps it, at any top-level place). Empty for the archive's tabs.
     public static func destinations(for unit: Unit, targetGroup: UUID?, in tabs: [Entry]) -> [Int] {
-        let moved = members(of: unit, in: tabs)
-        let out = archiveIDs(tabs)
-        guard !moved.isEmpty, !moved.contains(where: { out.contains($0.id) }) else { return [] }
-        let ids = Set(moved.map(\.id))
-        let rest = tabs.filter { !ids.contains($0.id) }
-
-        if case .tab = unit, let start = boxStart(of: moved[0], in: rest) {
-            let end = rest[start...].firstIndex { $0.repo != moved[0].repo || $0.archived } ?? rest.count
-            return Array(start...end)
-        }
-
-        let pinnedCount = rest.prefix { $0.pinned }.count
-        let normalEnd = rest.firstIndex(where: \.archived) ?? rest.count
-        let pinned = moved[0].pinned
-        var target = pinned ? nil : targetGroup
-        if case .group = unit { target = nil }
-        let span = target.flatMap { group -> ClosedRange<Int>? in
-            guard let first = rest.firstIndex(where: { groupOf($0) == group }),
-                  let last = rest.lastIndex(where: { groupOf($0) == group })
-            else { return nil }
-            return first...(last + 1)
-        }
-        let area = pinned ? 0...pinnedCount : pinnedCount...normalEnd
-        return area.filter { index in
-            if splitsBox(at: index, in: rest) { return false }
-            if let span { return span.contains(index) }
-            return insideGroup(at: index, in: rest) == nil
+        var request = Request()
+        request.add(unit, targetGroup)
+        request.add(tabs)
+        return request.send(destinationsCall) { reply in
+            (0 ..< reply.bytes.count / 4).map { reply.u32(at: $0 * 4) }
         }
     }
 
@@ -169,80 +106,95 @@ public enum TabArrangement {
     /// in `normalized` order; any other index leaves the order as it is). The unit's tabs take `group`, except a pinned
     /// tab (never in a group), a `.group` unit (keeps its id) and a box tab's own unit (keeps its box's group).
     public static func move(unit: Unit, to index: Int, group: UUID?, in tabs: [Entry]) -> Arrangement {
-        guard destinations(for: unit, targetGroup: group, in: tabs).contains(index) else { return normalized(tabs) }
-        var moved = members(of: unit, in: tabs)
-        let ids = Set(moved.map(\.id))
-        var rest = tabs.filter { !ids.contains($0.id) }
-        var keepsGroup = false
-        if case .group = unit { keepsGroup = true }
-        if case .tab = unit, boxStart(of: moved[0], in: rest) != nil { keepsGroup = true }
-        if !keepsGroup {
-            moved = moved.map { entry in
-                var entry = entry
-                entry.group = entry.pinned ? nil : group
-                return entry
-            }
-        }
-        rest.insert(contentsOf: moved, at: index)
-        return normalized(rest)
-    }
-
-    /// The tabs `unit` stands for, in order.
-    private static func members(of unit: Unit, in tabs: [Entry]) -> [Entry] {
-        switch unit {
-        case let .tab(id): tabs.filter { $0.id == id }
-        case let .box(repo): tabs.filter { $0.repo == repo }
-        case let .group(id): tabs.filter { groupOf($0) == id }
-        }
-    }
-
-    /// Where the rest of `entry`'s box starts in `rest` (the tabs without it), or nil when no other tab shares its box.
-    private static func boxStart(of entry: Entry, in rest: [Entry]) -> Int? {
-        guard let repo = entry.repo, !entry.archived else { return nil }
-        return rest.firstIndex { $0.repo == repo && !$0.archived }
-    }
-
-    /// A place between two tabs of one box.
-    private static func splitsBox(at index: Int, in tabs: [Entry]) -> Bool {
-        guard index > 0, index < tabs.count, let repo = tabs[index].repo else { return false }
-        return tabs[index - 1].repo == repo && !tabs[index].archived && !tabs[index - 1].archived
-    }
-
-    /// The group a place sits strictly inside, between two of its tabs.
-    private static func insideGroup(at index: Int, in tabs: [Entry]) -> UUID? {
-        guard index > 0, index < tabs.count, let group = groupOf(tabs[index]) else { return nil }
-        return groupOf(tabs[index - 1]) == group ? group : nil
+        var request = Request()
+        request.add(unit, group)
+        request.add(index)
+        request.add(tabs)
+        return request.arrangement(moveCall, of: tabs)
     }
 
     /// The ids of the archive's tabs: the archived tab and every other tab of its repo.
     public static func archiveIDs(_ tabs: [Entry]) -> Set<UUID> {
-        guard let archived = tabs.first(where: \.archived) else { return [] }
-        guard let repo = archived.repo else { return [archived.id] }
-        return Set(tabs.filter { $0.archived || $0.repo == repo }.map(\.id))
+        guard tabs.contains(where: \.archived) else { return [] }
+        var request = Request()
+        request.add(tabs)
+        return request.send(archiveCall) { reply in
+            Set((0 ..< reply.bytes.count / 4).map { tabs[reply.u32(at: $0 * 4)].id })
+        }
     }
 
-    /// The group a tab is drawn in: none for a pinned or archived tab.
-    private static func groupOf(_ entry: Entry) -> UUID? {
-        entry.pinned || entry.archived ? nil : entry.group
-    }
+    // The JSON of the calls never changes.
+    private static let normalizedCall = Data(#"{"tabs.normalized":{}}"#.utf8)
+    private static let segmentsCall = Data(#"{"tabs.segments":{}}"#.utf8)
+    private static let destinationsCall = Data(#"{"tabs.destinations":{}}"#.utf8)
+    private static let moveCall = Data(#"{"tabs.move":{}}"#.utf8)
+    private static let archiveCall = Data(#"{"tabs.archive":{}}"#.utf8)
 
-    /// The boxes (runs of two or more tabs of one repo, the archive's tabs included) and plain tabs of `tabs`.
-    private static func boxes(_ tabs: ArraySlice<Entry>) -> [Segment] {
-        var parts: [Segment] = []
-        var start = tabs.startIndex
-        while start < tabs.endIndex {
-            var end = start
-            if let repo = tabs[start].repo {
-                while end + 1 < tabs.endIndex, tabs[end + 1].repo == repo { end += 1 }
-                if end > start {
-                    parts.append(.box(repo, tabs[start...end].map(\.id)))
-                    start = end + 1
-                    continue
+    /// Instead of the number of nil.
+    private static let none = UInt32.max
+
+    /// The bytes of a call, with a number for each id, repo and group.
+    private struct Request {
+        private var ids = Numbers<UUID>()
+        private var repos = Numbers<String>()
+        private(set) var groups = Numbers<UUID>()
+        private var words: [UInt32] = []
+
+        mutating func add(_ tabs: [Entry]) {
+            for tab in tabs {
+                words += [ids.number(tab.id), repos.number(tab.repo), groups.number(tab.group),
+                          (tab.pinned ? 1 : 0) | (tab.archived ? 2 : 0)]
+            }
+        }
+
+        /// A drag and the group it goes into.
+        mutating func add(_ unit: Unit, _ group: UUID?) {
+            switch unit {
+            case let .tab(id): words += [0, ids.number(id)]
+            case let .box(repo): words += [1, repos.number(repo)]
+            case let .group(id): words += [2, groups.number(id)]
+            }
+            words.append(groups.number(group))
+        }
+
+        mutating func add(_ index: Int) {
+            words += [UInt32(truncatingIfNeeded: index), UInt32(truncatingIfNeeded: index >> 32)]
+        }
+
+        func send<R>(_ call: Data, _ read: (CoreView) -> R) -> R {
+            RustCore.must { try words.withUnsafeBytes { try RustCore.call(call, $0, read) } }
+        }
+
+        /// Sends a call that gives `tabs` in a new order.
+        func arrangement(_ call: Data, of tabs: [Entry]) -> Arrangement {
+            let ordered = send(call) { reply in
+                stride(from: 0, to: reply.bytes.count, by: 12).map { at in
+                    var tab = tabs[reply.u32(at: at)]
+                    tab.group = groups.value(reply.u32(at: at + 4))
+                    tab.pinned = reply.u32(at: at + 8) != 0
+                    return tab
                 }
             }
-            parts.append(.tab(tabs[start].id))
-            start = end + 1
+            return Arrangement(tabs: ordered, groups: Set(ordered.compactMap(\.group)))
         }
-        return parts
+    }
+
+    /// Numbers values from 0, equal ones alike: the core only asks whether two are equal.
+    private struct Numbers<Value: Hashable> {
+        private var values: [Value] = []
+        private var numbers: [Value: UInt32] = [:]
+
+        mutating func number(_ value: Value?) -> UInt32 {
+            guard let value else { return none }
+            if let number = numbers[value] { return number }
+            let number = UInt32(values.count)
+            numbers[value] = number
+            values.append(value)
+            return number
+        }
+
+        func value(_ number: Int) -> Value? {
+            number == none ? nil : values[number]
+        }
     }
 }

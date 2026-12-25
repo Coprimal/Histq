@@ -46,7 +46,7 @@ pub fn keywords(query: &str, rules: TextRules) -> Vec<String> {
 }
 
 /// Not `str::to_lowercase`, which knows the other sigma at the end of a word: the apps do not.
-fn add_lowercase(character: char, word: &mut String, rules: TextRules) {
+pub(crate) fn add_lowercase(character: char, word: &mut String, rules: TextRules) {
     let lowercase = character.to_lowercase();
     // Only the capital I with a dot gives two.
     if rules == TextRules::Ordinal && lowercase.len() > 1 {
@@ -104,7 +104,7 @@ pub fn hit(word: &str, text: &str, rules: TextRules) -> Option<Hit> {
 }
 
 /// `text` in the form in which equal characters have equal bytes.
-fn normalized(text: &str, rules: TextRules) -> Cow<'_, str> {
+pub(crate) fn normalized(text: &str, rules: TextRules) -> Cow<'_, str> {
     let is_normal = rules == TextRules::Ordinal
         || text.is_ascii()
         || is_nfc_quick(text.chars()) == IsNormalized::Yes;
@@ -128,14 +128,7 @@ impl<'a> Text<'a> {
         if text.is_ascii() && !text.contains('\r') {
             return Self::Ascii(text.as_bytes());
         }
-        let mut characters = Vec::with_capacity(text.len());
-        for character in text.graphemes(true) {
-            match rules {
-                TextRules::Canonical => characters.push(character),
-                TextRules::Ordinal => push_conjunct(&mut characters, character),
-            }
-        }
-        Self::Other(characters)
+        Self::Other(characters(text, rules))
     }
 
     fn len(&self) -> usize {
@@ -167,13 +160,29 @@ impl<'a> Text<'a> {
     }
 }
 
+/// The characters of a text as each app counts them.
+pub(crate) fn characters(text: &str, rules: TextRules) -> Vec<&str> {
+    let mut characters = Vec::with_capacity(text.len());
+    for character in text.graphemes(true) {
+        match rules {
+            TextRules::Canonical => characters.push(character),
+            TextRules::Ordinal => push_conjunct(&mut characters, character),
+        }
+    }
+    characters
+}
+
 /// .NET does not join the consonants of an Indic conjunct into one character, as Unicode does since version 15.1: a
 /// consonant behind a virama starts another one.
 fn push_conjunct<'a>(characters: &mut Vec<&'a str>, conjunct: &'a str) {
     const VIRAMA: u8 = 9;
+    // Letters that belong to the character before them, as marks do.
+    let is_mark = |one| {
+        is_combining_mark(one) || matches!(one, '\u{E33}' | '\u{EB3}' | '\u{FF9E}' | '\u{FF9F}')
+    };
     let (mut start, mut is_joined) = (0, false);
     for (at, one) in conjunct.char_indices() {
-        if is_joined && one.is_alphabetic() && !is_combining_mark(one) {
+        if is_joined && one.is_alphabetic() && !is_mark(one) {
             characters.push(&conjunct[start..at]);
             (start, is_joined) = (at, false);
         }

@@ -31,7 +31,8 @@
  *   {"log.find": {"handle": 7, "hash": "<40 or 64 lowercase hex digits>"}}    only for hc_call
  *                           reply: {"row":12}, or {"row":null} when the version has no such commit
  *
- *   The calls on text (syntax colours, fuzzy ranking) stand further down, at TEXT CALLS.
+ *   The calls on text (syntax colours, fuzzy ranking) stand further down, at TEXT CALLS, and those on tabs, shortcuts
+ *   and tab icons at MODEL CALLS.
  *
  * An unknown key is an error, so a misspelled option cannot go unnoticed.
  *
@@ -153,6 +154,76 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *   token   u32 start in its line | u32 length | u32 kind: 0 keyword, 1 string, 2 number, 3 comment, 4 type,
  *           5 punctuation; what lies between tokens is plain
  *   run     u32 start in the text | u32 length | u32 kind, as for a token or 6 plain; no gaps
+ */
+
+/*
+ * MODEL CALLS, all for hc_call and all short. A byte section holds u32 numbers, little-endian and without gaps.
+ *
+ * TABS. The host numbers the ids, the repos and the groups of its tabs, equal ones (by its own equality) alike, each
+ * kind on its own and from 0. The JSON of a call never changes, and the replies have none.
+ *
+ *   TAB = u32 id | u32 repo | u32 group | u32 flags: 1 pinned, 2 archived. A repo or group of 0xFFFFFFFF: none.
+ *   ORDER = { u32 tab | u32 group | u32 pinned }[...], the new order. "tab" is a position in the request. A tab of the
+ *           request can come twice, when several tabs are archived and the first of them has no repo.
+ *   DRAG = u32 kind: 0 tab, 1 box (all tabs of a repo), 2 group | u32 id, repo or group | u32 the group it goes into
+ *
+ *   {"tabs.normalized": {}}     bytes: TAB[...]                       reply: ORDER
+ *   {"tabs.segments": {}}       bytes: TAB[...], normalized           reply: { u32 group | u32 count }[...]
+ *       What the tab bar draws, from left to right: "count" tabs, a box when they are two or more. Neighbours with the
+ *       same group are the parts of one group.
+ *   {"tabs.destinations": {}}   bytes: DRAG | TAB[...]                reply: u32 index[...]
+ *       Where the drag may end: the place of its first tab in the new order. Send the tabs normalized.
+ *   {"tabs.move": {}}           bytes: DRAG | i64 index | TAB[...]    reply: ORDER, normalized
+ *       To one of those places; any other index moves nothing.
+ *   {"tabs.archive": {}}        bytes: TAB[...]                       reply: u32 tab[...]
+ *       The positions of the tabs in the archive; none without an archived tab.
+ *
+ * SHORTCUTS. TABLE = "macos" | "windows" | "linux" picks the modifiers, keys, titles and rules, on any system.
+ *
+ *   COMBO = {"modifiers":3,"stored":"$@n","display":"Ctrl+Shift+N","key":"n"}
+ *           modifiers: 1 Command (Ctrl in the other tables), 2 Shift, 4 Option (Alt), 8 Control (only "macos")
+ *           stored: the form in the preferences. Two combos are the same when modifiers and key are.
+ *   KEY = {"modifiers": 3, "key": "n"}
+ *   OVERRIDE = {"stored":["$@n"],"combos":[COMBO]}, the keys of a command that has no longer its defaults
+ *
+ *   {"shortcuts.catalog": {"table": TABLE}}
+ *       Everything that never changes, so ask once. The groups and commands are in display order.
+ *       reply: {"groups":[{"id":"app","title":"App"}],
+ *               "commands":[{"id":"keyboardShortcuts","title":"Keyboard Shortcuts","group":"app",
+ *                            "scope":"global" | "table" | "context","defaults":[COMBO]}],
+ *               "reserved":[COMBO]}
+ *   {"shortcuts.parse": {"table": TABLE, "stored": "$@n"}}     reply: {"combo":COMBO}, or {"combo":null}
+ *   {"shortcuts.key": {"table": TABLE, "combo": KEY}}          reply: as above
+ *       The combo of a key event: its character in lowercase, or a name such as "return" or "f5". Shift goes when the
+ *       character has no uppercase. null for anything else, such as "K" or "ab".
+ *   {"shortcuts.load": {"table": TABLE, "overrides": {"push": ["$@p"]}}}
+ *       The overrides from the preferences; null is fine for a list and in one.
+ *       reply: {"overrides":{"push":OVERRIDE}}, only those that count
+ *   {"shortcuts.set": {"table": TABLE, "command": "push", "combos": [KEY]}}
+ *       reply: {"override":OVERRIDE}, or {"override":null} when the command goes back to (or keeps) its defaults
+ *   {"shortcuts.refusal": {"table": TABLE, "command": "push", "combo": KEY}}
+ *       reply: {"refusal":"Add ... to this key."}, or {"refusal":null} when the command may have the key
+ *   {"shortcuts.conflict": {"table": TABLE, "command": "push", "combo": KEY, "overrides": {"pull": ["$@p"]}}}
+ *       "overrides" are the "stored" lists the host keeps.
+ *       reply: {"command":"pull"}, another command that has the key, or {"command":null}
+ *
+ *   Except for "shortcuts.key", a KEY comes from a COMBO. Anything else is an "invalid_message".
+ *
+ * TAB ICONS. An uploaded image is a file named after its hash, and "icon:" and that name is its reference. The
+ * files and the SVG documents are the host's.
+ *
+ *   {"icons.rules": {}}
+ *       reply: {"max_bytes":524288,"min_side":16,"max_side":512,"prefix":"icon:",
+ *               "bitmap_extensions":["png","jpg","webp"],"svg_extension":"svg"}
+ *   {"icons.file_name": {}}    bytes: a reference, UTF-8    reply: no JSON; the file name, or nothing
+ *   {"icons.sniff": {}}        bytes: the whole file; type and size come from its header, nothing is decoded
+ *       reply: {"bitmap":{"extension":"png","width":64,"height":64},"problem":null}
+ *       "bitmap" is null for a file that is no such image, "problem" is a PROBLEM or null; with "size_out_of_range"
+ *       both are there.
+ *   {"icons.message": PROBLEM} reply: {"message":"The image could not be read."}
+ *
+ *   PROBLEM = "unsupported_type" | "unreadable" | {"too_large":{"bytes":600000}}
+ *             | {"size_out_of_range":{"width":8,"height":513}}
  */
 
 /* Frees what hc_call wrote to `reply` and empties it, so a second call does nothing. Null does nothing. */

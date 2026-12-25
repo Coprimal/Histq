@@ -105,22 +105,6 @@ public partial class App : Application
 #endif
         _ = StartLaunchOnboardingAsync(_windows, launched, onboardingDone);
         updates.Start();
-        _ = Task.Run(LogRustCore);
-    }
-
-    /// <summary>Logs which Rust core this launch runs, or why it could not be loaded, and loads the languages. Worker
-    /// thread, since the first use loads the DLL and warms up JSON, which a click would wait for; never throws.</summary>
-    private static void LogRustCore()
-    {
-        try
-        {
-            Trace.WriteLine($"Histq: Rust core: {NativeCore.BuildInfo}");
-            _ = LanguageTable.LanguageForPath("");
-        }
-        catch (Exception error)
-        {
-            Trace.WriteLine($"Histq: Rust core not loaded: {error.Message}");
-        }
     }
 
     /// <summary>The launch's sweep of leftover <c>demo-*</c> folders in the state folder's <c>Onboarding</c> folder.

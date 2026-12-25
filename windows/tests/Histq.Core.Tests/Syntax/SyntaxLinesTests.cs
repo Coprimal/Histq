@@ -14,7 +14,8 @@ public sealed class SyntaxLinesTests
         Assert.NotNull(swift);
         Assert.NotNull(c);
         var item = "";
-        for (var i = 0; i < 40; i++)
+        // Longer than the window behind an edit after which Rescan cuts the text.
+        for (var i = 0; i < 400; i++)
         {
             item += $"struct Item{i} {{\n    let name = \"item-{i}\" // its name\n    /* a block comment\n"
                 + $"       over two lines */\n    func total() -> Int {{ {i} * 2 }}\n}}\r\n\n";
@@ -39,6 +40,7 @@ public sealed class SyntaxLinesTests
             [(Spot.Before("func total() -> Int { 1 *"), 0, "\"\"\"\n")], // opens a multi-line string (Swift)
             [(Spot.Before("struct Item2 "), 0, "y")], // types inside it
             [(Spot.Before("    let name = \"item-2\""), 0, "\"\"\"\n")], // and closes it
+            [(Spot.Before("struct Item399 "), 0, "z")], // near the end, where nothing is left to cut
         ];
         // The token kind the full scan gives at the first occurrence of a text (plus an offset) after a step: the string
         // edits did open (or close) a string.

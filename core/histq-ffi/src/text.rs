@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::{Error, Message};
 
 /// Text in a request. It is borrowed from the message when it has no escapes.
-type Text<'a> = Cow<'a, str>;
+pub(crate) type Text<'a> = Cow<'a, str>;
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -29,7 +29,7 @@ impl From<Rules> for TextRules {
 }
 
 /// Reads a byte section from its start.
-struct Reader<'a>(&'a [u8]);
+pub(crate) struct Reader<'a>(pub &'a [u8]);
 
 impl<'a> Reader<'a> {
     fn take(&mut self, length: usize) -> Result<&'a [u8], Error> {
@@ -39,17 +39,17 @@ impl<'a> Reader<'a> {
     }
 
     /// The next `count` groups of `N` bytes.
-    fn groups<const N: usize>(&mut self, count: u32) -> Result<&'a [[u8; N]], Error> {
+    pub fn groups<const N: usize>(&mut self, count: u32) -> Result<&'a [[u8; N]], Error> {
         let length = (count as usize).checked_mul(N).ok_or_else(bad_bytes)?;
         Ok(self.take(length)?.as_chunks().0)
     }
 
-    fn number(&mut self) -> Result<u32, Error> {
+    pub fn number(&mut self) -> Result<u32, Error> {
         Ok(u32::from_le_bytes(self.groups(1)?[0]))
     }
 }
 
-fn bad_bytes() -> Error {
+pub(crate) fn bad_bytes() -> Error {
     Error::invalid_field("bytes")
 }
 
