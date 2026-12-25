@@ -6,6 +6,8 @@
 //! that hands `start` (or `call`) a closure. The closure gets the same `Op` and the same guarantees as the ops here, and
 //! can pass a request it does not know on to `run_op` (or `run_call`).
 
+mod text;
+
 use std::any::Any;
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -113,12 +115,7 @@ impl Message {
     }
 
     pub fn parse<'a, T: Deserialize<'a>>(&'a self) -> Result<T, Error> {
-        serde_json::from_slice(&self.json).map_err(|error| {
-            // The text of serde's error quotes the message.
-            Error::new("invalid_message")
-                .with("line", error.line())
-                .with("column", error.column())
-        })
+        from_json(&self.json)
     }
 
     pub fn span(&self, Span(offset, length): Span) -> Result<&[u8], Error> {
@@ -138,22 +135,42 @@ impl Message {
     /// `message` is null or points to a message whose pointers are valid for their lengths.
     unsafe fn read(message: *const HcMessage) -> Result<Self, Error> {
         // SAFETY: the caller's promise.
-        let message = unsafe { message.as_ref() }.ok_or_else(|| Error::invalid_field("message"))?;
-        let copy = |pointer: *const u8, length: usize, field| {
-            if length == 0 {
-                Ok(Vec::new())
-            } else if pointer.is_null() || length > isize::MAX as usize {
-                Err(Error::invalid_field(field))
-            } else {
-                // SAFETY: not null, a possible length, and valid by the caller's promise.
-                Ok(unsafe { slice::from_raw_parts(pointer, length) }.to_vec())
-            }
-        };
+        let (json, bytes) = unsafe { sections(message) }?;
         Ok(Self {
-            json: copy(message.json, message.json_len, "json")?,
-            bytes: copy(message.bytes, message.bytes_len, "bytes")?,
+            json: json.to_vec(),
+            bytes: bytes.to_vec(),
         })
     }
+}
+
+/// The JSON and the byte section of a host's message.
+///
+/// # Safety
+/// `message` is null or points to a message, and that and its pointers stay valid as long as the result is used.
+unsafe fn sections<'a>(message: *const HcMessage) -> Result<(&'a [u8], &'a [u8]), Error> {
+    // SAFETY: the caller's promise.
+    let message = unsafe { message.as_ref() }.ok_or_else(|| Error::invalid_field("message"))?;
+    let section = |pointer: *const u8, length: usize, field| {
+        if length == 0 {
+            Ok(&[][..])
+        } else if pointer.is_null() || length > isize::MAX as usize {
+            Err(Error::invalid_field(field))
+        } else {
+            // SAFETY: not null, a possible length, and valid by the caller's promise.
+            Ok(unsafe { slice::from_raw_parts(pointer, length) })
+        }
+    };
+    let json = section(message.json, message.json_len, "json")?;
+    Ok((json, section(message.bytes, message.bytes_len, "bytes")?))
+}
+
+fn from_json<'a, T: Deserialize<'a>>(json: &'a [u8]) -> Result<T, Error> {
+    serde_json::from_slice(json).map_err(|error| {
+        // The text of serde's error quotes the message.
+        Error::new("invalid_message")
+            .with("line", error.line())
+            .with("column", error.column())
+    })
 }
 
 fn to_json(value: &impl Serialize) -> Vec<u8> {
@@ -414,11 +431,17 @@ pub unsafe fn call(
     reply: *mut HcMessage,
     run: impl FnOnce(Message) -> Result<Message, Error>,
 ) -> i32 {
+    // SAFETY: the caller's promise.
+    unsafe { answer(reply, || run(Message::read(request)?)) }
+}
+
+/// # Safety
+/// `reply` is null or valid for a write.
+unsafe fn answer(reply: *mut HcMessage, run: impl FnOnce() -> Result<Message, Error>) -> i32 {
     if reply.is_null() {
         return BAD_ARGUMENT;
     }
-    // SAFETY: the caller's promise.
-    let result = guard(|| run(unsafe { Message::read(request) }?));
+    let result = guard(run);
     let (status, message) = match result.flatten() {
         Ok(message) => (OK, message),
         Err(error) => (FAILED, Message::new(&error, Vec::new())),
@@ -732,9 +755,23 @@ pub fn run_op(op: &Op, request: Message) -> Result<Message, Error> {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-enum CallRequest {
+enum CallRequest<'a> {
     #[serde(rename = "log.find")]
     LogFind(LogFind),
+    #[serde(rename = "syntax.languages")]
+    SyntaxLanguages {},
+    #[serde(rename = "syntax.language", borrow)]
+    SyntaxLanguage(text::LanguageOf<'a>),
+    #[serde(rename = "syntax.scan", borrow)]
+    SyntaxScan(text::Scan<'a>),
+    #[serde(rename = "syntax.text", borrow)]
+    SyntaxText(text::ScanText<'a>),
+    #[serde(rename = "fuzzy.rank", borrow)]
+    FuzzyRank(text::Rank<'a>),
+    #[serde(rename = "fuzzy.score", borrow)]
+    FuzzyScore(text::Score<'a>),
+    #[serde(rename = "fuzzy.keywords", borrow)]
+    FuzzyKeywords(text::Keywords<'a>),
 }
 
 #[derive(Deserialize)]
@@ -751,7 +788,24 @@ struct Found {
 
 /// The calls of `hc_call`.
 pub fn run_call(request: Message) -> Result<Message, Error> {
-    let CallRequest::LogFind(LogFind { handle, hash }) = request.parse()?;
+    run_call_on(&request.json, &request.bytes)
+}
+
+/// Reads the host's memory in place: a scan of one line costs less than the copies of its message would.
+fn run_call_on(json: &[u8], bytes: &[u8]) -> Result<Message, Error> {
+    match from_json(json)? {
+        CallRequest::LogFind(request) => log_find(request),
+        CallRequest::SyntaxLanguages {} => Ok(text::languages()),
+        CallRequest::SyntaxLanguage(request) => Ok(request.run()),
+        CallRequest::SyntaxScan(request) => request.run(bytes),
+        CallRequest::SyntaxText(request) => request.run(bytes),
+        CallRequest::FuzzyRank(request) => request.run(bytes),
+        CallRequest::FuzzyScore(request) => Ok(request.run()),
+        CallRequest::FuzzyKeywords(request) => Ok(request.run()),
+    }
+}
+
+fn log_find(LogFind { handle, hash }: LogFind) -> Result<Message, Error> {
     let store = from_handle::<LogStore>(handle).ok_or_else(|| Error::new("no_handle"))?;
     let hash = Oid::from_hex(hash.as_bytes()).ok_or_else(|| Error::invalid_field("hash"))?;
     let row = store.find(&hash);
@@ -981,7 +1035,12 @@ pub extern "C" fn hc_build_info() -> *const c_char {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hc_call(request: *const HcMessage, reply: *mut HcMessage) -> i32 {
     // SAFETY: the host's promise.
-    unsafe { call(request, reply, run_call) }
+    unsafe {
+        answer(reply, || {
+            let (json, bytes) = sections(request)?;
+            run_call_on(json, bytes)
+        })
+    }
 }
 
 /// # Safety

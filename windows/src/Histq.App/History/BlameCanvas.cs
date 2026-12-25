@@ -69,17 +69,28 @@ internal sealed class BlameRows
     {
         var state = new ScanState();
         int columns = 0;
+        // The lines scanned last, up to the next hand-over, so the first rows wait only for their own.
+        string[] lines = [];
+        int first = 0;
         for (int i = 0; i < text.Count; i++)
         {
             if (ct.IsCancellationRequested)
                 return;
-            string line = DiffRowBuilder.Display(text[i]);
-            IReadOnlyList<SyntaxToken> tokens = line.Length > MaxScannedLength
-                ? Array.Empty<SyntaxToken>()
-                : SyntaxScanner.Scan(line, ref state, language);
-            DiffRowPaint paint = DiffRowPaint.Make(line, tokens, null);
+            if (i == first + lines.Length)
+            {
+                first = i;
+                int next = i < FirstPost ? FirstPost : (i / PostEvery + 1) * PostEvery;
+                lines = new string[Math.Min(next, text.Count) - i];
+                for (int j = 0; j < lines.Length; j++)
+                    lines[j] = DiffRowBuilder.Display(text[i + j]);
+                // A line too long is scanned as an empty one, which has no tokens and leaves the state as it is.
+                SyntaxScanner.ScanLines(
+                    Array.ConvertAll(lines, line => line.Length > MaxScannedLength ? "" : line), ref state, language)
+                    .CopyTo(Tokens, i);
+            }
+
+            DiffRowPaint paint = DiffRowPaint.Make(lines[i - first], Tokens[i], null);
             Paints[i] = paint;
-            Tokens[i] = tokens;
             Numbers[i] = (i + 1).ToString(CultureInfo.InvariantCulture);
             columns = Math.Max(columns, paint.Columns);
             int built = i + 1;

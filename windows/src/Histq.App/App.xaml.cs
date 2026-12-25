@@ -108,13 +108,14 @@ public partial class App : Application
         _ = Task.Run(LogRustCore);
     }
 
-    /// <summary>Which Rust core this launch runs, or why it could not be loaded: nothing uses it yet, so the app goes on
-    /// without it. Worker thread, since the first use loads the DLL; never throws.</summary>
+    /// <summary>Logs which Rust core this launch runs, or why it could not be loaded, and loads the languages. Worker
+    /// thread, since the first use loads the DLL and warms up JSON, which a click would wait for; never throws.</summary>
     private static void LogRustCore()
     {
         try
         {
             Trace.WriteLine($"Histq: Rust core: {NativeCore.BuildInfo}");
+            _ = LanguageTable.LanguageForPath("");
         }
         catch (Exception error)
         {

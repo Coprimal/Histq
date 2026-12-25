@@ -13,6 +13,9 @@ namespace Histq.Core;
 /// <see cref="InvalidOperationException"/> when it is not the one this file was written for.</summary>
 public static partial class NativeCore
 {
+    /// <summary>The <c>RULES</c> of the calls on text: compare text as .NET does.</summary>
+    internal const string TextRules = "ordinal";
+
     /// <summary>Asked once, before anything else.</summary>
     private static readonly Lazy<uint> LinkedAbi = new(hc_abi_version);
 
@@ -29,16 +32,19 @@ public static partial class NativeCore
 
     /// <summary>Runs a short request on this thread. <paramref name="read"/> gets the reply, which is freed
     /// afterwards.</summary>
-    internal static unsafe T Call<T>(CoreMessage request, Func<CoreView, T> read)
+    internal static T Call<T>(CoreMessage request, Func<CoreView, T> read) => Call(request.Json, request.Bytes, read);
+
+    /// <summary>The same for a request whose JSON is ready and whose bytes lie in the caller's own memory.</summary>
+    internal static unsafe T Call<T>(ReadOnlySpan<byte> json, ReadOnlySpan<byte> bytes, Func<CoreView, T> read)
     {
         CheckAbi();
         HcMessage reply = default;
         try
         {
             int status;
-            fixed (byte* json = request.Json, bytes = request.Bytes)
+            fixed (byte* jsonStart = json, bytesStart = bytes)
             {
-                var message = new HcMessage(json, request.Json.Length, bytes, request.Bytes.Length);
+                var message = new HcMessage(jsonStart, json.Length, bytesStart, bytes.Length);
                 status = hc_call(&message, &reply);
             }
 
@@ -280,6 +286,12 @@ internal readonly unsafe ref struct CoreView(NativeCore.HcMessage* message)
     public ReadOnlySpan<byte> Bytes { get; } = new(message->Bytes, checked((int)message->BytesLength));
 
     public T Decode<T>() => CoreMessage.Decode<T>(Json);
+
+    /// <summary>A copy of <paramref name="count"/> elements of the byte section, from <paramref name="offset"/> on.
+    /// Copied as bytes, since they may lie unaligned.</summary>
+    public T[] Array<T>(int offset, int count)
+        where T : unmanaged =>
+        MemoryMarshal.Cast<byte, T>(Bytes.Slice(offset, checked(count * sizeof(T)))).ToArray();
 }
 
 /// <summary>A message with its own memory: a request, or a copy of what the core sent.</summary>

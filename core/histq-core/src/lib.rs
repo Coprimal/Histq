@@ -1,7 +1,19 @@
 //! Histq's shared core: drives the installed git and holds the history.
 
+pub mod fuzzy;
 pub mod log_store;
 pub mod process;
+pub mod syntax;
+
+/// How text is compared, where the two apps have always differed. The host chooses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextRules {
+    /// As Swift's `String`: canonically equal characters are equal, a letter is whatever Unicode calls alphabetic, and
+    /// lowercasing may give more than one character.
+    Canonical,
+    /// As .NET: code point by code point, a letter is one by its category, and lowercasing keeps the length.
+    Ordinal,
+}
 
 // Cargo compares file dates, so it misses a source put back with its old date, and scripts/build-core.sh would label the
 // library with the wrong hash. Reading the hash makes Cargo compile this crate again whenever the hash changes.

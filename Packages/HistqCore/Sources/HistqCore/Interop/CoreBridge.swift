@@ -15,13 +15,36 @@ public enum RustCore {
 
     /// Runs a short request on this thread. `read` gets the reply, which is freed afterwards.
     static func call<R>(_ request: CoreMessage, _ read: (CoreView) throws -> R) throws -> R {
+        try request.bytes.withUnsafeBytes { try call(request.json, $0, read) }
+    }
+
+    /// The same for a request whose JSON is ready and whose bytes lie in the caller's own buffer.
+    static func call<R>(
+        _ json: Data, _ bytes: UnsafeRawBufferPointer, _ read: (CoreView) throws -> R
+    ) throws -> R {
         checkABI
         var reply = hc_message()
-        let status = request.withMessage { hc_call($0, &reply) }
+        let status = json.withUnsafeBytes { json in
+            var request = hc_message(json, bytes)
+            return hc_call(&request, &reply)
+        }
         defer { hc_free(&reply) }
         guard status == HC_OK else { throw CoreFailure.error(CoreView(reply)) }
         return try read(CoreView(reply))
     }
+
+    /// The result of `body`, whose calls no input can make fail (those on text): an error is a bug here or in the core,
+    /// so the app stops at the line that sent the request.
+    static func must<R>(file: StaticString = #fileID, line: UInt = #line, _ body: () throws -> R) -> R {
+        do {
+            return try body()
+        } catch {
+            fatalError("the Rust core refused a request: \(error)", file: file, line: line)
+        }
+    }
+
+    /// The `RULES` of the calls on text: compare text as `String` does.
+    static let textRules = "canonical"
 
     /// Runs one op to its final event, which comes once git and the like are gone. Cancelling the task cancels the op,
     /// and then this throws `CancellationError`.
@@ -78,6 +101,10 @@ struct CoreView {
     func decode<T: Decodable>(_ type: T.Type = T.self) throws -> T {
         try JSONDecoder().decode(type, from: Data(json))
     }
+
+    /// The number at `offset` of the byte section, where numbers are not aligned.
+    func u32(at offset: Int) -> Int { Int(bytes.loadUnaligned(fromByteOffset: offset, as: UInt32.self)) }
+    func u64(at offset: Int) -> UInt64 { bytes.loadUnaligned(fromByteOffset: offset, as: UInt64.self) }
 }
 
 /// A message with its own memory: a request, or a copy of what the core sent.
@@ -103,12 +130,18 @@ struct CoreMessage: Sendable {
     fileprivate func withMessage<R>(_ body: (UnsafePointer<hc_message>) -> R) -> R {
         json.withUnsafeBytes { json in
             bytes.withUnsafeBytes { bytes in
-                var message = hc_message(
-                    json: json.baseAddress?.assumingMemoryBound(to: UInt8.self), json_len: json.count,
-                    bytes: bytes.baseAddress?.assumingMemoryBound(to: UInt8.self), bytes_len: bytes.count)
+                var message = hc_message(json, bytes)
                 return withUnsafePointer(to: &message, body)
             }
         }
+    }
+}
+
+extension hc_message {
+    /// Valid only as long as the two buffers are.
+    fileprivate init(_ json: UnsafeRawBufferPointer, _ bytes: UnsafeRawBufferPointer) {
+        self.init(json: json.baseAddress?.assumingMemoryBound(to: UInt8.self), json_len: json.count,
+                  bytes: bytes.baseAddress?.assumingMemoryBound(to: UInt8.self), bytes_len: bytes.count)
     }
 }
 

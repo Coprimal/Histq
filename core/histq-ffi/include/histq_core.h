@@ -31,11 +31,13 @@
  *   {"log.find": {"handle": 7, "hash": "<40 or 64 lowercase hex digits>"}}    only for hc_call
  *                           reply: {"row":12}, or {"row":null} when the version has no such commit
  *
+ *   The calls on text (syntax colours, fuzzy ranking) stand further down, at TEXT CALLS.
+ *
  * An unknown key is an error, so a misspelled option cannot go unnoticed.
  *
  * ERRORS. {"kind":"...","fields":{...}}. The kinds: "cancelled", "timeout", "launch_failed" {message},
  * "host_failed" {cause}, "git_failed" {exit_code, stdout_tail, stderr_tail}, "invalid_message" {line, column} or
- * {field}, "no_handle", "no_host", "panic" {at}, and any kind the host itself answers with. The answer to
+ * {field}, "too_large", "no_handle", "no_host", "panic" {at}, and any kind the host itself answers with. The answer to
  * "process_started" is different: "no_host" or the host's own kind is then the cause of a "host_failed". The core never
  * puts an argument, an environment value or stdin into an error; but the two tails, the last 8 KB of each stream, are
  * git's own text, which may quote its arguments.
@@ -100,6 +102,58 @@ const char *hc_build_info(void);
  * with HC_FAILED the error. The old contents of `reply` are overwritten, not freed. A null `reply` gives
  * HC_BAD_ARGUMENT and nothing runs. */
 int32_t hc_call(const hc_message *request, hc_message *reply);
+
+/*
+ * TEXT CALLS, all for hc_call, which cannot be cancelled: look at your cancel flag before and after. The longest is a
+ * "syntax.text" of a whole text, about 5 ms for 2 MB of code on an M-series Mac.
+ *
+ *   {"syntax.languages": {}}
+ *       reply: {"languages":["Swift",...]}, every language in display order. The names are also the ids below.
+ *   {"syntax.language": {"path": "src/a.swift", "rules": RULES}}
+ *       reply: {"language":"Swift"}, or {"language":null} for plain text
+ *   {"syntax.scan": {"language": "Swift", "rules": RULES}}
+ *       The tokens of any number of lines, one after another. The JSON never changes for a language, so build it once.
+ *       bytes: u64 state | u32 line count | u32 length[line count] | the text of all lines, without line breaks
+ *       reply: no JSON
+ *              u64 state[line count] | u32 token count[line count] | token[...], those of the first line first
+ *   {"syntax.text": {"language": "Swift", "rules": RULES, "start": 0, "state": 0, "old": OLD}}
+ *       The runs of a text from the start of a line to its end. "start" and "state" are 0 when left out, for the first
+ *       line. Without "old": all lines. With it, after an edit: to the first line that starts as an old one did.
+ *       bytes: u64 state[lines] | u32 start[lines] of the old lines, then the text from "start" on
+ *       reply: {"lines":1,"runs":2,"end":12,"kept":2}
+ *              u64 state[lines] | u32 start[lines] of the lines scanned, then run[runs]
+ *              The runs cover "start" to "end". "kept" is the first of the old lines sent that follow the scanned ones,
+ *              all moved by the change of length; null when the scan went to the end of the text.
+ *   {"fuzzy.rank": {"query": "chk dev", "limit": 200, "rules": RULES}}
+ *       The rows that every word of the query hits, the best first.
+ *       bytes, for each row: u32 text count, and for each text: u32 length in bytes, lowercase UTF-8
+ *       reply: no JSON; u32 row[...], at most "limit"
+ *   {"fuzzy.score": {"word": "chk", "text": "checkout", "rules": RULES}}
+ *       Both lowercase. reply: {"score":2}, higher is better, or {"score":null} for no hit
+ *   {"fuzzy.keywords": {"query": "Chk  dev", "rules": RULES}}
+ *       reply: {"keywords":["chk","dev"]}, none for an empty query
+ *
+ *   RULES = "canonical" | "ordinal"    Compares text as Swift's String or as .NET does (TextRules in histq-core). In the
+ *                                      scanner it matters only for a Kelvin sign and half a surrogate pair.
+ *   OLD = {"lines": 4,        how many old lines are sent
+ *          "length": 17,      of the old text
+ *          "unchanged": 10,   the units at the end of both texts that are the same
+ *          "max_runs": 128}   optional: with more runs than this the scan goes on to the text's end
+ *       Send the old lines from the one before the changed line on, or from the changed line when that is the first.
+ *
+ *   A text can be cut to save the copy, at an old line's start behind the change. Then "length" and "unchanged" count
+ *   only up to the cut, and the last old line to send is the one that starts there. Send the whole text when "kept"
+ *   comes back null.
+ *
+ * Text is UTF-16LE except in the ranking, and every length, start and end counts its units. Numbers are little-endian and
+ * without padding, so read those behind an odd count of 4 bytes unaligned.
+ *
+ *   state   what is open at the end of a line, as a number to keep and to give back, valid only for its language; 0:
+ *           nothing, as at the start of a text
+ *   token   u32 start in its line | u32 length | u32 kind: 0 keyword, 1 string, 2 number, 3 comment, 4 type,
+ *           5 punctuation; what lies between tokens is plain
+ *   run     u32 start in the text | u32 length | u32 kind, as for a token or 6 plain; no gaps
+ */
 
 /* Frees what hc_call wrote to `reply` and empties it, so a second call does nothing. Null does nothing. */
 void hc_free(hc_message *HC_NULLABLE reply);

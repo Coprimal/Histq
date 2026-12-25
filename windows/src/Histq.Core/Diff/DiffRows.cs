@@ -653,8 +653,7 @@ public static class DiffRowBuilder
             return tokens;
         }
 
-        var oldState = new ScanState();
-        var newState = new ScanState();
+        List<(int Number, string Text)> oldLines = [], newLines = [];
         foreach (var hunk in source.Hunks)
         {
             foreach (var line in hunk.Lines)
@@ -667,17 +666,36 @@ public static class DiffRowBuilder
 
                 if (line.Kind != DiffLineKind.Added && line.OldLine is { } oldNumber)
                 {
-                    tokens.Old[oldNumber] = SyntaxScanner.Scan(text, ref oldState, language);
+                    oldLines.Add((oldNumber, text));
                 }
 
                 if (line.Kind != DiffLineKind.Removed && line.NewLine is { } newNumber)
                 {
-                    tokens.New[newNumber] = SyntaxScanner.Scan(text, ref newState, language);
+                    newLines.Add((newNumber, text));
                 }
             }
         }
 
+        Scan(oldLines, tokens.Old, language);
+        Scan(newLines, tokens.New, language);
         return tokens;
+    }
+
+    /// <summary>One side's lines in order, in batches with one state; of a number that comes twice, the last line's
+    /// tokens stay.</summary>
+    private static void Scan(
+        List<(int Number, string Text)> lines, Dictionary<int, IReadOnlyList<SyntaxToken>> tokens, Language language)
+    {
+        var state = new ScanState();
+        // At most MaxScannedLength units a line, so a batch's reply stays below 1 GB.
+        foreach (var batch in lines.Chunk(8192))
+        {
+            var scanned = SyntaxScanner.ScanLines(Array.ConvertAll(batch, line => line.Text), ref state, language);
+            for (var i = 0; i < batch.Length; i++)
+            {
+                tokens[batch[i].Number] = scanned[i];
+            }
+        }
     }
 
     /// <summary>A header row per hunk, then its lines, the changed parts of replaced lines marked. A combined diff's
