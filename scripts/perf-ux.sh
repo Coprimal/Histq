@@ -33,7 +33,7 @@
 #
 # The source state is HEAD's trees of App, Packages, project.yml and the Rust core (core, Cargo.toml, Cargo.lock,
 # rust-toolchain.toml), the uncommitted diff of those paths (without Packages/HistqCore/Package.resolved, which builds
-# and tests rewrite, the tests and core/spike) and the untracked files under App, Packages and core with the same
+# and tests rewrite, or the tests) and the untracked files under App, Packages and core with the same
 # exceptions. Scripts and docs do not count (editing the harness never forces a rebuild). HEAD's trees include the
 # tests, so a commit always changes the stamp: re-stamp after each phase commit.
 #
@@ -60,7 +60,7 @@ STAMP_FILE="${STAMP_FILE:-$UX/app-perf/STAMP}"
 # The checksum of the source state the app is built from (see the header).
 stamp_now() {
   # Never part of the app.
-  local not_app=(':(exclude,glob)Packages/*/Tests/**' ':(exclude,glob)core/*/tests/**' ':(exclude)core/spike')
+  local not_app=(':(exclude,glob)Packages/*/Tests/**' ':(exclude,glob)core/*/tests/**')
   (
     cd "$ROOT"
     git rev-parse HEAD:App HEAD:Packages HEAD:project.yml HEAD:core HEAD:Cargo.toml HEAD:Cargo.lock \

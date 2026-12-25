@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["core/histq-core", "core/histq-ffi", "core/spike/rust"]
+members = ["core/histq-core", "core/histq-ffi"]
 
 [workspace.package]
 # Never bumped: the apps carry the version, so a release edits neither this file nor Cargo.lock.
