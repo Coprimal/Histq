@@ -51,35 +51,72 @@ public enum RustCore {
     static func run(
         _ request: CoreMessage, onItem: @escaping @Sendable (CoreView) throws -> Void = { _ in }
     ) async throws -> CoreMessage {
+        try await value(of: request, onItem: onItem) { $0 }
+    }
+
+    /// `run` for an op that brings a handle: `read` makes the value that owns it, also when the task was cancelled or an
+    /// item failed meanwhile. That value then goes, and the handle with it. `logLayout` answers "log_layout".
+    static func value<R>(
+        of request: CoreMessage, onItem: @escaping @Sendable (CoreView) throws -> Void = { _ in },
+        logLayout: CoreOp.LogLayout? = nil, read: (CoreMessage) throws -> R
+    ) async throws -> R {
         try Task.checkCancellation()
-        let op = CoreOp(onItem: onItem)
-        let result = await withTaskCancellationHandler {
+        let op = CoreOp(onItem: onItem, logLayout: logLayout)
+        let (result, failure) = await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
-                op.start(request) { continuation.resume(returning: $0) }
+                op.start(request) { continuation.resume(returning: ($0, $1)) }
             }
         } onCancel: {
             op.cancel()
         }
+        let value = Result { try read(result.get()) }
         // The op may have finished or failed just before the cancel; the caller asked for the cancel all the same.
         try Task.checkCancellation()
-        return try result.get()
+        if let failure { throw failure }
+        return try value.get()
+    }
+
+    /// Reads `count` graph rows of a log from `first` on. `read` gets the `hc_log_window`. It takes a second call when it
+    /// has more than `size` bytes.
+    static func logRows<R>(_ log: CoreHandle, first: Int, count: Int, size: Int, _ read: (CoreView) -> R) -> R {
+        checkABI
+        var size = size
+        while true {
+            let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: size, alignment: 8)
+            defer { buffer.deallocate() }
+            let status = withExtendedLifetime(log) {
+                hc_log_rows(log.id, UInt64(first), UInt32(count), buffer.baseAddress, buffer.count, &size)
+            }
+            if status == HC_BUFFER_TOO_SMALL { continue }
+            precondition(status == HC_OK, "the Rust core gave no graph rows: \(status)")
+            return read(CoreView(bytes: UnsafeRawBufferPointer(rebasing: buffer[..<size])))
+        }
     }
 
     /// The items of an op as a stream; `onItem` makes any number of elements of one. A consumer that stops early cancels
     /// the op. As with every `AsyncThrowingStream`, the loop of a cancelled task ends without an error: call
-    /// `try Task.checkCancellation()` behind it. `mapError` makes the caller's error of the op's.
+    /// `try Task.checkCancellation()` behind it. `mapError` makes the caller's error of the op's. `logLayout` answers
+    /// "log_layout".
     static func stream<Element: Sendable>(
         _ request: CoreMessage, of: Element.Type = Element.self,
-        mapError: @escaping @Sendable (any Error) -> any Error = { $0 },
+        mapError: @escaping @Sendable (any Error) -> any Error = { $0 }, logLayout: CoreOp.LogLayout? = nil,
         onItem: @escaping @Sendable (CoreView, AsyncThrowingStream<Element, any Error>.Continuation) throws -> Void
     ) -> AsyncThrowingStream<Element, any Error> {
         let (stream, continuation) = AsyncThrowingStream.makeStream(of: Element.self)
-        let op = CoreOp { try onItem($0, continuation) }
+        let op = CoreOp(onItem: { item in
+            do {
+                try onItem(item, continuation)
+            } catch {
+                // Items can still come until the op has ended: without this the consumer would miss one in between.
+                continuation.finish(throwing: mapError(error))
+                throw error
+            }
+        }, logLayout: logLayout)
         // Not inline: the stream may call this while it holds a lock of its own.
         continuation.onTermination = { reason in
             if case .cancelled = reason { DispatchQueue.global().async { op.cancel() } }
         }
-        op.start(request) { result in
+        op.start(request) { result, _ in
             switch result {
             case .success: continuation.finish()
             case .failure(let error): continuation.finish(throwing: mapError(error))
@@ -95,6 +132,11 @@ public enum RustCore {
 struct CoreView {
     let json: UnsafeRawBufferPointer
     let bytes: UnsafeRawBufferPointer
+
+    fileprivate init(bytes: UnsafeRawBufferPointer) {
+        json = UnsafeRawBufferPointer(start: nil, count: 0)
+        self.bytes = bytes
+    }
 
     fileprivate init(_ message: hc_message) {
         json = UnsafeRawBufferPointer(start: message.json, count: message.json_len)
@@ -141,6 +183,12 @@ struct CoreMessage: Sendable {
         self.bytes = bytes
     }
 
+    /// An answer to the core.
+    init(answer: some Encodable) throws {
+        json = try JSONEncoder().encode(answer)
+        bytes = Data()
+    }
+
     fileprivate init(_ view: CoreView) {
         json = Data(view.json)
         bytes = Data(view.bytes)
@@ -148,6 +196,11 @@ struct CoreMessage: Sendable {
 
     func decode<T: Decodable>(_ type: T.Type = T.self) throws -> T {
         try JSONDecoder().decode(type, from: json)
+    }
+
+    /// For its byte section, which a view reads.
+    func withView<R>(_ body: (CoreView) throws -> R) rethrows -> R {
+        try bytes.withUnsafeBytes { try body(CoreView(bytes: $0)) }
     }
 
     fileprivate func withMessage<R>(_ body: (UnsafePointer<hc_message>) -> R) -> R {
@@ -204,28 +257,41 @@ final class CoreHandle: Sendable {
 /// One running op: what the callback finds through `context`. No lock is held while anything outside runs: not the core,
 /// not a continuation, not a closure.
 final class CoreOp: Sendable {
-    typealias End = @Sendable (Result<CoreMessage, any Error>) -> Void
+    /// `failure` is the error of an item, which counts more than the result.
+    typealias End = @Sendable (_ result: Result<CoreMessage, any Error>, _ failure: (any Error)?) -> Void
+    /// Gives the `LAYOUT` of histq_core.h. Its task is cancelled with the op, and when the op ends without the answer.
+    typealias LogLayout = @Sendable () async throws -> CoreMessage
+
+    /// The kind of the error that stands for `State.layoutError` on its way through the core.
+    private static let layoutFailed = "log_layout_failed"
 
     private struct State {
         /// 0 until `hc_start` returned; events can come before that.
         var id: UInt64 = 0
         var isCancelled = false
-        /// An item the host could not read. It becomes the result.
+        /// An item the host could not read.
         var failure: (any Error)?
+        var layoutTask: Task<Void, Never>?
+        /// What `logLayout` threw.
+        var layoutError: (any Error)?
         var onEnd: End?
     }
 
     private let state = Mutex(State())
     private let onItem: @Sendable (CoreView) throws -> Void
+    private let logLayout: LogLayout?
 
-    /// `onItem` gets the items, one at a time, on a thread of the core.
-    init(onItem: @escaping @Sendable (CoreView) throws -> Void = { _ in }) {
+    /// `onItem` gets the items, one at a time, on a thread of the core; also those that still come after it threw,
+    /// because an item can bring a handle.
+    init(onItem: @escaping @Sendable (CoreView) throws -> Void = { _ in }, logLayout: LogLayout? = nil) {
         self.onItem = onItem
+        self.logLayout = logLayout
     }
 
     /// Call it once. `onEnd` runs exactly once, maybe before this returns.
     func start(_ request: CoreMessage, onEnd: @escaping End) {
         RustCore.checkABI
+        if logLayout != nil { CoreOp.setHost }
         state.withLock { $0.onEnd = onEnd }
         // The final event releases it.
         let context = Unmanaged.passRetained(self)
@@ -244,16 +310,47 @@ final class CoreOp: Sendable {
 
     /// Any number of times, from any thread, also before `start`. The final event still comes.
     func cancel() {
-        let id = state.withLock {
+        let (id, layoutTask) = state.withLock {
             $0.isCancelled = true
-            return $0.id
+            return ($0.id, $0.layoutTask)
         }
         if id != 0 { hc_cancel(id) }
+        layoutTask?.cancel()
+    }
+
+    /// Before the first op that asks the host. There is one host for all ops: a request finds its op by the context.
+    private static let setHost: Void = precondition(
+        hc_set_host(onHostRequest, nil) == HC_OK, "the Rust core has another host")
+
+    /// Answers the host request `id`, once on every path.
+    fileprivate func answer(_ id: UInt64, isLogLayout: Bool) {
+        guard isLogLayout, let logLayout else { return Self.reply(id, error: "no_host") }
+        let task = Task(priority: .userInitiated) {
+            do {
+                let layout = try await logLayout()
+                layout.withMessage { hc_host_reply(id, HC_OK, $0) }
+            } catch {
+                state.withLock { $0.layoutError = error }
+                Self.reply(id, error: Self.layoutFailed)
+            }
+        }
+        let isCancelled = state.withLock {
+            $0.layoutTask = task
+            return $0.isCancelled
+        }
+        if isCancelled { task.cancel() }
+    }
+
+    private static func reply(_ id: UInt64, error kind: String) {
+        struct Failure: Encodable {
+            let kind: String
+            let fields: [String: String] = [:]
+        }
+        let message = RustCore.must { try CoreMessage(answer: Failure(kind: kind)) }
+        message.withMessage { hc_host_reply(id, HC_FAILED, $0) }
     }
 
     fileprivate func item(_ view: CoreView) {
-        // Items can still come until the cancel below takes effect: without this the consumer would miss one in between.
-        guard state.withLock({ $0.failure == nil }) else { return }
         do {
             try onItem(view)
         } catch {
@@ -263,8 +360,15 @@ final class CoreOp: Sendable {
     }
 
     fileprivate func end(_ result: Result<CoreMessage, any Error>) {
-        let (failure, onEnd) = state.withLock { ($0.failure, $0.onEnd.take()) }
-        onEnd?(failure.map { .failure($0) } ?? result)
+        let (failure, layoutTask, layoutError, onEnd) = state.withLock {
+            ($0.failure, $0.layoutTask.take(), $0.layoutError, $0.onEnd.take())
+        }
+        layoutTask?.cancel()
+        if let layoutError, case .failure(let error as CoreFailure) = result, error.kind == Self.layoutFailed {
+            onEnd?(.failure(layoutError), failure)
+        } else {
+            onEnd?(result, failure)
+        }
     }
 }
 
@@ -281,4 +385,18 @@ private func onCoreEvent(
     // Not the final event for sure, so the op cannot be released here.
     default: preconditionFailure("the Rust core sent an event of the unknown kind \(kind)")
     }
+}
+
+/// A plain function, as `onCoreEvent`. It must not block: the thread belongs to the op.
+private func onHostRequest(
+    context: UnsafeMutableRawPointer?, request: UInt64, op: UInt64, opContext: UnsafeMutableRawPointer?,
+    message: UnsafePointer<hc_message>
+) {
+    struct Request: Decodable {
+        let log_layout: [String: String]?
+    }
+    let asked = try? CoreView(message.pointee).decode(Request.self)
+    // The op lives until its final event, which waits for this callback.
+    Unmanaged<CoreOp>.fromOpaque(opContext!).takeUnretainedValue()
+        .answer(request, isLogLayout: asked?.log_layout != nil)
 }

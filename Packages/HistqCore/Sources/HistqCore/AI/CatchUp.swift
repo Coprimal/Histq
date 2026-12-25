@@ -75,10 +75,7 @@ public enum CatchUp {
         guard maxIndex >= 0 else { return Selection(branches: [], authors: [], commits: [], legend: [], total: 0) }
 
         let index = commitIndex ?? Dictionary(commits.enumerated().map { ($1.hash, $0) }, uniquingKeysWith: { a, _ in a })
-        let soloSet = Set(solo)
-        let kept = tips.filter { tip in
-            tip.isHead || (!hidden.contains(tip.refName) && (soloSet.isEmpty || soloSet.contains(tip.refName)))
-        }
+        let kept = shown(tips, hidden: hidden, solo: solo)
 
         // One bit per kept tip, in a multi-word bitset per commit (flat, `words` per row) so any number of branches
         // fits. A tip below the oldest candidate reaches none of them (parents always sit below their children).
@@ -98,7 +95,7 @@ public enum CatchUp {
 
         // The branches that reach a candidate, and the candidate authors.
         var reached = [UInt64](repeating: 0, count: words)
-        var counts: [String: (name: String, email: String, count: Int)] = [:]
+        var counts: Tallies = [:]
         var keys = [String](repeating: "", count: maxIndex + 1)
         for row in 0...maxIndex where isCandidate[row] {
             for w in 0..<words { reached[w] |= mask[row * words + w] }
@@ -107,15 +104,8 @@ public enum CatchUp {
             keys[row] = key
             counts[key, default: (commit.authorName, commit.authorEmail, 0)].count += 1
         }
-        let listedBits = kept.indices.filter { reached[$0 / 64] & (1 << UInt64($0 % 64)) != 0 }.sorted {
-            let a = kept[$0], b = kept[$1]
-            if a.isHead != b.isHead { return a.isHead }
-            if a.isRemote != b.isRemote { return !a.isRemote }
-            return a.name < b.name
-        }
+        let listedBits = listed(kept, reached: reached[...])
         let branches = listedBits.map { kept[$0] }
-        let authors = counts.map { Author(key: $0.key, name: $0.value.name, email: $0.value.email, count: $0.value.count) }
-            .sorted { ($1.count, $0.name, $0.key) < ($0.count, $1.name, $1.key) }
 
         // The checked branches as (bit, legend position), and as a mask for the filter.
         let checked = listedBits.enumerated().filter { checkedBranches?.contains(kept[$0.element].refName) ?? true }
@@ -139,6 +129,105 @@ public enum CatchUp {
             legend.append(checked.filter { mask[base + $0.bit / 64] & (1 << UInt64($0.bit % 64)) != 0 }
                 .map(\.position))
         }
-        return Selection(branches: branches, authors: authors, commits: picked, legend: legend, total: total)
+        return Selection(branches: branches, authors: authors(counts), commits: picked, legend: legend, total: total)
+    }
+
+    /// The commits of a `LogStore` a Catch Up is about.
+    public enum Candidates: Sendable {
+        /// The first ones: those above a clicked row.
+        case first(Int)
+        /// Those at these positions, in any order; duplicates and out-of-range ones are ignored.
+        case rows([Int])
+
+        /// `rows` as the core takes them.
+        var listed: Data {
+            switch self {
+            case .first: Data()
+            case .rows(let rows): LogStore.numbers(rows.lazy.compactMap(Int32.init(exactly:)))
+            }
+        }
+    }
+
+    /// The same selection in a log the core holds. Throws `CancellationError` when cancelled.
+    public static func select(
+        log: LogStore, candidates: Candidates, tips: [BranchTip], hidden: Set<String>, solo: [String],
+        checkedBranches: Set<String>?, checkedAuthors: Set<String>?,
+        authorKey: @Sendable (_ email: String, _ name: String) -> String, cap: Int = defaultCap
+    ) async throws -> Selection {
+        struct Request: Encodable {
+            let handle: UInt64
+            let candidates: CandidateRows
+            let tips: [String]
+            let checked: [Int]?
+            let authors: [Int]?
+            let cap: Int
+        }
+        struct Reply: Decodable { let total: Int, picked: Int }
+        // Who one person is only `authorKey` knows: the core tells names and emails apart, and gets those of the checked
+        // keys back.
+        var counts: Tallies = [:]
+        var checkedPairs: [LogStore.Author] = []
+        for author in try await log.authors(of: candidates) {
+            let key = authorKey(author.email, author.name)
+            counts[key, default: (author.name, author.email, 0)].count += author.count
+            if checkedAuthors?.contains(key) == true { checkedPairs.append(author) }
+        }
+        // What is no hash is no commit of the log, and reaches nothing.
+        let kept = shown(tips, hidden: hidden, solo: solo).filter { LogStore.hash($0.hash) != nil }
+        let rows = candidates.listed
+        let names = LogStore.names(of: checkedPairs)
+        let checked = checkedBranches.map { checked in kept.indices.filter { checked.contains(kept[$0].refName) } }
+        let selected = try await log.run("log.catch_up", { handle in
+            Request(
+                handle: handle, candidates: CandidateRows(candidates), tips: kept.map(\.hash), checked: checked,
+                authors: checkedAuthors.map { _ in [rows.count, names.count] }, cap: max(cap, 0))
+        }, bytes: rows + names) { message in
+            let reply: Reply = try message.decode()
+            let words = (kept.count + 63) / 64
+            let masks: [UInt64] = message.withView { $0.numbers() }
+            let listedBits = listed(kept, reached: masks[..<words])
+            // `reached`, then the mask of each picked commit, then their rows.
+            let legend = (0..<reply.picked).map { number in
+                let mask = (1 + number) * words
+                return listedBits.indices.filter { place in
+                    let bit = listedBits[place]
+                    return masks[mask + bit / 64] & (1 << UInt64(bit % 64)) != 0
+                }
+            }
+            let picked = message.withView { view in
+                (0..<reply.picked).map { view.u32(at: (1 + reply.picked) * words * 8 + $0 * 4) }
+            }
+            return (branches: listedBits.map { kept[$0] }, picked: picked, legend: legend, total: reply.total)
+        }
+        guard let selected else { return Selection(branches: [], authors: [], commits: [], legend: [], total: 0) }
+        return Selection(
+            branches: selected.branches, authors: authors(counts), commits: try log.commits(at: selected.picked),
+            legend: selected.legend, total: selected.total)
+    }
+
+    /// The tips the graph shows: the HEAD tip always.
+    private static func shown(_ tips: [BranchTip], hidden: Set<String>, solo: [String]) -> [BranchTip] {
+        let solo = Set(solo)
+        return tips.filter { tip in
+            tip.isHead || (!hidden.contains(tip.refName) && (solo.isEmpty || solo.contains(tip.refName)))
+        }
+    }
+
+    /// The positions in `tips` of those that are `reached` (one bit each), in the order of `Selection.branches`.
+    private static func listed(_ tips: [BranchTip], reached: ArraySlice<UInt64>) -> [Int] {
+        tips.indices.filter { reached[$0 / 64] & (1 << UInt64($0 % 64)) != 0 }.sorted {
+            let a = tips[$0], b = tips[$1]
+            if a.isHead != b.isHead { return a.isHead }
+            if a.isRemote != b.isRemote { return !a.isRemote }
+            return a.name < b.name
+        }
+    }
+
+    /// The candidates of each author key, with the name and email of the newest.
+    private typealias Tallies = [String: (name: String, email: String, count: Int)]
+
+    private static func authors(_ counts: Tallies) -> [Author] {
+        counts.map { Author(key: $0.key, name: $0.value.name, email: $0.value.email, count: $0.value.count) }
+            .sorted { ($1.count, $0.name, $0.key) < ($0.count, $1.name, $1.key) }
     }
 }

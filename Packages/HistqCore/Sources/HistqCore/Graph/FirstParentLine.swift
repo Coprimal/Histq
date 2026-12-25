@@ -1,7 +1,7 @@
 // HEAD and its first parents in the loaded log, walked through the log's index only as deep as a question needs: where
 // an interactive rebase can start (down to the first merge) and what a squash folds. In Swift on purpose: it reads a
 // few rows of the caller's array, and the Rust core would first need a copy of the log. The one for a log the core
-// holds is there (`graph.first_parents`).
+// holds is there (`places(of:head:in:toMerge:)`).
 import Foundation
 
 public struct FirstParentLine: Sendable {
@@ -59,5 +59,32 @@ public struct FirstParentLine: Sendable {
     /// `walk(past: index, toMerge: true)` first.
     public func linePosition(of index: Int) -> Int? {
         if case .line(let position) = place(of: index) { position } else { nil }
+    }
+
+    /// Where the commits at `indices` of `log`, which the core holds, lie from the line of `head`. The line is walked to
+    /// the lowest of them; with `toMerge` only to its first merge, so a commit below that is `.off` or `.pastMerge`.
+    /// `log` keeps the line of the last `head`, so the next questions go on where the walk stopped.
+    public static func places(of indices: [Int], head: String, in log: LogStore, toMerge: Bool = false) -> [Place] {
+        struct Request: Encodable {
+            let line: UInt64
+            let to_merge: Bool
+        }
+        let none = indices.map { _ in Place.off }
+        guard let head = LogStore.hash(head), let line = log.firstParents(of: head) else { return none }
+        let rows = LogStore.numbers(indices.lazy.map { log.commits.indices.contains($0) ? Int32($0) : -1 })
+        return withExtendedLifetime(line) {
+            RustCore.must {
+                let request = try CoreMessage("graph.places", Request(line: line.id, to_merge: toMerge), bytes: rows)
+                return try RustCore.call(request) { reply in
+                    reply.numbers(of: Int32.self).map { place in
+                        switch place {
+                        case -2: .pastMerge
+                        case -1: .off
+                        default: .line(Int(place))
+                        }
+                    }
+                }
+            }
+        }
     }
 }

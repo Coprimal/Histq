@@ -17,4 +17,15 @@ public enum WorktreeReach {
         for tip in tips.prefix(maxTips) { history.add(tip.flatMap { index[$0] }) }
         return history.ask("graph.worktree_masks") { $0.numbers() }
     }
+
+    /// The same in a log the core holds.
+    public static func masks(log: LogStore, tips: [String?]) -> [UInt64] {
+        struct Request: Encodable {
+            let handle: UInt64
+            let tips: [String?]
+        }
+        guard !Task.isCancelled else { return [UInt64](repeating: 0, count: log.count) }
+        let tips = tips.prefix(maxTips).map(LogStore.hash)
+        return log.ask("graph.worktree_masks", { Request(handle: $0, tips: tips) }) { $0.numbers() } ?? []
+    }
 }

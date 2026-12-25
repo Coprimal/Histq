@@ -7,13 +7,13 @@
 //! Commits and graph rows are separate chunks: a reload can keep the commits it has and lay out the rows again.
 
 use std::ops::Deref;
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::base::ids::Oid;
-use crate::graph::reach::History;
+use crate::graph::reach::{Cancelled, History, LaneRow, ParentPositions};
 use crate::graph::{
     GraphRow, GraphSegment, LaneColoring, Layout, LayoutError, LayoutOptions, RowChunk,
     SyntheticRow,
@@ -296,6 +296,10 @@ impl LogStore {
         self.version().commits.find(hash)
     }
 
+    pub fn hash(&self, row: usize) -> Option<Oid> {
+        self.version().commits.chunks.hash(row)
+    }
+
     /// The commits in log order. Versions share the chunks that no new commit went into.
     pub fn chunks(&self) -> &[Arc<CommitChunk>] {
         &self.version().commits.chunks.list
@@ -304,6 +308,31 @@ impl LogStore {
     /// The commits that no other one has as a parent, which the next `reload` starts from; empty for a first page.
     pub fn tips(&self) -> &[Oid] {
         &self.version().tips
+    }
+
+    /// The parents of every commit as rows, for a question that walks the whole log. A complete read has made them.
+    /// After a reload the first call does, for every version with the same commits; only then does a cancel matter.
+    pub fn parent_rows(&self, cancel: &CancelToken) -> Result<ParentPositions<'_>, Cancelled> {
+        self.version().commits.parent_rows(cancel)
+    }
+
+    /// The commits of the lane that commit `at` is in, for `lane_line`; none outside the log.
+    pub fn lane(&self, at: usize, cancel: &CancelToken) -> Result<Vec<LaneRow>, Cancelled> {
+        let Some(lane) = self.row(at).map(|row| row.lane()) else {
+            return Ok(Vec::new());
+        };
+        let Version { commits, graph, .. } = self.version();
+        let parents = commits.parent_rows(cancel)?;
+        let rows = graph.rows.iter().flat_map(|chunk| &chunk.rows);
+        let rows = rows.enumerate().filter(|(_, row)| row.lane == lane);
+        let rows = rows.filter_map(|(at, _)| {
+            Some(LaneRow {
+                at: at as u32,
+                indexed_at: commits.indexed_row(at)? as u32,
+                first_parent: parents.parents(at).next().flatten().map(|at| at as u32),
+            })
+        });
+        Ok(rows.collect())
     }
 
     /// The rows above the first commit: those of `LayoutInput::top`, then in a complete log the hung ones whose base it
@@ -344,8 +373,14 @@ impl History for LogStore {
         self.len()
     }
 
+    /// Does not make the parents' rows: a short walk is not worth them.
     fn parents(&self, at: usize) -> impl Iterator<Item = Option<usize>> {
-        self.version().commits.parents(at)
+        let commits = &self.version().commits;
+        let made = commits.parents.get().map(|parents| parents.of(at));
+        let found = made.is_none().then(|| commits.find_parents(at));
+        let made = made.unwrap_or_default().iter();
+        let made = made.map(|&parent| usize::try_from(parent).ok());
+        made.chain(found.into_iter().flatten())
     }
 }
 
@@ -461,6 +496,8 @@ impl Chunks {
 struct Commits {
     chunks: Chunks,
     index: Arc<HashIndex>,
+    /// Shared by all versions with exactly these commits. Empty until a question about the whole log needs them.
+    parents: Arc<OnceLock<ParentRows>>,
 }
 
 impl Commits {
@@ -473,11 +510,14 @@ impl Commits {
         Self {
             chunks,
             index: Arc::new(index),
+            parents: Arc::default(),
         }
     }
 
     fn push(&mut self, chunk: Arc<CommitChunk>) {
         self.chunks.push(chunk);
+        // Those of a published version stay: they lack the new commits.
+        self.parents = Arc::default();
         // Copies it when a published version has it.
         Arc::make_mut(&mut self.index).add(self.chunks.list.len() - 1, &self.chunks);
     }
@@ -512,23 +552,74 @@ impl Commits {
         }
     }
 
-    fn tips(&self) -> Vec<Oid> {
-        let hashes = tips(self)
-            .into_iter()
-            .filter_map(|row| self.chunks.hash(row));
-        hashes.collect()
-    }
-}
-
-impl History for Commits {
-    fn count(&self) -> usize {
-        self.chunks.len
+    /// Makes the parents' rows on the way: finding them is nearly all of the work.
+    fn tips(&self, cancel: &CancelToken) -> Result<Vec<Oid>, Cancelled> {
+        let tips = tips(&self.parent_rows(cancel)?).into_iter();
+        Ok(tips.filter_map(|row| self.chunks.hash(row)).collect())
     }
 
-    fn parents(&self, at: usize) -> impl Iterator<Item = Option<usize>> {
+    fn find_parents(&self, at: usize) -> impl Iterator<Item = Option<usize>> {
         let place = self.chunks.locate(at).into_iter();
         let parents = place.flat_map(|(chunk, at)| self.chunks.list[chunk].parents(at));
         parents.map(|parent| self.find(&parent))
+    }
+
+    fn parent_rows(&self, cancel: &CancelToken) -> Result<ParentPositions<'_>, Cancelled> {
+        let made = match self.parents.get() {
+            Some(made) => made,
+            None => {
+                // Not inside of the cell: that could not be cancelled, and a second thread would wait.
+                let new = ParentRows::new(self, cancel)?;
+                self.parents.get_or_init(|| new)
+            }
+        };
+        Ok(ParentPositions {
+            starts: &made.starts,
+            parents: &made.parents,
+        })
+    }
+
+    /// The row that `find` gives for the commit at `row`: the same, unless the log lists its hash twice.
+    fn indexed_row(&self, row: usize) -> Option<usize> {
+        if self.index.used == self.chunks.len {
+            return Some(row);
+        }
+        self.find(&self.chunks.hash(row)?)
+    }
+}
+
+/// The parents of every commit, as `ParentPositions` has them.
+struct ParentRows {
+    starts: Vec<u32>,
+    parents: Vec<i32>,
+}
+
+impl ParentRows {
+    /// Looks for a cancel after so many parents, which take about 0.5 ms.
+    const CHECKED: usize = 4096;
+
+    fn new(commits: &Commits, cancel: &CancelToken) -> Result<Self, Cancelled> {
+        let chunks = &commits.chunks;
+        let count = chunks.list.iter().map(|chunk| chunk.parent_count()).sum();
+        let mut starts = Vec::with_capacity(chunks.len + 1);
+        let mut parents = Vec::with_capacity(count);
+        starts.push(0);
+        for chunk in &chunks.list {
+            for at in 0..chunk.len() {
+                for parent in chunk.parents(at) {
+                    if parents.len().is_multiple_of(Self::CHECKED) && cancel.is_cancelled() {
+                        return Err(Cancelled);
+                    }
+                    parents.push(commits.find(&parent).map_or(-1, |row| row as i32));
+                }
+                starts.push(parents.len() as u32);
+            }
+        }
+        Ok(Self { starts, parents })
+    }
+
+    fn of(&self, at: usize) -> &[i32] {
+        &self.parents[self.starts[at] as usize..self.starts[at + 1] as usize]
     }
 }
 
@@ -732,7 +823,7 @@ impl<P: FnMut(LogStore)> Reader<P> {
             }
             let Some(graph) = &self.graph else { continue };
             if self.has_ended {
-                return Ok(self.finish()?);
+                return Ok(self.finish(cancel)?);
             }
             if self.timings.first_page.is_none() && self.commits.chunks.len > 0 {
                 let graph = graph.graph.clone();
@@ -757,14 +848,14 @@ impl<P: FnMut(LogStore)> Reader<P> {
         Ok(())
     }
 
-    fn finish(&mut self) -> Result<(), LayoutError> {
+    fn finish(&mut self, cancel: &CancelToken) -> Result<(), LayoutError> {
         let Some(graph) = self.graph.take() else {
             return Ok(());
         };
         let graph = graph.finish()?;
         let commits = std::mem::take(&mut self.commits);
         let start = Instant::now();
-        let tips = commits.tips();
+        let tips = commits.tips(cancel).map_err(|_| LayoutError::Cancelled)?;
         self.timings.index += start.elapsed();
         self.timings.total = self.start.elapsed();
         self.publish(commits, graph, tips, true);

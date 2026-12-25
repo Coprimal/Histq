@@ -28,6 +28,18 @@ public struct HeadReach: Sendable {
         words = history.ask("graph.head_reach") { $0.numbers() }
     }
 
+    /// The same in a log the core holds.
+    public init(log: LogStore, head: String?) {
+        struct Request: Encodable {
+            let handle: UInt64
+            let tips: [String]
+        }
+        count = log.count
+        words = [UInt64](repeating: 0, count: (log.count + 63) >> 6)
+        guard let head = LogStore.hash(head), !Task.isCancelled else { return }
+        words = log.ask("graph.head_reach", { Request(handle: $0, tips: [head]) }) { $0.numbers() } ?? words
+    }
+
     /// Whether HEAD reaches `commits[index]`; false outside the log.
     public func contains(_ index: Int) -> Bool {
         index >= 0 && index < count && words[index >> 6] >> UInt64(index & 63) & 1 != 0

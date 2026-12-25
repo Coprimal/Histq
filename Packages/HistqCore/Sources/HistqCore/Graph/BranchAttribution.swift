@@ -25,22 +25,42 @@ public enum BranchAttribution {
     public static func claims(commits: [Commit], refs: Refs, index: [String: Int]? = nil)
         -> (names: [String], claims: [Int32])
     {
-        struct Request: Encodable {
-            let head: String?
-            let locals: [String]
-            let remotes: [String]
-            let rules = RustCore.textRules
-        }
-        struct Reply: Decodable { let names: [String] }
         let index = index ?? Dictionary(commits.enumerated().map { ($1.hash, $0) }, uniquingKeysWith: { a, _ in a })
         guard var history = try? PackedHistory(commits, index: index, check: Task.checkCancellation) else {
             return ([], [Int32](repeating: -1, count: commits.count))
         }
         for branch in refs.localBranches { history.add(index[branch.commit]) }
         for branch in refs.remoteBranches { history.add(index[branch.commit]) }
-        let head: String? = if case .branch(let name, _) = refs.head { name } else { nil }
-        let request = Request(
-            head: head, locals: refs.localBranches.map(\.name), remotes: refs.remoteBranches.map(\.name))
-        return history.ask("graph.claims", request) { (try $0.decode(Reply.self).names, $0.numbers()) }
+        return history.ask("graph.claims", Request(refs), Self.reply)
+    }
+
+    /// The same in a log the core holds.
+    public static func claims(log: LogStore, refs: Refs) -> (names: [String], claims: [Int32]) {
+        guard !Task.isCancelled else { return ([], [Int32](repeating: -1, count: log.count)) }
+        let tips = (refs.localBranches.map(\.commit) + refs.remoteBranches.map(\.commit)).map(LogStore.hash)
+        return log.ask("graph.claims", { Request(refs, handle: $0, tips: tips) }, Self.reply) ?? ([], [])
+    }
+
+    private struct Request: Encodable {
+        let head: String?
+        let locals: [String]
+        let remotes: [String]
+        let rules = RustCore.textRules
+        /// Both only for a log the core holds.
+        let handle: UInt64?
+        let tips: [String?]?
+
+        init(_ refs: Refs, handle: UInt64? = nil, tips: [String?]? = nil) {
+            head = if case .branch(let name, _) = refs.head { name } else { nil }
+            locals = refs.localBranches.map(\.name)
+            remotes = refs.remoteBranches.map(\.name)
+            self.handle = handle
+            self.tips = tips
+        }
+    }
+
+    private static func reply(_ reply: CoreView) throws -> ([String], [Int32]) {
+        struct Reply: Decodable { let names: [String] }
+        return (try reply.decode(Reply.self).names, reply.numbers())
     }
 }

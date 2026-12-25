@@ -460,9 +460,10 @@ enum RepoMenus {
             return (commits, "Only commits make a patch: the selection has a stash or the working tree.")
         }
         guard let log = session.log.value else { return (commits, nil) }
-        let hasMerge = commits.contains { hash in
-            guard let index = log.commitIndex[hash], log.commits.indices.contains(index) else { return false }
-            return log.commits[index].isMerge
+        // Some at a time: most long selections have a merge near their top.
+        let hasMerge = stride(from: 0, to: commits.count, by: 1024).contains { start in
+            let rows = log.store.indices(of: Array(commits[start...].prefix(1024))).compactMap(\.self)
+            return log.store.hasMerge(at: rows)
         }
         return (commits, hasMerge ? mergeHasNoPatch + " Leave it out of the selection." : nil)
     }
@@ -500,18 +501,11 @@ enum RepoMenus {
         let items = session.graphSelection
         guard items.count > 1 else { return nil }
         if let log = session.log.value {
-            let indices = items.compactMap { item -> Int? in
-                guard case .commit(let hash) = item, let index = log.commitIndex[hash],
-                      log.commits.indices.contains(index), log.commits[index].hash == hash
-                else { return nil }
-                return index
-            }
-            if indices.count == items.count {
-                let commits = indices.sorted().map { log.commits[$0] }
-                let isChain = zip(commits, commits.dropFirst()).allSatisfy { $0.parents.first == $1.hash }
-                if isChain, let base = commits.last?.parents.first {
-                    return .init(base: base, head: commits[0].hash, isRange: true)
-                }
+            let indices = log.store.indices(of: session.aiSelection).compactMap(\.self).sorted()
+            if indices.count == items.count, log.store.isChain(at: indices),
+               let base = log.commits[indices[indices.count - 1]].parents.first
+            {
+                return .init(base: base, head: log.commits[indices[0]].hash, isRange: true)
             }
         }
         return comparePair(session).map { .init(base: $0.base, head: $0.head, isRange: false) }
@@ -1646,8 +1640,8 @@ enum RepoMenus {
             session.openCatchUp(above: hash)
         }]
         let selection = session.aiSelection
-        if selection.count >= 2, selection.contains(hash), let commitIndex {
-            let found = selection.filter { commitIndex[$0] != nil }
+        if selection.count >= 2, selection.contains(hash) {
+            let found = session.catchUpSelection
             if found.count >= 2 {
                 entries.append(.action("Catch Up on \(found.count) Commits…") {
                     session.openCatchUp(commits: found)

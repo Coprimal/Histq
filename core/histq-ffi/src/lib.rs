@@ -7,6 +7,7 @@
 //! can pass a request it does not know on to `run_op` (or `run_call`).
 
 mod log;
+mod log_queries;
 mod model;
 mod process;
 mod search;
@@ -473,6 +474,14 @@ enum StartRequest {
     LogReload(log::Reload),
     #[serde(rename = "log.lay_out")]
     LogLayOut(log::LayOut),
+    #[serde(rename = "log.authors")]
+    LogAuthors(log_queries::Authors),
+    #[serde(rename = "log.rows_by")]
+    LogRowsBy(log_queries::RowsBy),
+    #[serde(rename = "log.catch_up")]
+    LogCatchUp(log_queries::CatchUp),
+    #[serde(rename = "search.add_log")]
+    SearchAddLog(search::AddLog),
     #[serde(rename = "lane.wait")]
     LaneWait(process::WaitInLane),
     #[serde(rename = "hostkey.scan")]
@@ -499,6 +508,10 @@ pub fn run_op(op: &Op, request: Message) -> Result<Message, Error> {
         StartRequest::LogRead(read) => read.run(op, &request),
         StartRequest::LogReload(reload) => reload.run(op, &request),
         StartRequest::LogLayOut(lay_out) => lay_out.run(op),
+        StartRequest::LogAuthors(authors) => authors.run(op, &request),
+        StartRequest::LogRowsBy(rows) => rows.run(op, &request),
+        StartRequest::LogCatchUp(catch_up) => catch_up.run(op, &request),
+        StartRequest::SearchAddLog(add) => add.run(op.cancel()),
     }
 }
 
@@ -509,6 +522,10 @@ enum CallRequest<'a> {
     LogArguments(log::Arguments),
     #[serde(rename = "log.find")]
     LogFind(log::Find),
+    #[serde(rename = "log.find_all")]
+    LogFindAll(log_queries::FindAll),
+    #[serde(rename = "log.hashes_at")]
+    LogHashesAt(log_queries::HashesAt),
     #[serde(rename = "log.tips")]
     LogTips { handle: u64 },
     #[serde(rename = "log.commits_at")]
@@ -639,6 +656,8 @@ fn run_call_on(json: &[u8], bytes: &[u8]) -> Result<Message, Error> {
     match from_json(json)? {
         CallRequest::LogArguments(request) => Ok(request.run()),
         CallRequest::LogFind(request) => request.run(),
+        CallRequest::LogFindAll(request) => request.run(bytes),
+        CallRequest::LogHashesAt(request) => request.run(bytes),
         CallRequest::LogTips { handle } => log::tips(handle),
         CallRequest::LogCommitsAt(request) => request.run(),
         CallRequest::LogSynthetic { handle } => log::synthetic(handle),
@@ -659,7 +678,7 @@ fn run_call_on(json: &[u8], bytes: &[u8]) -> Result<Message, Error> {
         CallRequest::GraphPlaces(request) => request.run(bytes),
         CallRequest::SearchNew(request) => Ok(request.run()),
         CallRequest::SearchAdd { handle } => search::add(handle, bytes),
-        CallRequest::SearchAddLog(request) => request.run(),
+        CallRequest::SearchAddLog(request) => request.run(&CancelToken::new()),
         CallRequest::SearchFind(request) => request.run(),
         CallRequest::GitClassify(request) => Ok(request.run()),
         CallRequest::LaneNew {} => Ok(process::new_lane()),

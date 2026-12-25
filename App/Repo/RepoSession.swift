@@ -74,89 +74,35 @@ struct LogFilter: Equatable, Sendable {
     var pinned: [String] = []
 }
 
-/// The big parts of a `LogSnapshot`, immutable. SwiftUI's old `GraphView` is often the last to let go of a log, on the
-/// main thread at a time of its choosing, and freeing a million commits there takes over 100 ms: whoever lets go last,
-/// they are freed on a background thread.
-final class LogStorage: Sendable {
-    private final class Content: Sendable {
-        let commits: [Commit]
-        let rows: [GraphRow]
-        let commitIndex: [String: Int]
-
-        init(commits: [Commit], rows: [GraphRow], commitIndex: [String: Int]) {
-            self.commits = commits
-            self.rows = rows
-            self.commitIndex = commitIndex
-        }
-    }
-
-    static let empty = LogStorage(commits: [], rows: [], commitIndex: [:])
-
-    /// The only reference to the content, released by `deinit`'s task alone. A plain `let` would be released by the
-    /// thread running `deinit` too, after the task started: whichever came last would free the content.
-    private let content: Unmanaged<Content>
-    /// `commits.count`, read for every row of a range (`LogSnapshot.entry(at:)`).
-    let count: Int
-
-    init(commits: [Commit], rows: [GraphRow], commitIndex: [String: Int]) {
-        count = commits.count
-        content = .passRetained(Content(commits: commits, rows: rows, commitIndex: commitIndex))
-    }
-
-    deinit {
-        let content = content
-        #if DEBUG || HISTQ_PERF
-        let count = count
-        #endif
-        Task.detached(priority: .utility) {
-            #if DEBUG || HISTQ_PERF
-            let start = DispatchTime.now().uptimeNanoseconds
-            #endif
-            content.release()
-            #if DEBUG || HISTQ_PERF
-            let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
-            UITiming.probe("log-freed", "\(count) " + String(format: "%.1f", ms))
-            #endif
-        }
-    }
-
-    var commits: [Commit] { withExtendedLifetime(self) { content.takeUnretainedValue().commits } }
-    var rows: [GraphRow] { withExtendedLifetime(self) { content.takeUnretainedValue().rows } }
-    var commitIndex: [String: Int] { withExtendedLifetime(self) { content.takeUnretainedValue().commitIndex } }
-}
-
 /// The log of a repo with its graph rows, in its `order` (git's `--date-order` or `--topo-order`; after an incremental
-/// reload, the new commits merged in, see `RepoSession.readLogIncrementally`). `rows[i]` is `commits[i]`'s row; the
-/// WIP row above the commits is in `syntheticRows`, the other worktrees' and the stash rows in `hung`, each right above
-/// its base.
+/// reload, the new commits merged in, see `LogStore.reload`). `rows[i]` is `commits[i]`'s row; the WIP row above the
+/// commits is in `syntheticRows`, the other worktrees' and the stash rows in `hung`, each right above its base.
 struct LogSnapshot: Sendable {
-    /// `commits`, `rows` and `commitIndex`, shared by every copy of the snapshot and freed off the main actor. Set as a
-    /// whole: a load fills plain arrays page by page and stores them here when it has a snapshot to show.
-    var storage = LogStorage.empty
-    var commits: [Commit] { storage.commits }
-    var rows: [GraphRow] { storage.rows }
+    /// The commits, their graph and the index of their hashes, held by the Rust core and shared by every copy of the
+    /// snapshot. Whoever lets go last, the core frees them on a thread of its own.
+    var store = LogStore.empty
+    /// Read a window of rows at a time: for many rows use `store`'s lists.
+    var commits: LogStore.Commits { store.commits }
+    var rows: LogStore.Rows { store.rows }
     /// Laid out before the commits, shown above them: the WIP row when the working tree has changes; once the log is
     /// complete, the other worktrees' and stash rows whose base is not in it (without a line).
-    var syntheticRows: [GraphRow] = []
+    var syntheticRows: [GraphRow] { store.syntheticRows }
     /// The other worktrees' rows, then the stash rows (newest first), each laid out right above its base commit; top
     /// first.
-    var hung: [GraphHungRow] = []
+    var hung: [GraphHungRow] { store.hung }
     /// What the synthetic rows were laid out from (`RepoSession.syntheticRows(status:stashes:worktrees:)`).
-    var synthetic: [GraphSyntheticRow] = []
+    var synthetic: [GraphSyntheticRow] { store.layout.top + store.layout.hung }
     /// The stashes of the stash rows, newest first.
     var stashes: [Stash] = []
-    /// `commits`' index of each hash, filled with the pages off the main actor: a click finds its commit's header here.
-    var commitIndex: [String: Int] { storage.commitIndex }
-    /// Once the log is complete, the hashes of its commits no other commit lists as a parent
-    /// (`LogReader.tips(of:index:)`): an incremental reload reads only what is new since them.
-    var tips: [String] = []
-    /// The most lanes a row of `syntheticRows`, `rows` or `hung` draws in (`GraphRow.width`), kept with the rows off
-    /// the main actor: the graph column fits it without going over every row.
-    var lanes = 0
+    /// `commits`' index of each hash: a click finds its commit's header here.
+    var commitIndex: LogStore.CommitIndex { store.commitIndex }
+    /// The most lanes a row of `syntheticRows`, `rows` or `hung` draws in (`GraphRow.width`): the graph column fits it
+    /// without going over every row.
+    var lanes: Int { store.lanes }
     /// The other worktrees with changes whose WIP rows are laid out (after the WIP row, before the stashes).
     var worktrees: [WorktreeInfo] = []
-    /// Every page has been parsed and laid out; false while only the first pages are in.
-    var isComplete = false
+    /// Every commit has been read and laid out; false while only the first page is in.
+    var isComplete: Bool { store.isComplete }
     /// The repo was shallow when the log was read (`<common dir>/shallow`): a deepening fetch gives old commits new
     /// parents, so a reload reads the whole history again rather than only the new commits.
     var isShallow = false
@@ -168,7 +114,7 @@ struct LogSnapshot: Sendable {
     /// The order the log was read in (`PrefKey.commitOrder`).
     var order = LogReader.Order.date
     /// How the rows took their lane colors (`PrefKey.laneColors`).
-    var coloring = GraphLayout.Coloring.branch
+    var coloring: GraphLayout.Coloring { store.layout.coloring }
     /// Timing only: the step times of the incremental read that made it (`readLogIncrementally`), for its
     /// `log-reload` line.
     var readSteps = ""
@@ -181,7 +127,7 @@ struct LogSnapshot: Sendable {
     }
 
     /// The graph's table rows: the top rows, then the commits with the stash rows between them.
-    var rowCount: Int { syntheticRows.count + hung.count + storage.count }
+    var rowCount: Int { syntheticRows.count + hung.count + store.count }
 
     func entry(at row: Int) -> Entry? {
         guard row >= 0 else { return nil }
@@ -199,7 +145,7 @@ struct LogSnapshot: Sendable {
             above += 1
         }
         let index = position - above
-        return index < storage.count ? .commit(index) : nil
+        return index < store.count ? .commit(index) : nil
     }
 
     /// The graph row drawn at table row `row`.
@@ -1031,7 +977,6 @@ final class RepoSession: Identifiable {
         didSet {
             graphSearch.logDidChange()
             authorFilter.logDidChange()
-            firstParentLineCache = nil
             #if DEBUG || HISTQ_PERF
             if let snapshot = log.value { Self.checkIndex(snapshot, refs: refs.value) }
             #endif
@@ -1044,9 +989,6 @@ final class RepoSession: Identifiable {
     let authorFilter = GraphAuthorFilter()
     /// The open file's ⌘F search (`DiffSearch`): closed with the file.
     let diffSearch = DiffSearch()
-    /// HEAD's first-parent line in `log`, walked as deep as the menus asked so far (`firstParentLine(past:toMerge:)`);
-    /// dropped with each log snapshot.
-    @ObservationIgnored private var firstParentLineCache: FirstParentLine?
     /// The open diff's first table and the open blame's table, set by their views: the keyboard goes to them when the
     /// tab shows (`WindowModel.focusShownTab`).
     @ObservationIgnored weak var diffTable: NSView?
@@ -2818,11 +2760,12 @@ final class RepoSession: Identifiable {
         }
     }
 
-    /// Parses every page and lays it out, off the main actor, below the WIP and stash rows (the status and the stashes
-    /// are read while git walks the history). `firstPage` gets the first page (laid out) as soon as it is ready.
+    /// Reads the whole log and lays it out, off the main actor, below the WIP and stash rows (the status and the stashes
+    /// are read while git walks the history). `firstPage` gets the first page (laid out) as soon as it is ready; a short
+    /// log comes whole at once.
     /// `filter`: the graph's hidden, soloed and pinned branches; nil = resolve `view` against refs read here. `order`:
     /// the order git lists the commits in.
-    /// Throws `CancellationError` when cancelled (the stream itself ends without an error then).
+    /// Throws `CancellationError` when cancelled.
     @concurrent
     private nonisolated static func readLog(
         _ backend: Backend, cwd: URL, generation: Int, worktrees: [WorktreeInfo], filter: LogFilter?,
@@ -2830,8 +2773,9 @@ final class RepoSession: Identifiable {
         firstPage: @Sendable (LogSnapshot) async -> Void
     ) async throws -> LogSnapshot {
         let env = try await backend.readEnvironment(cwd: cwd)
-        async let status = StatusReader.read(runner: backend.runner, cwd: cwd, env: env)
-        var snapshot = LogSnapshot(generation: generation, order: order, coloring: coloring)
+        let status = Task { try await StatusReader.read(runner: backend.runner, cwd: cwd, env: env) }
+        defer { status.cancel() }
+        var snapshot = LogSnapshot(worktrees: worktrees, generation: generation, order: order)
         if let filter {
             snapshot.filter = filter
         } else {
@@ -2841,39 +2785,20 @@ final class RepoSession: Identifiable {
         let filter = snapshot.filter
         snapshot.isShallow = isShallow(backend)
         // Read first: the log also reads the stashes' bases, which no branch may hold any more (not in solo mode).
-        snapshot.stashes = try await StashWorktreeReader.stashes(runner: backend.runner, cwd: cwd, env: env)
-        let pages = LogReader.pages(
-            runner: backend.runner, cwd: cwd, env: env,
-            alsoFrom: filter.solo.isEmpty ? snapshot.stashes.map(\.base) : [],
-            hidden: filter.hidden.sorted(), solo: filter.solo, order: order)
-        snapshot.worktrees = worktrees
-        snapshot.synthetic = syntheticRows(status: try await status, stashes: snapshot.stashes, worktrees: worktrees)
-        var (layout, top) = beginLayout(&snapshot)
-        var isFirst = true
-        // Appended to in place: the snapshot takes them once they are whole (`LogSnapshot.storage`).
-        var commits: [Commit] = []
-        var rows: [GraphRow] = []
-        var commitIndex: [String: Int] = [:]
-        for try await page in pages {
-            for (offset, commit) in page.enumerated() { commitIndex[commit.hash] = commits.count + offset }
-            commits += page
-            let pageRows = layout.append(page)
-            rows += pageRows
-            snapshot.hung = layout.hung
-            snapshot.lanes = max(snapshot.lanes, lanes(of: pageRows), lanes(of: snapshot.hung.map(\.row)))
-            if isFirst {
-                isFirst = false
+        let stashes = try await StashWorktreeReader.stashes(runner: backend.runner, cwd: cwd, env: env)
+        snapshot.stashes = stashes
+        snapshot.store = try await LogStore.read(
+            runner: backend.runner, cwd: cwd, env: env, alsoFrom: filter.solo.isEmpty ? stashes.map(\.base) : [],
+            hidden: filter.hidden.sorted(), solo: filter.solo, order: order,
+            layout: {
+                try await layout(
+                    status: status, stashes: stashes, worktrees: worktrees, pinned: filter.pinned, coloring: coloring)
+            },
+            firstPage: { [snapshot] store in
                 var first = snapshot
-                first.storage = LogStorage(commits: commits, rows: rows, commitIndex: commitIndex)
+                first.store = store
                 await firstPage(first)
-            }
-        }
-        try Task.checkCancellation()
-        snapshot.storage = LogStorage(commits: commits, rows: rows, commitIndex: commitIndex)
-        snapshot.syntheticRows += top.append(layout.waiting.map { .init(kind: $0.kind, id: $0.id, base: nil) })
-        snapshot.lanes = max(snapshot.lanes, lanes(of: snapshot.syntheticRows))
-        snapshot.isComplete = true
-        snapshot.tips = LogReader.tips(of: snapshot.commits, index: snapshot.commitIndex)
+            })
         // Made shallow while git read the history: the next reload must not trust it.
         snapshot.isShallow = snapshot.isShallow || isShallow(backend)
         return snapshot
@@ -2886,7 +2811,7 @@ final class RepoSession: Identifiable {
     }
 
     /// A top row of the complete `log` (the WIP row; the other worktrees' rows hang) was laid out with a line to a base
-    /// the log does not hold: its line runs to the end until it is laid out again (`beginLayout`).
+    /// the log does not hold: its line runs to the end until it is laid out again (`LogStore.laidOut`).
     private static func hasLineToMissingBase(_ log: LogSnapshot) -> Bool {
         log.syntheticRows.contains { row in
             guard case .synthetic(let synthetic) = row.node else { return false }
@@ -2895,7 +2820,7 @@ final class RepoSession: Identifiable {
     }
 
     /// The log after a reload, from `previous` (a complete snapshot) and only the commits that are new since it
-    /// (`LogReader.newCommits`), with the status and stashes read again, every row laid out again off the main actor.
+    /// (`LogStore.reload`), with the status and stashes read again, every row laid out again off the main actor.
     /// `filter` has `previous`'s hidden branches and no soloed one (the caller checks): the new commits leave out the
     /// same refs, and its pinned tips (which move with their branches) lay the rows out. Nil when the new commits cannot be proven to be the whole difference (a commit of `previous` no longer
     /// reachable, a shallow repo, a graft file or a replace ref): the caller reads the whole log. Throws
@@ -2904,8 +2829,8 @@ final class RepoSession: Identifiable {
     /// `order` is `previous`'s (the caller checks). The result has the same commits as a fresh read, children before
     /// parents, the commits of `previous` in their order. By branch the new ones come on top, not always where git's
     /// `--topo-order` puts them: after a commit on a branch other than the newest one, a fresh read would list that
-    /// branch's whole line first. By date they are merged in by committer date (`LogReader.mergedByDate`), where a
-    /// fresh `--date-order` read puts them unless committer dates are skewed (a child older than its parent) or equal.
+    /// branch's whole line first. By date they are merged in by committer date, where a fresh `--date-order` read puts
+    /// them unless committer dates are skewed (a child older than its parent) or equal.
     @concurrent
     private nonisolated static func readLogIncrementally(
         _ backend: Backend, previous: LogSnapshot, cwd: URL, generation: Int, worktrees: [WorktreeInfo],
@@ -2915,53 +2840,34 @@ final class RepoSession: Identifiable {
         var steps = UITiming.Steps()
         guard previous.isComplete, !previous.isShallow, !isShallow(backend), !hasGrafts(backend) else { return nil }
         let env = if let read { read.env } else { try await backend.readEnvironment(cwd: cwd) }
-        async let status = if let read { read.status } else {
-            try await StatusReader.read(runner: backend.runner, cwd: cwd, env: env)
+        let status = Task {
+            if let read { read.status } else {
+                try await StatusReader.read(runner: backend.runner, cwd: cwd, env: env)
+            }
         }
+        defer { status.cancel() }
         steps.lap("env")
-        var snapshot = LogSnapshot(generation: generation, order: order, coloring: coloring)
-        snapshot.filter = filter
-        snapshot.stashes = if let read { read.stashes } else {
+        let stashes = if let read { read.stashes } else {
             try await StashWorktreeReader.stashes(runner: backend.runner, cwd: cwd, env: env)
         }
         steps.lap("stashes")
-        let tips = previous.tips
-        steps.lap("tips")
-        guard let delta = try await LogReader.newCommits(
-            runner: backend.runner, cwd: cwd, env: env, previousTips: tips,
-            alsoFrom: snapshot.stashes.map(\.base), hidden: filter.hidden.sorted(), order: order),
-            !delta.contains(where: { previous.commitIndex[$0.hash] != nil })
+        guard let store = try await previous.store.reload(
+            runner: backend.runner, cwd: cwd, env: env, alsoFrom: stashes.map(\.base), hidden: filter.hidden.sorted(),
+            order: order,
+            layout: {
+                try await layout(
+                    status: status, stashes: stashes, worktrees: worktrees, pinned: filter.pinned, coloring: coloring)
+            })
         else { return nil }
-        steps.lap("delta")
-        snapshot.tips = LogReader.tips(adding: delta, to: tips)
-        steps.lap("tips")
-        snapshot.worktrees = worktrees
-        snapshot.synthetic = syntheticRows(status: try await status, stashes: snapshot.stashes, worktrees: worktrees)
-        // The status's wait (it runs alongside the steps above) counts with the environment.
-        steps.lap("env")
+        steps.lap("reload")
+        // The first question about the whole log finds the parents of all commits (30 to 100 ms for a million): here,
+        // before anything on the main actor can ask. Without new commits the core has them already.
+        if store.count != previous.store.count { _ = HeadReach(log: store, head: store.commits[0].hash) }
+        steps.lap("parents")
         try Task.checkCancellation()
-        if delta.isEmpty {
-            steps.lap("concat")
-            // Its rows too, until `layOutAll` lays them out again.
-            snapshot.storage = previous.storage
-        } else {
-            let commits = order == .date
-                ? LogReader.mergedByDate(delta, into: previous.commits, index: previous.commitIndex)
-                : delta + previous.commits
-            steps.lap("concat")
-            var commitIndex: [String: Int] = [:]
-            commitIndex.reserveCapacity(commits.count)
-            for (index, commit) in commits.enumerated() { commitIndex[commit.hash] = index }
-            snapshot.storage = LogStorage(commits: commits, rows: [], commitIndex: commitIndex)
-        }
-        steps.lap("index")
-        try Task.checkCancellation()
-        snapshot.isComplete = true
-        layOutAll(&snapshot)
-        steps.lap("layout")
-        snapshot.readSteps = steps.description
-        try Task.checkCancellation()
-        return snapshot
+        return LogSnapshot(
+            store: store, stashes: stashes, worktrees: worktrees, generation: generation, filter: filter, order: order,
+            readSteps: steps.description)
     }
 
     /// Whether the repo is a shallow clone now (`<common dir>/shallow` exists).
@@ -2974,20 +2880,26 @@ final class RepoSession: Identifiable {
         FileManager.default.fileExists(atPath: backend.directories.commonDir.appending(path: "info/grafts").path)
     }
 
-    /// Lays out `snapshot.synthetic`'s WIP row at the top and hangs the other worktrees' rows and its stashes above
-    /// their bases (another worktree's changes sit on its HEAD, not above every commit). Returns the
-    /// layout to feed the commits, and the top rows' layout: the hung rows whose base never came are laid out with it
-    /// once the log is complete, at the top without a line (they open no lane, so the commit rows stay as they are).
-    /// The pinned branches take the leftmost lanes.
-    nonisolated private static func beginLayout(_ snapshot: inout LogSnapshot) -> (layout: GraphLayout, top: GraphLayout) {
-        var layout = GraphLayout(pinned: snapshot.filter.pinned, coloring: snapshot.coloring)
-        snapshot.syntheticRows = layout.append(snapshot.synthetic.filter { $0.kind == .wip }.map { row in
-            isMissingBase(row, in: snapshot) ? GraphSyntheticRow(kind: row.kind, id: row.id, base: nil) : row
-        })
-        snapshot.lanes = lanes(of: snapshot.syntheticRows)
-        let top = layout
-        layout.hang(snapshot.synthetic.filter { $0.kind != .wip })
-        return (layout, top)
+    /// What the graph shows besides the commits, once the `status` is read; a cancel ends that read too.
+    nonisolated private static func layout(
+        status: Task<WorkingStatus, any Error>, stashes: [Stash], worktrees: [WorktreeInfo], pinned: [String],
+        coloring: GraphLayout.Coloring
+    ) async throws -> LogStore.Layout {
+        let status = try await withTaskCancellationHandler { try await status.value } onCancel: { status.cancel() }
+        return layout(
+            of: syntheticRows(status: status, stashes: stashes, worktrees: worktrees), pinned: pinned,
+            coloring: coloring)
+    }
+
+    /// `rows`' WIP row at the top; the other worktrees' rows and the stashes hang above their bases (another worktree's
+    /// changes sit on its HEAD, not above every commit). A hung row whose base never comes is at the top without a line
+    /// once the log is complete. The pinned branches take the leftmost lanes.
+    nonisolated private static func layout(
+        of rows: [GraphSyntheticRow], pinned: [String], coloring: GraphLayout.Coloring
+    ) -> LogStore.Layout {
+        LogStore.Layout(
+            coloring: coloring, pinned: pinned, top: rows.filter { $0.kind == .wip },
+            hung: rows.filter { $0.kind != .wip })
     }
 
     // MARK: Branch visibility
@@ -3227,26 +3139,6 @@ final class RepoSession: Identifiable {
         local.upstream.map { $0.drop { $0 != "/" }.dropFirst() == local.name } ?? false
     }
 
-    /// Lays out `snapshot`'s synthetic rows and all its commits in one go (`beginLayout`); once the log is complete,
-    /// the hung rows whose base is not in it go at the top without a line.
-    nonisolated private static func layOutAll(_ snapshot: inout LogSnapshot) {
-        var (layout, top) = beginLayout(&snapshot)
-        let commits = snapshot.commits
-        snapshot.storage = LogStorage(
-            commits: commits, rows: layout.append(commits), commitIndex: snapshot.commitIndex)
-        snapshot.hung = layout.hung
-        if snapshot.isComplete {
-            snapshot.syntheticRows += top.append(layout.waiting.map { .init(kind: $0.kind, id: $0.id, base: nil) })
-        }
-        snapshot.lanes = max(
-            lanes(of: snapshot.syntheticRows), lanes(of: snapshot.rows), lanes(of: snapshot.hung.map(\.row)))
-    }
-
-    /// The most lanes one of `rows` draws in (`LogSnapshot.lanes`).
-    nonisolated private static func lanes(of rows: [GraphRow]) -> Int {
-        rows.reduce(0) { max($0, $1.width) }
-    }
-
     // MARK: Worktrees
 
     /// The other worktrees whose changes get a graph row, in `git worktree list` order.
@@ -3453,15 +3345,23 @@ final class RepoSession: Identifiable {
             let activity = ProcessInfo.processInfo.beginActivity(
                 options: .userInitiated, reason: "Laying out the commit graph")
             defer { ProcessInfo.processInfo.endActivity(activity) }
-            let snapshot = await Self.relayout(current, worktrees: worktrees, generation: generation)
+            var snapshot: LogSnapshot?
+            do {
+                snapshot = try await Self.relayout(current, worktrees: worktrees, generation: generation)
+            } catch {
+                if !Self.isCancellation(error) {
+                    Self.logger.error("graph layout failed: \(error, privacy: .public)")
+                }
+            }
             guard !Task.isCancelled, let self else { return }
-            log = .loaded(snapshot)
+            if let snapshot { log = .loaded(snapshot) }
             logTask = nil
-            updateBranchMap()
+            if snapshot != nil { updateBranchMap() }
             if syntheticRowsChanged {
                 UITiming.logAgain("synthetic")
                 loadLog(backend)
-            } else {
+            } else if snapshot != nil {
+                // Not after a failure: it would only fail again.
                 updateWorktreeRows(backend)
             }
         }
@@ -3551,7 +3451,7 @@ final class RepoSession: Identifiable {
     @concurrent
     private nonisolated static func headReach(_ log: LogSnapshot, head: String?) async -> (HeadReach, Double) {
         let start = DispatchTime.now().uptimeNanoseconds
-        let reach = HeadReach(commits: log.commits, index: log.commitIndex, head: head)
+        let reach = HeadReach(log: log.store, head: head)
         return (reach, Double(DispatchTime.now().uptimeNanoseconds &- start) / 1_000_000)
     }
 
@@ -3559,7 +3459,7 @@ final class RepoSession: Identifiable {
     private nonisolated static func worktreeMasks(_ log: LogSnapshot, tips: [String?]) async -> [UInt64] {
         // The last tip is this worktree's HEAD: without another worktree's, nothing fades.
         guard tips.dropLast().contains(where: { $0 != nil }) else { return [] }
-        return WorktreeReach.masks(commits: log.commits, index: log.commitIndex, tips: tips)
+        return WorktreeReach.masks(log: log.store, tips: tips)
     }
 
     /// `BranchAttribution.claims` of `log` and `refs`, with how long it took (ms).
@@ -3568,21 +3468,23 @@ final class RepoSession: Identifiable {
         -> ([String], [Int32], Double)
     {
         let start = DispatchTime.now().uptimeNanoseconds
-        let (names, claims) = BranchAttribution.claims(commits: log.commits, refs: refs, index: log.commitIndex)
+        let (names, claims) = BranchAttribution.claims(log: log.store, refs: refs)
         return (names, claims, Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000)
     }
 
     /// `log` with `worktrees`' rows in place of its own (after the WIP row, before the stashes), every row laid out again.
     @concurrent
-    private nonisolated static func relayout(_ log: LogSnapshot, worktrees: [WorktreeInfo], generation: Int) async
-        -> LogSnapshot
-    {
+    private nonisolated static func relayout(
+        _ log: LogSnapshot, worktrees: [WorktreeInfo], generation: Int
+    ) async throws -> LogSnapshot {
         var snapshot = log
         snapshot.generation = generation
         snapshot.worktrees = worktrees
-        snapshot.synthetic = log.synthetic.filter { $0.kind == .wip } + worktreeRows(worktrees)
-            + log.synthetic.filter { $0.kind == .stash }
-        layOutAll(&snapshot)
+        let synthetic = log.synthetic
+        let rows = synthetic.filter { $0.kind == .wip } + worktreeRows(worktrees)
+            + synthetic.filter { $0.kind == .stash }
+        snapshot.store = try await log.store.laidOut(
+            layout(of: rows, pinned: log.filter.pinned, coloring: log.coloring))
         return snapshot
     }
 
@@ -4295,15 +4197,16 @@ final class RepoSession: Identifiable {
                 + refs.remoteBranches.map(\.commit) + refs.tags.compactMap(\.commit)
         } ?? []
         Task.detached(priority: .utility) {
-            let commits = snapshot.commits
-            let step = max((commits.count + 1999) / 2000, 1)
-            for index in stride(from: 0, to: commits.count, by: step)
-            where snapshot.commitIndex[commits[index].hash] != index {
-                UITiming.indexDesync(commits[index].hash)
+            let store = snapshot.store
+            let step = max((store.count + 1999) / 2000, 1)
+            let sampled = Array(stride(from: 0, to: store.count, by: step))
+            let hashes = store.hashes(at: sampled)
+            for (hash, (index, found)) in zip(hashes, zip(sampled, store.indices(of: hashes))) where found != index {
+                UITiming.indexDesync(hash)
             }
-            for tip in Set(tips) {
-                guard let index = snapshot.commitIndex[tip] else { continue }
-                if !commits.indices.contains(index) || commits[index].hash != tip { UITiming.indexDesync(tip) }
+            let known = zip(tips, store.indices(of: tips)).filter { $1 != nil }
+            for ((tip, _), hash) in zip(known, store.hashes(at: known.compactMap(\.1))) where hash != tip {
+                UITiming.indexDesync(tip)
             }
         }
     }
@@ -5210,20 +5113,20 @@ final class RepoSession: Identifiable {
     /// Catch Up From Here: every commit above `hash` in the log shown now. The index is looked up at the click, so a
     /// log reload while the menu was open never shifts the range.
     func openCatchUp(above hash: String) {
-        guard let index = log.value?.commitIndex[hash] else { return }
-        openCatchUp(candidates: Array(0..<index))
+        guard let index = log.value?.commitIndex[hash], index > 0 else { return }
+        openCatchUp(candidates: .first(index))
     }
 
     /// Catch Up on these commits (the selection): the ones found in the log shown now.
     func openCatchUp(commits hashes: [String]) {
-        guard let commitIndex = log.value?.commitIndex else { return }
-        openCatchUp(candidates: hashes.compactMap { commitIndex[$0] }.sorted())
+        let rows = log.value?.store.indices(of: hashes).compactMap(\.self) ?? []
+        guard !rows.isEmpty else { return }
+        openCatchUp(candidates: .rows(rows))
     }
 
-    /// Catch Up's click: the sheet opens in this call on the log and refs shown now; `candidates` are indices into
-    /// `log.commits`. Nothing happens before the log loaded or without candidates.
-    private func openCatchUp(candidates: [Int]) {
-        guard let log = log.value, !candidates.isEmpty else { return }
+    /// Catch Up's click: the sheet opens in this call on the log and refs shown now, where `candidates` are.
+    private func openCatchUp(candidates: CatchUp.Candidates) {
+        guard let log = log.value else { return }
         closeCatchUp()
         UITiming.select("ai catch-up")
         catchUp = CatchUpRequest(log: log, refs: refs.value, candidates: candidates, session: self)
@@ -5748,20 +5651,18 @@ final class RepoSession: Identifiable {
         run(.redo, title: availability.toolTip, key: .redo)
     }
 
-    /// HEAD's first-parent line in the loaded log (`FirstParentLine`), walked on past `commits[index]` (only to the
-    /// first merge with `toMerge`): the commits an interactive rebase can start at or squash (`RebaseTodo` refuses
-    /// merges in the range). Kept per log snapshot and HEAD, so the questions of one menu walk it once.
-    private func firstParentLine(past index: Int, toMerge: Bool = false) -> FirstParentLine? {
-        guard let head = refs.value?.head.commit, let log = log.value else { return nil }
-        if firstParentLineCache?.head != head { firstParentLineCache = FirstParentLine(head: head) }
-        firstParentLineCache?.walk(past: index, toMerge: toMerge, commits: log.commits, commitIndex: log.commitIndex)
-        return firstParentLineCache
+    /// Where commits of the loaded log lie from HEAD's first-parent line (`FirstParentLine`), which is walked down to the
+    /// lowest of them (only to the first merge with `toMerge`): the commits an interactive rebase can start at or squash
+    /// (`RebaseTodo` refuses merges in the range). The log keeps the line, so the questions of one menu walk it once.
+    private func placesOnHead(_ indices: [Int], in log: LogSnapshot, toMerge: Bool = false) -> [FirstParentLine.Place] {
+        guard let head = refs.value?.head.commit else { return [] }
+        return FirstParentLine.places(of: indices, head: head, in: log.store, toMerge: toMerge)
     }
 
     /// Why "Interactive Rebase from Here" cannot start at `commit` (its menu item's tooltip); nil when it can.
     func rebaseUnavailableReason(from commit: String) -> String? {
         if repoState?.isOperationInProgress == true { return UndoError.operationInProgress.message }
-        let place = log.value?.commitIndex[commit].flatMap { firstParentLine(past: $0)?.place(of: $0) }
+        let place = log.value.flatMap { log in log.commitIndex[commit].flatMap { placesOnHead([$0], in: log).first } }
         if case .line? = place { return nil }
         if place == .pastMerge { return "A merge lies between this commit and HEAD; an interactive rebase would flatten it." }
         return "This commit is not on the current branch."
@@ -5775,10 +5676,10 @@ final class RepoSession: Identifiable {
         }
         guard selected.count >= 2 else { return (selected, RebaseTodoError.selectionTooSmall.message) }
         if repoState?.isOperationInProgress == true { return (selected, UndoError.operationInProgress.message) }
-        let commitIndex = log.value?.commitIndex ?? [:]
-        let indices = selected.compactMap { commitIndex[$0] }
-        let line = indices.max().flatMap { firstParentLine(past: $0, toMerge: true) }
-        let positions = indices.compactMap { line?.linePosition(of: $0) }
+        let places = log.value.map { log in
+            placesOnHead(log.store.indices(of: selected).compactMap(\.self), in: log, toMerge: true)
+        } ?? []
+        let positions = places.compactMap { if case .line(let position) = $0 { position } else { nil } }
         guard positions.count == selected.count, let low = positions.min(), let high = positions.max(),
               high - low + 1 == selected.count
         else { return (selected, RebaseTodoError.nonContiguousSelection.message) }
@@ -5995,8 +5896,8 @@ final class RepoSession: Identifiable {
         }
         // Lets the launch's last frames go by, so the first select is not timed against them.
         try? await Task.sleep(for: .milliseconds(500))
-        let commits = log.value?.commits ?? []
-        let hashes = stride(from: 0, to: commits.count, by: step).prefix(count).map { commits[$0].hash }
+        let store = log.value?.store ?? .empty
+        let hashes = store.hashes(at: stride(from: 0, to: store.count, by: step).prefix(count))
         UITiming.walk("start \(hashes.count) every \(interval) ms" + (step > 1 ? " stride \(step)" : "")
             + (walksWIP ? " wip" : ""))
         for hash in step > 1 ? hashes : hashes + hashes.dropLast().reversed() {

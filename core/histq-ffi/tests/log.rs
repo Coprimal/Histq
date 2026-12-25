@@ -1231,6 +1231,357 @@ mod unix {
         assert_eq!(error_of(&released, &[]), NO_HANDLE);
     }
 
+    // MARK: - Many commits at once
+
+    /// The kind of an op's final event, its JSON and its bytes.
+    fn ask_op(request: &Value, bytes: &[u8]) -> (i32, String, Vec<u8>) {
+        let probe = Probe::default().leak();
+        start_op(&request.to_string(), bytes, probe);
+        let (kind, json) = probe.end();
+        let events = probe.events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        (kind, json, events[0].bytes.clone())
+    }
+
+    fn u64s(numbers: &[u64]) -> Vec<u8> {
+        numbers.iter().flat_map(|it| it.to_le_bytes()).collect()
+    }
+
+    /// `AUTHOR_NAMES`.
+    fn pack_authors(authors: &[[&str; 2]]) -> Vec<u8> {
+        let texts = authors.iter().flatten();
+        let texts = texts.map(|text| [&u32s([text.len() as u32]), text.as_bytes()].concat());
+        texts.collect::<Vec<_>>().concat()
+    }
+
+    /// Six commits and their hashes: 0, 1 and 2 are on one line, 1 and 3 on another, and both start at 4, above 5.
+    fn small_store(name: &str) -> (u64, Vec<String>) {
+        let folder = TempFolder::new(name);
+        let file = folder.0.join("log");
+        let hashes: Vec<_> = (0..6).map(|row| hash_of(&format!("small {row}"))).collect();
+        let parents = [&[2][..], &[3], &[4], &[4], &[5], &[]];
+        let authors = [
+            "Ada\x1fa@b",
+            "Zo\u{eb}\x1f",
+            "Ada\x1fa@b",
+            "Ada\x1fe@x",
+            "\x1f",
+            "Zo\u{eb}\x1f",
+        ];
+        let records = (0..6).map(|row| {
+            let parents = join(parents[row].iter().map(|&row: &usize| &hashes[row]), " ");
+            let (hash, author) = (&hashes[row], authors[row]);
+            format!("{hash}\x1f{parents}\x1f1\x1f1\x1f{author}\x1f\x1f\x1f\x1f\0")
+        });
+        fs::write(&file, join(records, "")).unwrap();
+        let layout = json!({"coloring": "branch"});
+        let (store, _) = read_store(&listing(&file), &json!({"order": "date"}), &layout);
+        (store, hashes)
+    }
+
+    #[test]
+    fn the_authors_and_their_commits_keep_their_layout() {
+        let (store, _) = small_store("authors");
+        let all = ask_op(&json!({"log.authors": {"handle": store}}), &[]);
+        // Four authors, so the texts start at 4 + 4 * 20.
+        let expected = [
+            u32s([4]),
+            u32s([84, 3, 87, 3, 2]),
+            u32s([90, 4, 94, 0, 2]),
+            u32s([94, 3, 97, 3, 1]),
+            u32s([100, 0, 100, 0, 1]),
+            "Adaa@bZo\u{eb}Adae@x".into(),
+        ];
+        assert_eq!(all, (1, String::new(), expected.concat()));
+        // Row 4, then twice row 1, and what is no row; behind a byte that is not theirs.
+        let request = json!({"log.authors": {"handle": store, "candidates": {"rows": [1, 28]}}});
+        let rows = [vec![9], i32s([4, 1, -1, 6, 1, i32::MAX, i32::MIN])].concat();
+        let expected = [
+            u32s([2]),
+            u32s([44, 4, 48, 0, 1]),
+            u32s([48, 0, 48, 0, 1]),
+            "Zo\u{eb}".into(),
+        ];
+        assert_eq!(ask_op(&request, &rows).2, expected.concat());
+        for (candidates, count) in [
+            (json!({"first": 0}), 0),
+            (json!({"first": 2}), 2),
+            (json!({"first": u64::MAX}), 4),
+            (json!({"rows": [0, 0]}), 0),
+        ] {
+            let request = json!({"log.authors": {"handle": store, "candidates": candidates}});
+            let (kind, _, bytes) = ask_op(&request, &[]);
+            assert_eq!((kind, u32_at(&bytes, 0)), (1, count), "{request}");
+        }
+
+        for (authors, count, word) in [
+            (&[["Ada", "a@b"], ["Zo\u{eb}", ""]][..], 4, 0b10_0111),
+            (&[["", ""], ["Ada", "a@B"], ["", ""]], 1, 0b01_0000),
+            (&[["Zoe\u{308}", ""]], 0, 0),
+            (&[], 0, 0),
+        ] {
+            let bytes = pack_authors(authors);
+            let request = json!({"log.rows_by": {"handle": store, "authors": [0, bytes.len()]}});
+            let expected = (1, format!(r#"{{"count":{count}}}"#), u64s(&[word]));
+            assert_eq!(ask_op(&request, &bytes), expected, "{authors:?}");
+        }
+        hc_release(store);
+    }
+
+    #[test]
+    fn a_catch_up_keeps_its_layout() {
+        let (store, hashes) = small_store("catch-up");
+        let missing = "0".repeat(40);
+        // 70 tips, which need two words; the others are the root's, below the candidates, or not in the log.
+        let mut tips = vec![&hashes[5]; 70];
+        (tips[3], tips[4], tips[66]) = (&hashes[2], &missing, &hashes[1]);
+        let mut fields =
+            json!({"handle": store, "candidates": {"first": 4}, "tips": tips, "cap": 3});
+        let picked =
+            |total: usize, picked: usize| format!(r#"{{"total":{total},"picked":{picked}}}"#);
+        let (_, json, bytes) = ask_op(&json!({"log.catch_up": fields}), &[]);
+        assert_eq!(json, picked(4, 3));
+        let expected = [
+            u64s(&[1 << 3, 1 << 2]),
+            // No branch has commit 0.
+            u64s(&[0, 0]),
+            u64s(&[0, 1 << 2]),
+            u64s(&[1 << 3, 0]),
+            i32s([0, 1, 2]),
+        ];
+        assert_eq!(bytes, expected.concat());
+
+        // One of the two that reach something, and one author; the rows as a list.
+        fields["checked"] = json!([66, 66, 0]);
+        let authors = pack_authors(&[["Ada", "e@x"], ["Ada", "a@b"]]);
+        let rows = i32s([3, 2, 0, 3, 99, -1]);
+        fields["candidates"] = json!({"rows": [authors.len(), rows.len()]});
+        fields["authors"] = json!([0, authors.len()]);
+        let bytes = [&authors[..], &rows].concat();
+        let expected = [u64s(&[1 << 3, 1 << 2]), u64s(&[0, 1 << 2]), i32s([3])];
+        let expected = (1, picked(1, 1), expected.concat());
+        assert_eq!(ask_op(&json!({"log.catch_up": fields}), &bytes), expected);
+
+        // Without tips, candidates or a cap there is less to say.
+        for (candidates, tips, cap, total, expected) in [
+            (4, &tips[..0], 9, 4, i32s([0, 1, 2, 3])),
+            (0, &tips[..1], 9, 0, u64s(&[0])),
+            (6, &tips[..1], 0, 6, u64s(&[1])),
+        ] {
+            let request = json!({"log.catch_up": {"handle": store,
+                "candidates": {"first": candidates}, "tips": tips, "cap": cap}});
+            let expected = (1, picked(total, total.min(cap)), expected);
+            assert_eq!(ask_op(&request, &[]), expected);
+        }
+        hc_release(store);
+    }
+
+    #[test]
+    fn many_rows_and_hashes_are_looked_up_at_once() {
+        let folder = TempFolder::new("lookups");
+        let file = folder.0.join("log");
+        fs::write(&file, records(9_000)).unwrap();
+        let layout = json!({"coloring": "branch"});
+        let (store, count) = read_store(&listing(&file), &json!({"order": "date"}), &layout);
+        let commits = commits_at(store, 0, count as u64);
+        let raw = |rows: &[usize]| -> Vec<u8> {
+            let hashes = rows.iter().map(|&row| commits[row].hashes[0].as_bytes());
+            let digits = hashes.flat_map(|hash| hash.as_chunks::<2>().0);
+            let bytes = digits.map(|it| u8::from_str_radix(str::from_utf8(it).unwrap(), 16));
+            bytes.collect::<Result<_, _>>().unwrap()
+        };
+        let all: Vec<_> = (0..count).collect();
+        let twenty = r#"{"hash_len":20}"#.to_owned();
+        // Across chunks, over the end, behind it, and nothing.
+        for (first, length, rows) in [
+            (0, count as u64, 0..count),
+            (499, 2, 499..501),
+            (8_999, u64::MAX, 8_999..9_000),
+            (u64::MAX, u64::MAX, 0..0),
+            (3, 0, 0..0),
+        ] {
+            let range = json!({"first": first, "count": length});
+            let request = json!({"log.hashes_at": {"handle": store, "range": range}});
+            let expected = (0, twenty.clone(), raw(&all[rows]));
+            assert_eq!(call_core(&request, &[]), expected, "{range}");
+        }
+        let request = json!({"log.hashes_at": {"handle": store}});
+        let rows = [8_999, 0, 499, 500, 500];
+        let bytes = i32s(rows.map(|row| row as i32));
+        assert_eq!(call_core(&request, &bytes), (0, twenty, raw(&rows)));
+        for wrong in [&[-1][..], &[9_000], &[1, i32::MIN], &[i32::MAX]] {
+            let bytes = i32s(wrong.iter().copied());
+            assert_eq!(error_of(&request, &bytes), invalid("bytes"), "{wrong:?}");
+        }
+        assert_eq!(error_of(&request, &[0; 5]), invalid("bytes"));
+
+        let find_all =
+            |length: usize| json!({"log.find_all": {"handle": store, "hash_len": length}});
+        let every = bytes_of(&find_all(20), &raw(&all));
+        assert_eq!(every, i32s(0..count as i32));
+        let some = [&raw(&rows)[..], &[7; 20], &raw(&[1])].concat();
+        let found = [8_999, 0, 499, 500, 500, -1, 1];
+        assert_eq!(bytes_of(&find_all(20), &some), i32s(found));
+        // A SHA-256 repository's hashes are not in this one.
+        assert_eq!(bytes_of(&find_all(32), &[0; 64]), i32s([-1, -1]));
+        assert!(bytes_of(&find_all(20), &[]).is_empty());
+        assert_eq!(error_of(&find_all(20), &[0; 39]), invalid("bytes"));
+        for length in [0, 19, 40, usize::MAX] {
+            assert_eq!(error_of(&find_all(length), &[]), invalid("hash_len"));
+        }
+        hc_release(store);
+    }
+
+    /// Damaged bytes, spans and fields of the ops above.
+    #[test]
+    fn a_wrong_question_is_an_error() {
+        let (store, hashes) = small_store("wrong-questions");
+        let pair = pack_authors(&[["Ada", "a@b"]]);
+        let not_utf8 = [u32s([1]), vec![0xFF], u32s([0])].concat();
+        let too_long = [u32s([u32::MAX]), vec![0; 8]].concat();
+        let odd = i32s([1, 2]);
+        let huge = json!([u64::MAX, u64::MAX]);
+        let ask = |name: &str, fields: Value, bytes: &[u8]| {
+            let mut all = json!({"handle": store});
+            if name == "log.catch_up" {
+                all = json!({"handle": store, "candidates": {"first": 1}, "tips": [], "cap": 1});
+            }
+            for (field, value) in fields.as_object().unwrap() {
+                all[field] = value.clone();
+            }
+            let (kind, json, bytes) = ask_op(&json!({ name: all }), bytes);
+            assert_eq!((kind, bytes.len()), (2, 0), "{name} {fields}");
+            json
+        };
+        for name in ["log.authors", "log.catch_up"] {
+            for span in [json!([0, 7]), json!([0, 9]), json!([9, 0]), huge.clone()] {
+                let fields = json!({"candidates": {"rows": span}});
+                assert_eq!(ask(name, fields, &odd), invalid("bytes"), "{name} {span}");
+            }
+        }
+        for name in ["log.rows_by", "log.catch_up"] {
+            for bytes in [
+                &not_utf8,
+                &too_long,
+                &pair[..5].to_vec(),
+                &pair[..7].to_vec(),
+            ] {
+                let fields = json!({"authors": [0, bytes.len()]});
+                assert_eq!(ask(name, fields, bytes), invalid("bytes"), "{name}");
+            }
+            let fields = json!({"authors": huge});
+            assert_eq!(ask(name, fields, &pair), invalid("bytes"));
+        }
+        for tip in ["", "abc", &hashes[0].to_uppercase(), &hashes[0][1..]] {
+            let fields = json!({"tips": [hashes[0], tip]});
+            assert_eq!(ask("log.catch_up", fields, &[]), invalid("tips"), "{tip}");
+        }
+        for checked in [1, usize::MAX] {
+            let fields = json!({"tips": [hashes[0]], "checked": [checked]});
+            assert_eq!(ask("log.catch_up", fields, &[]), invalid("checked"));
+        }
+        for (name, fields) in [
+            ("log.authors", json!({"candidates": {"first": -1}})),
+            ("log.authors", json!({"candidates": {"last": 1}})),
+            (
+                "log.authors",
+                json!({"candidates": {"first": 1, "rows": [0, 0]}}),
+            ),
+            ("log.authors", json!({"tips": []})),
+            ("log.rows_by", json!({})),
+            ("log.catch_up", json!({"candidates": null})),
+            ("log.catch_up", json!({"checked": [-1]})),
+            ("log.catch_up", json!({"cap": -1})),
+            ("log.catch_up", json!({"tips": [null]})),
+        ] {
+            let error = ask(name, fields, &[]);
+            assert!(error.starts_with(r#"{"kind":"invalid_message""#), "{error}");
+        }
+
+        let with = |handle: u64| {
+            let catch_up =
+                json!({"handle": handle, "candidates": {"first": 1}, "tips": [], "cap": 1});
+            let ops = [
+                json!({"log.authors": {"handle": handle}}),
+                json!({"log.rows_by": {"handle": handle, "authors": [0, 0]}}),
+                json!({"log.catch_up": catch_up}),
+                json!({"search.add_log": {"handle": handle, "log": store}}),
+            ];
+            let calls = [
+                json!({"log.hashes_at": {"handle": handle}}),
+                json!({"log.find_all": {"handle": handle, "hash_len": 20}}),
+            ];
+            (ops, calls)
+        };
+        let graph = new_graph("branch", &[]);
+        for handle in [graph, store] {
+            if handle == store {
+                hc_release(store);
+            }
+            let (ops, calls) = with(handle);
+            for request in ops {
+                let expected = (2, NO_HANDLE.to_owned(), Vec::new());
+                assert_eq!(ask_op(&request, &[]), expected, "{request}");
+            }
+            for request in calls {
+                assert_eq!(error_of(&request, &[]), NO_HANDLE, "{request}");
+            }
+        }
+        hc_release(graph);
+    }
+
+    /// The op finds what the call does; a cancelled one ends as one or the other, and adds all commits or none.
+    #[test]
+    fn a_log_is_added_to_a_search_by_an_op() {
+        let folder = TempFolder::new("search-op");
+        let file = folder.0.join("log");
+        fs::write(&file, records(9_000)).unwrap();
+        let layout = json!({"coloring": "branch"});
+        let (store, _) = read_store(&listing(&file), &json!({"order": "date"}), &layout);
+        for (limit, len, truncated) in [(None, 9_000, false), (Some(1000), 76, true)] {
+            let new = json!({"search.new": {"rules": "canonical", "limit": limit}});
+            let [by_op, by_call] = [(); 2].map(|()| json_of(&new)["handle"].as_u64().unwrap());
+            let add = |search: u64| json!({"search.add_log": {"handle": search, "log": store}});
+            let (kind, json, bytes) = ask_op(&add(by_op), &[]);
+            assert_eq!((kind, bytes.len()), (1, 0));
+            let (status, reply, _) = call_core(&add(by_call), &[]);
+            assert_eq!((status, &reply), (0, &json));
+            let added = format!(r#"{{"len":{len},"truncated":{truncated}}}"#);
+            assert_eq!(json, added);
+            let found = [by_op, by_call].map(|search| {
+                let find = json!({"search.find": {"handle": search, "query": "no. 89"}});
+                bytes_of(&find, &[])
+            });
+            assert_eq!(found[0], found[1]);
+            hc_release(by_op);
+            hc_release(by_call);
+        }
+
+        for step in 0..20 {
+            let new = json!({"search.new": {"rules": "canonical"}});
+            let search = json_of(&new)["handle"].as_u64().unwrap();
+            let probe = Probe::default().leak();
+            let request = json!({"search.add_log": {"handle": search, "log": store}});
+            let op = start_op(&request.to_string(), &[], probe);
+            thread::sleep(Duration::from_micros(step * 100));
+            hc_cancel(op);
+            let find = json!({"search.find": {"handle": search, "query": "b"}});
+            let found = match probe.end() {
+                (1, json) => {
+                    assert_eq!(json, r#"{"len":9000,"truncated":false}"#);
+                    9_000
+                }
+                end => {
+                    assert_eq!(end, (2, CANCELLED.into()));
+                    0
+                }
+            };
+            assert_eq!(bytes_of(&find, &[]).len(), found * 4);
+            hc_release(search);
+        }
+        hc_release(store);
+    }
+
     /// The bytes themselves, as Swift and C# read them.
     #[test]
     fn the_commits_keep_their_layout() {
@@ -1583,6 +1934,13 @@ mod unix {
         result
     }
 
+    /// Of a call whose JSON says something, too.
+    fn reply_bytes(request: &Value, bytes: &[u8]) -> Vec<u8> {
+        let (status, _, bytes) = call_core(request, bytes);
+        assert_eq!(status, 0);
+        bytes
+    }
+
     #[test]
     #[ignore = "a benchmark: needs HISTQ_BIG_FIXTURE and a release build"]
     fn graph_benchmark() {
@@ -1652,5 +2010,33 @@ mod unix {
         timed("hc_log_rows, 60 rows", || {
             read_rows(store, count as u64 / 2, 60).unwrap()
         });
+
+        let range = json!({"first": 0, "count": count});
+        let request = json!({"log.hashes_at": {"handle": store, "range": range}});
+        let hashes = timed("log.hashes_at, all in a range", || {
+            reply_bytes(&request, &[])
+        });
+        let rows = i32s(0..count as i32);
+        let request = json!({"log.hashes_at": {"handle": store}});
+        let listed = timed("log.hashes_at, all in a list", || {
+            reply_bytes(&request, &rows)
+        });
+        assert!(listed == hashes);
+        let request = json!({"log.find_all": {"handle": store, "hash_len": 20}});
+        let found = timed("log.find_all, all", || bytes_of(&request, &hashes));
+        assert!(found == rows);
+
+        let candidates = json!({"first": count});
+        let tips = vec![head; 100];
+        let catch_up = json!({"handle": store, "candidates": candidates, "tips": tips, "cap": 400});
+        let search = json_of(&json!({"search.new": {"rules": "canonical"}}));
+        for request in [
+            json!({"log.authors": {"handle": store}}),
+            json!({"log.catch_up": catch_up}),
+            json!({"search.add_log": {"handle": search["handle"], "log": store}}),
+        ] {
+            let name = request.as_object().unwrap().keys().next().unwrap().clone();
+            assert_eq!(timed(&name, || ask_op(&request, &[])).0, 1);
+        }
     }
 }

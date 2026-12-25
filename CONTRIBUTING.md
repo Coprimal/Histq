@@ -342,11 +342,9 @@ The lines they read (`timing.log`, ms):
   history and a blame stream: `first` is the history's first page or the blame's lines with empty gutters, `done` the
   stream's end; a refused blame and the reflog: `first` = `done`).
 - `menu-built <row|badge|sidebar> <ms>` (`sidebar`: a sidebar ref's menu, built when it opens), `shift-range <ms>` (later words are `key=value` extras), `restore-scroll <ms>
-  misses=<n>` (the anchor lookups that missed the log's index), `find-index <ms>` (the find bar's main-actor part) and
+  misses=<n>` (the anchor lookups of a commit the log does not have), `find-index <ms>` (the find bar's main-actor part) and
   `find-index-build <commits> <ms>` (its build off the main actor), `scroll-page <ms> rows=<n>` (the cells one scroll
   step made).
-- `log-freed <commits> <ms>`: an old log storage let go off the main thread (a storage whose commits a newer one
-  shares logs its full count too, though only its rows are freed).
 - `index-desync <hash>`: a published log's `commitIndex` maps a sampled commit (or a ref tip) to another commit, or
   misses it; nothing when consistent.
 - `row-draw <diff|blame> <ms> len=<chars>`: a diff or blame row over 10,000 characters built and drawn.
@@ -479,9 +477,8 @@ timings. In a state-dir run, Debug builds append `<ms since launch> <event> <det
 - `open`, `select`, `placeholder`, `spinner` (only when a load takes over about 150 ms) and `content` (for every
   select; `content log-complete <n>` when the whole history is laid out; `content branch-map <commits> <ms>` when the
   faded branch labels are computed, `content branch-map cancelled <ms>` when a newer one replaced them; `content
-  log-reload incremental <new commits> <ms> env=<ms> stashes=<ms> tips=<ms> delta=<ms> concat=<ms> index=<ms>
-  layout=<ms>` (the read's steps, the status's wait counted in `env`) or `content log-reload full <ms>` when a change
-  reloads the log).
+  log-reload incremental <new commits> <ms> env=<ms> stashes=<ms> reload=<ms> parents=<ms>` (the read's steps; the
+  status's wait counts in `reload`) or `content log-reload full <ms>` when a change reloads the log).
 - Log reloads: `log-start <generation> incremental|full` when a log load starts; `log-again synthetic|worktree` when a
   finished load starts another load or a worktree-row layout; `log-publish <ms>` for the main-actor work after a load;
   `branch-map-start <log generation>` when a branch attribution starts; `refresh-read <ms>` when a refresh has read

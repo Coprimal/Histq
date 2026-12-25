@@ -37,6 +37,10 @@ final class GraphAuthorFilter {
 
     private typealias LogKey = GraphSearch.LogKey
 
+    /// The names and emails of a log snapshot's commits, asked for once for its list and its marks. Who of them are one
+    /// author `AvatarStore.identity` says.
+    @ObservationIgnored private var pairs: (key: LogKey, task: Task<[LogStore.Author], any Error>)?
+
     /// The log snapshot `dimming` was (or is being) computed for.
     @ObservationIgnored private var marked: LogKey?
     @ObservationIgnored private var markTask: Task<Void, Never>?
@@ -104,8 +108,10 @@ final class GraphAuthorFilter {
         listed = key
         listTask?.cancel()
         dropAuthors()
+        let pairs = pairs(of: log)
         listTask = Task.detached(priority: .userInitiated) { [weak self] in
-            guard let list = Self.authors(of: log.commits) else { return }
+            guard let pairs = try? await pairs.value, !Task.isCancelled else { return }
+            let list = Self.authors(of: pairs)
             let byID = Dictionary(list.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
             await self?.adopt(list, byID: byID, key: key)
         }
@@ -116,6 +122,10 @@ final class GraphAuthorFilter {
     func logDidChange() {
         guard let log = session?.log.value else { return }
         let key = LogKey(log)
+        if let pairs, pairs.key != key {
+            pairs.task.cancel()
+            Self.release(self.pairs.take()?.task)
+        }
         if key != listed {
             if listed != nil {
                 listed = nil
@@ -130,6 +140,16 @@ final class GraphAuthorFilter {
 
     // MARK: Building
 
+    /// `log`'s `pairs`, being asked for or there already.
+    private func pairs(of log: LogSnapshot) -> Task<[LogStore.Author], any Error> {
+        let key = LogKey(log)
+        if let pairs, pairs.key == key { return pairs.task }
+        pairs?.task.cancel()
+        let task = Task.detached(priority: .userInitiated) { try await log.store.authors() }
+        pairs = (key, task)
+        return task
+    }
+
     /// Marks the author's commits in the session's log off the main actor, cancelling the marking before it. The
     /// current dimming stays until the new one lands.
     private func mark() {
@@ -140,22 +160,16 @@ final class GraphAuthorFilter {
         let generation = generation
         let key = LogKey(log)
         marked = key
+        let pairs = pairs(of: log)
         markTask = Task.detached(priority: .userInitiated) { [weak self] in
-            guard let matched = Self.matched(log.commits, id: id) else { return }
+            // Fails only when cancelled.
+            guard let pairs = try? await pairs.value,
+                  let matched = try? await log.store.rows(by: pairs.filter {
+                      AvatarStore.identity(email: $0.email, name: $0.name) == id
+                  })
+            else { return }
             await self?.adopt(matched, key: key, generation: generation)
         }
-    }
-
-    /// `matched[i]`: `commits[i]` is by the author `id`; nil when cancelled.
-    private nonisolated static func matched(_ commits: [Commit], id: String) -> [Bool]? {
-        var bitmap = [Bool](repeating: false, count: commits.count)
-        for index in commits.indices {
-            if index & 0xFFFF == 0, Task.isCancelled { return nil }
-            let commit = commits[index]
-            guard AvatarStore.identity(email: commit.authorEmail, name: commit.authorName) == id else { continue }
-            bitmap[index] = true
-        }
-        return bitmap
     }
 
     private func adopt(_ matched: [Bool], key: LogKey, generation: Int) {
@@ -167,17 +181,14 @@ final class GraphAuthorFilter {
         Self.release(old)
     }
 
-    /// The commits' authors, most commits first, then by name; nil when cancelled.
-    private nonisolated static func authors(of commits: [Commit]) -> [GraphAuthor]? {
+    /// The authors of `pairs` (newest commit first), most commits first, then by name.
+    private nonisolated static func authors(of pairs: [LogStore.Author]) -> [GraphAuthor] {
         var tallies: [String: (email: String, count: Int, names: [String: Int])] = [:]
-        for index in commits.indices {
-            if index & 0xFFFF == 0, Task.isCancelled { return nil }
-            let commit = commits[index]
-            let id = AvatarStore.identity(email: commit.authorEmail, name: commit.authorName)
-            tallies[id, default: (commit.authorEmail, 0, [:])].count += 1
-            tallies[id]?.names[commit.authorName, default: 0] += 1
+        for pair in pairs {
+            let id = AvatarStore.identity(email: pair.email, name: pair.name)
+            tallies[id, default: (pair.email, 0, [:])].count += pair.count
+            tallies[id]?.names[pair.name, default: 0] += pair.count
         }
-        guard !Task.isCancelled else { return nil }
         let list = tallies.map { id, tally in
             let name = tally.names.max { $0.value < $1.value || ($0.value == $1.value && $0.key > $1.key) }?.key ?? ""
             return GraphAuthor(id: id, name: name, email: tally.email, count: tally.count)

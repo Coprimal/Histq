@@ -412,11 +412,10 @@ private struct SelectedRowsCard: View {
         }
     }
 
-    /// Catch Up on the selected commits (`aiSelection` found in the loaded log, 2 at least): the sheet opens in the
-    /// click. Hidden with AI features off; disabled with the set-up hint until AI is ready (`AIHookButton`).
+    /// Catch Up on the selected commits (`catchUpSelection`, 2 at least): the sheet opens in the click. Hidden with AI
+    /// features off; disabled with the set-up hint until AI is ready (`AIHookButton`).
     @ViewBuilder private var catchUpButton: some View {
-        let commitIndex = session.log.value?.commitIndex
-        let found = commitIndex.map { index in session.aiSelection.filter { index[$0] != nil } } ?? []
+        let found = session.catchUpSelection
         if found.count >= 2 {
             AIHookButton(title: "Catch Up", systemImage: "sparkles",
                          help: "Catch up on the \(found.count) selected commits with AI",

@@ -249,6 +249,11 @@ impl CommitChunk {
             .map(Oid::from_raw)
     }
 
+    /// The number of parents of all commits.
+    pub(crate) fn parent_count(&self) -> usize {
+        self.parent_ends.last().map_or(0, |&end| end as usize)
+    }
+
     fn name(&self, at: usize, field: usize) -> &str {
         self.name_at(self.people[at][field])
     }

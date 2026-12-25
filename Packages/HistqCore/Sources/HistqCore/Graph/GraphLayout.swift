@@ -114,6 +114,14 @@ public struct GraphLayout: Sendable {
             case .column: 10
             }
         }
+
+        /// Its name in histq_core.h.
+        var name: String {
+            switch self {
+            case .branch: "branch"
+            case .column: "column"
+            }
+        }
     }
 
     /// The color of a stash row, another worktree's WIP row, and their lines to their base: outside every lane
@@ -145,8 +153,7 @@ public struct GraphLayout: Sendable {
             let coloring: String
             let pinned: [String]
         }
-        graph = Self.newGraph(
-            "graph.new", Request(coloring: coloring == .column ? "column" : "branch", pinned: pinned))
+        graph = Self.newGraph("graph.new", Request(coloring: coloring.name, pinned: pinned))
     }
 
     private struct NewGraph: Decodable { let handle: UInt64 }
@@ -214,13 +221,6 @@ public struct GraphLayout: Sendable {
         let (headerSize, rowSize, placedSize) = (16, 32, 48)
         let count = reply.u32(at: 0)
         var halves = Halves(reply: reply, last: lastBottom)
-        func row(at offset: Int, _ node: GraphRow.Node) -> GraphRow {
-            let top = halves.half(at: offset + 16)
-            let bottom = halves.half(at: offset + 24)
-            return GraphRow(
-                node: node, lane: reply.u32(at: offset), color: reply.u32(at: offset + 8), top: top, bottom: bottom,
-                width: reply.u32(at: offset + 4))
-        }
         // A hung row stands right above its base, so its halves are read (and shared) in that place.
         var hungAt = headerSize + count * rowSize
         let hungEnd = hungAt + reply.u32(at: 4) * placedSize
@@ -228,12 +228,12 @@ public struct GraphLayout: Sendable {
         let rows = (0..<count).map { at in
             while hungAt < hungEnd, reply.u32(at: hungAt + 8) == placed + at {
                 let synthetic = allHung[reply.u32(at: hungAt + 4)]
-                let row = row(at: hungAt + 16, .synthetic(synthetic))
+                let row = halves.row(at: hungAt + 16, .synthetic(synthetic))
                 hung.append(GraphHungRow(above: placed + at, synthetic: synthetic, row: row))
                 if let base = synthetic.base { bases.insert(base) }
                 hungAt += placedSize
             }
-            return row(at: headerSize + at * rowSize, node(at))
+            return halves.row(at: headerSize + at * rowSize, node(at))
         }
         // All that wait for a commit are laid out with it.
         if !bases.isEmpty { waiting.removeAll { $0.base.map(bases.contains) ?? false } }
@@ -242,20 +242,28 @@ public struct GraphLayout: Sendable {
     }
 
     /// Makes one array for halves that are the same range of the reply.
-    private struct Halves {
+    struct Halves {
         let reply: CoreView
         /// The half read last, and where it starts; nil for that of an earlier reply.
         private(set) var last: [GraphSegment]
         private var start: Int?
 
-        init(reply: CoreView, last: [GraphSegment]) {
+        init(reply: CoreView, last: [GraphSegment] = []) {
             self.reply = reply
             self.last = last
         }
 
-        /// The segments whose RANGE is at `offset`.
-        mutating func half(at offset: Int) -> [GraphSegment] {
-            let (start, count) = (reply.u32(at: offset), reply.u32(at: offset + 4))
+        /// The `ROW` of histq_core.h at `offset`.
+        mutating func row(at offset: Int, _ node: GraphRow.Node) -> GraphRow {
+            let top = half(start: reply.u32(at: offset + 16), count: reply.u32(at: offset + 20))
+            let bottom = half(start: reply.u32(at: offset + 24), count: reply.u32(at: offset + 28))
+            return GraphRow(
+                node: node, lane: reply.u32(at: offset), color: reply.u32(at: offset + 8), top: top, bottom: bottom,
+                width: reply.u32(at: offset + 4))
+        }
+
+        /// The `count` segments from the offset `start` on.
+        mutating func half(start: Int, count: Int) -> [GraphSegment] {
             if self.start == start, last.count == count { return last }
             let segments = (0..<count).map { segment(at: start + $0 * MemoryLayout<hc_log_segment>.stride) }
             // The core cannot tell that a reply goes on with the half the one before ended with.
@@ -280,24 +288,26 @@ public struct GraphLayout: Sendable {
 }
 
 /// The request of a call with synthetic rows.
-private struct SyntheticRows: Encodable {
+struct SyntheticRows: Encodable {
     /// `SYNTHETIC` of histq_core.h.
     struct Row: Encodable {
         let kind: String
         let base: String?
+
+        init(_ row: GraphSyntheticRow) {
+            kind = switch row.kind {
+            case .wip: "wip"
+            case .stash: "stash"
+            case .worktreeWIP: "worktree_wip"
+            }
+            base = row.base
+        }
     }
     let handle: UInt64
     let rows: [Row]
 
     init(_ graph: CoreHandle, _ rows: [GraphSyntheticRow]) {
         handle = graph.id
-        self.rows = rows.map { row in
-            let kind = switch row.kind {
-            case .wip: "wip"
-            case .stash: "stash"
-            case .worktreeWIP: "worktree_wip"
-            }
-            return Row(kind: kind, base: row.base)
-        }
+        self.rows = rows.map(Row.init)
     }
 }

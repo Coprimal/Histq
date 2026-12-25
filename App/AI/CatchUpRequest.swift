@@ -40,9 +40,8 @@ final class CatchUpRequest: Identifiable {
 
     /// What a build reads, captured at the click.
     private struct Source: Sendable {
-        let commits: [Commit]
-        let commitIndex: [String: Int]
-        let candidates: [Int]
+        let log: LogStore
+        let candidates: CatchUp.Candidates
         let refs: Refs?
         let hidden: Set<String>
         let solo: [String]
@@ -57,12 +56,11 @@ final class CatchUpRequest: Identifiable {
     /// Not observed, so `deinit` (nonisolated) can cancel it.
     @ObservationIgnored private var task: Task<Void, Never>?
 
-    /// `candidates` are indices into `log.commits` (`0..<clicked` for From Here, or the selected commits'); `log` and
+    /// `candidates` are commits of `log` (those above the clicked one for From Here, or the selected ones); `log` and
     /// `refs` are the ones captured at the click. Stats are read with `session`'s backend in `session.url`.
-    init(log: LogSnapshot, refs: Refs?, candidates: [Int], session: RepoSession) {
+    init(log: LogSnapshot, refs: Refs?, candidates: CatchUp.Candidates, session: RepoSession) {
         source = Source(
-            commits: log.commits, commitIndex: log.commitIndex, candidates: candidates, refs: refs,
-            hidden: log.filter.hidden, solo: log.filter.solo)
+            log: log.store, candidates: candidates, refs: refs, hidden: log.filter.hidden, solo: log.filter.solo)
         cwd = session.url
         self.session = session
         rebuild()
@@ -148,7 +146,7 @@ final class CatchUpRequest: Identifiable {
     private func build(_ token: Int, checkedBranches: Set<String>?, checkedAuthors: Set<String>?) async {
         overheadBytes = RepoSession.catchUpOverheadBytes()
         do {
-            let (selection, refNames) = await Self.select(
+            let (selection, refNames) = try await Self.select(
                 source, checkedBranches: checkedBranches, checkedAuthors: checkedAuthors)
             guard token == generation else { return }
             branches = selection.branches
@@ -168,6 +166,7 @@ final class CatchUpRequest: Identifiable {
             ignoreDigest = digest
             error = nil
         } catch {
+            // Not a cancelled build's: every cancel starts another generation.
             guard token == generation else { return }
             context = nil
             ignoreDigest = nil
@@ -183,7 +182,7 @@ final class CatchUpRequest: Identifiable {
     @concurrent
     private nonisolated static func select(
         _ source: Source, checkedBranches: Set<String>?, checkedAuthors: Set<String>?
-    ) async -> (CatchUp.Selection, [String: [String]]) {
+    ) async throws -> (CatchUp.Selection, [String: [String]]) {
         var tips: [CatchUp.BranchTip] = []
         var names: [String: [String]] = [:]
         if let refs = source.refs {
@@ -199,9 +198,9 @@ final class CatchUpRequest: Identifiable {
                 if let commit = tag.commit { names[commit, default: []].append("tag: " + tag.name) }
             }
         }
-        let selection = CatchUp.select(
-            commits: source.commits, commitIndex: source.commitIndex, candidates: source.candidates, tips: tips,
-            hidden: source.hidden, solo: source.solo, checkedBranches: checkedBranches, checkedAuthors: checkedAuthors,
+        let selection = try await CatchUp.select(
+            log: source.log, candidates: source.candidates, tips: tips, hidden: source.hidden, solo: source.solo,
+            checkedBranches: checkedBranches, checkedAuthors: checkedAuthors,
             authorKey: { AvatarStore.identity(email: $0, name: $1) })
         return (selection, names)
     }

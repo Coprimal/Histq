@@ -3,6 +3,16 @@
 import Foundation
 
 public enum LaneLine {
+    /// The same in a log the core holds.
+    public static func commits(through index: Int, in log: LogStore) -> Set<Int32> {
+        struct Request: Encodable {
+            let at: Int
+            let handle: UInt64
+        }
+        guard log.commits.indices.contains(index) else { return [] }
+        return log.ask("graph.lane_line", { Request(at: index, handle: $0) }) { Set($0.numbers(of: Int32.self)) } ?? []
+    }
+
     /// The `commits` positions on the line through `commits[index]`: the first-parent edges that stay in its lane, up
     /// and down, as `GraphLayout` draws them (the first parent continues the lane). The line stops above a fork
     /// point in another lane and at a parent outside the log. `rows[i]` is `commits[i]`'s row and `commitIndex` each

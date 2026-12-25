@@ -24,27 +24,58 @@ public enum CommitSearch {
         /// The most bytes of the messages of one call. A longer message goes alone.
         private static let chunkBytes = 1 << 22
 
+        private struct Added: Decodable {
+            var len = 0
+            var truncated = false
+        }
+
         /// Indexes `commits`. A cancelled task gets an empty index.
         public init(_ commits: [Commit]) {
+            let search = Self.newSearch()
+            let added = Self.add(commits, to: search, after: Added())
+            self.search = added == nil ? nil : search
+            count = added?.len ?? 0
+        }
+
+        /// Indexes the commits of `log`, then `others`, such as the stashes: their positions come after the log's. A
+        /// cancelled task gets an empty index.
+        public init(_ log: LogStore, then others: [Commit] = []) async {
+            struct Request: Encodable {
+                let handle: UInt64
+                let log: UInt64
+            }
+            let search = Self.newSearch()
+            var added: Added?
+            do {
+                let ofLog: Added? = try await log.run(
+                    "search.add_log", { Request(handle: search.id, log: $0) }) { try $0.decode() }
+                added = Self.add(others, to: search, after: ofLog ?? Added())
+            } catch {
+                precondition(error is CancellationError, "the Rust core refused a request: \(error)")
+            }
+            self.search = added == nil ? nil : search
+            count = added?.len ?? 0
+        }
+
+        private static func newSearch() -> CoreHandle {
             struct NewSearch: Decodable { let handle: UInt64 }
-            struct Added: Decodable { let len: Int, truncated: Bool }
-            let search = RustCore.must {
+            return RustCore.must {
                 try RustCore.call(CoreMessage("search.new", ["rules": RustCore.textRules])) {
                     try CoreHandle($0.decode(NewSearch.self).handle)
                 }
             }
+        }
+
+        /// Adds `commits` behind those that are `added`; nil when the task was cancelled.
+        private static func add(_ commits: [Commit], to search: CoreHandle, after added: Added) -> Added? {
             let request = RustCore.must { try CoreMessage("search.add", ["handle": search.id]).json }
-            var added = Added(len: 0, truncated: false)
+            var added = added
             var texts = PackedIDs()
             var start = 0
             // Without a limit it is only truncated when there is no memory left.
             while start < commits.count, !added.truncated {
-                if Task.isCancelled {
-                    self.search = nil
-                    count = 0
-                    return
-                }
-                let end = Self.chunkEnd(commits, from: start)
+                if Task.isCancelled { return nil }
+                let end = chunkEnd(commits, from: start)
                 // `COMMIT_TEXTS` of histq_core.h, whose `TEXT` is written as an `ID` is.
                 texts.removeAll()
                 texts.add(end - start)
@@ -58,8 +89,7 @@ public enum CommitSearch {
                 }
                 start = end
             }
-            self.search = search
-            count = added.len
+            return withExtendedLifetime(search) { added }
         }
 
         /// Where the call that starts with the commit at `start` ends.

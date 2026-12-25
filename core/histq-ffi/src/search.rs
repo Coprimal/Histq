@@ -3,6 +3,7 @@
 use std::sync::{Arc, PoisonError, RwLock};
 
 use histq_core::commit_search::CommitSearch;
+use histq_core::process::CancelToken;
 use serde::{Deserialize, Serialize};
 
 use crate::log::{NewHandle, packed, store};
@@ -79,11 +80,15 @@ pub(crate) struct AddLog {
 }
 
 impl AddLog {
-    pub fn run(&self) -> Result<Message, Error> {
+    /// `cancel` is that of the op; a call has one that nothing cancels.
+    pub fn run(&self, cancel: &CancelToken) -> Result<Message, Error> {
         let log = store(self.log)?;
-        add_with(self.handle, |search| {
-            search.add_log(&log);
-        })
+        let mut added = Ok(true);
+        let reply = add_with(self.handle, |search| {
+            added = search.add_log_until(&log, cancel);
+        });
+        added?;
+        reply
     }
 }
 

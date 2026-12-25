@@ -37,6 +37,16 @@ pub struct ParentPositions<'a> {
     pub parents: &'a [i32],
 }
 
+impl ParentPositions<'_> {
+    /// The first `count` commits as a log of their own.
+    pub fn first(self, count: usize) -> Self {
+        Self {
+            starts: &self.starts[..self.starts.len().min(count + 1)],
+            ..self
+        }
+    }
+}
+
 impl History for ParentPositions<'_> {
     fn count(&self) -> usize {
         self.starts.len().saturating_sub(1)

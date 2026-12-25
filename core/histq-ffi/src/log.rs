@@ -29,7 +29,7 @@ pub(crate) fn store(handle: u64) -> Result<Arc<LogStore>, Error> {
 }
 
 /// A hash in a request that names a store, which has nothing else.
-fn read_hash(text: &str, field: &str) -> Result<Oid, Error> {
+pub(crate) fn read_hash(text: &str, field: &str) -> Result<Oid, Error> {
     Oid::from_hex(text.as_bytes()).ok_or_else(|| Error::invalid_field(field))
 }
 
@@ -397,20 +397,20 @@ pub(crate) fn packed<const N: usize>(numbers: impl ExactSizeIterator<Item = [u8;
 }
 
 /// A place in a log or a list, which has fewer than 2^31 entries.
-fn position(at: usize) -> [u8; 4] {
+pub(crate) fn position(at: usize) -> [u8; 4] {
     (at as i32).to_le_bytes()
 }
 
 /// A byte section of records and, behind them, the texts they point to.
-struct Packer {
-    bytes: Vec<u8>,
+pub(crate) struct Packer {
+    pub bytes: Vec<u8>,
     /// Where the next record goes.
     at: usize,
 }
 
 impl Packer {
     /// `size` is that of everything.
-    fn new(texts_at: usize, size: usize) -> Result<Self, Error> {
+    pub fn new(texts_at: usize, size: usize) -> Result<Self, Error> {
         // So every place fits.
         u32::try_from(size).map_err(|_| too_large())?;
         let mut bytes = Vec::with_capacity(size);
@@ -423,7 +423,7 @@ impl Packer {
         self.at += record.len();
     }
 
-    fn numbers<const N: usize>(&mut self, numbers: [u32; N]) {
+    pub fn numbers<const N: usize>(&mut self, numbers: [u32; N]) {
         for number in numbers {
             self.put(&number.to_le_bytes());
         }
@@ -434,7 +434,7 @@ impl Packer {
         self.numbers([self.bytes.len() as u32, count as u32]);
     }
 
-    fn text(&mut self, text: &str) {
+    pub fn text(&mut self, text: &str) {
         self.range(text.len());
         self.bytes.extend_from_slice(text.as_bytes());
     }
@@ -449,7 +449,7 @@ impl Packer {
 
 const COMMITS_HEADER: usize = 16;
 const COMMIT_SIZE: usize = 64;
-const RANGE_SIZE: usize = size_of::<Range>();
+pub(crate) const RANGE_SIZE: usize = size_of::<Range>();
 
 fn commits_of(chunk: &CommitChunk, rows: Rows<usize>) -> impl Iterator<Item = Commit<'_>> {
     chunk.commits().skip(rows.start).take(rows.len())
@@ -936,7 +936,7 @@ fn ask(
                 None => Ok(None),
             });
             let tips = tips.collect::<Result<Vec<_>, Error>>()?;
-            question.answer(&*store, &tips)
+            question.answer(&store.parent_rows(&never())?, &tips)
         }
         (None, None) => {
             let mut bytes = Reader(bytes);
@@ -1040,29 +1040,12 @@ pub(crate) struct LineOfLane {
 impl LineOfLane {
     pub fn run(&self, bytes: &[u8]) -> Result<Message, Error> {
         let rows = match self.handle {
-            Some(handle) => lane_of(&*store(handle)?, self.at),
+            Some(handle) => store(handle)?.lane(self.at as usize, &never())?,
             None => read_lane(bytes)?,
         };
         let line = reach::lane_line(&rows, self.at, &never())?;
         Ok(packed(line.into_iter().map(u32::to_le_bytes)))
     }
-}
-
-/// The commits of the lane that commit `at` is in.
-fn lane_of(store: &LogStore, at: u32) -> Vec<LaneRow> {
-    let Some(row) = store.row(at as usize) else {
-        return Vec::new();
-    };
-    let lane = row.lane();
-    let rows = (0..store.len()).filter_map(|at| {
-        let row = store.row(at).filter(|row| row.lane() == lane)?;
-        Some(LaneRow {
-            at: at as u32,
-            indexed_at: store.find(&row.hash())? as u32,
-            first_parent: store.parents(at).next().flatten().map(|at| at as u32),
-        })
-    });
-    rows.collect()
 }
 
 fn read_lane(bytes: &[u8]) -> Result<Vec<LaneRow>, Error> {

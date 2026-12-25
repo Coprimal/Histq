@@ -9,7 +9,8 @@
  *   {"git.stream": GIT}     items: {"lines":3} and LINES, up to 64 KB each, or one longer line; output waits at most
  *                                  5 ms for more to join it
  *                           final: {"exit_code":0,"stderr_tail":""}
- *   {"log.read": ...} and four more read a log or lay it out, see THE LOG
+ *   {"log.read": ...} and four more read a log or lay it out, and three ask about many commits, see THE LOG
+ *   {"search.add_log": ...}         also for hc_call, see THE COMMIT SEARCH
  *   {"lane.wait": {"ticket": 9}}    final: {}, see THE WRITE LANE
  *   {"hostkey.scan": SCAN}          final: {"keys":[HOST_KEY]}, see HOST KEYS
  *   {"git.find": FIND}              final: {"path":"/usr/bin/git","version":[2,39,5]}, see FINDING GIT
@@ -314,10 +315,46 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *   {"log.lay_out": {"handle": 7, "layout": LAYOUT}}
  *       final: {"version":VERSION}, the same commits with another graph
  *
+ * For hc_start, on a version, whose rows are the places of its commits from 0 on. These look at every commit they are
+ * asked about, and end within a few milliseconds after a cancel. An author is a name with an email, compared byte for
+ * byte: who of them are one person is the host's to say.
+ *
+ *   {"log.authors": {"handle": 7, "candidates": CANDIDATES}}
+ *       "candidates" is optional: all commits when left out.
+ *       final: no JSON; AUTHORS, each one once, in the order of their first commit among the candidates
+ *       11 ms for a million commits by one author, 0.2 s by 100,000.
+ *   {"log.rows_by": {"handle": 7, "authors": [0, 40]}}
+ *       "authors": where AUTHOR_NAMES are in the byte section
+ *       final: {"count":12}, the commits by any of them
+ *              u64 word[(commit count + 63) / 64]: bit i % 64 of word i / 64 is commit i's, as in "graph.head_reach"
+ *   {"log.catch_up": {"handle": 7, "candidates": CANDIDATES, "tips": [HASH], "checked": [0, 2], "authors": [0, 40],
+ *                     "cap": 400}}
+ *       What happened in the candidates. "tips": those of all branches that may be shown, in any order and number; one
+ *       that is not in the log reaches nothing. "checked": the places in "tips" of the branches to show, all when left
+ *       out. "authors": those to show, as above, all when left out.
+ *       A candidate is kept when one of those authors wrote it and a checked tip reaches it. While every tip that
+ *       reaches a candidate is checked, those that no tip reaches are kept too.
+ *       final: {"total":812,"picked":400}: how many are kept, and how many of them follow, the first "cap" of the log
+ *              u64 reached[W] | u64 mask[picked][W] | i32 row[picked], with W = (tip count + 63) / 64
+ *              Bit k % 64 of word k / 64 is tip k's. "reached": it reaches a candidate, checked or not. "mask": it is
+ *              checked and reaches this commit.
+ *       4 ms for a million candidates and up to 64 tips, and as much for every 64 more that are among them.
+ *
+ *   CANDIDATES = {"first": 500}, the commits above row 500, or {"rows": [0, 40]}, where i32 row[...] is in the byte
+ *                section, in any order. What is no row and what comes twice does not count.
+ *
  * For hc_call, on a version:
  *
  *   {"log.find": {"handle": 7, "hash": "<40 or 64 lowercase hex digits>"}}
  *       reply: {"row":12}, or {"row":null} when the version has no such commit
+ *   {"log.find_all": {"handle": 7, "hash_len": 20}}    bytes: hash[...], "hash_len" raw bytes each, 20 or 32
+ *       reply: no JSON; i32 row[...], one for each hash, -1 when the version has no such commit
+ *       30 to 60 ms for a million.
+ *   {"log.hashes_at": {"handle": 7, "range": {"first": 100, "count": 60}}}
+ *       Without "range" the bytes are i32 row[...], in any order. Any number that is no row is an "invalid_message".
+ *       reply: {"hash_len":20}, 0 for a log without commits
+ *              hash[...], "hash_len" raw bytes each, one for each row. A range over the end is cut, as below.
+ *       10 ms for a million.
  *   {"log.tips": {"handle": 7}}
  *       reply: {"tips":["<hash>"]}, the commits that are no parent of another one; none for a first page
  *   {"log.commits_at": {"handle": 7, "first": 100, "count": 60}}
@@ -373,7 +410,8 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *       reply: no JSON; i32 position[...] in the log's order; none when "at" is no commit of the lane or the log
  *   {"graph.first_parents": {"handle": 7, "head": HASH}}
  *       reply: {"line":9}, HEAD and its first parents in this version, which the line keeps alive. It is walked only as
- *       deep as it was asked for, and only once: 40 ms for a million commits, a few microseconds when asked again.
+ *       deep as it was asked for, and only once: 5 ms for a million commits, a few microseconds when asked again. It
+ *       does not find the parents of all commits (below); while they are not known, those 5 ms are up to 75.
  *   {"graph.places": {"line": 9, "to_merge": false}}    bytes: i32 row[...]
  *       reply: no JSON; i32 place[...], one for each row: how many first parents below HEAD (0), -2 on the line but at
  *       its first merge or below, -1 not on the line. With "to_merge" the walk ends at that merge, and a row below it
@@ -398,11 +436,19 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *   PLACED  = 48 bytes: u32 list: 0 top, 1 hung | u32 number, the place in that list | u32 above, the commit below it |
  *             u32 1 for a row at the top, which stands above all that are not | ROW
  *             A row that is no commit.
+ *   AUTHORS = u32 author count | { RANGE name | RANGE email | u32 commits }[author count] | the texts, as in COMMITS
+ *   AUTHOR_NAMES = { u32 length in bytes | the name, UTF-8 | u32 length in bytes | the email, UTF-8 }[...] up to the
+ *             end of their bytes; either can be empty
  *   ID      = u32 length in bytes | the id
  *   COMMIT_IDS = { u32 parent count | ID | ID[parent count] }[...] up to the end of the bytes
  *   HISTORY = u32 commit count | u32 start[commit count + 1] | i32 parent[...]
  *             The parents of commit i are parent[start[i]] up to parent[start[i + 1]], the first parent first. start[0]
  *             is 0, the last start is the number of parents.
+ *
+ * After a "log.reload" with new commits the first question about the whole log finds the parents of all commits, which
+ * takes 30 to 100 ms for a million: "log.catch_up", or in THE GRAPH the claims, masks, HEAD's reach and the lane line.
+ * The others then have them. A complete "log.read" has them from the start, and "log.lay_out" and a "log.reload" without
+ * new commits take them along. The times given here are those with the parents known.
  *
  * The errors: "no_handle", also for a handle of another kind; "graph_too_wide" {lanes}, what the row needs;
  * "graph_failed" for every later call on a graph with that error, which only hc_release is good for; "too_large" for a
@@ -410,8 +456,8 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  */
 
 /*
- * THE COMMIT SEARCH finds the commits of a log by message or hash. All for hc_call. It keeps its own copy of the
- * messages, so the log can be released.
+ * THE COMMIT SEARCH finds the commits of a log by message or hash. All for hc_call, "search.add_log" also for hc_start.
+ * It keeps its own copy of the messages, so the log can be released.
  *
  *   {"search.new": {"rules": RULES, "limit": 268435456}}         reply: {"handle":7}
  *       An empty search. RULES as in TEXT CALLS. "limit" is optional: the most bytes the folded messages may take.
@@ -422,6 +468,8 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *       cannot be cancelled, so send a few thousand at a time.
  *   {"search.add_log": {"handle": 7, "log": 8}}                  reply: as above
  *       Adds all commits of a version (THE LOG): 0.1 to 0.4 s for a million, 1 to 2 s when none is plain ASCII.
+ *       The same request for hc_start can be cancelled, and its final message is this reply. After "cancelled" the
+ *       search is as it was before: nothing was added. A cancel is not noticed while the add waits for finds.
  *   {"search.find": {"handle": 7, "query": "fix parser"}}
  *       reply: no JSON; i32 position[...], in the order the commits were added, each once.
  *       The message (subject and body) has every word of the query, in any order and also inside a longer word; or the

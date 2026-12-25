@@ -243,7 +243,7 @@ public enum LogReader {
 }
 
 /// The `QUERY` of histq_core.h.
-private struct LogQuery: Encodable {
+struct LogQuery: Encodable {
     let order: String
     let hidden: [String]
     let solo: [String]
@@ -252,12 +252,12 @@ private struct LogQuery: Encodable {
 
 /// The names and emails one read has seen, so the commits of one author share one String in all of its batches
 /// (`LogParser.intern`).
-private final class Names: Sendable {
+final class Names: Sendable {
     let known = Mutex<[Substring: String]>([:])
 }
 
 /// The `COMMITS` of histq_core.h. Valid only as long as the reply is.
-private struct PackedCommits {
+struct PackedCommits {
     let count: Int
     private let reply: CoreView
     private let hashLength: Int
@@ -266,7 +266,7 @@ private struct PackedCommits {
     private static let headerSize = 16
     private static let commitSize = 64
 
-    init(_ reply: CoreView, _ names: Names) {
+    init(_ reply: CoreView, _ names: Names = Names()) {
         self.reply = reply
         count = reply.u32(at: 0)
         hashLength = reply.u32(at: 8)

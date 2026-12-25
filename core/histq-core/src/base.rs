@@ -81,7 +81,7 @@ pub mod ids {
         }
 
         /// `raw` has 20 or 32 bytes.
-        pub(crate) fn from_raw(raw: &[u8]) -> Self {
+        pub fn from_raw(raw: &[u8]) -> Self {
             let mut bytes = [0; 32];
             bytes[..raw.len()].copy_from_slice(raw);
             Self {

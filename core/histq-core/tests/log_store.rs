@@ -10,6 +10,7 @@ use std::{env, fs, panic, process, thread};
 use histq_core::TextRules;
 use histq_core::base::ids::Oid;
 use histq_core::commit_search::CommitSearch;
+use histq_core::graph::reach::History;
 use histq_core::graph::{
     GraphSegment, LaneColoring, LayoutError, SegmentShape, SyntheticKind, SyntheticRow,
 };
@@ -952,6 +953,103 @@ fn small_reloads_share_most_chunks_and_make_no_tiny_ones() {
     assert!(reload(&store, &longer).is_none(), "a SHA-256 commit");
 }
 
+// MARK: - The parents as rows
+
+/// Whether the version has them: then not even a cancelled call fails.
+fn has_parent_rows(store: &LogStore) -> bool {
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    store.parent_rows(&cancel).is_ok()
+}
+
+/// The parents' rows are those that the hashes give, before they are made and after. Gives where they are in memory.
+fn check_parent_rows(store: &LogStore) -> *const i32 {
+    let expected: Vec<Vec<_>> = (0..store.len())
+        .map(|row| {
+            let parents = store.row(row).unwrap().parents();
+            parents.map(|parent| store.find(&parent)).collect()
+        })
+        .collect();
+    let of = |log: &dyn Fn(usize) -> Vec<Option<usize>>| -> Vec<_> {
+        (0..store.len()).map(log).collect()
+    };
+    assert_eq!(of(&|row| History::parents(store, row).collect()), expected);
+    let parents = store.parent_rows(&CancelToken::new()).unwrap();
+    assert_eq!(parents.count(), store.len());
+    assert_eq!(of(&|row| parents.parents(row).collect()), expected);
+    assert_eq!(of(&|row| History::parents(store, row).collect()), expected);
+    assert!(has_parent_rows(store));
+    parents.parents.as_ptr()
+}
+
+#[test]
+#[cfg(unix)]
+fn a_first_page_leaves_no_parent_rows_behind() {
+    const COMMITS: usize = 10_000;
+    let folder = TempFolder::new("parent-rows");
+    let seen = folder.0.join("seen");
+    let mut versions = Vec::new();
+    LogStore::read(
+        scripted(&folder, COMMITS, &wait_for(&seen)),
+        &query(LogOrder::Date),
+        || Ok::<_, ()>(input(LaneColoring::Branch)),
+        &CancelToken::new(),
+        |store| {
+            if !store.is_complete() {
+                assert!(!has_parent_rows(&store));
+                check_parent_rows(&store);
+                fs::write(&seen, "").unwrap();
+            }
+            versions.push(store);
+        },
+    )
+    .unwrap();
+    let [first, complete] = &versions[..] else {
+        panic!("{} versions", versions.len());
+    };
+    let last = first.parent_rows(&CancelToken::new()).unwrap();
+    let last: Vec<_> = last.parents(FIRST_PAGE - 1).collect();
+    assert_eq!(last, [None]);
+    // The search for the tips has made them.
+    assert!(has_parent_rows(complete));
+    check_parent_rows(complete);
+    let last: Vec<_> = History::parents(complete, FIRST_PAGE - 1).collect();
+    assert_eq!(last, [Some(FIRST_PAGE)]);
+    check_parent_rows(first);
+
+    let laid_out = complete.lay_out(full_input(), &CancelToken::new()).unwrap();
+    assert_eq!(check_parent_rows(&laid_out), check_parent_rows(complete));
+}
+
+#[test]
+fn a_reload_makes_its_own_parent_rows() {
+    for order in [LogOrder::Date, LogOrder::Branch] {
+        let repo = Repo::new(&format!("parent-rows-{order:?}"));
+        let root = repo.commit(MAIN, 100, &[]);
+        let main = repo.commit(MAIN, 300, &[&root]);
+        let side = repo.commit(SIDE, 500, &[&root]);
+        let (query, layout) = (query(order), input(LaneColoring::Branch));
+        let old = repo.read(&query, &layout);
+        assert!(has_parent_rows(&old));
+        let of_old = check_parent_rows(&old);
+        let same = repo.reload(&old, &query, &layout).unwrap();
+        assert_eq!(check_parent_rows(&same), of_old);
+
+        // By date the first one goes between the old ones.
+        let next = repo.commit(MAIN, 400, &[&main]);
+        repo.commit(MAIN, 600, &[&next, &side]);
+        let new = repo.reload(&old, &query, &layout).unwrap();
+        assert_eq!(new.len(), 5);
+        // A reload does not wait for them. Its clones and other layouts get them, too.
+        assert!(!has_parent_rows(&new));
+        let laid_out = new.lay_out(layout.clone(), &CancelToken::new()).unwrap();
+        let of_new = check_parent_rows(&new);
+        assert_ne!(of_new, of_old);
+        assert_eq!(check_parent_rows(&laid_out), of_new);
+        assert_eq!(check_parent_rows(&old), of_old);
+    }
+}
+
 /// `HISTQ_BIG_FIXTURE=<repo> cargo test --release -p histq-core --test log_store -- --ignored --nocapture`, with
 /// `HISTQ_BIG_RELOAD=<a copy of it with new commits>` for a reload that finds some.
 #[test]
@@ -1010,6 +1108,10 @@ fn big_fixture_benchmark() {
         git_time,
         start.elapsed() - git_time
     );
+    // They are there already when nothing is new.
+    let start = Instant::now();
+    new.parent_rows(&never).unwrap();
+    println!("the parents' rows={:.1?}", start.elapsed());
 }
 
 // MARK: - The commit search

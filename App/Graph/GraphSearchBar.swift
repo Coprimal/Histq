@@ -68,10 +68,9 @@ final class GraphSearch: FindBarModel {
         }
     }
 
-    /// The matching commits and stashes, top row first, for `searched`'s snapshot.
-    private(set) var matches: [GraphItem] = []
-    /// `matches`' table rows in that snapshot.
-    @ObservationIgnored private var matchRows: [Int] = []
+    /// The table rows of the matching commits and stashes in `searched`'s snapshot, top row first. Only rows, as a word
+    /// can match a million commits: `item(at:in:)` makes a match's item.
+    private(set) var matches: [Int] = []
     /// `matches`' index of the current match; nil until the search goes to one.
     private(set) var current: Int?
     /// `matches` belong to the current query.
@@ -192,17 +191,15 @@ final class GraphSearch: FindBarModel {
         let key = LogKey(log)
         if key == indexKey, let indexTask { return indexTask }
         let mainStart = DispatchTime.now().uptimeNanoseconds
-        // The commits' list (a retain per commit) is made off the main actor, from the copy-on-write snapshot.
         let task = Task.detached(priority: .userInitiated) {
             let start = DispatchTime.now().uptimeNanoseconds
             let stashes = log.stashes.map {
                 Commit(hash: $0.hash, parents: [], authorName: "", authorEmail: "", authorDate: $0.date,
                        committerDate: $0.date, subject: $0.message, body: "")
             }
-            let commits = stashes.isEmpty ? log.commits : log.commits + stashes
-            let index = CommitSearch.Index(commits)
+            let index = await CommitSearch.Index(log.store, then: stashes)
             let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
-            UITiming.probe("find-index-build", "\(commits.count) " + String(format: "%.1f", ms))
+            UITiming.probe("find-index-build", "\(log.commits.count + stashes.count) " + String(format: "%.1f", ms))
             return index
         }
         indexKey = key
@@ -213,7 +210,7 @@ final class GraphSearch: FindBarModel {
     }
 
     /// Drops `value`, the last reference to an old index or old matches, off the main actor: freeing a million
-    /// elements' strings is not the main actor's work.
+    /// elements is not the main actor's work.
     private nonisolated static func release<T: Sendable>(_ value: consuming T) {
         Task.detached(priority: .utility) { [value] in _ = value }
     }
@@ -229,7 +226,6 @@ final class GraphSearch: FindBarModel {
         if jump || blank { pendingJump = !blank }
         guard !blank, let log = session?.log.value else {
             matches = []
-            matchRows = []
             current = nil
             currentItem = nil
             searched = nil
@@ -252,42 +248,57 @@ final class GraphSearch: FindBarModel {
 
     /// A search's matches as the graph shows them.
     private struct Found: Sendable {
-        var items: [GraphItem] = []
         var rows: [Int] = []
         var matched: [Bool]?
         var stashes: Set<String> = []
     }
 
-    /// The index's matches (`log.commits`, then `log.stashes`) top row first, with their rows; a stash without a row
-    /// yet (its base not read yet) is left out.
+    /// The rows of the index's matches (`log.commits`, then `log.stashes`), top row first; a stash without a row yet
+    /// (its base not read yet) is left out.
     private nonisolated static func placed(_ found: [Int], in log: LogSnapshot) -> Found {
-        var placed: [(row: Int, item: GraphItem)] = []
+        var rows: [Int] = []
         var bitmap = [Bool](repeating: false, count: log.commits.count)
         var stashes: Set<String> = []
         for item in found {
             if item < log.commits.count {
                 bitmap[item] = true
-                placed.append((log.row(ofCommit: item), .commit(log.commits[item].hash)))
+                rows.append(log.row(ofCommit: item))
             } else if log.stashes.indices.contains(item - log.commits.count) {
                 let hash = log.stashes[item - log.commits.count].hash
                 guard let row = log.row(where: { $0.kind == .stash && $0.id == hash }) else { continue }
                 stashes.insert(hash)
-                placed.append((row, .stash(hash)))
+                rows.append(row)
             }
         }
         // Commits come in row order; a stash's row is among them.
-        if !stashes.isEmpty { placed.sort { $0.row < $1.row } }
-        return Found(items: placed.map(\.item), rows: placed.map(\.row), matched: placed.isEmpty ? nil : bitmap,
-                     stashes: stashes)
+        if !stashes.isEmpty { rows.sort() }
+        return Found(rows: rows, matched: rows.isEmpty ? nil : bitmap, stashes: stashes)
+    }
+
+    /// The commit or stash at table row `row` of `log`.
+    private static func item(at row: Int, in log: LogSnapshot) -> GraphItem? {
+        switch log.entry(at: row) {
+        case .commit(let index): .commit(log.commits[index].hash)
+        case .synthetic(let synthetic, _): synthetic.kind == .stash ? .stash(synthetic.id) : nil
+        case nil: nil
+        }
+    }
+
+    /// The table row of a commit or stash in `log`.
+    private static func row(of item: GraphItem?, in log: LogSnapshot) -> Int? {
+        switch item {
+        case .commit(let hash): log.commitIndex[hash].map { log.row(ofCommit: $0) }
+        case .stash(let hash): log.row { $0.kind == .stash && $0.id == hash }
+        default: nil
+        }
     }
 
     private func adopt(_ found: Found, key: LogKey, generation: Int, jump: Bool) {
         guard generation == self.generation, let log = session?.log.value, LogKey(log) == key else { return }
         do {
             // The old matches' last references go to `release` when this scope ends, before the jump below.
-            let old = (matches, matchRows, dimming)
-            matches = found.items
-            matchRows = found.rows
+            let old = (matches, dimming)
+            matches = found.rows
             dimming = GraphDimming(token: dimming.token &+ 1, logGeneration: key.generation, matched: found.matched,
                                    matchedStashes: found.stashes)
             Self.release(old)
@@ -297,14 +308,14 @@ final class GraphSearch: FindBarModel {
         if jump {
             current = nil
             currentItem = nil
-            if found.items.isEmpty {
+            if found.rows.isEmpty {
                 // The whole log has no match: a later log (a refresh) does not move the selection on its own.
                 if log.isComplete { pendingJump = false }
                 return logResult()
             }
             go(to: firstAtOrAfterSelection())
         } else {
-            current = currentItem.flatMap { found.items.firstIndex(of: $0) }
+            current = Self.row(of: currentItem, in: log).flatMap { found.rows.firstIndex(of: $0) }
             if current == nil { currentItem = nil }
             logResult()
         }
@@ -314,20 +325,15 @@ final class GraphSearch: FindBarModel {
     /// first match.
     private func firstAtOrAfterSelection() -> Int {
         guard let session, let log = session.log.value else { return 0 }
-        let anchor: Int? = switch session.graphSelection.first {
-        case .commit(let hash): log.commitIndex[hash].map { log.row(ofCommit: $0) }
-        case .stash(let hash): log.row { $0.kind == .stash && $0.id == hash }
-        default: nil
-        }
-        return matchRows.firstIndex { $0 >= anchor ?? 0 } ?? 0
+        let anchor = Self.row(of: session.graphSelection.first, in: log) ?? 0
+        return matches.firstIndex { $0 >= anchor } ?? 0
     }
 
     /// Selects match `position` as a click on its row does, and asks the graph to centre it.
     private func go(to position: Int) {
         guard let session, let log = session.log.value, matches.indices.contains(position),
-              LogKey(log) == searched
+              LogKey(log) == searched, let item = Self.item(at: matches[position], in: log)
         else { return }
-        let item = matches[position]
         current = position
         currentItem = item
         pendingJump = false

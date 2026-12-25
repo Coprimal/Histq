@@ -14,7 +14,9 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::TextRules;
 use crate::fuzzy::add_lowercase;
+use crate::graph::reach::Cancelled;
 use crate::log_store::LogStore;
+use crate::process::CancelToken;
 
 /// The shortest query that also finds a part of a hash. A shorter one is in too many of them.
 pub const MIN_HASH_PART: usize = 4;
@@ -81,16 +83,37 @@ impl CommitSearch {
 
     /// Adds every commit of `log`, as `add` does.
     pub fn add_log(&mut self, log: &LogStore) -> bool {
+        self.add_log_until(log, &CancelToken::new()) == Ok(true)
+    }
+
+    /// `add_log` with a token. After a cancel the search is as it was before.
+    pub fn add_log_until(
+        &mut self,
+        log: &LogStore,
+        cancel: &CancelToken,
+    ) -> Result<bool, Cancelled> {
+        /// Looks for a cancel after so many commits, which take up to 2 ms.
+        const CHECKED: usize = 1024;
+        let before = (self.messages.len(), self.starts.len(), self.hashes.len());
         let digit = |half: u8| char::from(b"0123456789abcdef"[usize::from(half)]);
         let mut hash = String::new();
-        let mut commits = log.chunks().iter().flat_map(|chunk| chunk.commits());
-        commits.all(|commit| {
+        let commits = log.chunks().iter().flat_map(|chunk| chunk.commits());
+        for (at, commit) in commits.enumerate() {
+            if at.is_multiple_of(CHECKED) && cancel.is_cancelled() {
+                self.messages.truncate(before.0);
+                self.starts.truncate(before.1);
+                self.hashes.truncate(before.2);
+                return Err(Cancelled);
+            }
             hash.clear();
             for byte in commit.hash().as_bytes() {
                 hash.extend([digit(byte >> 4), digit(byte & 15)]);
             }
-            self.add(&hash, commit.subject(), commit.body())
-        })
+            if !self.add(&hash, commit.subject(), commit.body()) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// `None` when it does not fit; a part of it can be there then.

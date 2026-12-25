@@ -235,6 +235,13 @@ extension RepoSession {
         }
     }
 
+    /// The commits of `aiSelection` that the loaded log has.
+    var catchUpSelection: [String] {
+        guard let log = log.value else { return [] }
+        let selection = aiSelection
+        return zip(selection, log.store.indices(of: selection)).compactMap { $1 == nil ? nil : $0 }
+    }
+
     /// Local branch `name` as a `.branch` reference, both as full ref names (a tag of the same name never wins). Its
     /// base: the base of the open pull request whose head is its upstream (the badge's chip), else the remote default
     /// branch (`origin/HEAD`, read off the main actor), else the local `main` or `master`; only refs that exist, never
