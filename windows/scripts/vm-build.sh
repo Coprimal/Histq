@@ -11,14 +11,17 @@
 #
 #   windows/scripts/vm-build.sh -Pack -Version 0.8.5 -Arch both   # Velopack release pack (see vm-build.ps1)
 #
-# Arguments go as they are to vm-build.ps1 (see its help). Mirrors the tracked and untracked, not ignored
-# sources (windows/ and scripts/make-fixtures.sh, which the tests run) to ~/Downloads/HistqBuild-src, the VM's
-# Z:\Downloads\HistqBuild-src, keeping timestamps so MSBuild stays incremental, then runs vm-build.ps1 there.
+# Arguments go as they are to vm-build.ps1 (see its help). Builds the Rust core's DLLs here first (scripts/build-core.sh
+# --windows), then mirrors the tracked and untracked, not ignored sources (windows/ and scripts/make-fixtures.sh, which
+# the tests run) and core/out/windows-<arch> (the DLL and its build-info.txt; no Rust sources) to
+# ~/Downloads/HistqBuild-src, the VM's Z:\Downloads\HistqBuild-src, keeping timestamps so MSBuild stays incremental,
+# then runs vm-build.ps1 there.
 # Install a build for QA with vm-install.ps1 -Folder C:\Build\Histq\out\<arch>.
-# It also passes the Mac commit sha (-Commit) and, when `git status --porcelain -- windows scripts/make-fixtures.sh`
-# is empty (untracked files count as dirty, the mirror copies them), -Clean: the mirror has no .git. A -Pack refuses a
-# dirty tree except for a -dev version. The Bitbucket client secret reaches the VM by variable name only
-# (HISTQ_BITBUCKET_CLIENT_SECRET, from the environment or Config/Secrets.xcconfig), never in an argument or output.
+# It also passes the Mac commit sha (-Commit) and, when `git status --porcelain` is empty for windows,
+# scripts/make-fixtures.sh and the core's sources (untracked files count as dirty, the mirror copies them), -Clean: the
+# mirror has no .git. A -Pack refuses a dirty tree, or a core DLL built from one, except for a -dev version. The
+# Bitbucket client secret reaches the VM by variable name only (HISTQ_BITBUCKET_CLIENT_SECRET, from the environment or
+# Config/Secrets.xcconfig), never in an argument or output.
 set -euo pipefail
 
 VM="${WINVM:?set WINVM to the VMPal name or id of the Windows build VM}"
@@ -30,15 +33,20 @@ fi
 
 repo=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 mirror="$HOME/Downloads/HistqBuild-src"
+"$repo/scripts/build-core.sh" --windows
 mkdir -p "$mirror"
-rsync -a --delete --delete-excluded \
-  --filter='dir-merge,- .gitignore' --exclude='.DS_Store' \
+# The first match wins: core/out is gitignored, so its rules come before the .gitignore filter.
+rsync -a --delete --delete-excluded --exclude='.DS_Store' \
+  --include='/core/' --include='/core/out/' \
+  --include='/core/out/windows-arm64/***' --include='/core/out/windows-x64/***' \
+  --filter='dir-merge,- .gitignore' \
   --include='/windows/***' --include='/scripts/' --include='/scripts/make-fixtures.sh' --exclude='*' \
   "$repo/" "$mirror/"
 
 sha=$(git -C "$repo" rev-parse HEAD)
 extra=(-Commit "$sha")
-if [[ -z "$(git -C "$repo" status --porcelain -- windows scripts/make-fixtures.sh)" ]]; then
+if [[ -z "$(git -C "$repo" status --porcelain -- windows scripts/make-fixtures.sh \
+  core Cargo.toml Cargo.lock rust-toolchain.toml)" ]]; then
   extra+=(-Clean)
 fi
 
@@ -58,6 +66,15 @@ if [[ "$args_lc" =~ [[:space:]]-pack([[:space:]:]) ]]; then
   if [[ ! "$version" =~ ^([0-9]+\.[0-9]+\.[0-9]+|0\.0\.[0-9]+-dev)$ ]]; then
     echo "error: -Pack needs -Version X.Y.Z or 0.0.<n>-dev, got '$version'" >&2
     exit 2
+  fi
+  if [[ "$version" != *-dev ]]; then
+    "$repo/scripts/build-core.sh" --check --windows
+    for a in arm64 x64; do
+      grep -qx 'clean=true' "$repo/core/out/windows-$a/build-info.txt" || {
+        echo "error: the Rust core for $a was built from uncommitted changes (core/, Cargo.toml, Cargo.lock or rust-toolchain.toml): commit them first" >&2
+        exit 1
+      }
+    done
   fi
   if [[ -z "${HISTQ_BITBUCKET_CLIENT_SECRET:-}" && -f "$repo/Config/Secrets.xcconfig" ]]; then
     # Strip CR, a trailing // comment, surrounding whitespace and quotes (the value is never printed).

@@ -44,6 +44,15 @@ INFO=build-info.txt
 # SwiftPM takes a local binary target only from inside its package.
 PACKAGE_OUT=Packages/HistqCore/Binaries
 
+# --- ignored files ---------------------------------------------------------------------------------------------------
+
+# Cargo compiles a file that git ignores (`build/` and `release/` match in every folder), but the source hash and
+# `git status` do not see it.
+ignored="$(git -c core.quotePath=true ls-files --others --ignored --exclude-standard -- \
+  core ':(exclude)core/out' ':(exclude,glob)core/**/.DS_Store')" || die "git ls-files failed"
+[ -z "$ignored" ] ||
+  die "git ignores these files in core/, so the source hash would miss them: rename, move or delete them"$'\n'"$ignored"
+
 # --- source hash -----------------------------------------------------------------------------------------------------
 
 # Only git computes it, with fixed settings, so it is the same on macOS and in Git Bash: autocrlf=input reads every text

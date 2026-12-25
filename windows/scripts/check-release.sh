@@ -5,6 +5,9 @@
 #   <dir> holds win-arm64/ and win-x64/ plus build-info.json. Per arch it needs Histq-win-<arch>-Setup.exe,
 #   Histq-<v>-win-<arch>-full.nupkg, Histq-win-<arch>-Portable.zip and releases.win-<arch>.json; the feed must name
 #   the nupkg and the version; the PE machine type of Histq.exe inside the nupkg must match the arch (Histq.dll: the arch or 0x14C, managed AnyCPU).
+#   The Rust core, histq_ffi.dll beside Histq.exe, must have exactly the arch's PE machine type. Release mode: it must
+#   also contain the core's source hash at --commit (as scripts/build-core.sh computes it, here from git, so the commit
+#   must be in this repository, exit 2 when not). With --dev the hash is not checked: the tree may have been dirty.
 #   build-info.json: version equals <version>; commit equals --commit (required in release mode, exit 2 without); clean is true (release mode only).
 #   Release mode (default): the version must not end in -dev; no lib/ dll or exe of the nupkg holds QaFlags,
 #   SpikeHarness, Histq.App.Debug (UTF-8 or UTF-16LE) or the UTF-16 string HISTQ_UPDATE_URL.
@@ -27,10 +30,34 @@ done
 [[ "$V" =~ ^[0-9][0-9A-Za-z._+-]*$ ]] && [[ "$V" != *..* ]] || usage
 [ "$DEV" = 1 ] || [ -n "$COMMIT" ] || { echo "check-release: release mode requires --commit <sha>" >&2; usage; }
 
-exec python3 -I - "$DIR" "$V" "$DEV" "$COMMIT" <<'PY'
+REPO=$(cd "$(dirname "$0")/../.." && pwd)
+
+# core_hash <commit>: what source_hash in scripts/build-core.sh gives for a clean checkout of it. The blobs go through
+# hash-object again because it reads text with LF, so the id of a file committed with CRLF is not its blob's.
+core_hash() {
+  local tree files ids entry path
+  tree=$(git -C "$REPO" -c core.quotePath=true ls-tree -r --full-tree "$1" -- core Cargo.toml Cargo.lock rust-toolchain.toml |
+    LC_ALL=C sort -t $'\t' -k 2) || return 1
+  [ -n "$tree" ] || return 1
+  files=$(cut -f 2 <<<"$tree")
+  ids=$(while IFS=$'\t' read -r entry path; do
+    git -C "$REPO" cat-file blob "${entry##* }" |
+      git -C "$REPO" -c core.autocrlf=input -c core.safecrlf=false hash-object --stdin --path "$path" || exit 1
+  done <<<"$tree") || return 1
+  printf '%s\n%s\n' "$files" "$ids" | git hash-object --stdin
+}
+
+CORE_HASH=""
+if [ "$DEV" = 0 ]; then
+  git -C "$REPO" cat-file -e "$COMMIT^{commit}" 2>/dev/null ||
+    { echo "check-release: commit $COMMIT is not in the repository $REPO" >&2; exit 2; }
+  CORE_HASH=$(core_hash "$COMMIT") || { echo "check-release: cannot hash the Rust core at commit $COMMIT" >&2; exit 2; }
+fi
+
+exec python3 -I - "$DIR" "$V" "$DEV" "$COMMIT" "$CORE_HASH" <<'PY'
 import sys, os, json, zipfile, struct
 
-root, v, dev, commit = sys.argv[1], sys.argv[2], sys.argv[3] == "1", sys.argv[4]
+root, v, dev, commit, core_hash = sys.argv[1], sys.argv[2], sys.argv[3] == "1", sys.argv[4], sys.argv[5]
 fails = []
 def fail(row, msg):
     fails.append("FAIL %s: %s" % (row, msg))
@@ -117,6 +144,17 @@ for arch in ("arm64", "x64"):
                 m = pe_machine(data)
                 if m != MACHINE[arch]:
                     fail("%s/%s:%s" % (d, nupkg, exe), "PE machine %s, expected 0x%04X" % ("0x%04X" % m if m is not None else "unreadable", MACHINE[arch]))
+            core = exe[:-len("Histq.exe")] + "histq_ffi.dll"
+            row = "%s/%s:%s" % (d, nupkg, core)
+            data = read(core) if core in names else None
+            if core not in names:
+                fail(row, "missing")
+            elif data is not None:
+                m = pe_machine(data)
+                if m != MACHINE[arch]:
+                    fail(row, "PE machine %s, expected 0x%04X" % ("0x%04X" % m if m is not None else "unreadable", MACHINE[arch]))
+                if not dev and core_hash.encode() not in data:
+                    fail(row, "does not contain the Rust core hash %s of commit %s" % (core_hash, commit))
         main_dll = find("Histq.dll")
         if main_dll is None:
             fail("%s/%s" % (d, nupkg), "no Histq.dll under lib/")

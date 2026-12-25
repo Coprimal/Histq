@@ -105,6 +105,21 @@ public partial class App : Application
 #endif
         _ = StartLaunchOnboardingAsync(_windows, launched, onboardingDone);
         updates.Start();
+        _ = Task.Run(LogRustCore);
+    }
+
+    /// <summary>Which Rust core this launch runs, or why it could not be loaded: nothing uses it yet, so the app goes on
+    /// without it. Worker thread, since the first use loads the DLL; never throws.</summary>
+    private static void LogRustCore()
+    {
+        try
+        {
+            Trace.WriteLine($"Histq: Rust core: {NativeCore.BuildInfo}");
+        }
+        catch (Exception error)
+        {
+            Trace.WriteLine($"Histq: Rust core not loaded: {error.Message}");
+        }
     }
 
     /// <summary>The launch's sweep of leftover <c>demo-*</c> folders in the state folder's <c>Onboarding</c> folder.

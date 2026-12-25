@@ -12,7 +12,7 @@ worktree, before `swift test`, `xcodegen`, `xcodebuild` or opening the project. 
 libraries, with `cargo-xwin` and Homebrew's `llvm`; for the Mac app alone, `--apple` is enough and needs neither.
 
 ```sh
-brew install xcodegen llvm && cargo install cargo-xwin
+brew install xcodegen llvm && cargo install cargo-xwin --version 0.24.2 --locked
 scripts/build-core.sh --all   # after creating .cargo/config.toml, see "Cargo build cache"
 xcodegen generate
 open Histq.xcodeproj
@@ -31,6 +31,10 @@ Both need the Rust core's library (see [Setup](#setup)). Without it they stop wi
 at '…' does not contain a binary artifact`: run `scripts/build-core.sh --all`. From then on `xcodebuild` and Xcode
 rebuild the library by themselves when the Rust source changes. `swift test` alone does not: after such a change, run
 `scripts/build-core.sh --apple` first.
+
+The C# build and tests (`dotnet`, [windows/README.md](windows/README.md#local-checks-macos)) need the core as well. On
+the Mac that is `scripts/build-core.sh --host`, which `--all` includes; `dotnet` never rebuilds it, so run it again
+after a change to the Rust source.
 
 `-skipPackagePluginValidation` is needed because the terminal uses SwiftTerm, whose package has a build-tool plugin.
 Xcode asks you once to trust a package plugin; `xcodebuild` cannot ask, so without the flag the build fails on plugin

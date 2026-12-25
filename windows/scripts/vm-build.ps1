@@ -3,11 +3,12 @@
     Builds the Windows port inside the Windows VM (VMPal; Windows PowerShell 5.1), as the CI package and test jobs do.
 
 .DESCRIPTION
-    Run by windows/scripts/vm-build.sh on the Mac, which first mirrors the sources to the shared
-    Z:\Downloads\HistqBuild-src. This script mirrors them onto C:\Build\Histq\src (robocopy /MIR keeps the
-    timestamps, so MSBuild stays incremental, and deletes removed files; bin and obj stay), then publishes the
-    unpackaged self-contained app per architecture to C:\Build\Histq\out\<arch>\app, with vm-install.ps1 beside
-    it (the layout of a CI artifact, so vm-install.ps1 -Folder C:\Build\Histq\out\<arch> installs it).
+    Run by windows/scripts/vm-build.sh on the Mac, which first builds the Rust core's DLLs and mirrors them
+    (core\out\windows-<arch>) with the sources to the shared Z:\Downloads\HistqBuild-src. This script mirrors them
+    onto C:\Build\Histq\src (robocopy /MIR keeps the timestamps, so MSBuild stays incremental, and deletes removed
+    files; bin and obj stay), then publishes the unpackaged self-contained app per architecture to
+    C:\Build\Histq\out\<arch>\app, with vm-install.ps1 beside it (the layout of a CI artifact, so vm-install.ps1
+    -Folder C:\Build\Histq\out\<arch> installs it).
     NuGet packages live in C:\Build\Histq\nuget. Builds on C:, never on Z:.
 
 .PARAMETER Arch
@@ -35,7 +36,8 @@
     The Mac commit sha, set by vm-build.sh (the mirror has no .git); recorded in build-info.json.
 
 .PARAMETER Clean
-    Set by vm-build.sh when git status --porcelain -- windows scripts/make-fixtures.sh was empty.
+    Set by vm-build.sh when git status --porcelain was empty for windows, scripts/make-fixtures.sh and the Rust
+    core's sources (core, Cargo.toml, Cargo.lock, rust-toolchain.toml).
 
 .PARAMETER NoApp
     Skip the app publish (with -Test: tests only).
@@ -133,7 +135,7 @@ if (-not $NoApp) {
 
         $expected = if ($a -eq 'arm64') { 0xAA64 } else { 0x8664 }
         $errors = @()
-        foreach ($name in 'Histq.exe', 'histq-askpass.exe', 'Microsoft.WindowsAppRuntime.dll', 'Microsoft.ui.xaml.dll') {
+        foreach ($name in 'Histq.exe', 'histq-askpass.exe', 'histq_ffi.dll', 'Microsoft.WindowsAppRuntime.dll', 'Microsoft.ui.xaml.dll') {
             $path = Join-Path $app $name
             if (-not (Test-Path -LiteralPath $path)) { $errors += "missing $name"; continue }
             if ($name -ne 'Microsoft.WindowsAppRuntime.dll' -and (Get-PeMachine $path) -ne $expected) {

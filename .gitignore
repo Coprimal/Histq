@@ -49,5 +49,3 @@ windows/**/TestResults/
 /target
 core/out/
 Packages/HistqCore/Binaries/
-core/spike/dotnet/bin/
-core/spike/dotnet/obj/

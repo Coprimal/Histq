@@ -73,6 +73,10 @@ sed -n 's:.*<Version>\(.*\)</Version>.*:\1:p' windows/src/Histq.App/Histq.App.cs
 
 # 9. The Windows VM lock is free (the first Windows VM is the build machine, Step A0b)
 test ! -e ~/.vmpal-locks/windows.lock
+
+# 11. The Rust core can be built: cargo, cargo-xwin, llvm-readobj, .cargo/config.toml and the SSD volume it names (prints three paths, then the volume's mount)
+(PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH:/opt/homebrew/opt/llvm/bin"; command -v cargo && command -v cargo-xwin && command -v llvm-readobj)
+V=$(sed -nE "s#^[[:space:]]*target-dir[[:space:]]*=[[:space:]]*[\"'](/Volumes/[^/\"']+)/.*#\1#p" .cargo/config.toml); test -n "$V" && mount | grep -F " on $V ("
 ```
 
 - Check 1, branch: not on `main` → stop ("switch to main: `git switch main`"). Never switch
@@ -132,8 +136,9 @@ test ! -e ~/.vmpal-locks/windows.lock
   run /cf-ship again when it is free". A lock older than 12 hours whose VM shows free (`vmpal_status`: controller free, no exec
   jobs) is stale: say so in the chat, then remove it.
 - Check 10 (the x64 check; run right after the Resume decision below, because it depends on it): there must be a green
-  `windows.yml` run on a commit whose `windows/` tree equals the tree that will ship (the VM tests cover arm64 only; real
-  x64 runs only in this workflow). It runs only where a Windows build follows: the normal flow (Resume (d)) and Resume (b).
+  `windows.yml` run on a commit whose `windows/` tree and Rust core (`core/`, `Cargo.toml`, `Cargo.lock`,
+  `rust-toolchain.toml`, `scripts/build-core.sh`) equal those that will ship (the VM tests cover arm64 only; real x64 runs only in this workflow).
+  It runs only where a Windows build follows: the normal flow (Resume (d)) and Resume (b).
   It is SKIPPED in Resume (c) and (c2): tag `vX.Y.Z` exists on origin there, and those paths build nothing for Windows.
   `<base>` is the parent of the release commit in Resume (b) (found with
   `git log -1 --format=%H --grep='^chore(release): vX\.Y\.Z$'`, then `<hash>^`, so the release commit's own
@@ -144,12 +149,17 @@ test ! -e ~/.vmpal-locks/windows.lock
   ```bash
   BASE=HEAD   # Resume (b): BASE=$(git rev-parse "$(git log -1 --format=%H --grep='^chore(release): vX\.Y\.Z$')^")
   gh run list -R Coprimal/Histq --workflow windows.yml --status success --limit 50 --json headSha --jq '.[].headSha' \
-    | while read -r sha; do git cat-file -e "$sha^{commit}" 2>/dev/null && git diff --quiet "$sha" "$BASE" -- windows && echo "$sha"; done | head -1
+    | while read -r sha; do git cat-file -e "$sha^{commit}" 2>/dev/null && git diff --quiet "$sha" "$BASE" -- windows core Cargo.toml Cargo.lock rust-toolchain.toml scripts/build-core.sh && echo "$sha"; done | head -1
   ```
 
-  No hash printed → STOP: "No green windows.yml run covers the current windows/ tree. Trigger it yourself (Actions >
-  windows > Run workflow, on a branch or main that holds these windows/ commits; push them first if they are only local),
-  wait for green, then run /cf-ship again." The agent never triggers, pushes or watches CI for this.
+  No hash printed → STOP: "No green windows.yml run covers the current windows/ tree and Rust core. Trigger it yourself
+  (Actions > windows > Run workflow, on a branch or main that holds these commits; push them first if they are only
+  local), wait for green, then run /cf-ship again." The agent never triggers, pushes or watches CI for this.
+- Check 11 (not needed in Resume (c) and (c2), which build nothing): both apps link the Rust core, which
+  `scripts/build-core.sh` builds on this Mac. A command fails or prints nothing → stop and name what is missing:
+  "cargo is missing: install rustup", "cargo-xwin (or llvm) is missing: install it as CONTRIBUTING.md (Setup) says",
+  ".cargo/config.toml is missing or names no SSD: see CONTRIBUTING.md (Cargo build cache)" or "the SSD volume of
+  .cargo/config.toml is not mounted: plug it in". Never install a tool, write the config or build without the SSD yourself.
 
 ### Step B0.9: Refresh "More apps from Coprimal"
 
@@ -356,9 +366,10 @@ section (today's date, the `## [Unreleased]` items, the placeholder line dropped
 adding a second `## [0.1.0]`. If `## [Unreleased]` is empty then, keep `- First version.` and
 only set the date.
 
-`windows/CHANGELOG.md` gets the same kind of section, written from the app-facing commits that touch `windows/` (its
+`windows/CHANGELOG.md` gets the same kind of section, written from the app-facing commits that touch `windows/` or `core/`
+(the Rust core both apps link; its change goes into both changelogs). Its
 `## [Unreleased]` items move into it the same way, an empty `## [Unreleased]` heading stays on top, and `## [X.Y.Z]`
-appears exactly once). When no commit touched `windows/`, the section is `### Changed` with one line,
+appears exactly once. When no commit touched either, the section is `### Changed` with one line,
 `- Same version as the macOS release.`
 
 Print both final sections in the chat for the record, then continue.

@@ -26,9 +26,12 @@ Later phases add `src/Histq.Platform` (Win32/WinRT) and `src/Histq.App` (the Win
 
 ## Local checks (macOS)
 
+`src/Histq.Core` links the Rust core (`../core`), a native library that is not in git: `core/out/host/libhistq_ffi.dylib` on the Mac, `core/out/windows-<arch>/histq_ffi.dll` on Windows. `src/Histq.Core/Histq.Core.csproj` copies the right one (by the build's `Platform`; without one, as in the tests, the machine's own) next to every output, and the build stops when it is missing. A fresh clone or worktree therefore needs `scripts/build-core.sh --host` first (its setup: [CONTRIBUTING.md](../CONTRIBUTING.md#setup)), and again after a change to the Rust source: `dotnet` does not rebuild it.
+
 With the .NET 10 SDK installed in `~/.dotnet`, from the repo root:
 
 ```sh
+scripts/build-core.sh --host
 ~/.dotnet/dotnet test windows/tests/Histq.Core.Tests/Histq.Core.Tests.csproj
 ```
 
@@ -78,15 +81,18 @@ swift run --package-path windows/tools/FixtureBridge fixture-bridge check-ai-cha
 
 ## CI
 
-`.github/workflows/windows.yml` runs on pull requests that touch `windows/`, `scripts/make-fixtures.sh` or the workflow, and by hand (`workflow_dispatch`), not on pushes: day-to-day builds and tests run in the Windows VM (`windows/scripts/vm-build.sh`), and CI is the check on real x64 hardware before a milestone or a release:
+`.github/workflows/windows.yml` runs on pull requests that touch `windows/`, the Rust core (`core/`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `scripts/build-core.sh`), `scripts/make-fixtures.sh` or the workflow, and by hand (`workflow_dispatch`), not on pushes: day-to-day builds and tests run in the Windows VM (`windows/scripts/vm-build.sh`), and CI is the check on real x64 hardware before a milestone or a release:
 
-- `test` (windows-latest, x64) and `test-arm64` (windows-11-arm): `dotnet test` of `tests/Histq.Core.Tests`, with the runner's Git for Windows. Each job sets `core.autocrlf false` before checkout, so the scripts keep LF line endings under Git Bash.
+- `test` (windows-latest, x64) and `test-arm64` (windows-11-arm): `cargo test --workspace` of the Rust core, then `dotnet test` of `tests/Histq.Core.Tests`, with the runner's Git for Windows. Each job sets `core.autocrlf false` before checkout, so the scripts keep LF line endings under Git Bash.
+- `package`: the app folder per architecture. Its contents check also requires `histq_ffi.dll` with the right PE machine type and the source hash of the core this job built.
+
+Every job builds the core's DLLs from source with `scripts/build-core.sh --windows --no-ssd` in Git Bash. The runner's rustup installs the pinned toolchain and its MSVC tools link both architectures, so CI needs no `cargo-xwin`.
 
 The App does not build on macOS (the WinUI XAML compiler, `makepri.exe` and `mt.exe` are Windows-only exes). It builds on CI, or in the QA VM:
 
 ## Build in the QA VM
 
-`scripts/vm-build.sh` (on the Mac) mirrors this checkout's `windows/` and `scripts/make-fixtures.sh` (tracked and untracked, not ignored) to `~/Downloads/HistqBuild-src`, the VM's `Z:\Downloads\HistqBuild-src`, then runs `scripts/vm-build.ps1` in the Windows VM (VMPal; set `WINVM` to its VMPal name or id first, e.g. `WINVM=<id> scripts/vm-build.sh -Test`): `robocopy /MIR` onto `C:\Build\Histq\src` (timestamps kept, so MSBuild stays incremental), the CI package job's publish per architecture, with a subset of its folder checks (required files, PE architecture, a `.pri`; no manifest check, no `-p:Version`), into `C:\Build\Histq\out\<arch>\app` with `vm-install.ps1` beside it, and with `-Test` the CI test jobs' `dotnet test` (natively, arm64; `core.autocrlf false` for that process only). NuGet packages live in `C:\Build\Histq\nuget`. The VM has the .NET SDK CI pins (10.0.402, arm64, machine-wide).
+`scripts/vm-build.sh` (on the Mac) builds the Rust core's DLLs with `scripts/build-core.sh --windows` of the repo root, then mirrors this checkout's `windows/` and `scripts/make-fixtures.sh` (tracked and untracked, not ignored) and `core/out/windows-<arch>` (the DLL and its `build-info.txt`, no Rust sources) to `~/Downloads/HistqBuild-src`, the VM's `Z:\Downloads\HistqBuild-src`, then runs `scripts/vm-build.ps1` in the Windows VM (VMPal; set `WINVM` to its VMPal name or id first, e.g. `WINVM=<id> scripts/vm-build.sh -Test`): `robocopy /MIR` onto `C:\Build\Histq\src` (timestamps kept, so MSBuild stays incremental), the CI package job's publish per architecture, with a subset of its folder checks (required files, PE architecture, a `.pri`; no manifest check, no `-p:Version`), into `C:\Build\Histq\out\<arch>\app` with `vm-install.ps1` beside it, and with `-Test` the CI test jobs' `dotnet test` (natively, arm64; `core.autocrlf false` for that process only). NuGet packages live in `C:\Build\Histq\nuget`. The VM has the .NET SDK CI pins (10.0.402, arm64, machine-wide).
 
 ```sh
 windows/scripts/vm-build.sh                                   # Debug, arm64
@@ -108,7 +114,7 @@ The QA flags exist only in QA builds (`HISTQ_QA`: Debug, or `-p:HistqQa=true`); 
 | `-HistqOpenWorkspace <file>`, `-HistqSaveWorkspace <file>` | Opens a workspace; saves one and exits (`workspace.json`). |
 | `-HistqTabPosition left\|top`, `-HistqMoveTab`, `-HistqSelect`, `-HistqTabWalk`, `-HistqTabClickProbe` | Tab position and the tab probes. |
 | `-HistqRowClickProbe auto\|<rows>\|sidebar\|sidebar:<refs>\|files` | Graph or sidebar row clicks, frames to highlight; `files`: the selected commit's file clicks, to the diff shown (`rowclick.json`). |
-| `-HistqFind "<query>[;next\|prev…]"` | Opens the graph search with the query once the log is complete; with `-HistqOpenFile`, the open file's find in file. |
+| `-HistqFind "<query>[;next\|prev…]"` | Opens the graph search with the query once the log is complete: ms to the first match count shown (`firstCountMs`) and the `matches` (`find.json`). Alone, the app stays up. With `-HistqOpenFile`, the open file's find in file, and no file is written. |
 | `-HistqShowHidden YES` | The Local, Remote and Tags cards list their hidden rows. |
 | `-HistqLoadProbe YES` | Launch to first rows and to the complete log drawn, in ms (`load.json`). |
 | `-HistqRowsProbe <n>\|auto` | The first n (50) commits: hash, parents, full ref names (`rows.json`). |
@@ -285,9 +291,9 @@ The Windows VM runs builds from `scripts/vm-build.sh` (above) or CI artifacts: `
 
 Releases and updates use Velopack (`vpk`, pinned in `windows/.config/dotnet-tools.json`). Frozen names (the update service and the release tooling depend on them): packId `Histq`, channel and runtime `win-<arch>` (`arm64`, `x64`), and per arch the assets `Histq-win-<arch>-Setup.exe`, `Histq-<v>-win-<arch>-full.nupkg`, `Histq-win-<arch>-Portable.zip` and the feed `releases.win-<arch>.json`. End-user steps (SmartScreen, portable zip, uninstall, update timing) are in [scripts/install-notes.md](scripts/install-notes.md).
 
-- **Packs:** `windows/scripts/vm-build.sh -Pack -Version <v> -Arch both` builds in the Windows VM into `C:\Build\Histq\releases\<v>\win-<arch>` and copies the result, with `build-info.json` (version, commit, clean flag, sha256 per file), to `~/Downloads/HistqRelease/<v>`. Dev packs use the untagged versions `0.0.<n>-dev` with `-UpdateOverride`, which compiles in the `HISTQ_UPDATE_URL` feed override; a release pack needs a clean tree and no override.
+- **Packs:** `windows/scripts/vm-build.sh -Pack -Version <v> -Arch both` builds in the Windows VM into `C:\Build\Histq\releases\<v>\win-<arch>` and copies the result, with `build-info.json` (version, commit, clean flag, sha256 per file), to `~/Downloads/HistqRelease/<v>`. Dev packs use the untagged versions `0.0.<n>-dev` with `-UpdateOverride`, which compiles in the `HISTQ_UPDATE_URL` feed override; a release pack needs a clean tree (the Rust core's sources included), core DLLs built from one, and no override.
 - **Local feed:** `windows/scripts/serve-update.sh <pack dir for one arch>` serves it on port 8765 of the VMPal bridge address only (it refuses to start when no bridgeN interface carries 192.168.128.x), logging one line per request to `~/Downloads/HistqQA-probes/m13/u1/`. Point the VM's `HISTQ_UPDATE_URL` at `http://<bridge address>:8765/`.
-- **Checks:** `windows/scripts/fetch-release.sh <v>` moves the pack to `release/windows/<v>` (gitignored) and re-hashes every file against `build-info.json`. `windows/scripts/check-release.sh <dir> <v> [--dev] [--commit <sha>]` checks the asset set per arch, the feed, `build-info.json`, the PE machine type, and in release mode that the packaged `Histq.dll` holds no QA types and no `HISTQ_UPDATE_URL` (in `--dev` mode the override string is required). Exit 0 passes, 1 fails (naming the file), 2 is bad arguments.
+- **Checks:** `windows/scripts/fetch-release.sh <v>` moves the pack to `release/windows/<v>` (gitignored) and re-hashes every file against `build-info.json`. `windows/scripts/check-release.sh <dir> <v> [--dev] [--commit <sha>]` checks the asset set per arch, the feed, `build-info.json`, the PE machine type (`histq_ffi.dll` included), and in release mode that `histq_ffi.dll` contains the Rust core's source hash at `--commit` (computed from git, so that commit must be in this repository) and that the packaged `Histq.dll` holds no QA types and no `HISTQ_UPDATE_URL` (in `--dev` mode the override string is required). Exit 0 passes, 1 fails (naming the file), 2 is bad arguments.
 
 M13 exit tooling (`qa-data.sh`, see its header): `exit-m13-plan [results-dir]` prints the M13 exit run, `exit-m13-script` prints `m13-run.ps1` (only the rows no earlier runner has: the palette per-ref probe `-HistqPaletteProbe refs` and the update probe `-HistqUpdateProbe all`, with and without the bare flag `-HistqFakeUpdate`; every other row keeps M12's, M11's, M10's or exit-m9's runner) and `exit-m13 <results-dir>` grades the results (exit 1 on any FAIL, a missing run or a refused folder; an empty folder fails every row). The run: Setup, the Release block first while no other Windows guest runs (M12's perf, B1 and cat5mb rows and gate P1's palette rows, the per-ref case included), then the Debug block last on the final commit: the `-Arch both -Test` build as a graded row, M12's O1, W1, T1, K1 and M10 terminal rows, M11's clone dialog over sshd and Settings reveal-all, the update probe, phase 9's chat rows with the canary, the recorded sessions (the release gate R1, U1 with U2, the `.histqws` association A1, winget W1 and the M5 probes G1 and G2: run on packs and installed builds, graded from a `result.txt` of numbered items), the carried GitLab, Bitbucket and avatar sessions, phase 12's junction session and the three graded Cleanup lines. Roadmap exit criteria 3 (the first shared vX.Y.Z carries both platforms' assets) and 4 (`winget install` of the published manifest installs and launches Histq) are DEFERRED to `/cf-ship`: `exit-m13` prints them and grades neither. The Mac side (S2, a release-shaped pack checked in release mode and by `publish-release.sh --dry-run --windows`; F1, FixtureBridge both ways) is checked by hand and listed at the end of the `exit-m13-plan` and `exit-m13` output.
 

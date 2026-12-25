@@ -2186,9 +2186,10 @@ namespace Histq.App
     /// the folder as its value):
     /// <list type="bullet">
     /// <item><c>-HistqFind "&lt;query&gt;[;next|prev…]"</c>: once the log is complete, the graph search opens as Ctrl+F
-    /// does with that query, then each step runs 300 ms apart (for screenshots; the app stays up unless a probe below
-    /// runs). With <c>-HistqOpenFile</c> it runs once the file's diff shows, and Ctrl+F's bar there is the file's find
-    /// in file.</item>
+    /// does with that query: <c>Probes\find.json</c>: <c>firstCountMs</c> (the bar opened with the query to the first
+    /// frame with the match count, "3 of 12" or "No results"; at most 2 minutes) and <c>matches</c>. Then each step runs
+    /// 300 ms apart (for screenshots; the app stays up unless a probe below runs). With <c>-HistqOpenFile</c> it runs once
+    /// the file's diff shows, Ctrl+F's bar there is the file's find in file, and no file is written.</item>
     /// <item><c>-HistqShowHidden YES</c>: the Local, Remote and Tags cards list their hidden rows, as their eye buttons
     /// do (as the Mac's flag; the graph's view is unchanged).</item>
     /// <item><c>-HistqAuthorFilter &lt;email&gt;</c>: once the log is complete (after <c>-HistqFind</c>), the graph is
@@ -2690,8 +2691,8 @@ namespace Histq.App
     /// </list>
     /// The probes run in that order (load, rows, scroll, open file, diff scroll, watch, stage file, stage line, tool
     /// walk, editor run, conflict run, long-line run, op run, rebase run, activity log) once the
-    /// log is complete, after the author filter and the line focus (which write their error to their own file and stop
-    /// the run when they fail); each writes its file (with
+    /// log is complete, after the graph search, the author filter and the line focus (which write their error to their own
+    /// file and stop the run when they fail); each writes its file (with
     /// <c>ok</c> and <c>error</c>; scroll.json only <c>error</c> on failure). With any probe the process then quits as
     /// File › Exit saves (<see cref="WindowManager.QaQuit"/>) and exits 0, 1 when one failed, 3 when not done in 15
     /// minutes.
@@ -2982,11 +2983,11 @@ namespace Histq.App
                     layout.QaSidebar.QaShowHidden();
                 // With an open file the find goes to its diff, once it shows (below).
                 if (_find is not null && _openFile is null)
-                    await FindAsync(layout, _find);
+                    await FindAsync(layout, _find, timed: true);
                 if (_authorFilter is { } email)
-                    await ShadeProbeAsync("author-filter.json", () => AuthorFilterAsync(layout, email));
+                    await FlagProbeAsync("author-filter.json", () => AuthorFilterAsync(layout, email));
                 if (_focusLine is { } line)
-                    await ShadeProbeAsync("focus-line.json", () => FocusLineAsync(layout, line));
+                    await FlagProbeAsync("focus-line.json", () => FocusLineAsync(layout, line));
                 // -HistqOpenFile alone (no probe) still opens its file, then the app stays up; so do the Activity log and
                 // -HistqTerminalOpen's drawer.
                 if (!Exits && _openFile is null && !_openActivityLog)
@@ -3026,7 +3027,7 @@ namespace Histq.App
 
                 DiffView? diff = _openFile is { } spec ? await OpenFileAsync(layout, spec) : null;
                 if (_find is not null && diff is not null)
-                    await FindAsync(layout, _find);
+                    await FindAsync(layout, _find, timed: false);
                 if (_diffScrollSeconds is { } diffSeconds)
                 {
                     if (_pacingError is { } pacingError)
@@ -3175,12 +3176,16 @@ namespace Histq.App
             return hash is not null && data.Snapshot.CommitIndex.ContainsKey(hash) ? hash : null;
         }
 
-        /// <summary><c>-HistqFind</c>: the search opens with the query, then its steps run 300 ms apart.</summary>
-        private static async Task FindAsync(RepoLayoutView layout, string spec)
+        /// <summary><c>-HistqFind</c>: the search opens with the query (<paramref name="timed"/>, the graph's:
+        /// find.json), then its steps run 300 ms apart.</summary>
+        private async Task FindAsync(RepoLayoutView layout, string spec, bool timed)
         {
             string[] parts = spec.Split(';');
             await QaTabProbes.FramesAsync(QuietFrames);
-            layout.QaSearch.QaFind(parts[0]);
+            if (timed)
+                await FlagProbeAsync("find.json", () => TimeFindAsync(layout.QaSearch, parts[0]));
+            else
+                layout.QaSearch.QaFind(parts[0]);
             foreach (string step in parts.Skip(1))
             {
                 await Task.Delay(300);
@@ -3193,11 +3198,44 @@ namespace Histq.App
             }
         }
 
+        /// <summary>Opens the graph's search with <paramref name="query"/>, timed to the frame its first match count
+        /// shows in.</summary>
+        private static async Task<FindResult> TimeFindAsync(GraphSearchBar search, string query)
+        {
+            var shown = new TaskCompletionSource<FindResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var clock = new Stopwatch();
+
+            void OnRendering(object? sender, object e)
+            {
+                if (search.QaShownMatches is not { } matches)
+                    return;
+                shown.TrySetResult(new FindResult
+                {
+                    Ok = true, FirstCountMs = Math.Round(clock.Elapsed.TotalMilliseconds, 1), Matches = matches,
+                });
+            }
+
+            CompositionTarget.Rendering += OnRendering;
+            try
+            {
+                clock.Start();
+                search.QaFind(query);
+                if (await Task.WhenAny(shown.Task, Task.Delay(StepLimit)) != shown.Task)
+                    throw new TimeoutException($"{FindFlag}: no match count showed within {StepLimit.TotalMinutes} minutes");
+            }
+            finally
+            {
+                CompositionTarget.Rendering -= OnRendering;
+            }
+
+            return await shown.Task;
+        }
+
         /// <summary>Writes <paramref name="run"/>'s result to <paramref name="name"/>, or its failure (these flags stay out
         /// of the exit's error files), then throws the failure on.</summary>
-        private async Task ShadeProbeAsync(string name, Func<Task<ShadeResult>> run)
+        private async Task FlagProbeAsync<T>(string name, Func<Task<T>> run)
         {
-            ShadeResult result;
+            T result;
             try
             {
                 result = await run();
@@ -7617,6 +7655,13 @@ namespace Histq.App
             public bool LineLeftUnstaged { get; set; }
             public List<string> CachedChanges { get; set; } = [];
             public bool MeetsCriteria { get; set; }
+        }
+
+        private sealed class FindResult
+        {
+            public bool Ok { get; set; }
+            public double FirstCountMs { get; set; }
+            public int Matches { get; set; }
         }
 
         private sealed class ShadeResult
@@ -20966,6 +21011,11 @@ namespace Histq.App.Graph
             Open();
             QueryBox.Text = query;
         }
+
+        /// <summary>The graph's match count while the bar shows it; null before its query's search ended, and for a find
+        /// in file.</summary>
+        internal int? QaShownMatches =>
+            _search is GraphSearch { IsFresh: true } graph && SummaryText.Text.Length > 0 ? graph.Matches.Count : null;
 
         /// <summary>Enter (next match) or Shift+Enter (previous).</summary>
         internal void QaStep(bool next)
