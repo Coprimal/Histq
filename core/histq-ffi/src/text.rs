@@ -14,7 +14,7 @@ pub(crate) type Text<'a> = Cow<'a, str>;
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Rules {
+pub(crate) enum Rules {
     Canonical,
     Ordinal,
 }
@@ -32,7 +32,7 @@ impl From<Rules> for TextRules {
 pub(crate) struct Reader<'a>(pub &'a [u8]);
 
 impl<'a> Reader<'a> {
-    fn take(&mut self, length: usize) -> Result<&'a [u8], Error> {
+    pub fn take(&mut self, length: usize) -> Result<&'a [u8], Error> {
         let (taken, rest) = self.0.split_at_checked(length).ok_or_else(bad_bytes)?;
         self.0 = rest;
         Ok(taken)
@@ -53,7 +53,7 @@ pub(crate) fn bad_bytes() -> Error {
     Error::invalid_field("bytes")
 }
 
-fn too_large() -> Error {
+pub(crate) fn too_large() -> Error {
     Error::new("too_large")
 }
 

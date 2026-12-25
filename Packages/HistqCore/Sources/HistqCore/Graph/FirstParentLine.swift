@@ -1,5 +1,7 @@
 // HEAD and its first parents in the loaded log, walked through the log's index only as deep as a question needs: where
-// an interactive rebase can start (down to the first merge) and what a squash folds.
+// an interactive rebase can start (down to the first merge) and what a squash folds. In Swift on purpose: it reads a
+// few rows of the caller's array, and the Rust core would first need a copy of the log. The one for a log the core
+// holds is there (`graph.first_parents`).
 import Foundation
 
 public struct FirstParentLine: Sendable {

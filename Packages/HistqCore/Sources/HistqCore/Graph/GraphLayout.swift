@@ -1,8 +1,9 @@
-// Lays out the commit graph as a streaming fold over `LogReader` pages: lanes are slots waiting for a
-// parent hash, so each row needs only the open lanes, never the rows above it, and a page can be laid
-// out as soon as git delivers it. Free slots are reused, which keeps the width bounded by the number of
-// branches open at that point of the history.
+// Lays out the commit graph as a streaming fold over `LogReader` pages, in the Rust core
+// (core/histq-core/src/graph/mod.rs): lanes are slots waiting for a parent hash, so each row needs only the open
+// lanes, never the rows above it, and a page can be laid out as soon as git delivers it. Free slots are reused, which
+// keeps the width bounded by the number of branches open at that point of the history.
 import Foundation
+internal import HistqCoreFFI
 
 /// One line piece in one half of a row. A top segment runs from the row's top edge at lane `from` to the
 /// row's center at lane `to`; a bottom segment from the center at lane `from` to the bottom edge at lane
@@ -120,199 +121,183 @@ public struct GraphLayout: Sendable {
     /// takes the row's.
     public static let stashColor = 10
 
-    /// Which kind of edge a lane is waiting along; when several lanes wait for the same commit, the node
-    /// continues the most important one so a branch's first-parent chain keeps its lane and color.
-    private enum Edge: UInt8, Comparable {
-        case firstParent, mergeParent, synthetic
-        static func < (a: Edge, b: Edge) -> Bool { a.rawValue < b.rawValue }
-    }
-
-    private struct Lane {
-        var waitingFor: String
-        var color: Int
-        var edge: Edge
-        /// `GraphSegment.owner`.
-        var owner: Int32 = -1
-    }
-
-    private var lanes: [Lane?] = []
-    private let coloring: Coloring
-    /// The next color `.branch` hands out.
-    private var nextColor = 0
+    /// The core's layout, which every copy of this value shares until one of them changes (`makeUnique`).
+    private var graph: CoreHandle
     /// Hung rows whose base has not come yet, in the order they were hung.
     public private(set) var waiting: [GraphSyntheticRow] = []
-    private var waitingBases: Set<String> = []
     /// The hung rows laid out so far, top first.
     public private(set) var hung: [GraphHungRow] = []
+    /// Every row hung so far: the core numbers them in this order.
+    private var allHung: [GraphSyntheticRow] = []
     /// Commits laid out so far.
     private var placed = 0
-    /// Lanes `0..<reserved` are kept for the pinned branches' first-parent chains.
-    private let reserved: Int
-    /// Each pinned tip's lane, until the tip is laid out.
-    private var pins: [String: Int] = [:]
     /// The last row's bottom half, which equal halves of the next row reuse (one shared buffer).
     private var lastBottom: [GraphSegment] = []
+
+    /// The commits of one call: the core's reply is then small, however long the log.
+    private static let pageSize = 4096
 
     /// `pinned` are the tips of the pinned branches, in pin order: each tip and its first-parent chain take
     /// the lane of its index, and every other line goes right of them. A tip that never comes leaves its
     /// lane empty.
     public init(pinned: [String] = [], coloring: Coloring = .branch) {
-        reserved = pinned.count
-        self.coloring = coloring
-        for (lane, tip) in pinned.enumerated() where pins[tip] == nil { pins[tip] = lane }
+        struct Request: Encodable {
+            let coloring: String
+            let pinned: [String]
+        }
+        graph = Self.newGraph(
+            "graph.new", Request(coloring: coloring == .column ? "column" : "branch", pinned: pinned))
+    }
+
+    private struct NewGraph: Decodable { let handle: UInt64 }
+
+    private static func newGraph(_ name: String, _ request: some Encodable) -> CoreHandle {
+        RustCore.must {
+            try RustCore.call(CoreMessage(name, request)) { try CoreHandle($0.decode(NewGraph.self).handle) }
+        }
+    }
+
+    /// Called before every change. Copies on other threads are safe: what more than one value refers to is only cloned,
+    /// never changed, and nothing else can come to refer to what only this value does.
+    private mutating func makeUnique() {
+        if !isKnownUniquelyReferenced(&graph) { graph = Self.newGraph("graph.clone", ["handle": graph.id]) }
     }
 
     /// Lays out synthetic rows, each on a new lane that leads down to its base commit.
     public mutating func append(_ synthetic: [GraphSyntheticRow]) -> [GraphRow] {
-        synthetic.map { place($0) }
+        makeUnique()
+        return RustCore.must {
+            try RustCore.call(CoreMessage("graph.append_synthetic", SyntheticRows(graph, synthetic))) { reply in
+                read(reply) { .synthetic(synthetic[$0]) }
+            }
+        }
     }
 
     /// Hangs synthetic rows above their base commit: each is laid out (into `hung`) right before that commit's
     /// row, in the order given. A row without a base, or whose base never comes, stays in `waiting`.
     public mutating func hang(_ synthetic: [GraphSyntheticRow]) {
+        makeUnique()
+        RustCore.must { try RustCore.call(CoreMessage("graph.hang", SyntheticRows(graph, synthetic))) { _ in } }
         waiting += synthetic
-        for row in synthetic { if let base = row.base { waitingBases.insert(base) } }
+        allHung += synthetic
     }
 
     /// Lays out one page of commits (children before parents, in either `LogReader.Order`).
     public mutating func append(_ commits: [Commit]) -> [GraphRow] {
+        makeUnique()
         var rows: [GraphRow] = []
         rows.reserveCapacity(commits.count)
-        for commit in commits {
-            if !waitingBases.isEmpty, waitingBases.remove(commit.hash) != nil {
-                for row in waiting where row.base == commit.hash {
-                    hung.append(GraphHungRow(above: placed, synthetic: row, row: place(row)))
+        let request = RustCore.must { try CoreMessage("graph.append", ["handle": graph.id]).json }
+        var ids = PackedIDs()
+        for start in stride(from: 0, to: commits.count, by: Self.pageSize) {
+            let page = commits[start..<min(start + Self.pageSize, commits.count)]
+            ids.removeAll()
+            ids.add(page)
+            rows += RustCore.must {
+                try ids.bytes.withUnsafeBytes {
+                    try RustCore.call(request, $0) { reply in
+                        read(reply) {
+                            let commit = page[start + $0]
+                            return .commit(hash: commit.hash, isMerge: commit.isMerge)
+                        }
+                    }
                 }
-                waiting.removeAll { $0.base == commit.hash }
             }
-            rows.append(place(commit))
-            placed += 1
+            placed += page.count
         }
         return rows
     }
 
-    private mutating func place(_ row: GraphSyntheticRow) -> GraphRow {
-        let lane = freeSlot()
-        let color = row.kind == .wip ? newColor(lane: lane) : Self.stashColor
-        let top = passingSegments()
-        if let base = row.base {
-            lanes[lane] = Lane(waitingFor: base, color: color, edge: .synthetic)
+    /// Reads `ROWS` of histq_core.h, whose row `i` has the node `node(i)`, and moves the hung rows from `waiting` to
+    /// `hung`.
+    private mutating func read(_ reply: CoreView, node: (Int) -> GraphRow.Node) -> [GraphRow] {
+        let (headerSize, rowSize, placedSize) = (16, 32, 48)
+        let count = reply.u32(at: 0)
+        var halves = Halves(reply: reply, last: lastBottom)
+        func row(at offset: Int, _ node: GraphRow.Node) -> GraphRow {
+            let top = halves.half(at: offset + 16)
+            let bottom = halves.half(at: offset + 24)
+            return GraphRow(
+                node: node, lane: reply.u32(at: offset), color: reply.u32(at: offset + 8), top: top, bottom: bottom,
+                width: reply.u32(at: offset + 4))
         }
-        trimFreeSlots()
-        let bottom = passingSegments()
-        return makeRow(.synthetic(row), lane: lane, color: color, top: top, bottom: bottom)
-    }
-
-    private mutating func place(_ commit: Commit) -> GraphRow {
-        // Lanes waiting for this commit end at its node; the node continues the best of them.
-        var node = -1
-        var best: Edge?
-        var top: [GraphSegment] = []
-        for index in lanes.indices {
-            guard let lane = lanes[index], lane.waitingFor == commit.hash else { continue }
-            // Among the lines of synthetic rows, this worktree's WIP's (colored) wins over a grey one's.
-            if best == nil || lane.edge < best! || (lane.edge == best! && lanes[node]!.color == Self.stashColor) {
-                node = index
-                best = lane.edge
+        // A hung row stands right above its base, so its halves are read (and shared) in that place.
+        var hungAt = headerSize + count * rowSize
+        let hungEnd = hungAt + reply.u32(at: 4) * placedSize
+        var bases: Set<String> = []
+        let rows = (0..<count).map { at in
+            while hungAt < hungEnd, reply.u32(at: hungAt + 8) == placed + at {
+                let synthetic = allHung[reply.u32(at: hungAt + 4)]
+                let row = row(at: hungAt + 16, .synthetic(synthetic))
+                hung.append(GraphHungRow(above: placed + at, synthetic: synthetic, row: row))
+                if let base = synthetic.base { bases.insert(base) }
+                hungAt += placedSize
             }
+            return row(at: headerSize + at * rowSize, node(at))
         }
-        // A pinned tip moves to its reserved lane, unless it continues a lane further left (another pin's).
-        let pin = reserved > 0 ? pins.removeValue(forKey: commit.hash) : nil
-        // The color of the lane the node continues; a tip, or a commit only grey rows hang from, gets its own.
-        let continued = node >= 0 && lanes[node]!.color != Self.stashColor ? lanes[node]!.color : nil
-        if node < 0 && pin == nil { node = freeSlot() }
-        if let pin, node < 0 || pin < node {
-            node = pin
-            if lanes.count <= pin { lanes += Array(repeating: nil, count: pin + 1 - lanes.count) }
+        // All that wait for a commit are laid out with it.
+        if !bases.isEmpty { waiting.removeAll { $0.base.map(bases.contains) ?? false } }
+        lastBottom = halves.last
+        return rows
+    }
+
+    /// Makes one array for halves that are the same range of the reply.
+    private struct Halves {
+        let reply: CoreView
+        /// The half read last, and where it starts; nil for that of an earlier reply.
+        private(set) var last: [GraphSegment]
+        private var start: Int?
+
+        init(reply: CoreView, last: [GraphSegment]) {
+            self.reply = reply
+            self.last = last
         }
-        let color = coloring == .column ? newColor(lane: node) : continued ?? newColor(lane: node)
-        for index in lanes.indices {
-            guard let lane = lanes[index] else { continue }
-            let dashed = lane.edge == .synthetic
-            if lane.waitingFor == commit.hash {
-                let shape: GraphSegment.Shape = index == node ? .straight : .bendIn
-                top.append(GraphSegment(
-                    shape: shape, from: index, to: node, color: lane.color, isDashed: dashed, owner: lane.owner))
-                lanes[index] = nil
-            } else {
-                top.append(GraphSegment(
-                    shape: .straight, from: index, to: index, color: lane.color, isDashed: dashed, owner: lane.owner))
+
+        /// The segments whose RANGE is at `offset`.
+        mutating func half(at offset: Int) -> [GraphSegment] {
+            let (start, count) = (reply.u32(at: offset), reply.u32(at: offset + 4))
+            if self.start == start, last.count == count { return last }
+            let segments = (0..<count).map { segment(at: start + $0 * MemoryLayout<hc_log_segment>.stride) }
+            // The core cannot tell that a reply goes on with the half the one before ended with.
+            if self.start != nil || segments != last { last = segments }
+            self.start = start
+            return last
+        }
+
+        private func segment(at offset: Int) -> GraphSegment {
+            let segment = reply.load(at: offset, as: hc_log_segment.self)
+            let shape: GraphSegment.Shape = switch Int32(segment.shape) {
+            case HC_SEGMENT_STRAIGHT: .straight
+            case HC_SEGMENT_BEND_IN: .bendIn
+            case HC_SEGMENT_BEND_OUT: .bendOut
+            default: preconditionFailure("a line of the unknown shape \(segment.shape)")
             }
+            return GraphSegment(
+                shape: shape, from: Int(segment.from), to: Int(segment.to), color: Int(segment.color),
+                isDashed: segment.dashed != 0, owner: segment.owner)
         }
+    }
+}
 
-        // The first parent continues the node's lane; the others join a lane already waiting for them, or
-        // open one.
-        var parents: [String] = []
-        for parent in commit.parents where !parents.contains(parent) { parents.append(parent) }
-        var outgoing: [GraphSegment] = []
-        var opened: [Int] = []
-        let owner = Int32(placed)
-        if let first = parents.first {
-            lanes[node] = Lane(waitingFor: first, color: color, edge: .firstParent, owner: owner)
-        }
-        for parent in parents.dropFirst() {
-            let joined = lanes.firstIndex { $0?.waitingFor == parent && $0?.edge != .synthetic }
-            let target: Int
-            if let joined {
-                target = joined
-            } else {
-                target = freeSlot()
-                lanes[target] = Lane(waitingFor: parent, color: newColor(lane: target), edge: .mergeParent, owner: owner)
-                opened.append(target)
+/// The request of a call with synthetic rows.
+private struct SyntheticRows: Encodable {
+    /// `SYNTHETIC` of histq_core.h.
+    struct Row: Encodable {
+        let kind: String
+        let base: String?
+    }
+    let handle: UInt64
+    let rows: [Row]
+
+    init(_ graph: CoreHandle, _ rows: [GraphSyntheticRow]) {
+        handle = graph.id
+        self.rows = rows.map { row in
+            let kind = switch row.kind {
+            case .wip: "wip"
+            case .stash: "stash"
+            case .worktreeWIP: "worktree_wip"
             }
-            outgoing.append(GraphSegment(
-                shape: .bendOut, from: node, to: target, color: lanes[target]!.color, isDashed: false, owner: owner))
+            return Row(kind: kind, base: row.base)
         }
-        trimFreeSlots()
-
-        var bottom = passingSegments(skipping: opened)
-        bottom += outgoing
-        return makeRow(.commit(hash: commit.hash, isMerge: commit.isMerge), lane: node, color: color, top: top, bottom: bottom)
-    }
-
-    /// A straight segment for every open lane.
-    private func passingSegments(skipping skipped: [Int] = []) -> [GraphSegment] {
-        var segments: [GraphSegment] = []
-        for index in lanes.indices where !skipped.contains(index) {
-            guard let lane = lanes[index] else { continue }
-            segments.append(
-                GraphSegment(
-                    shape: .straight, from: index, to: index, color: lane.color, isDashed: lane.edge == .synthetic,
-                    owner: lane.owner))
-        }
-        return segments
-    }
-
-    private mutating func makeRow(
-        _ node: GraphRow.Node, lane: Int, color: Int, top: [GraphSegment], bottom: [GraphSegment]
-    ) -> GraphRow {
-        // On a straight stretch both halves equal the last row's bottom: keep one buffer for all of them.
-        let top = top == lastBottom ? lastBottom : top
-        let bottom = bottom == top ? top : bottom
-        lastBottom = bottom
-        var highest = lane
-        for segment in top { highest = max(highest, segment.from, segment.to) }
-        for segment in bottom { highest = max(highest, segment.from, segment.to) }
-        return GraphRow(node: node, lane: lane, color: color, top: top, bottom: bottom, width: highest + 1)
-    }
-
-    /// The leftmost free slot right of the reserved lanes, growing the lane list when none is free. The slot
-    /// stays free until set.
-    private mutating func freeSlot() -> Int {
-        if lanes.count < reserved { lanes += Array(repeating: nil, count: reserved - lanes.count) }
-        if let index = lanes[reserved...].firstIndex(where: { $0 == nil }) { return index }
-        lanes.append(nil)
-        return lanes.count - 1
-    }
-
-    private mutating func trimFreeSlots() {
-        while let last = lanes.last, last == nil { lanes.removeLast() }
-    }
-
-    /// A new line's color in column `lane`: the column's, or the next in turn.
-    private mutating func newColor(lane: Int) -> Int {
-        guard coloring == .branch else { return lane % coloring.colorCount }
-        defer { nextColor = (nextColor + 1) % coloring.colorCount }
-        return nextColor
     }
 }

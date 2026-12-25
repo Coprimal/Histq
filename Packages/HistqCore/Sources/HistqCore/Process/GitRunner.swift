@@ -144,7 +144,7 @@ public actor GitRunner {
         let reply: CoreMessage
         do {
             reply = try await RustCore.run(CoreMessage("git.run", request, bytes: stdin ?? Data())) { item in
-                if let observer { try Self.report(item, to: observer) }
+                try Self.report(item, to: observer)
             }
         } catch {
             throw GitError.from(error)
@@ -179,10 +179,18 @@ public actor GitRunner {
             // Every line has a header, so only the report has no bytes.
             if !item.bytes.isEmpty {
                 Self.forEachLine(in: item) { lines.yield($0) }
-            } else if let observer {
+            } else {
                 try Self.report(item, to: observer)
             }
         }
+    }
+
+    /// The `GIT` of an op of the log, which makes the arguments of its git commands itself. With an observer, `report`
+    /// gets the items without bytes.
+    nonisolated func logRequest(cwd: URL, env: [String: String], observed: Bool) -> GitRequest {
+        GitRequest(
+            program: executable.path, args: [], cwd: cwd.path, env: env, stdin: nil, timeout_ms: nil,
+            report_finish: observed)
     }
 
     /// Runs `body` after every write queued before it has finished, so writes in one repository run one at
@@ -242,9 +250,10 @@ public actor GitRunner {
 
     /// Hands the `FINISHED` of histq_core.h to `observer`. It comes before the final event, so also before the caller of
     /// the command goes on.
-    private static func report(
-        _ item: CoreView, to observer: @Sendable (String, Double, String, Int32, Int32?) -> Void
+    static func report(
+        _ item: CoreView, to observer: (@Sendable (String, Double, String, Int32, Int32?) -> Void)?
     ) throws {
+        guard let observer else { return }
         struct Item: Decodable {
             struct Finished: Decodable {
                 let verb: String
@@ -262,7 +271,7 @@ public actor GitRunner {
 }
 
 /// The `GIT` of histq_core.h.
-private struct GitRequest: Encodable {
+struct GitRequest: Encodable {
     let program: String
     let args: [String]
     let cwd: String

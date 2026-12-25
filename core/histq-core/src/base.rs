@@ -4,6 +4,8 @@ pub mod ids {
     use std::error;
     use std::fmt;
 
+    use sha2::{Digest, Sha256};
+
     /// A text that had to be an object id and is none. It does not say which: the text is untrusted.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct InvalidObjectId;
@@ -24,6 +26,103 @@ pub mod ids {
     /// `text` when it is an object id.
     pub fn object_id(text: &str) -> Result<&str, InvalidObjectId> {
         is_object_id(text).then_some(text).ok_or(InvalidObjectId)
+    }
+
+    /// A full object name, SHA-1 or SHA-256; or another text (`from_text`).
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    pub struct Oid {
+        /// Zero after `len`, but for a text's mark.
+        bytes: [u8; 32],
+        len: u8,
+    }
+
+    impl Oid {
+        /// Parses 40 or 64 lowercase hex digits.
+        pub fn from_hex(hex: &[u8]) -> Option<Self> {
+            if hex.len() != 40 && hex.len() != 64 {
+                return None;
+            }
+            let mut bytes = [0; 32];
+            // Looked at once at the end: a log has millions of hashes, and a branch for each digit takes most of the
+            // time.
+            let mut seen = 0;
+            for (byte, [high, low]) in bytes.iter_mut().zip(hex.as_chunks().0) {
+                let (high, low) = (
+                    HEX_DIGITS[usize::from(*high)],
+                    HEX_DIGITS[usize::from(*low)],
+                );
+                seen |= high | low;
+                *byte = high << 4 | low;
+            }
+            (seen < 16).then_some(Self {
+                bytes,
+                len: (hex.len() / 2) as u8,
+            })
+        }
+
+        /// `text` as a hash, or a value that only the same text has and no hash. For the apps' calls that take arrays of
+        /// commits, whose tests name them "h3"; a `LogStore` has only hashes.
+        pub fn from_text(text: &[u8]) -> Self {
+            Self::from_hex(text).unwrap_or_else(|| {
+                let mut bytes = [0; 32];
+                // A mark in the last byte, which is zero in a SHA-1.
+                bytes[31] = 1;
+                if let Some(start) = bytes[..31].get_mut(..text.len()) {
+                    start.copy_from_slice(text);
+                    let len = text.len() as u8;
+                    return Self { bytes, len };
+                }
+                // No hash has the length 0.
+                Self {
+                    bytes: Sha256::digest(text).into(),
+                    len: 0,
+                }
+            })
+        }
+
+        /// `raw` has 20 or 32 bytes.
+        pub(crate) fn from_raw(raw: &[u8]) -> Self {
+            let mut bytes = [0; 32];
+            bytes[..raw.len()].copy_from_slice(raw);
+            Self {
+                bytes,
+                len: raw.len() as u8,
+            }
+        }
+
+        pub fn as_bytes(&self) -> &[u8] {
+            &self.bytes[..self.len.into()]
+        }
+
+        /// The first four bytes, to place it in a table.
+        pub(crate) fn tag(&self) -> u32 {
+            u32::from_le_bytes([self.bytes[0], self.bytes[1], self.bytes[2], self.bytes[3]])
+        }
+    }
+
+    /// The value of each lowercase hex digit, 16 for any other byte.
+    const HEX_DIGITS: [u8; 256] = {
+        let mut values = [16; 256];
+        let mut value = 0;
+        while value < 16 {
+            values[b"0123456789abcdef"[value] as usize] = value as u8;
+            value += 1;
+        }
+        values
+    };
+
+    impl fmt::Display for Oid {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            self.as_bytes()
+                .iter()
+                .try_for_each(|byte| write!(f, "{byte:02x}"))
+        }
+    }
+
+    impl fmt::Debug for Oid {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fmt::Display::fmt(self, f)
+        }
     }
 }
 

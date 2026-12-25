@@ -474,6 +474,15 @@ impl CancelToken {
         lock(&self.0).cancelled
     }
 
+    /// Runs `run` with a token that this one cancels too. Cancelling that one leaves this one as it is.
+    pub(crate) fn with_child<T>(&self, run: impl FnOnce(&Self) -> T) -> T {
+        let child = Self::new();
+        self.attach(Arc::new(child.clone()));
+        let result = run(&child);
+        self.detach();
+        result
+    }
+
     /// A cancel that came earlier, while git was starting, takes effect here.
     fn attach(&self, running: Arc<dyn Cancel>) {
         let cancelled = {
@@ -488,6 +497,12 @@ impl CancelToken {
 
     fn detach(&self) {
         lock(&self.0).running = None;
+    }
+}
+
+impl Cancel for CancelToken {
+    fn cancel(self: Arc<Self>) {
+        Self::cancel(&self);
     }
 }
 

@@ -54,38 +54,34 @@ struct CoreBridgeTests {
     func streamAndCall() async throws {
         struct Read: Encodable {
             let git: Git
-            var order = "date"
-            var coloring = "branch"
-        }
-        struct Item: Decodable {
-            struct Version: Decodable {
-                let handle: UInt64
-                let complete: Bool
-            }
-            let version: Version
-        }
-        struct Find: Encodable {
-            let handle: UInt64
-            let hash: String
+            var query = ["order": "date"]
+            var first_rows = 4
         }
         let fixture = try await Fixtures.copy()
         defer { fixture.remove() }
         let repo = fixture.repo("graph")
         let head = try await fixture.git(["rev-parse", "HEAD"], in: repo)
 
-        // The handle is never given back: that comes with the first module that keeps one.
-        var last: Item.Version?
-        let request = try CoreMessage("log.read", Read(git: Git(cwd: repo.path, env: fixture.base)))
-        for try await version in RustCore.stream(request, onItem: { $1.yield(try $0.decode(Item.self).version) }) {
-            last = version
+        var sizes: [Int] = []
+        let request = try CoreMessage("log.commits", Read(git: Git(cwd: repo.path, env: fixture.base)))
+        for try await size in RustCore.stream(request, onItem: {
+            $1.yield(try #require(try $0.decode([String: Int].self)["commits"]))
+        }) {
+            sizes.append(size)
         }
-        let version = try #require(last)
-        #expect(version.complete)
-        let found = try RustCore.call(CoreMessage("log.find", Find(handle: version.handle, hash: head))) {
-            try $0.decode([String: Int].self)
-        }
-        #expect(found["row"] != nil)
+        #expect(sizes.first == 4)
+        let expected = try await fixture.git(["rev-list", "--count", "--exclude=refs/stash", "--all"], in: repo)
+        #expect(sizes.reduce(0, +) == Int(expected))
 
+        let arguments = try RustCore.call(CoreMessage("log.arguments", ["query": ["order": "date"]])) {
+            try $0.decode([String: [String]].self)
+        }
+        #expect(arguments["arguments"]?.first == "log")
+
+        struct Find: Encodable {
+            let handle: UInt64
+            let hash: String
+        }
         let error = #expect(throws: CoreFailure.self) {
             try RustCore.call(CoreMessage("log.find", Find(handle: .max, hash: head))) { _ in }
         }

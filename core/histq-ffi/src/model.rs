@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::text::{Reader, Text, bad_bytes};
 use crate::{Error, Message};
 
-fn bytes_only(bytes: Vec<u8>) -> Message {
+pub(crate) fn bytes_only(bytes: Vec<u8>) -> Message {
     Message {
         json: Vec::new(),
         bytes,

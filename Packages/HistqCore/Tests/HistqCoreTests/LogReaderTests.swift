@@ -201,6 +201,26 @@ struct LogReaderTests {
         #expect(!solo.contains("Polish feature (pushed)"))
     }
 
+    @Test("pages hold at most the size asked for, and commits of different batches share the author's one email")
+    func batchesShareNames() async throws {
+        let copy = try await Fixtures.copy()
+        defer { copy.remove() }
+        let repo = copy.repo("graph")
+        let env = try await GitInvocation.readEnvironment(profile: nil, base: copy.base, runner: copy.runner, cwd: repo)
+        var pages: [[Commit]] = []
+        // The first page is a batch of its own.
+        for try await page in LogReader.pages(runner: copy.runner, cwd: repo, env: env, pageSize: 3) {
+            pages.append(page)
+        }
+        #expect(pages.count > 2 && pages[0].count == 3 && pages.allSatisfy { (1...3).contains($0.count) })
+        let emails = pages.joined().map(\.authorEmail).filter { $0 == "fixture@histq.invalid" }
+        #expect(emails.count > 3)
+        #expect(Set(emails.map { email in
+            var email = email
+            return email.withUTF8 { UInt(bitPattern: $0.baseAddress) }
+        }).count == 1)
+    }
+
     // MARK: Incremental reload
 
     /// A full history read (`pages`) of `repo` in `order`, all pages joined.
@@ -383,6 +403,23 @@ struct LogReaderTests {
                 #expect(parentRow > position, "\(commit.subject) above its parent")
             }
         }
+    }
+
+    @Test("a merge by date tells dates within one second apart, also before 2001")
+    func mergeByFractionsOfASecond() {
+        func commit(_ hash: String, _ seconds: Double, _ parents: [String] = []) -> Commit {
+            Commit(
+                hash: hash, parents: parents, authorName: "A", authorEmail: "a@histq.invalid", authorDate: .distantPast,
+                committerDate: Date(timeIntervalSinceReferenceDate: seconds), subject: hash, body: "")
+        }
+        let old = [
+            commit("a", 10.75), commit("b", 10.25), commit("c", 0), commit("d", -10.25), commit("e", -10.75, ["f"]),
+            commit("f", -11),
+        ]
+        // Equal dates: the new commit first. "f" waits for its new child "y", whatever their dates.
+        let new = [commit("v", 10.5), commit("w", 10.25), commit("x", -10.5), commit("y", -20, ["f"])]
+        let merged = LogReader.mergedByDate(new, into: old, index: Self.index(old))
+        #expect(merged.map(\.hash) == ["a", "v", "w", "b", "c", "d", "x", "e", "y", "f"])
     }
 
     @Test("nothing new gives no commit, not nil")

@@ -1,6 +1,7 @@
 // The bridge to the Rust core: a result, an error and a cancel come out as .NET's own, a stream delivers its items, and
 // an op the consumer gave up is stopped and freed. The counterpart of HistqCore's CoreBridgeTests.swift. Fake gits are
 // bash scripts (`bash -c`), so the same tests run on the Mac and on Windows.
+using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -21,11 +22,11 @@ public sealed class NativeCoreTests
 
     private sealed record Reply(int ExitCode, int[] Stdout);
 
-    private sealed record LogRead(Git Git, string Order = "date", string Coloring = "branch");
+    private sealed record LogQuery(string Order = "date");
 
-    private sealed record LogItem(LogVersion Version);
+    private sealed record LogCommits(Git Git, LogQuery Query, int FirstRows);
 
-    private sealed record LogVersion(ulong Handle, bool Complete);
+    private sealed record LogArguments(LogQuery Query);
 
     private sealed record LogFind(ulong Handle, string Hash);
 
@@ -89,21 +90,22 @@ public sealed class NativeCoreTests
         var head = await copy.GitAsync(["rev-parse", "HEAD"], repo, ct: Token);
         var git = new Git(await Fixtures.GitAsync(), [], repo, copy.Base);
 
-        // The handle is never given back: that comes with the first module that keeps one.
-        LogVersion? last = null;
-        await foreach (var version in NativeCore.StreamAsync<LogVersion>(
-                           CoreMessage.Request("log.read", new LogRead(git)),
-                           (item, writer) => writer.TryWrite(item.Decode<LogItem>().Version), Token))
+        var sizes = new List<int>();
+        await foreach (var size in NativeCore.StreamAsync<int>(
+                           CoreMessage.Request("log.commits", new LogCommits(git, new LogQuery(), FirstRows: 4)),
+                           (item, writer) => writer.TryWrite(item.Decode<Dictionary<string, int>>()["commits"]), Token))
         {
-            last = version;
+            sizes.Add(size);
         }
 
-        Assert.NotNull(last);
-        Assert.True(last.Complete);
-        var found = NativeCore.Call(
-            CoreMessage.Request("log.find", new LogFind(last.Handle, head)),
-            reply => reply.Decode<Dictionary<string, int?>>());
-        Assert.NotNull(found["row"]);
+        Assert.Equal(4, sizes[0]);
+        var expected = await copy.GitAsync(["rev-list", "--count", "--exclude=refs/stash", "--all"], repo, ct: Token);
+        Assert.Equal(expected, sizes.Sum().ToString(CultureInfo.InvariantCulture));
+
+        var arguments = NativeCore.Call(
+            CoreMessage.Request("log.arguments", new LogArguments(new LogQuery())),
+            reply => reply.Decode<Dictionary<string, string[]>>())["arguments"];
+        Assert.Equal("log", arguments[0]);
 
         var error = Assert.Throws<CoreException>(() => NativeCore.Call(
             CoreMessage.Request("log.find", new LogFind(ulong.MaxValue, head)), _ => true));

@@ -1,113 +1,11 @@
 //! The contract of `histq_core.h`, through the C functions. Small scripts stand in for git.
-// Most tests need Unix, and with them parts of the shared code.
-#![cfg_attr(not(unix), allow(dead_code))]
 
-use std::ffi::c_void;
-use std::ptr;
-use std::sync::{Condvar, Mutex};
-use std::time::Duration;
+mod host;
 
-use histq_ffi::{Error, EventCallback, HcMessage, Message, Op, call, hc_call, hc_free, start};
+use histq_ffi::{Error, HcMessage, Message, Op, call, hc_call, hc_free, start};
 use serde_json::{Value, json};
 
-struct Event {
-    op: u64,
-    kind: i32,
-    json: String,
-    bytes: Vec<u8>,
-}
-
-/// Gets the request's id, the op's id and the JSON.
-type OnRequest = Box<dyn Fn(u64, u64, &str) + Send + Sync>;
-
-/// The context of one op: records its events and answers its host requests.
-#[derive(Default)]
-struct Probe {
-    events: Mutex<Vec<Event>>,
-    changed: Condvar,
-    /// Runs inside the callback of each item.
-    on_item: Option<fn(u64)>,
-    /// Runs inside the callback of each host request.
-    on_request: Option<OnRequest>,
-}
-
-impl Probe {
-    /// Never freed: a late event must be seen, not crash.
-    fn leak(self) -> &'static Self {
-        Box::leak(Box::new(self))
-    }
-
-    fn context(&'static self) -> *mut c_void {
-        ptr::from_ref(self).cast_mut().cast()
-    }
-
-    /// Waits until `find` returns something.
-    fn wait<T>(&self, mut find: impl FnMut(&[Event]) -> Option<T>) -> T {
-        let mut events = self.events.lock().unwrap();
-        loop {
-            if let Some(found) = find(&events) {
-                return found;
-            }
-            let (next, timeout) = self
-                .changed
-                .wait_timeout(events, Duration::from_secs(30))
-                .unwrap();
-            assert!(!timeout.timed_out(), "no event for 30 s");
-            events = next;
-        }
-    }
-
-    /// Waits for the final event and gives its kind and JSON.
-    fn end(&self) -> (i32, String) {
-        self.wait(|events| {
-            let last = events.last().filter(|event| event.kind != 0)?;
-            Some((last.kind, last.json.clone()))
-        })
-    }
-}
-
-/// # Safety
-/// `message` is valid.
-unsafe fn copy(message: *const HcMessage) -> (String, Vec<u8>) {
-    // SAFETY: the caller's promise.
-    let message = unsafe { &*message };
-    let bytes = |pointer: *const u8, length| {
-        if pointer.is_null() {
-            return Vec::new();
-        }
-        // SAFETY: a valid message.
-        unsafe { std::slice::from_raw_parts(pointer, length) }.to_vec()
-    };
-    let json = String::from_utf8(bytes(message.json, message.json_len)).unwrap();
-    (json, bytes(message.bytes, message.bytes_len))
-}
-
-unsafe extern "C" fn on_event(context: *mut c_void, op: u64, kind: i32, message: *const HcMessage) {
-    // SAFETY: a leaked `Probe`, and a message that is valid during the callback.
-    let (probe, (json, bytes)) = unsafe { (&*context.cast::<Probe>(), copy(message)) };
-    if let Some(on_item) = probe.on_item.filter(|_| kind == 0) {
-        on_item(op);
-    }
-    let event = Event {
-        op,
-        kind,
-        json,
-        bytes,
-    };
-    probe.events.lock().unwrap().push(event);
-    probe.changed.notify_all();
-}
-
-const ON_EVENT: Option<EventCallback> = Some(on_event);
-
-fn view(json: &str, bytes: &[u8]) -> HcMessage {
-    HcMessage {
-        json: json.as_ptr(),
-        json_len: json.len(),
-        bytes: bytes.as_ptr(),
-        bytes_len: bytes.len(),
-    }
-}
+use host::{ON_EVENT, Probe, copy, view};
 
 /// Reads and frees a reply of `hc_call`.
 fn take(mut reply: HcMessage) -> Value {
@@ -160,57 +58,16 @@ fn a_panic_becomes_an_error() {
 mod unix {
     use super::*;
     use std::path::PathBuf;
-    use std::sync::Once;
     use std::sync::mpsc::channel;
-    use std::time::Instant;
-    use std::{env, fs, process, thread};
+    use std::time::{Duration, Instant};
+    use std::{env, fs, process, ptr, thread};
 
-    use histq_ffi::{hc_cancel, hc_host_reply, hc_log_rows, hc_release, hc_set_host, hc_start};
+    use histq_ffi::{hc_cancel, hc_host_reply, hc_release};
 
-    const CANCELLED: &str = r#"{"kind":"cancelled","fields":{}}"#;
-
-    /// `sh` running `script`.
-    fn fake_git(script: &str) -> Value {
-        json!({
-            "program": "/bin/sh",
-            "args": ["-c", script],
-            "cwd": "/",
-            "env": {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin"},
-            "stop_mode": "kill_tree",
-        })
-    }
-
-    fn start_op(request: &str, bytes: &[u8], probe: &'static Probe) -> u64 {
-        // SAFETY: the context is never freed.
-        let id = unsafe {
-            let request = view(request, bytes);
-            hc_start(&raw const request, ON_EVENT, probe.context())
-        };
-        assert_ne!(id, 0);
-        id
-    }
-
-    /// Cancels from many threads at once.
-    fn cancel_everywhere(op: u64) {
-        thread::scope(|scope| {
-            for _ in 0..8 {
-                scope.spawn(|| hc_cancel(op));
-            }
-        });
-    }
-
-    /// Also cancels again, and gives a wrong event the time to come.
-    fn assert_one_final_event(ops: &[(u64, &Probe)]) {
-        ops.iter().for_each(|(op, _)| cancel_everywhere(*op));
-        thread::sleep(Duration::from_millis(100));
-        for (op, probe) in ops {
-            let events = probe.events.lock().unwrap();
-            let finals = events.iter().filter(|event| event.kind != 0).count();
-            assert_eq!(finals, 1);
-            assert_ne!(events.last().unwrap().kind, 0, "an item after the end");
-            assert!(events.iter().all(|event| event.op == *op));
-        }
-    }
+    use crate::host::{
+        CANCELLED, Event, OnRequest, Window, assert_one_final_event, call_core, cancel_everywhere,
+        fake_git, read_rows, reply, run, set_host, start_op,
+    };
 
     #[test]
     fn a_cancelled_op_has_exactly_one_final_event() {
@@ -253,66 +110,6 @@ mod unix {
         assert_one_final_event(&ops);
     }
 
-    /// The window as `hc_log_rows` writes it, 8-byte aligned.
-    fn read_rows(handle: u64, first: u64, count: u32) -> Result<Vec<u64>, i32> {
-        let mut needed = 0;
-        // SAFETY: an empty buffer, then one with room for `needed` bytes.
-        unsafe {
-            let size = &raw mut needed;
-            match hc_log_rows(handle, first, count, ptr::null_mut(), 0, size) {
-                4 => {}
-                status => return Err(status),
-            }
-            let mut buffer = vec![0_u64; needed.div_ceil(8)];
-            let to = buffer.as_mut_ptr().cast();
-            match hc_log_rows(handle, first, count, to, needed, size) {
-                0 => Ok(buffer),
-                status => Err(status),
-            }
-        }
-    }
-
-    /// Reads a window by the offsets of the header, not by the types of the crate.
-    struct Window(Vec<u8>);
-
-    impl Window {
-        fn new(buffer: &[u64]) -> Self {
-            Self(buffer.iter().flat_map(|word| word.to_le_bytes()).collect())
-        }
-
-        fn u32(&self, at: usize) -> u32 {
-            u32::from_le_bytes(self.0[at..at + 4].try_into().unwrap())
-        }
-
-        fn row(&self, row: usize) -> usize {
-            24 + row * 112
-        }
-
-        fn time(&self, at: usize) -> i64 {
-            i64::from_le_bytes(self.0[at..at + 8].try_into().unwrap())
-        }
-
-        /// The bytes of the range at `at`, whose entries have `size` bytes.
-        fn range(&self, at: usize, size: usize) -> &[u8] {
-            let (start, count) = (self.u32(at) as usize, self.u32(at + 4) as usize);
-            &self.0[start..start + count * size]
-        }
-
-        /// from, to, owner, color, shape, dashed.
-        fn segments(&self, at: usize) -> Vec<[u32; 6]> {
-            let (start, count) = (self.u32(at) as usize, self.u32(at + 4) as usize);
-            let segment = |at| {
-                let byte = |offset: usize| u32::from(self.0[at + offset]);
-                let u32 = |offset| self.u32(at + offset);
-                assert_eq!(byte(15), 0);
-                [u32(0), u32(4), u32(8), byte(12), byte(13), byte(14)]
-            };
-            (0..count)
-                .map(|index| segment(start + index * 16))
-                .collect()
-        }
-    }
-
     /// The hash of the scripted commit `number`, whose row is one less: the hex digits from last to first.
     fn hash(number: u8) -> [u8; 20] {
         let mut hash = [0; 20];
@@ -341,8 +138,8 @@ mod unix {
         let mut git = fake_git("");
         git["program"] = "/usr/bin/perl".into();
         git["args"] = json!(["-e", script, "--"]);
-        let request = json!({"log.read": {"git": git, "order": "date", "coloring": "branch"}});
-        let probe = Probe::default().leak();
+        let request = json!({"log.read": {"git": git, "query": {"order": "date"}}});
+        let probe = Probe::laying_out(&json!({"coloring": "branch"})).leak();
         start_op(&request.to_string(), &[], probe);
 
         let version = |index: usize| {
@@ -354,7 +151,7 @@ mod unix {
         let handle = first["handle"].as_u64().unwrap();
         assert_eq!(
             first,
-            json!({"handle": handle, "total": 500, "complete": false})
+            json!({"handle": handle, "count": 500, "lanes": 2, "complete": false})
         );
         let rows = read_rows(handle, 0, 500).unwrap();
 
@@ -408,28 +205,6 @@ mod unix {
         assert_eq!(read_rows(complete, 0, 60), Err(3));
     }
 
-    /// The host of all tests: the op's context knows what to do.
-    unsafe extern "C" fn on_request(
-        context: *mut c_void,
-        request: u64,
-        op: u64,
-        op_context: *mut c_void,
-        message: *const HcMessage,
-    ) {
-        assert!(context.is_null());
-        // SAFETY: a leaked `Probe`, and a message that is valid during the callback.
-        let (probe, (json, _)) = unsafe { (&*op_context.cast::<Probe>(), copy(message)) };
-        probe.on_request.as_ref().unwrap()(request, op, &json);
-    }
-
-    fn set_host() {
-        static HOST: Once = Once::new();
-        // SAFETY: a function, and no context.
-        HOST.call_once(|| unsafe {
-            assert_eq!(hc_set_host(Some(on_request), ptr::null_mut()), 0);
-        });
-    }
-
     /// Runs `script` with `on_request` as the host's answer to its start.
     fn start_reported(script: &str, on_request: OnRequest) -> &'static Probe {
         set_host();
@@ -442,12 +217,6 @@ mod unix {
         git["report_start"] = true.into();
         start_op(&json!({"git.run": git}).to_string(), &[], probe);
         probe
-    }
-
-    fn reply(request: u64, status: i32, json: &str) {
-        let message = view(json, &[]);
-        // SAFETY: a valid message.
-        unsafe { hc_host_reply(request, status, &raw const message) };
     }
 
     /// True when `pid` is gone within 5 s: a killed child of git disappears once launchd has reaped it.
@@ -620,13 +389,6 @@ mod unix {
 
     // MARK: - Lines
 
-    fn run(request: &Value) -> &'static Probe {
-        let probe = Probe::default().leak();
-        start_op(&request.to_string(), &[], probe);
-        probe.end();
-        probe
-    }
-
     /// Source, whether it is cut, and the bytes of every line in the items.
     fn lines(probe: &Probe) -> Vec<(u8, u8, Vec<u8>)> {
         let mut lines = Vec::new();
@@ -765,7 +527,7 @@ mod unix {
     /// An option on the wrong op would do nothing, and nobody would notice.
     #[test]
     fn an_option_of_another_op_is_refused() {
-        let log = |git| json!({"log.read": {"git": git, "order": "date", "coloring": "branch"}});
+        let log = |git| json!({"log.read": {"git": git, "query": {"order": "date"}}});
         for (field, op) in [
             ("max_stdout_bytes", "git.stream"),
             ("max_stdout_bytes", "log.read"),
@@ -773,9 +535,14 @@ mod unix {
             ("delimiter", "log.read"),
             ("max_line_bytes", "git.run"),
             ("max_line_bytes", "log.read"),
+            ("stdin", "log.read"),
         ] {
             let mut git = fake_git("exit 0");
-            git[field] = 1.into();
+            git[field] = if field == "stdin" {
+                json!([0, 0])
+            } else {
+                1.into()
+            };
             let probe = run(&match op {
                 "log.read" => log(git),
                 op => json!({ op: git }),
@@ -871,8 +638,9 @@ mod unix {
         let mut log = git("");
         log["program"] = "/usr/bin/true".into();
         log["args"] = json!(["-c", "a=b"]);
-        let log = json!({"log.read": {"git": log, "order": "date", "coloring": "branch"}});
-        let probe = run(&log);
+        let log = json!({"log.read": {"git": log, "query": {"order": "date"}}});
+        let probe = Probe::laying_out(&json!({"coloring": "branch"})).leak();
+        start_op(&log.to_string(), &[], probe);
         assert_eq!(probe.end().0, 1);
         assert_eq!(finished(probe)[0]["verb"], "log");
     }
@@ -953,20 +721,6 @@ mod unix {
     }
 
     // MARK: - Calls
-
-    /// The status, the JSON and the bytes of a reply.
-    fn call_core(request: &Value, bytes: &[u8]) -> (i32, String, Vec<u8>) {
-        let request = request.to_string();
-        let request = view(&request, bytes);
-        let mut reply = HcMessage::EMPTY;
-        // SAFETY: valid messages; the reply is freed once.
-        unsafe {
-            let status = hc_call(&raw const request, &raw mut reply);
-            let (json, bytes) = copy(&raw const reply);
-            hc_free(&raw mut reply);
-            (status, json, bytes)
-        }
-    }
 
     fn call_json(request: &Value) -> (i32, String) {
         let (status, json, bytes) = call_core(request, &[]);

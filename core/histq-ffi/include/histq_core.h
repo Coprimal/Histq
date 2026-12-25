@@ -9,11 +9,7 @@
  *   {"git.stream": GIT}     items: {"lines":3} and LINES, up to 64 KB each, or one longer line; output waits at most
  *                                  5 ms for more to join it
  *                           final: {"exit_code":0,"stderr_tail":""}
- *   {"log.read": {"git": GIT, "order": "date" | "branch", "coloring": "branch" | "column"}}
- *                           items: {"version":{"handle":7,"total":500,"complete":false}}, the first page while git
- *                                  still runs and then the complete log; under 500 commits only the complete one
- *                           final: {"total_us":1,"first_page_us":1,"index_us":1,"layout_us":1}; first_page_us is null
- *                                  without a first page
+ *   {"log.read": ...} and four more read a log or lay it out, see THE LOG
  *   {"lane.wait": {"ticket": 9}}    final: {}, see THE WRITE LANE
  *   {"hostkey.scan": SCAN}          final: {"keys":[HOST_KEY]}, see HOST KEYS
  *   {"git.find": FIND}              final: {"path":"/usr/bin/git","version":[2,39,5]}, see FINDING GIT
@@ -37,7 +33,8 @@
  *          "env" is also what keeps a downloaded repository from running its own programs. For a read, send the whole
  *          read environment (GitInvocation builds it: core.fsmonitor=false, core.hooksPath=/dev/null, no external diff,
  *          no filter or diff driver, no transport): "git.run" and "git.stream" add nothing to it.
- *          For "log.read" the args come before "log", for -c options.
+ *          For the ops of THE LOG the args come before the verb, for -c options, "stdin" is refused like the options of
+ *          "git.run" and "git.stream", and the rest counts for each git that the op runs.
  *          Without "stdin" git reads an empty one.
  *
  *   LINES = { u32 length | u8 source: 0 stdout, 1 stderr | u8 1 when cut, else 0 | u16 0 | the line }[...], as many as
@@ -51,27 +48,25 @@
  *           URL with a password. Redact it before it is shown or logged.
  *
  *   FINISHED = {"finished":{"verb":"status","ms":12.3,"folder":"repo","exit_code":0,"signal":null}}
- *           Once for every git that ran, right before the final event: also after a failure, a cancel or a timeout, but
- *           not with "launch_failed" or for a cancel before the start. "verb" is the first argument behind git's own
- *           options (for "log.read" always "log") and the only one that is told; "ms" the time from the start to the
- *           end; "folder" the last part of "cwd", "-" for a root; "exit_code" 128 + "signal" when a signal ended git,
- *           else "signal" is null.
+ *           Once for every git that ran, in their order, right before the final event: also after a failure, a cancel
+ *           or a timeout, but not with "launch_failed" or for a cancel before the start. "verb" is the first argument
+ *           behind git's own options and the only one that is told; "ms" the time from the start to the end; "folder"
+ *           the last part of "cwd", "-" for a root; "exit_code" 128 + "signal" when a signal ended git, else "signal"
+ *           is null.
  *
- *   {"log.find": {"handle": 7, "hash": "<40 or 64 lowercase hex digits>"}}    only for hc_call
- *                           reply: {"row":12}, or {"row":null} when the version has no such commit
  *   {"git.classify": {"stderr_tail": "...", "stdout_tail": "..."}}            only for hc_call
  *                           reply: {"class":"auth"}, a CLASS, for a git that did not run here
  *
- *   The calls on text (syntax colours, fuzzy ranking) stand further down, at TEXT CALLS, and those on tabs, shortcuts
- *   and tab icons at MODEL CALLS.
+ *   The calls on text (syntax colours, fuzzy ranking) stand further down, at TEXT CALLS, those on tabs, shortcuts and
+ *   tab icons at MODEL CALLS, and those on the log and its graph at THE LOG and THE GRAPH.
  *
  * An unknown key is an error, so a misspelled option cannot go unnoticed.
  *
  * ERRORS. {"kind":"...","fields":{...}}. The kinds: "cancelled", "timeout", "launch_failed" {message},
  * "host_failed" {cause}, "git_failed" {class, exit_code, signal, stderr_tail}, "stdout_too_large" {limit, exit_code},
- * "invalid_message" {line, column} or {field}, "too_large", "no_handle", "no_host", "panic" {at}, those of HOST KEYS
- * and FINDING GIT, and any kind the host itself answers with. The answer to "process_started" is different: "no_host" or
- * the host's own kind is then the cause of a "host_failed".
+ * "invalid_message" {line, column} or {field}, "too_large", "no_handle", "no_host", "panic" {at}, those of THE LOG,
+ * HOST KEYS and FINDING GIT, and any kind the host itself answers with. The answer to "process_started" is different:
+ * "no_host" or the host's own kind is then the cause of a "host_failed".
  *
  *   CLASS = "host_key" | "index_lock" | "non_fast_forward" | "conflict" | "auth" | "other"
  *           What git ran into, read from the last 8 KB of both streams. The end of stdout stays in the core.
@@ -87,8 +82,8 @@
  * callback runs. A callback must not throw, unwind or longjmp into the core. Never unload the library.
  *
  * MEMORY. What the host passes in is read only during the call. What a callback gets is valid only until it returns:
- * copy it. The host frees only what hc_call wrote (hc_free) and the handles it was given (hc_release): the versions of
- * "log.read", the lanes and the tickets.
+ * copy it. The host frees only what hc_call wrote (hc_free) and the handles it was given (hc_release): versions of a
+ * log, graphs, first-parent lines, lanes and tickets.
  */
 #ifndef HISTQ_CORE_H
 #define HISTQ_CORE_H
@@ -269,6 +264,148 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  */
 
 /*
+ * THE LOG. An app either keeps the commits itself (COMMITS) or reads them from a version: an immutable log with its
+ * graph, behind a handle. A later version shares the memory of the earlier one, and both can be read from any thread.
+ *
+ *   QUERY = {"order": "date" | "branch",
+ *            "hidden": ["refs/heads/x"],     optional: full names of the branches and tags that are left out
+ *            "solo": ["refs/heads/y"],       optional: with one, only these branches and HEAD are read
+ *            "also_from": ["<hash>"]}        optional: commits that are read too, such as the bases of stashes
+ *           What is no such name or hash is left out.
+ *   LAYOUT = {"coloring": "branch" | "column",
+ *             "pinned": ["<hash>"],          optional: the tips of the pinned branches, for the lanes from the left on
+ *             "max_lanes": 4096,             optional: a wider graph is a "graph_too_wide"
+ *             "top": [SYNTHETIC],            optional: the rows above all commits, such as this worktree's changes
+ *             "hung": [SYNTHETIC]}           optional: the rows right above their base, such as stashes
+ *   SYNTHETIC = {"kind": "wip" | "stash" | "worktree_wip", "base": "<hash>" | null}
+ *           A row that is no commit. The replies name it by its place in the host's list.
+ *   VERSION = {"handle":7,"count":500,"lanes":3,"complete":false}
+ *           "count" commits; "lanes" is the most a row draws in. Only a first page is not "complete".
+ *
+ * For hc_start, GIT as above:
+ *
+ *   {"log.commits": {"git": GIT, "query": QUERY, "first_rows": 500}}
+ *       For a host that keeps the commits.
+ *       items: {"commits":500} and COMMITS: "first_rows" of them, 1 to 8192, while git still runs, then up to 8192
+ *       each. The core keeps none of them. After a cancel no more come.
+ *       final: {"total":1000000}
+ *   {"log.new_commits": {"git": GIT, "query": QUERY, "tips": ["<hash>"]}}
+ *       What a read lists now that the one with these tips ("log.tips", "log.tips_of") did not. "hidden" and "order"
+ *       must be the same as then.
+ *       items: as above, the children before their parents
+ *       final: {"complete":true}; false when nothing proves that this is the whole difference: always with "solo",
+ *       without tips or with a replace ref in the repository, and after a reset or a deleted branch. Then no item came:
+ *       read everything again. The core cannot see that a shallow repository was deepened.
+ *   {"log.read": {"git": GIT, "query": QUERY}}
+ *       Asks the host "log_layout" at once, while git runs (hc_host_callback), and waits for the answer.
+ *       items: {"version":VERSION}, the first page while git still runs, then the complete log; a short log, or one
+ *       that is there before the layout, has only the complete one
+ *       A row of "top" whose base the complete log does not have keeps its line down to the end: "log.lay_out" with the
+ *       same layout takes the line away, as "log.reload" does by itself.
+ *       final: {"total_us":1,"first_page_us":1,"index_us":1,"layout_us":1}; first_page_us is null without a first page
+ *   {"log.reload": {"handle": 7, "git": GIT, "query": QUERY}}
+ *       The version after a complete one, read as "log.new_commits" does. Asks "log_layout" once those are read.
+ *       final: {"version":VERSION}, or {"version":null} for what cannot be proven, for a first page and for another
+ *       "order": then "log.read"
+ *   {"log.lay_out": {"handle": 7, "layout": LAYOUT}}
+ *       final: {"version":VERSION}, the same commits with another graph
+ *
+ * For hc_call, on a version:
+ *
+ *   {"log.find": {"handle": 7, "hash": "<40 or 64 lowercase hex digits>"}}
+ *       reply: {"row":12}, or {"row":null} when the version has no such commit
+ *   {"log.tips": {"handle": 7}}
+ *       reply: {"tips":["<hash>"]}, the commits that are no parent of another one; none for a first page
+ *   {"log.commits_at": {"handle": 7, "first": 100, "count": 60}}
+ *       reply: no JSON; COMMITS. A range over the end is cut, down to no commits at all.
+ *   {"log.synthetic": {"handle": 7}}
+ *       reply: no JSON; ROWS without a row: every one is PLACED, in the order they are drawn. Those at the top come
+ *       first. A hung row without its base in a complete log is one of them.
+ *
+ * For hc_call, for a host that keeps the commits:
+ *
+ *   {"log.arguments": {"query": QUERY}}
+ *       reply: {"arguments":["log",...]}, git's arguments for a log
+ *   {"log.tips_of": {}}         bytes: HISTORY                        reply: no JSON; i32 position[...] of the tips
+ *   {"log.tips_adding": {}}     bytes: u32 count | ID[count], the tips before | COMMIT_IDS, the new commits
+ *       reply: no JSON; i32 place[...] of the tips now, in the list of the new commits followed by the tips before
+ *   {"log.merge_by_date": {}}
+ *       bytes: u32 new count | u32 old count | i64 time[new count] | i64 time[old count], the committers' |
+ *              u32 start[new count + 1] | i32 parent[...], as in HISTORY, but positions in the old log
+ *       reply: no JSON; i32 above[new count]: how many old commits come before each new one. New ones with the same
+ *       number keep their order.
+ *
+ * THE GRAPH, for a host that keeps the commits; all for hc_call. A graph lays out commits as they come, in calls of any
+ * size: "graph.append_synthetic" for the rows at the top, "graph.hang", then "graph.append" in the log's order. A call
+ * cannot be cancelled, so send pages of a few thousand.
+ *
+ *   {"graph.new": {"coloring": "branch" | "column", "pinned": ["<id>"], "max_lanes": 4096}}
+ *       The last two are optional, as in LAYOUT. An id is a hash, or any other text in the tests.
+ *       reply: {"handle":7}
+ *   {"graph.clone": {"handle": 7}}                               reply: {"handle":8}, which goes on by itself
+ *   {"graph.append": {"handle": 7}}    bytes: COMMIT_IDS         reply: no JSON; ROWS, the hung ones PLACED
+ *   {"graph.append_synthetic": {"handle": 7, "rows": [SYNTHETIC]}}    reply: no JSON; ROWS, none PLACED
+ *   {"graph.hang": {"handle": 7, "rows": [SYNTHETIC]}}           reply: empty
+ *   {"graph.waiting": {"handle": 7}}
+ *       reply: no JSON; u32 number[...], the hung rows whose base has not come, counted over all "graph.hang"
+ *
+ * What a log reaches; for hc_call, on a version or on what the host sends. With "handle" the log is that version, and
+ * "tips" are hashes: [HASH | null]. Without both, the bytes are HISTORY | i32 tip[...] up to the end. The replies are
+ * the same.
+ *
+ *   {"graph.claims": {"head": "main" | null, "locals": ["main"], "remotes": ["origin/main"], "rules": RULES}}
+ *       The branch each commit is on. The tips are those of the locals, then of the remotes. RULES as in TEXT CALLS.
+ *       reply: {"names":["main","origin/main"]}, the branches in the order they claim commits
+ *              i32 claim[commit count], a place in "names", or -1
+ *   {"graph.worktree_masks": {}}
+ *       reply: no JSON; u64 mask[commit count]: bit k is set when tip k reaches the commit. Tips from the 65th on are
+ *       left out.
+ *   {"graph.head_reach": {}}
+ *       One tip, HEAD. reply: no JSON; u64 word[(commit count + 63) / 64]: bit i % 64 of word i / 64 is commit i's
+ *   {"graph.lane_line": {"at": 12, "handle": 7}}
+ *       The line through commit "at". Without "handle" the bytes are the commits of its lane, in the log's order:
+ *       { i32 position | i32 where the host's index has its hash: the same, unless the log lists it twice |
+ *         i32 position of its first parent, or -1 }[...]
+ *       reply: no JSON; i32 position[...] in the log's order; none when "at" is no commit of the lane or the log
+ *   {"graph.first_parents": {"handle": 7, "head": HASH}}
+ *       reply: {"line":9}, HEAD and its first parents in this version, which the line keeps alive. It is walked only as
+ *       deep as it was asked for, and only once: 40 ms for a million commits, a few microseconds when asked again.
+ *   {"graph.places": {"line": 9, "to_merge": false}}    bytes: i32 row[...]
+ *       reply: no JSON; i32 place[...], one for each row: how many first parents below HEAD (0), -2 on the line but at
+ *       its first merge or below, -1 not on the line. With "to_merge" the walk ends at that merge, and a row below it
+ *       can be -1 too.
+ *
+ * PACKED. Numbers are little-endian and not aligned. A position is that of a commit in the log, -1 for one outside of
+ * it; any other number that is no position is an "invalid_message". RANGE = u32 start, in bytes from the start of the
+ * byte section | u32 count.
+ *
+ *   COMMITS = u32 commit count | u32 name count | u32 hash length, 40 or 64, 0 without a commit | u32 0
+ *             commit[commit count], 64 bytes each:
+ *                0 i64 author time, Unix seconds      8 i64 committer time
+ *               16 RANGE hash, hex digits            24 RANGE parents, count hashes, the first parent first
+ *               32 RANGE subject, count bytes        40 RANGE body, without its final line breaks
+ *               48 u32 author name  52 u32 author email  56 u32 committer name  60 u32 committer email: places in name
+ *             RANGE name[name count], for many commits one string; a name can come twice
+ *             the texts, UTF-8 from the repository: show them, never trust them
+ *   ROWS    = u32 row count | u32 placed count | u32 segment count | u32 0
+ *             ROW[row count] | PLACED[placed count] | hc_log_segment[segment count]
+ *   ROW     = 32 bytes: u32 lane | u32 width | u32 color | u32 0 | RANGE top | RANGE bottom, as in hc_log_row
+ *             Halves with the same range are equal: on a straight stretch a host can share one array.
+ *   PLACED  = 48 bytes: u32 list: 0 top, 1 hung | u32 number, the place in that list | u32 above, the commit below it |
+ *             u32 1 for a row at the top, which stands above all that are not | ROW
+ *             A row that is no commit.
+ *   ID      = u32 length in bytes | the id
+ *   COMMIT_IDS = { u32 parent count | ID | ID[parent count] }[...] up to the end of the bytes
+ *   HISTORY = u32 commit count | u32 start[commit count + 1] | i32 parent[...]
+ *             The parents of commit i are parent[start[i]] up to parent[start[i + 1]], the first parent first. start[0]
+ *             is 0, the last start is the number of parents.
+ *
+ * The errors: "no_handle", also for a handle of another kind; "graph_too_wide" {lanes}, what the row needs;
+ * "graph_failed" for every later call on a graph with that error, which only hc_release is good for; "too_large" for a
+ * reply over 4 GB.
+ */
+
+/*
  * THE WRITE LANE. One lane for each repository runs its writes one at a time, in the order they entered.
  *
  *   {"lane.new": {}}                    hc_call, reply: {"lane":3}
@@ -400,11 +537,15 @@ void hc_cancel(uint64_t op);
  *   {"process_started":{"pid":123}}    The pid stays git's until the answer, also when git has already exited. An
  *                                      exited git counts as started: answer with success. A failure kills git and
  *                                      its children, and the op fails with "host_failed".
+ *   {"log_layout":{}}                  What the graph shows besides the commits. Answer with a LAYOUT. After a failure
+ *                                      the op stops its git and fails with that error.
+ *
+ * An op can ask both at the same time, on two threads.
  *
  * Answer every request with hc_host_reply, from this callback or later from any thread. When the op is cancelled it no
  * longer waits. Its final event then says that the host can drop what it still does for the op. Nothing else ends the
  * wait: "timeout_ms" cannot fire during "process_started", though the time counts, so a late answer can end in
- * "timeout". */
+ * "timeout"; and when git fails during "log_layout", the op's error comes only after the answer. */
 typedef void (*hc_host_callback)(void *HC_NULLABLE context, uint64_t request, uint64_t op,
                                  void *HC_NULLABLE op_context, const hc_message *message);
 
@@ -422,7 +563,7 @@ void hc_host_reply(uint64_t request, int32_t status, const hc_message *HC_NULLAB
 void hc_release(uint64_t handle);
 
 /*
- * A window of graph rows, as hc_log_rows writes it:
+ * A window of graph rows, as hc_log_rows writes it. Every row is a commit; "log.synthetic" has the others.
  *
  *   hc_log_window                       at 0
  *   hc_log_row[window.count]            at 24
@@ -436,7 +577,7 @@ typedef struct hc_log_window {
     uint64_t total;         /*  0  The rows of this version. */
     uint32_t count;         /*  8  The rows in this window. */
     uint32_t segment_count; /* 12 */
-    uint32_t lanes;         /* 16  The most lanes a row of this version draws in. */
+    uint32_t lanes;         /* 16  The most lanes a row of this version draws in, one that is no commit included. */
     uint32_t complete;      /* 20  0 for a first page, else 1. */
 } hc_log_window;            /* 24 bytes */
 

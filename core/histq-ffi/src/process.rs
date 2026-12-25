@@ -154,51 +154,66 @@ fn refuse<T>(field: &str, value: Option<T>) -> Result<(), Error> {
 }
 
 impl Git {
-    pub fn refuse_run_options(&self) -> Result<(), Error> {
+    fn refuse_run_options(&self) -> Result<(), Error> {
         refuse("max_stdout_bytes", self.max_stdout_bytes)
     }
 
-    pub fn refuse_stream_options(&self) -> Result<(), Error> {
+    fn refuse_stream_options(&self) -> Result<(), Error> {
         refuse("delimiter", self.delimiter)?;
         refuse("max_line_bytes", self.max_line_bytes)
     }
 
-    /// Runs git with `run`. When the host asked for the finish, that is the last item, whatever the result.
+    /// An op on the log reads git's output and writes its stdin itself.
+    pub fn refuse_all_but_log_options(&self) -> Result<(), Error> {
+        self.refuse_run_options()?;
+        self.refuse_stream_options()?;
+        refuse("stdin", self.stdin)
+    }
+
+    /// Runs `run` with a function that makes its commands, all with these options; only the first one gets the stdin.
+    /// When the host asked for the finishes, those are the last items, whatever the result.
     pub fn run_with<T>(
         self,
         op: &Op,
         request: &Message,
-        run: impl FnOnce(GitCommand) -> Result<T, Error>,
+        run: impl FnOnce(&mut dyn FnMut() -> GitCommand) -> Result<T, Error>,
     ) -> Result<T, Error> {
-        let mut command = new_command(self.program, self.cwd, self.env, &self.stop_mode)?;
-        command.args = self.args.into_iter().map(Into::into).collect();
-        command.stdin = match self.stdin {
+        let options = new_command(self.program, self.cwd, self.env, &self.stop_mode)?;
+        let mut stdin = match self.stdin {
             Some(span) => Some(request.span(span)?.to_vec()),
             None => None,
         };
-        command.timeout = self.timeout_ms.map(Duration::from_millis);
-        if let Some(allowed) = self.allowed_exit_codes {
-            command.allowed_exit_codes = allowed;
-        }
-        command.max_stdout_bytes = self.max_stdout_bytes;
-        if self.report_start {
-            let host = op.host().clone();
-            command.on_started = Some(Box::new(move |pid| {
-                match host.ask(&HostRequest::ProcessStarted { pid }, &[]) {
-                    Ok(_) => Ok(()),
-                    Err(error) => Err(error.kind.into_owned()),
-                }
-            }));
-        }
         let (sender, finished) = channel();
-        if self.report_finish {
-            command.on_finished = Some(Box::new(move |report| {
-                let _ = sender.send(report);
-            }));
-        }
-        let result = run(command);
+        let mut new_git = || {
+            let mut command = GitCommand::new(&options.program, &options.cwd, options.stop_mode);
+            command.env.clone_from(&options.env);
+            command.args = self.args.iter().map(Into::into).collect();
+            command.stdin = stdin.take();
+            command.timeout = self.timeout_ms.map(Duration::from_millis);
+            if let Some(allowed) = &self.allowed_exit_codes {
+                command.allowed_exit_codes.clone_from(allowed);
+            }
+            command.max_stdout_bytes = self.max_stdout_bytes;
+            if self.report_start {
+                let host = op.host().clone();
+                command.on_started = Some(Box::new(move |pid| {
+                    match host.ask(&HostRequest::ProcessStarted { pid }, &[]) {
+                        Ok(_) => Ok(()),
+                        Err(error) => Err(error.kind.into_owned()),
+                    }
+                }));
+            }
+            if self.report_finish {
+                let sender = sender.clone();
+                command.on_finished = Some(Box::new(move |report| {
+                    let _ = sender.send(report);
+                }));
+            }
+            command
+        };
+        let result = run(&mut new_git);
         // Not from the hook: another thread may still be sending the lines of a stream then.
-        if let Ok(report) = finished.try_recv() {
+        for report in finished.try_iter() {
             let item = Item::Finished {
                 verb: report.verb,
                 ms: report.time.as_secs_f64() * 1000.0,
@@ -213,7 +228,7 @@ impl Git {
 
     pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
         self.refuse_stream_options()?;
-        let output = self.run_with(op, request, |command| Ok(command.run(op.cancel())?))?;
+        let output = self.run_with(op, request, |new_git| Ok(new_git().run(op.cancel())?))?;
         let done = GitDone {
             exit_code: output.exit_code,
             stdout: Some(Span(0, output.stdout.len() as u64)),
@@ -228,7 +243,7 @@ impl Git {
         // The length of a longer line would not fit its header.
         let max_line_bytes = self.max_line_bytes.unwrap_or(u32::MAX) as usize;
         let lines = LineSplitter::new(delimiter, max_line_bytes);
-        let output = self.run_with(op, request, |command| stream(op, command, lines))?;
+        let output = self.run_with(op, request, |new_git| stream(op, new_git(), lines))?;
         let done = GitDone {
             exit_code: output.exit_code,
             stdout: None,
@@ -410,7 +425,7 @@ pub(crate) fn new_lane() -> Message {
     Message::new(&NewLane { lane }, Vec::new())
 }
 
-fn no_handle() -> Error {
+pub(crate) fn no_handle() -> Error {
     Error::new("no_handle")
 }
 

@@ -1,7 +1,9 @@
 // Streams the commit history for the graph: every ref but the stash and notes, children before parents (by date or
 // by branch, `LogReader.Order`), parsed as git writes it and published in pages so the first rows can show before git
-// has finished.
+// has finished. The Rust core (core/histq-core/src/read/log.rs) makes git's arguments, runs it and parses its output;
+// this makes `Commit`s of the result.
 import Foundation
+import Synchronization
 
 /// One commit of the history. Text fields come from the repo and are untrusted.
 public struct Commit: Sendable, Hashable, Identifiable {
@@ -49,25 +51,14 @@ public enum LogReader {
         case branch
     }
 
-    /// `--exclude` must come before `--all` (git applies it to the next `--all`/`--branches`/...), so stash
-    /// internals (`stash@{n}` and its index and untracked commits), notes and `git maintenance`'s prefetch refs
-    /// (hidden copies of the remotes, as scalar's `log.excludeDecoration` hides them) never become rows. A remote's
-    /// HEAD (`refs/remotes/<remote>/HEAD`) is a symref to one of its branches, which `--all` reads anyway, so
-    /// leaving it out changes nothing until that branch is hidden (the user cannot hide the symref itself,
-    /// `RefReader` leaves it out), and then it cannot bring the hidden branch's commits back. `-z` ends
-    /// every record with NUL, which git cannot emit inside a name or message (its formatter stops at a NUL,
-    /// and the read environment pins UTF-8 output), so no commit text can start a record of its own. Fields
-    /// are separated by `\x1f`, which git does not escape: the fixed-format fields come first and the body
-    /// last, so a stray `\x1f` in a name or message cannot shift the hash, parents or dates (see `LogParser`).
-    public static let arguments = [
-        "log", "-z", "--exclude=refs/stash", "--exclude=refs/notes/*", "--exclude=refs/prefetch/*",
-        "--exclude=refs/remotes/*/HEAD", "--all",
-        "--topo-order",
-        "--format=%H%x1f%P%x1f%at%x1f%ct%x1f%an%x1f%ae%x1f%cn%x1f%ce%x1f%s%x1f%b",
-    ]
+    /// `arguments(hidden:solo:alsoFrom:order:)` of the whole history. Stash internals (`stash@{n}` and its index and
+    /// untracked commits), notes, `git maintenance`'s prefetch refs and a remote's HEAD (which would bring the commits
+    /// of a hidden branch back) never become rows, and a repo's own config cannot change the output's form. The core
+    /// has the reasons for each argument.
+    public static let arguments = arguments(hidden: [], solo: [])
 
-    /// `arguments` with refs hidden or branches soloed, and with the `alsoFrom` hashes (see `pages`); with no
-    /// hidden or soloed ref it is `arguments` followed by those hashes, as before. Hide puts an `--exclude`
+    /// Git's arguments for the history with refs hidden or branches soloed, and with the `alsoFrom` hashes (see
+    /// `pages`); with no hidden or soloed ref it is `arguments` followed by those hashes. Hide puts an `--exclude`
     /// per ref before `--all`. Solo drops `--all` and ends the command with `--end-of-options <refs> HEAD
     /// <hashes> --`: HEAD keeps the WIP row's base, and the trailing `--` keeps a worktree file named `HEAD`
     /// (or a hash) from being read as a path. A ref both hidden and soloed is shown: its `--exclude` is still
@@ -78,51 +69,18 @@ public enum LogReader {
     public static func arguments(
         hidden: [String], solo: [String], alsoFrom hashes: [String] = [], order: Order = .branch
     ) -> [String] {
-        let revisions = hashes.filter { !$0.isEmpty && $0.allSatisfy(\.isHexDigit) }
-        let excludes = hidden.filter(isHideableRef).map { "--exclude=\($0)" }
-        let solo = solo.filter(isBranchRef)
-        var command = arguments
-        if order == .date, let topo = command.firstIndex(of: "--topo-order") { command[topo] = "--date-order" }
-        let all = command.firstIndex(of: "--all")!
-        if solo.isEmpty {
-            command.insert(contentsOf: excludes, at: all)
-            return command + revisions
-        }
-        command.replaceSubrange(all...all, with: excludes)
-        return command + ["--end-of-options"] + solo + ["HEAD"] + revisions + ["--"]
-    }
-
-    /// A full branch or remote-tracking ref name git accepts (`git check-ref-format`), checked on its UTF-8
-    /// bytes so a combining character cannot hide a forbidden one. The name after the prefix cannot start
-    /// with `-`.
-    static func isBranchRef(_ name: String) -> Bool {
-        isRef(name, prefixes: ["refs/heads/", "refs/remotes/"])
-    }
-
-    /// A full branch, remote-tracking or tag ref name git accepts, as `isBranchRef` checks it.
-    static func isHideableRef(_ name: String) -> Bool {
-        isRef(name, prefixes: ["refs/heads/", "refs/remotes/", "refs/tags/"])
-    }
-
-    /// `name` starts with one of `prefixes` and git accepts it; a remote-tracking name needs a remote and a branch.
-    private static func isRef(_ name: String, prefixes: [String]) -> Bool {
-        let prefix = prefixes.first { name.hasPrefix($0) }
-        guard let prefix else { return false }
-        let rest = Array(name.utf8.dropFirst(prefix.utf8.count))
-        let forbidden = Set(" ~^:?*[\\".utf8)
-        guard rest.first != UInt8(ascii: "-"), rest.last != UInt8(ascii: "."),
-              rest.allSatisfy({ $0 >= 0x20 && $0 != 0x7F && !forbidden.contains($0) }),
-              !["..", "@{"].contains(where: { rest.contains(Array($0.utf8)) }),
-              prefix != "refs/remotes/" || rest.contains(UInt8(ascii: "/"))
-        else { return false }
-        let parts = rest.split(separator: UInt8(ascii: "/"), omittingEmptySubsequences: false)
-        return parts.allSatisfy {
-            !$0.isEmpty && $0.first != UInt8(ascii: ".") && !$0.suffix(5).elementsEqual(".lock".utf8)
+        struct Reply: Decodable { let arguments: [String] }
+        let query = LogQuery(order: order.rawValue, hidden: hidden, solo: solo, also_from: hashes)
+        return RustCore.must {
+            try RustCore.call(CoreMessage("log.arguments", ["query": query])) {
+                try $0.decode(Reply.self).arguments
+            }
         }
     }
 
-    /// Streams the history of the repository at `cwd` in pages of up to `pageSize` commits (the last page
-    /// may be shorter; an empty repository yields no page). `env` must be the read environment built by
+    /// Streams the history of the repository at `cwd` in pages of up to `pageSize` commits (an empty repository yields
+    /// no page). The first page comes early and is full when there are that many commits; the core hands the rest over
+    /// in batches of thousands, whose last pages may be shorter. `env` must be the read environment built by
     /// `GitInvocation.readEnvironment` for this `cwd`. The stream throws `GitError` when git fails. Ending
     /// the iteration early stops git; a cancelled consumer's loop ends without an error.
     ///
@@ -134,52 +92,54 @@ public enum LogReader {
         runner: GitRunner, cwd: URL, env: [String: String], pageSize: Int = defaultPageSize,
         alsoFrom hashes: [String] = [], hidden: [String] = [], solo: [String] = [], order: Order = .branch
     ) -> AsyncThrowingStream<[Commit], Error> {
-        let command = arguments(hidden: hidden, solo: solo, alsoFrom: hashes, order: order)
-        let (stream, continuation) = AsyncThrowingStream.makeStream(of: [Commit].self)
-        let task = Task {
-            do {
-                var page: [Commit] = []
-                page.reserveCapacity(pageSize)
-                var names: [Substring: String] = [:]
-                let lines = await runner.stream(command, cwd: cwd, env: env, delimiter: 0)
-                for try await line in lines where line.source == .stdout {
-                    guard let commit = LogParser.parse(Substring(line.text), names: &names) else { continue }
-                    page.append(commit)
-                    if page.count >= pageSize {
-                        continuation.yield(page)
-                        page.removeAll(keepingCapacity: true)
-                    }
-                }
-                try Task.checkCancellation()
-                if !page.isEmpty { continuation.yield(page) }
-                continuation.finish()
-            } catch {
-                continuation.finish(throwing: error)
+        struct Request: Encodable {
+            let git: GitRequest
+            let query: LogQuery
+            let first_rows: Int
+        }
+        let pageSize = max(pageSize, 1)
+        let observer = GitRunner.processObserver
+        let request = Request(
+            git: runner.logRequest(cwd: cwd, env: env, observed: observer != nil),
+            query: LogQuery(order: order.rawValue, hidden: hidden, solo: solo, also_from: hashes),
+            first_rows: pageSize)
+        // Strings and numbers always encode.
+        let message = RustCore.must { try CoreMessage("log.commits", request) }
+        let names = Names()
+        return RustCore.stream(message, of: [Commit].self, mapError: GitError.from) { item, pages in
+            guard !item.bytes.isEmpty else { return try GitRunner.report(item, to: observer) }
+            // Here and not in a task of its own: git waits meanwhile, so no batch piles up as bytes beside its commits.
+            let batch = PackedCommits(item, names)
+            for start in stride(from: 0, to: batch.count, by: pageSize) {
+                pages.yield((start..<min(start + pageSize, batch.count)).map { batch[$0] })
             }
         }
-        continuation.onTermination = { _ in task.cancel() }
-        return stream
     }
 
     /// The hashes of the commits of `commits` that no other commit of it lists as a parent, in `commits`' order: the
     /// tips a history read from them reaches every commit of `commits` from. `index` is `commits`' index of each hash.
     public static func tips(of commits: [Commit], index: [String: Int]) -> [String] {
-        var isParent = [Bool](repeating: false, count: commits.count)
-        for commit in commits {
-            for parent in commit.parents {
-                if let position = index[parent] { isParent[position] = true }
-            }
+        PackedHistory(commits, index: index) {}.ask("log.tips_of") { reply in
+            reply.numbers(of: Int32.self).map { commits[Int($0)].hash }
         }
-        return commits.indices.filter { !isParent[$0] }.map { commits[$0].hash }
     }
 
     /// The tips of a history after `delta` (the commits new since a read whose tips were `previous`, `newCommits`) comes
     /// on top of it, as `tips(of:index:)` would give for the whole history: the delta commits no other delta commit
     /// lists as a parent, then the previous tips no delta commit lists as a parent.
     public static func tips(adding delta: [Commit], to previous: [String]) -> [String] {
-        var parents = Set<String>()
-        for commit in delta { parents.formUnion(commit.parents) }
-        return delta.map(\.hash).filter { !parents.contains($0) } + previous.filter { !parents.contains($0) }
+        var ids = PackedIDs()
+        ids.add(previous.count)
+        for tip in previous { ids.add(tip) }
+        ids.add(delta)
+        return RustCore.must {
+            try RustCore.call(CoreMessage("log.tips_adding", [String: String](), bytes: Data(ids.bytes))) { reply in
+                reply.numbers(of: Int32.self).map { place in
+                    let place = Int(place)
+                    return place < delta.count ? delta[place].hash : previous[place - delta.count]
+                }
+            }
+        }
     }
 
     /// The commits of a reload in `--date-order`: `delta` (the commits new since `previous`, `newCommits` in date
@@ -190,28 +150,47 @@ public enum LogReader {
     /// above its parents, but the order may differ from a fresh read until the next full read. No commit of `delta`
     /// may be in `previous` or be an ancestor of one of its commits (the caller checks).
     public static func mergedByDate(_ delta: [Commit], into previous: [Commit], index: [String: Int]) -> [Commit] {
-        // Per old commit, how many new commits not listed yet name it as a parent: it waits for them.
-        var children = [Int](repeating: 0, count: previous.count)
+        var numbers = [UInt32(delta.count), UInt32(previous.count)]
+        numbers.reserveCapacity(3 + 2 * (delta.count + previous.count) + 3 * delta.count)
+        for commits in [delta, previous] {
+            // By position: a loop over the commits themselves copies each one.
+            for position in commits.indices {
+                let time = orderNumber(commits[position].committerDate)
+                numbers.append(UInt32(truncatingIfNeeded: time))
+                numbers.append(UInt32(truncatingIfNeeded: time >> 32))
+            }
+        }
+        var parents: [Int32] = []
+        numbers.append(0)
         for commit in delta {
             for parent in commit.parents {
-                if let position = index[parent] { children[position] += 1 }
+                if let at = index[parent], previous.indices.contains(at) { parents.append(Int32(at)) }
             }
+            numbers.append(UInt32(parents.count))
+        }
+        numbers += parents.map(UInt32.init(bitPattern:))
+        let above = RustCore.must {
+            let request = try CoreMessage("log.merge_by_date", [String: String]()).json
+            return try numbers.withUnsafeBytes { try RustCore.call(request, $0) { $0.numbers(of: Int32.self) } }
         }
         var merged: [Commit] = []
         merged.reserveCapacity(delta.count + previous.count)
         var old = 0
-        for commit in delta {
-            while old < previous.count, children[old] == 0, previous[old].committerDate > commit.committerDate {
-                merged.append(previous[old])
-                old += 1
-            }
+        for (commit, above) in zip(delta, above) {
+            merged += previous[old..<Int(above)]
             merged.append(commit)
-            for parent in commit.parents {
-                if let position = index[parent] { children[position] -= 1 }
-            }
+            old = Int(above)
         }
-        merged.append(contentsOf: previous[old...])
+        merged += previous[old...]
         return merged
+    }
+
+    /// A number for a date, in the order of the dates: the merge only compares them. Not its seconds, because a date
+    /// that did not come from git can have a fraction.
+    private static func orderNumber(_ date: Date) -> Int64 {
+        let bits = Int64(bitPattern: date.timeIntervalSinceReferenceDate.bitPattern)
+        // The bits of positive numbers are in their order; a negative one is a sign and the bits of its opposite.
+        return bits < 0 ? .min - bits : bits
     }
 
     /// The commits a history read (`pages`) would list now that are not in a previous read whose tips were
@@ -233,39 +212,93 @@ public enum LogReader {
         runner: GitRunner, cwd: URL, env: [String: String], previousTips: [String], alsoFrom hashes: [String] = [],
         hidden: [String] = [], order: Order = .branch
     ) async throws -> [Commit]? {
-        let isHex = { (text: String) in !text.isEmpty && text.allSatisfy { $0.isASCII && $0.isHexDigit } }
-        guard !previousTips.isEmpty, previousTips.allSatisfy(isHex) else { return nil }
-        let extra = hashes.filter(isHex)
-        // The log's own command, so the delta leaves out what a full read leaves out (stash, notes, prefetch refs, a
-        // remote's HEAD, the hidden refs).
-        let command = arguments(hidden: hidden, solo: [], alsoFrom: extra, order: order)
-        let excludes = command.filter { $0.hasPrefix("--exclude=") }
-        let replaced = try await runner.run(
-            ["for-each-ref", "--count=1", "--format=%(refname)", "refs/replace/"], cwd: cwd, env: env)
-        guard replaced.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-        // Every previous commit must still be reachable. `--stdin` comes before `--not`, and git reads the
-        // revisions on stdin as given whatever `--not` says on the command line, so the previous tips count as
-        // positive and the refs (with the same exclusions as the log) and `extra` as negative.
-        let check = try await runner.run(
-            ["rev-list", "--count", "--stdin", "--not"] + excludes + ["--all"] + extra,
-            cwd: cwd, env: env, stdin: Data(previousTips.map { $0 + "\n" }.joined().utf8))
-        let count = check.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard count == "0" else { return nil }
-        var commits: [Commit] = []
-        var names: [Substring: String] = [:]
-        let lines = await runner.stream(
-            command + ["--stdin"], cwd: cwd, env: env,
-            stdin: Data(previousTips.map { "^" + $0 + "\n" }.joined().utf8), delimiter: 0)
-        for try await line in lines where line.source == .stdout {
-            guard let commit = LogParser.parse(Substring(line.text), names: &names) else { continue }
-            commits.append(commit)
+        struct Request: Encodable {
+            let git: GitRequest
+            let query: LogQuery
+            let tips: [String]
         }
-        try Task.checkCancellation()
-        return commits
+        struct Reply: Decodable { let complete: Bool }
+        let observer = GitRunner.processObserver
+        let request = Request(
+            git: runner.logRequest(cwd: cwd, env: env, observed: observer != nil),
+            query: LogQuery(order: order.rawValue, hidden: hidden, solo: [], also_from: hashes), tips: previousTips)
+        let names = Names()
+        let commits = Collected()
+        do {
+            let reply: Reply = try await RustCore.run(CoreMessage("log.new_commits", request)) { item in
+                guard !item.bytes.isEmpty else { return try GitRunner.report(item, to: observer) }
+                let batch = PackedCommits(item, names)
+                commits.all.withLock { $0 += (0..<batch.count).map { batch[$0] } }
+            }.decode()
+            return reply.complete ? commits.all.withLock { $0 } : nil
+        } catch {
+            throw GitError.from(error)
+        }
+    }
+
+    /// The commits of `newCommits` so far.
+    private final class Collected: Sendable {
+        let all = Mutex<[Commit]>([])
     }
 }
 
-/// Turns NUL-terminated records into commits, one record each.
+/// The `QUERY` of histq_core.h.
+private struct LogQuery: Encodable {
+    let order: String
+    let hidden: [String]
+    let solo: [String]
+    let also_from: [String]
+}
+
+/// The names and emails one read has seen, so the commits of one author share one String in all of its batches
+/// (`LogParser.intern`).
+private final class Names: Sendable {
+    let known = Mutex<[Substring: String]>([:])
+}
+
+/// The `COMMITS` of histq_core.h. Valid only as long as the reply is.
+private struct PackedCommits {
+    let count: Int
+    private let reply: CoreView
+    private let hashLength: Int
+    private let names: [String]
+
+    private static let headerSize = 16
+    private static let commitSize = 64
+
+    init(_ reply: CoreView, _ names: Names) {
+        self.reply = reply
+        count = reply.u32(at: 0)
+        hashLength = reply.u32(at: 8)
+        let start = Self.headerSize + count * Self.commitSize
+        let ranges = (0..<reply.u32(at: 4)).map { start + $0 * 8 }
+        self.names = names.known.withLock { known in
+            ranges.map { LogParser.intern(Self.text(reply, $0)[...], &known) }
+        }
+    }
+
+    /// The text whose RANGE is at `offset`.
+    private static func text(_ reply: CoreView, _ offset: Int) -> String {
+        reply.text(at: reply.u32(at: offset), count: reply.u32(at: offset + 4))
+    }
+
+    subscript(index: Int) -> Commit {
+        let at = Self.headerSize + index * Self.commitSize
+        let date = { Date(timeIntervalSince1970: TimeInterval(reply.load(at: $0, as: Int64.self))) }
+        let name = { names[reply.u32(at: $0)] }
+        let parents = reply.u32(at: at + 24)
+        return Commit(
+            hash: reply.text(at: reply.u32(at: at + 16), count: hashLength),
+            parents: (0..<reply.u32(at: at + 28)).map {
+                reply.text(at: parents + $0 * hashLength, count: hashLength)
+            },
+            authorName: name(at + 48), authorEmail: name(at + 52), authorDate: date(at), committerDate: date(at + 8),
+            subject: Self.text(reply, at + 32), body: Self.text(reply, at + 40), committerName: name(at + 56),
+            committerEmail: name(at + 60))
+    }
+}
+
+/// Turns NUL-terminated records into commits, one record each, for the readers that run git themselves.
 enum LogParser {
     /// A record needs a hash, parents and both dates, or it is no commit. The body takes everything after
     /// the ninth `\x1f`, so a stray `\x1f` in a name, email or subject only misplaces text. `names` is the

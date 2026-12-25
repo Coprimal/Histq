@@ -1,5 +1,6 @@
 // Tells which worktrees' HEADs reach each commit of the log, so the graph can fade every worktree's commits but the
-// selected one's, from where they fork off its history. One pass over the log, O(n).
+// selected one's, from where they fork off its history. The pass over the log is in the Rust core
+// (core/histq-core/src/graph/reach.rs).
 import Foundation
 
 public enum WorktreeReach {
@@ -8,21 +9,12 @@ public enum WorktreeReach {
 
     /// `masks[i]` has bit `k` set when `commits[i]` is reachable from `tips[k]`; 0 for a commit no tip reaches.
     /// `commits` is in log order (children first, in either `LogReader.Order`); `index` is each hash's position in
-    /// `commits`. A tip outside the log reaches nothing. A cancelled task gets a partial result early.
+    /// `commits`. A tip outside the log reaches nothing. A cancelled task gets a partial result early (zeros).
     public static func masks(commits: [Commit], index: [String: Int], tips: [String?]) -> [UInt64] {
-        var masks = [UInt64](repeating: 0, count: commits.count)
-        for (bit, tip) in tips.prefix(maxTips).enumerated() {
-            if let tip, let position = index[tip] { masks[position] |= 1 << UInt64(bit) }
+        guard var history = try? PackedHistory(commits, index: index, check: Task.checkCancellation) else {
+            return [UInt64](repeating: 0, count: commits.count)
         }
-        for position in commits.indices {
-            if position & 0xFFFF == 0, Task.isCancelled { return masks }
-            let mask = masks[position]
-            guard mask != 0 else { continue }
-            for parent in commits[position].parents {
-                guard let at = index[parent], at > position else { continue }
-                masks[at] |= mask
-            }
-        }
-        return masks
+        for tip in tips.prefix(maxTips) { history.add(tip.flatMap { index[$0] }) }
+        return history.ask("graph.worktree_masks") { $0.numbers() }
     }
 }

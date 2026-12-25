@@ -6,6 +6,7 @@
 //! that hands `start` (or `call`) a closure. The closure gets the same `Op` and the same guarantees as the ops here, and
 //! can pass a request it does not know on to `run_op` (or `run_call`).
 
+mod log;
 mod model;
 mod process;
 mod text;
@@ -15,15 +16,13 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ffi::{CString, c_char, c_void};
-use std::mem::offset_of;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, Once, OnceLock, PoisonError};
-use std::time::Duration;
 use std::{ptr, slice, thread};
 
-use histq_core::log_store::{GraphSegment, LaneColoring, LogOrder, LogStore, Oid};
+use histq_core::log_store::LogStore;
 use histq_core::process::CancelToken;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -228,7 +227,12 @@ fn guard<T>(body: impl FnOnce() -> T) -> Result<T, Error> {
                     .map(|at| *at = place.unwrap_or_default())
                     .is_some()
             });
-            if !is_guarded {
+            // The threads of a log read, which a guarded call waits for.
+            let is_log_read = matches!(
+                thread::current().name(),
+                Some("histq-log-git" | "histq-log-input")
+            );
+            if !is_guarded && !is_log_read {
                 default(info);
             }
         }));
@@ -458,8 +462,16 @@ enum StartRequest {
     GitRun(process::Git),
     #[serde(rename = "git.stream")]
     GitStream(process::Git),
+    #[serde(rename = "log.commits")]
+    LogCommits(log::ReadCommits),
+    #[serde(rename = "log.new_commits")]
+    LogNewCommits(log::ReadNewCommits),
     #[serde(rename = "log.read")]
-    LogRead(LogRead),
+    LogRead(log::Read),
+    #[serde(rename = "log.reload")]
+    LogReload(log::Reload),
+    #[serde(rename = "log.lay_out")]
+    LogLayOut(log::LayOut),
     #[serde(rename = "lane.wait")]
     LaneWait(process::WaitInLane),
     #[serde(rename = "hostkey.scan")]
@@ -469,46 +481,6 @@ enum StartRequest {
     #[cfg(unix)]
     #[serde(rename = "login_shell.path")]
     LoginShellPath(process::AskShell),
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LogRead {
-    git: process::Git,
-    order: Order,
-    coloring: Coloring,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Order {
-    Date,
-    Branch,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Coloring {
-    Branch,
-    Column,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "snake_case")]
-enum Item {
-    Version {
-        handle: u64,
-        total: usize,
-        complete: bool,
-    },
-}
-
-#[derive(Serialize)]
-struct LogDone {
-    total_us: u64,
-    first_page_us: Option<u64>,
-    index_us: u64,
-    layout_us: u64,
 }
 
 /// The ops of `hc_start`.
@@ -521,52 +493,57 @@ pub fn run_op(op: &Op, request: Message) -> Result<Message, Error> {
         StartRequest::GitFind(find) => find.run(op),
         #[cfg(unix)]
         StartRequest::LoginShellPath(ask) => ask.run(op),
-        StartRequest::LogRead(LogRead {
-            git,
-            order,
-            coloring,
-        }) => {
-            let order = match order {
-                Order::Date => LogOrder::Date,
-                Order::Branch => LogOrder::Branch,
-            };
-            let coloring = match coloring {
-                Coloring::Branch => LaneColoring::Branch,
-                Coloring::Column => LaneColoring::Column,
-            };
-            git.refuse_run_options()?;
-            git.refuse_stream_options()?;
-            let publish = |store: LogStore| {
-                let (total, complete) = (store.len(), store.is_complete());
-                let handle = new_handle(store);
-                let version = Item::Version {
-                    handle,
-                    total,
-                    complete,
-                };
-                op.item(&version, &[]);
-            };
-            let timings = git.run_with(op, &request, |command| {
-                let cancel = op.cancel();
-                Ok(LogStore::read(command, order, coloring, cancel, publish)?)
-            })?;
-            let microseconds = |time: Duration| time.as_micros() as u64;
-            let done = LogDone {
-                total_us: microseconds(timings.total),
-                first_page_us: timings.first_page.map(microseconds),
-                index_us: microseconds(timings.index),
-                layout_us: microseconds(timings.layout),
-            };
-            Ok(Message::new(&done, Vec::new()))
-        }
+        StartRequest::LogCommits(read) => read.run(op, &request),
+        StartRequest::LogNewCommits(read) => read.run(op, &request),
+        StartRequest::LogRead(read) => read.run(op, &request),
+        StartRequest::LogReload(reload) => reload.run(op, &request),
+        StartRequest::LogLayOut(lay_out) => lay_out.run(op),
     }
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 enum CallRequest<'a> {
+    #[serde(rename = "log.arguments")]
+    LogArguments(log::Arguments),
     #[serde(rename = "log.find")]
-    LogFind(LogFind),
+    LogFind(log::Find),
+    #[serde(rename = "log.tips")]
+    LogTips { handle: u64 },
+    #[serde(rename = "log.commits_at")]
+    LogCommitsAt(log::CommitsAt),
+    #[serde(rename = "log.synthetic")]
+    LogSynthetic { handle: u64 },
+    #[serde(rename = "log.tips_of")]
+    LogTipsOf {},
+    #[serde(rename = "log.tips_adding")]
+    LogTipsAdding {},
+    #[serde(rename = "log.merge_by_date")]
+    LogMergeByDate {},
+    #[serde(rename = "graph.new")]
+    GraphNew(log::NewGraph),
+    #[serde(rename = "graph.clone")]
+    GraphClone { handle: u64 },
+    #[serde(rename = "graph.append")]
+    GraphAppend { handle: u64 },
+    #[serde(rename = "graph.append_synthetic")]
+    GraphAppendSynthetic(log::AppendSynthetic),
+    #[serde(rename = "graph.hang")]
+    GraphHang(log::Hang),
+    #[serde(rename = "graph.waiting")]
+    GraphWaiting { handle: u64 },
+    #[serde(rename = "graph.claims")]
+    GraphClaims(log::Claims),
+    #[serde(rename = "graph.worktree_masks")]
+    GraphWorktreeMasks(log::Tipped),
+    #[serde(rename = "graph.head_reach")]
+    GraphHeadReach(log::Tipped),
+    #[serde(rename = "graph.lane_line")]
+    GraphLaneLine(log::LineOfLane),
+    #[serde(rename = "graph.first_parents")]
+    GraphFirstParents(log::FirstParents),
+    #[serde(rename = "graph.places")]
+    GraphPlaces(log::Places),
     #[serde(rename = "git.classify", borrow)]
     GitClassify(process::Classify<'a>),
     #[serde(rename = "lane.new")]
@@ -641,18 +618,6 @@ enum CallRequest<'a> {
     IconsMessage(model::IconProblem),
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LogFind {
-    handle: u64,
-    hash: String,
-}
-
-#[derive(Serialize)]
-struct Found {
-    row: Option<usize>,
-}
-
 /// The calls of `hc_call`.
 pub fn run_call(request: Message) -> Result<Message, Error> {
     run_call_on(&request.json, &request.bytes)
@@ -661,7 +626,26 @@ pub fn run_call(request: Message) -> Result<Message, Error> {
 /// Reads the host's memory in place: a scan of one line costs less than the copies of its message would.
 fn run_call_on(json: &[u8], bytes: &[u8]) -> Result<Message, Error> {
     match from_json(json)? {
-        CallRequest::LogFind(request) => log_find(request),
+        CallRequest::LogArguments(request) => Ok(request.run()),
+        CallRequest::LogFind(request) => request.run(),
+        CallRequest::LogTips { handle } => log::tips(handle),
+        CallRequest::LogCommitsAt(request) => request.run(),
+        CallRequest::LogSynthetic { handle } => log::synthetic(handle),
+        CallRequest::LogTipsOf {} => log::tips_of(bytes),
+        CallRequest::LogTipsAdding {} => log::tips_adding(bytes),
+        CallRequest::LogMergeByDate {} => log::merge_by_date(bytes),
+        CallRequest::GraphNew(request) => Ok(request.run()),
+        CallRequest::GraphClone { handle } => log::clone_graph(handle),
+        CallRequest::GraphAppend { handle } => log::append(handle, bytes),
+        CallRequest::GraphAppendSynthetic(request) => request.run(),
+        CallRequest::GraphHang(request) => request.run(),
+        CallRequest::GraphWaiting { handle } => log::waiting(handle),
+        CallRequest::GraphClaims(request) => request.run(bytes),
+        CallRequest::GraphWorktreeMasks(request) => request.worktree_masks(bytes),
+        CallRequest::GraphHeadReach(request) => request.head_reach(bytes),
+        CallRequest::GraphLaneLine(request) => request.run(bytes),
+        CallRequest::GraphFirstParents(request) => request.run(),
+        CallRequest::GraphPlaces(request) => request.run(bytes),
         CallRequest::GitClassify(request) => Ok(request.run()),
         CallRequest::LaneNew {} => Ok(process::new_lane()),
         CallRequest::LaneEnter(request) => request.run(),
@@ -700,197 +684,6 @@ fn run_call_on(json: &[u8], bytes: &[u8]) -> Result<Message, Error> {
         CallRequest::IconsSniff {} => Ok(model::sniff_icon(bytes)),
         CallRequest::IconsMessage(problem) => Ok(problem.message()),
     }
-}
-
-fn log_find(LogFind { handle, hash }: LogFind) -> Result<Message, Error> {
-    let store = from_handle::<LogStore>(handle).ok_or_else(|| Error::new("no_handle"))?;
-    let hash = Oid::from_hex(hash.as_bytes()).ok_or_else(|| Error::invalid_field("hash"))?;
-    let row = store.find(&hash);
-    Ok(Message::new(&Found { row }, Vec::new()))
-}
-
-// MARK: - Log rows
-
-/// `hc_log_window`.
-#[repr(C)]
-struct Window {
-    total: u64,
-    count: u32,
-    segment_count: u32,
-    lanes: u32,
-    complete: u32,
-}
-
-/// `hc_range`.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Range {
-    start: u32,
-    count: u32,
-}
-
-/// `hc_log_row`.
-#[repr(C)]
-struct Row {
-    author_time: i64,
-    committer_time: i64,
-    hash: [u8; 32],
-    parents: Range,
-    author_name: Range,
-    author_email: Range,
-    subject: Range,
-    top: Range,
-    bottom: Range,
-    lane: u32,
-    width: u32,
-    color: u32,
-    hash_len: u32,
-}
-
-/// `hc_log_segment`: a `GraphSegment` whose last byte is set too.
-#[repr(C)]
-struct Segment {
-    from: u32,
-    to: u32,
-    owner: i32,
-    color: u8,
-    shape: u8,
-    dashed: u8,
-    reserved: u8,
-}
-
-// The layout the header documents.
-const _: () = {
-    assert!(size_of::<Window>() == 24);
-    assert!(offset_of!(Window, total) == 0);
-    assert!(offset_of!(Window, count) == 8);
-    assert!(offset_of!(Window, segment_count) == 12);
-    assert!(offset_of!(Window, lanes) == 16);
-    assert!(offset_of!(Window, complete) == 20);
-
-    assert!(size_of::<Range>() == 8);
-    assert!(offset_of!(Range, start) == 0);
-    assert!(offset_of!(Range, count) == 4);
-
-    assert!(size_of::<Row>() == 112);
-    assert!(offset_of!(Row, author_time) == 0);
-    assert!(offset_of!(Row, committer_time) == 8);
-    assert!(offset_of!(Row, hash) == 16);
-    assert!(offset_of!(Row, parents) == 48);
-    assert!(offset_of!(Row, author_name) == 56);
-    assert!(offset_of!(Row, author_email) == 64);
-    assert!(offset_of!(Row, subject) == 72);
-    assert!(offset_of!(Row, top) == 80);
-    assert!(offset_of!(Row, bottom) == 88);
-    assert!(offset_of!(Row, lane) == 96);
-    assert!(offset_of!(Row, width) == 100);
-    assert!(offset_of!(Row, color) == 104);
-    assert!(offset_of!(Row, hash_len) == 108);
-
-    assert!(size_of::<Segment>() == 16);
-    assert!(offset_of!(Segment, from) == 0);
-    assert!(offset_of!(Segment, to) == 4);
-    assert!(offset_of!(Segment, owner) == 8);
-    assert!(offset_of!(Segment, color) == 12);
-    assert!(offset_of!(Segment, shape) == 13);
-    assert!(offset_of!(Segment, dashed) == 14);
-    assert!(offset_of!(Segment, reserved) == 15);
-};
-
-/// The bytes of one or more `Window`, `Row` or `Segment`.
-fn as_bytes<T>(values: &[T]) -> &[u8] {
-    // SAFETY: the three types have no padding (their fields add up to the sizes asserted above), so every byte is set.
-    unsafe { slice::from_raw_parts(values.as_ptr().cast(), size_of_val(values)) }
-}
-
-/// A window's parts in the order they are written.
-struct Parts {
-    window: Window,
-    rows: Vec<Row>,
-    segments: Vec<Segment>,
-    text: Vec<u8>,
-}
-
-/// `None` when an offset does not fit `u32`.
-fn window(store: &LogStore, first: u64, count: u32) -> Option<Parts> {
-    let first = usize::try_from(first)
-        .unwrap_or(usize::MAX)
-        .min(store.len());
-    let end = first.saturating_add(count as usize).min(store.len());
-    let source = || (first..end).filter_map(|row| store.row(row));
-
-    let segment_count = source()
-        .map(|row| row.top().len() + row.bottom().len())
-        .sum();
-    let segments_at = size_of::<Window>() + (end - first) * size_of::<Row>();
-    let text_at = segments_at + segment_count * size_of::<Segment>();
-    let mut rows = Vec::with_capacity(end - first);
-    let mut segments = Vec::with_capacity(segment_count);
-    let mut text = Vec::new();
-    let range = |start: usize, count: usize| {
-        Some(Range {
-            start: u32::try_from(start).ok()?,
-            count: u32::try_from(count).ok()?,
-        })
-    };
-    for row in source() {
-        let mut half = |half: &[GraphSegment]| {
-            let start = segments_at + segments.len() * size_of::<Segment>();
-            segments.extend(half.iter().map(|segment| Segment {
-                from: segment.from,
-                to: segment.to,
-                owner: segment.owner,
-                color: segment.color,
-                shape: segment.shape as u8,
-                dashed: segment.dashed.into(),
-                reserved: 0,
-            }));
-            range(start, half.len())
-        };
-        let (top, bottom) = (half(row.top())?, half(row.bottom())?);
-        let mut add = |bytes: &str| {
-            let start = text_at + text.len();
-            text.extend_from_slice(bytes.as_bytes());
-            range(start, bytes.len())
-        };
-        let (author_name, author_email) = (add(row.author_name())?, add(row.author_email())?);
-        let subject = add(row.subject())?;
-        let parents = range(text_at + text.len(), row.parents().len())?;
-        for parent in row.parents() {
-            text.extend_from_slice(parent.as_bytes());
-        }
-        let id = row.hash();
-        let mut hash = [0; 32];
-        hash[..id.as_bytes().len()].copy_from_slice(id.as_bytes());
-        rows.push(Row {
-            author_time: row.author_time(),
-            committer_time: row.committer_time(),
-            hash,
-            parents,
-            author_name,
-            author_email,
-            subject,
-            top,
-            bottom,
-            lane: row.lane(),
-            width: row.width(),
-            color: row.color().into(),
-            hash_len: id.as_bytes().len() as u32,
-        });
-    }
-    let window = Window {
-        total: store.len() as u64,
-        count: rows.len() as u32,
-        segment_count: segments.len() as u32,
-        lanes: store.lanes(),
-        complete: store.is_complete().into(),
-    };
-    Some(Parts {
-        window,
-        rows,
-        segments,
-        text,
-    })
 }
 
 // MARK: - The C functions
@@ -1050,15 +843,10 @@ pub unsafe extern "C" fn hc_log_rows(
         let Some(store) = from_handle::<LogStore>(handle) else {
             return NO_HANDLE;
         };
-        let Some(parts) = window(&store, first, count) else {
+        let Some(window) = log::window(&store, first, count) else {
             return TOO_LARGE;
         };
-        let parts = [
-            as_bytes(slice::from_ref(&parts.window)),
-            as_bytes(&parts.rows),
-            as_bytes(&parts.segments),
-            &parts.text,
-        ];
+        let parts = window.bytes();
         let size = parts.iter().map(|part| part.len()).sum();
         // SAFETY: not null, and valid by the host's promise.
         unsafe { needed.write(size) };

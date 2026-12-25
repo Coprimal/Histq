@@ -2,12 +2,14 @@
 
 pub mod base;
 pub mod fuzzy;
+pub mod graph;
 pub mod hostkey;
 pub mod icons;
 pub mod log_store;
 #[cfg(unix)]
 pub mod login_shell;
 pub mod process;
+pub mod read;
 pub mod shortcuts;
 pub mod syntax;
 pub mod tabs;

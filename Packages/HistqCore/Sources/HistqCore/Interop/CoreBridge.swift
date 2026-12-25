@@ -106,13 +106,27 @@ struct CoreView {
     }
 
     /// The number at `offset` of the byte section, where numbers are not aligned.
-    func u32(at offset: Int) -> Int { Int(number(at: offset, as: UInt32.self)) }
-    func u64(at offset: Int) -> UInt64 { number(at: offset, as: UInt64.self) }
+    func u32(at offset: Int) -> Int { Int(load(at: offset, as: UInt32.self)) }
+    func u64(at offset: Int) -> UInt64 { load(at: offset, as: UInt64.self) }
 
     /// Release builds do not check `loadUnaligned`.
-    private func number<T: BitwiseCopyable>(at offset: Int, as type: T.Type) -> T {
+    func load<T: BitwiseCopyable>(at offset: Int, as type: T.Type) -> T {
         precondition(offset >= 0 && offset <= bytes.count - MemoryLayout<T>.size, "a number outside the core's reply")
         return bytes.loadUnaligned(fromByteOffset: offset, as: type)
+    }
+
+    /// The whole byte section, for a reply that is nothing but numbers.
+    func numbers<T: FixedWidthInteger & BitwiseCopyable>(of type: T.Type = T.self) -> [T] {
+        [T](unsafeUninitializedCapacity: bytes.count / MemoryLayout<T>.size) { numbers, count in
+            count = numbers.count
+            UnsafeMutableRawBufferPointer(numbers).copyBytes(from: bytes.prefix(count * MemoryLayout<T>.size))
+        }
+    }
+
+    /// The UTF-8 text of `count` bytes at `offset`.
+    func text(at offset: Int, count: Int) -> String {
+        precondition(offset >= 0 && count >= 0 && count <= bytes.count - offset, "a text outside the core's reply")
+        return String(decoding: UnsafeRawBufferPointer(rebasing: bytes[offset..<offset + count]), as: UTF8.self)
     }
 }
 
