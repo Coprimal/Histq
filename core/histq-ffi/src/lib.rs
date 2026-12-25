@@ -464,6 +464,11 @@ enum StartRequest {
     LaneWait(process::WaitInLane),
     #[serde(rename = "hostkey.scan")]
     HostkeyScan(process::ScanHost),
+    #[serde(rename = "git.find")]
+    GitFind(process::FindGit),
+    #[cfg(unix)]
+    #[serde(rename = "login_shell.path")]
+    LoginShellPath(process::AskShell),
 }
 
 #[derive(Deserialize)]
@@ -513,6 +518,9 @@ pub fn run_op(op: &Op, request: Message) -> Result<Message, Error> {
         StartRequest::GitStream(git) => git.stream(op, &request),
         StartRequest::LaneWait(wait) => wait.run(op),
         StartRequest::HostkeyScan(scan) => scan.run(op),
+        StartRequest::GitFind(find) => find.run(op),
+        #[cfg(unix)]
+        StartRequest::LoginShellPath(ask) => ask.run(op),
         StartRequest::LogRead(LogRead {
             git,
             order,
@@ -573,6 +581,18 @@ enum CallRequest<'a> {
     HostkeyCheck(process::Host),
     #[serde(rename = "hostkey.addition", borrow)]
     HostkeyAddition(process::Addition<'a>),
+    #[serde(rename = "git.version", borrow)]
+    GitVersion(process::ParseVersion<'a>),
+    #[serde(rename = "git.windows_folders")]
+    GitWindowsFolders(process::WindowsGitFolders),
+    #[serde(rename = "ssh.windows_folders")]
+    SshWindowsFolders(process::WindowsSshFolders),
+    #[cfg(unix)]
+    #[serde(rename = "login_shell.is_valid", borrow)]
+    LoginShellIsValid(process::ShellPath<'a>),
+    #[cfg(unix)]
+    #[serde(rename = "login_shell.merged", borrow)]
+    LoginShellMerged(process::ShellPath<'a>),
     #[serde(rename = "syntax.languages")]
     SyntaxLanguages {},
     #[serde(rename = "syntax.language", borrow)]
@@ -649,6 +669,13 @@ fn run_call_on(json: &[u8], bytes: &[u8]) -> Result<Message, Error> {
         CallRequest::HostkeyFromUrl(request) => Ok(request.run()),
         CallRequest::HostkeyCheck(host) => host.check(),
         CallRequest::HostkeyAddition(request) => request.run(bytes),
+        CallRequest::GitVersion(request) => Ok(request.run()),
+        CallRequest::GitWindowsFolders(request) => Ok(request.run()),
+        CallRequest::SshWindowsFolders(request) => Ok(request.run()),
+        #[cfg(unix)]
+        CallRequest::LoginShellIsValid(request) => Ok(request.check()),
+        #[cfg(unix)]
+        CallRequest::LoginShellMerged(request) => Ok(request.merge()),
         CallRequest::SyntaxLanguages {} => Ok(text::languages()),
         CallRequest::SyntaxLanguage(request) => Ok(request.run()),
         CallRequest::SyntaxScan(request) => request.run(bytes),

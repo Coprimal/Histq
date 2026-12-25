@@ -273,7 +273,8 @@ pub fn spawn(command: &GitCommand) -> io::Result<Spawned> {
     let (stdin, our_stdin) = pipes.stdin.unzip();
     let stdin = stdin.map(|pipe| above_streams(pipe.into())).transpose()?;
     let stdout = above_streams(pipes.stdout.1.into())?;
-    let stderr = above_streams(pipes.stderr.1.into())?;
+    let (our_stderr, stderr) = pipes.stderr.unzip();
+    let stderr = stderr.map(|pipe| above_streams(pipe.into())).transpose()?;
 
     let mut actions = Actions(null_mut());
     // SAFETY: a valid place for the new value.
@@ -298,11 +299,13 @@ pub fn spawn(command: &GitCommand) -> io::Result<Spawned> {
             stdout.as_raw_fd(),
             1,
         ))?;
-        ok(libc::posix_spawn_file_actions_adddup2(
-            actions,
-            stderr.as_raw_fd(),
-            2,
-        ))?;
+        ok(match &stderr {
+            Some(pipe) => libc::posix_spawn_file_actions_adddup2(actions, pipe.as_raw_fd(), 2),
+            None => {
+                let path = c"/dev/null".as_ptr();
+                libc::posix_spawn_file_actions_addopen(actions, 2, path, libc::O_WRONLY, 0)
+            }
+        })?;
         ok(libc::posix_spawn_file_actions_addchdir_np(
             actions,
             cwd.as_ptr(),
@@ -341,6 +344,6 @@ pub fn spawn(command: &GitCommand) -> io::Result<Spawned> {
         process: Process { pid },
         stdin: our_stdin,
         stdout: pipes.stdout.0,
-        stderr: pipes.stderr.0,
+        stderr: our_stderr,
     })
 }

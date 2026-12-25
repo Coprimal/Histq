@@ -6,9 +6,13 @@
 
 mod lane;
 mod lines;
+#[cfg(unix)]
+mod until;
 
 pub use lane::{Lane, NoTurn, Ticket, Turn};
 pub use lines::{Line, LineSplitter};
+#[cfg(unix)]
+pub(crate) use until::read_until;
 
 use std::ffi::OsString;
 use std::io;
@@ -215,6 +219,9 @@ pub struct GitCommand {
     /// Called once on the running thread when git was started and has ended, however that came: before the command
     /// returns, also after a cancel, a timeout or a failure. Not for a command that fails to launch.
     pub on_finished: Option<FinishedHook>,
+    /// Stderr goes to the null device. Unlike a pipe that nobody reads any more, that never ends a process that writes
+    /// to it later.
+    discards_stderr: bool,
 }
 
 impl GitCommand {
@@ -231,6 +238,7 @@ impl GitCommand {
             stop_mode,
             on_started: None,
             on_finished: None,
+            discards_stderr: false,
         }
     }
 
@@ -284,7 +292,7 @@ impl GitCommand {
             .map_err(launch_failed)?;
 
         let (mut stdout_tail, mut stderr_tail) = (Vec::new(), Vec::new());
-        let mut open_pipes = 2;
+        let mut open_pipes = if self.discards_stderr { 1 } else { 2 };
         let mut timed_out = false;
         let mut stdout_bytes = 0;
         let mut too_much_output = None;
@@ -630,7 +638,7 @@ impl<'a> Run<'a> {
     fn start(
         &mut self,
         stdout: io::PipeReader,
-        stderr: io::PipeReader,
+        stderr: Option<io::PipeReader>,
         stdin: Option<(io::PipeWriter, Vec<u8>)>,
     ) -> io::Result<Receiver<Event>> {
         let (sender, events) = sync_channel(QUEUED_READS);
@@ -642,7 +650,8 @@ impl<'a> Run<'a> {
                 self.child.process.proceed()?;
             }
         }
-        for (source, pipe) in [(Source::Stdout, stdout), (Source::Stderr, stderr)] {
+        let stderr = stderr.map(|pipe| (Source::Stderr, pipe));
+        for (source, pipe) in [(Source::Stdout, stdout)].into_iter().chain(stderr) {
             let pipe = self.pipes.reader(pipe);
             let sender = sender.clone();
             let body = move || read_all(pipe, source, &sender);
@@ -736,14 +745,14 @@ struct Spawned {
     process: sys::Process,
     stdin: Option<io::PipeWriter>,
     stdout: io::PipeReader,
-    stderr: io::PipeReader,
+    stderr: Option<io::PipeReader>,
 }
 
 /// Git's ends of its pipes and ours.
 struct StandardPipes {
     stdin: Option<(io::PipeReader, io::PipeWriter)>,
     stdout: (io::PipeReader, io::PipeWriter),
-    stderr: (io::PipeReader, io::PipeWriter),
+    stderr: Option<(io::PipeReader, io::PipeWriter)>,
 }
 
 impl StandardPipes {
@@ -757,7 +766,11 @@ impl StandardPipes {
                 None
             },
             stdout: io::pipe()?,
-            stderr: io::pipe()?,
+            stderr: if command.discards_stderr {
+                None
+            } else {
+                Some(io::pipe()?)
+            },
         })
     }
 }
@@ -772,6 +785,7 @@ fn std_spawn(
     use std::process::Stdio;
     let pipes = StandardPipes::new(command)?;
     let (stdin, our_stdin) = pipes.stdin.unzip();
+    let (our_stderr, stderr) = pipes.stderr.unzip();
     let mut std = std::process::Command::new(&command.program);
     std.args(&command.args)
         .current_dir(&command.cwd)
@@ -779,12 +793,12 @@ fn std_spawn(
         .envs(command.env.iter().map(|(name, value)| (name, value)))
         .stdin(stdin.map_or_else(Stdio::null, Stdio::from))
         .stdout(pipes.stdout.1)
-        .stderr(pipes.stderr.1);
+        .stderr(stderr.map_or_else(Stdio::null, Stdio::from));
     configure(&mut std);
     Ok(Spawned {
         process: process(std.spawn()?),
         stdin: our_stdin,
         stdout: pipes.stdout.0,
-        stderr: pipes.stderr.0,
+        stderr: our_stderr,
     })
 }

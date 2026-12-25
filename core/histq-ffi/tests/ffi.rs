@@ -1195,4 +1195,133 @@ mod unix {
         assert_eq!(no_keys, error("no_keys"));
         assert!(missing.1.starts_with(r#"{"kind":"launch_failed""#));
     }
+
+    /// A new folder with the file `name` in it, which runs `script`.
+    fn program(name: &str, script: &str) -> (PathBuf, String) {
+        let folder = env::temp_dir().join(format!("histq-ffi-{name}-{}", process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir(&folder).unwrap();
+        let program = folder.join(name);
+        fs::write(&program, format!("#!/bin/sh\n{script}\n")).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+        fs::set_permissions(&program, mode).unwrap();
+        (folder, program.into_os_string().into_string().unwrap())
+    }
+
+    #[test]
+    fn a_search_for_git_keeps_its_messages() {
+        let (folder, git) = program("git", "echo \"git version $(cat \"$0.version\")\"");
+        let find = |search: Value, on_unusable: &str| {
+            let request =
+                json!({"search": search, "on_unusable": on_unusable, "stop_mode": "kill_tree"});
+            run(&json!({ "git.find": request })).end()
+        };
+        let set_version = |version| fs::write(format!("{git}.version"), version).unwrap();
+        let in_folder = || json!({"folders": ["relative", folder]});
+        let alone = || json!({"paths": [git]});
+
+        set_version("2.39.5 (Apple Git-154)");
+        let found = (1, format!(r#"{{"path":"{git}","version":[2,39,5]}}"#));
+        assert_eq!(find(in_folder(), "stop"), found);
+        assert_eq!(find(alone(), "next"), found);
+        let missing = format!("{git}.missing");
+        let search = json!({"paths": [missing, git]});
+        assert_eq!(find(search.clone(), "next"), found);
+
+        let error = |kind: &str, fields: &str| {
+            let json = format!(r#"{{"kind":"{kind}","fields":{{{fields}}}}}"#);
+            (2, json)
+        };
+        let not_executable = error("git_not_executable", &format!(r#""path":"{missing}""#));
+        assert_eq!(find(search, "stop"), not_executable);
+        set_version("2.35.1");
+        let too_old = error("git_too_old", r#""version":[2,35,1]"#);
+        assert_eq!(find(in_folder(), "next"), too_old);
+        set_version("x");
+        let unrecognized = error("git_unrecognized", r#""output":"git version x\n""#);
+        assert_eq!(find(alone(), "stop"), unrecognized);
+        fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(find(in_folder(), "next"), error("git_not_found", ""));
+        let unknown = find(json!({"files": []}), "next").1;
+        assert!(unknown.starts_with(r#"{"kind":"invalid_message""#));
+
+        let version = |output: &str| call_json(&json!({"git.version": {"output": output}}));
+        let reply = r#"{"version":[2,45,0]}"#;
+        assert_eq!(
+            version("git version 2.45.0.windows.1"),
+            (0, reply.to_owned())
+        );
+        assert_eq!(version("git"), (0, r#"{"version":null}"#.into()));
+    }
+
+    #[test]
+    fn the_windows_folders_keep_their_messages() {
+        let places = json!({
+            "path": r"C:\a;;b",
+            "program_files": r"C:\P",
+            "program_files_x86": r"C:\X",
+            "local_app_data": r"C:\L",
+            "user_profile": r"C:\U",
+        });
+        let folders = [
+            r"C:\a",
+            "b",
+            r"C:\P\Git\cmd",
+            r"C:\X\Git\cmd",
+            r"C:\L\Programs\Git\cmd",
+            r"C:\U\scoop\apps\git\current\cmd",
+        ];
+        let reply = |folders: &[&str]| (0, json!({ "folders": folders }).to_string());
+        let request = json!({ "git.windows_folders": places });
+        assert_eq!(call_json(&request), reply(&folders));
+        let request = json!({"git.windows_folders": {"path": null}});
+        assert_eq!(call_json(&request), reply(&[]));
+
+        let request =
+            json!({"ssh.windows_folders": {"system_root": r"C:\W", "git": r"C:\G\cmd\git.exe"}});
+        let folders = [r"C:\W\System32\OpenSSH", r"C:\G\usr\bin"];
+        assert_eq!(call_json(&request), reply(&folders));
+        let request = json!({"ssh.windows_folders": {"system_root": null, "git": null}});
+        assert_eq!(call_json(&request), reply(&[]));
+    }
+
+    /// Of the environment that the shell prints, only the PATH comes out, whatever happens.
+    #[test]
+    fn a_login_shell_tells_only_its_path() {
+        let ask = |name: &str, script: &str| {
+            let (folder, shell) = program(name, script);
+            let env = json!({"SHELL": shell, "PATH": "/usr/bin:/bin", "TOKEN": "VARIABLE"});
+            let probe = Probe::default().leak();
+            let request = json!({"login_shell.path": {"env": env}}).to_string();
+            (folder, start_op(&request, &[], probe), probe)
+        };
+        for (name, script, reply) in [
+            (
+                "shell-good",
+                r#"[ "$TOKEN" = VARIABLE ] && eval "$2""#,
+                r#"{"path":"/usr/bin:/bin"}"#,
+            ),
+            (
+                "shell-bad",
+                "echo __BEGIN__; env | grep -v ^PATH; exit 1",
+                r#"{"path":null}"#,
+            ),
+        ] {
+            let (folder, _, probe) = ask(name, script);
+            assert_eq!(probe.end(), (1, reply.into()));
+            assert_eq!(probe.events.lock().unwrap().len(), 1);
+            fs::remove_dir_all(folder).unwrap();
+        }
+        let (folder, op, probe) = ask("shell-slow", "exec sleep 60");
+        hc_cancel(op);
+        assert_eq!(probe.end(), (2, CANCELLED.into()));
+        fs::remove_dir_all(folder).unwrap();
+
+        let call = |name: &str, path: &str| call_json(&json!({ name: {"path": path} }));
+        let valid = |is_valid| (0, format!(r#"{{"valid":{is_valid}}}"#));
+        assert_eq!(call("login_shell.is_valid", "/a:/b"), valid(true));
+        assert_eq!(call("login_shell.is_valid", "/a\0:/b"), valid(false));
+        let merged = r#"{"path":"/a:/opt/homebrew/bin:/usr/local/bin"}"#;
+        assert_eq!(call("login_shell.merged", ".:/a:/a"), (0, merged.into()));
+    }
 }

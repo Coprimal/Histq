@@ -16,6 +16,8 @@
  *                                  without a first page
  *   {"lane.wait": {"ticket": 9}}    final: {}, see THE WRITE LANE
  *   {"hostkey.scan": SCAN}          final: {"keys":[HOST_KEY]}, see HOST KEYS
+ *   {"git.find": FIND}              final: {"path":"/usr/bin/git","version":[2,39,5]}, see FINDING GIT
+ *   {"login_shell.path": {"env": {...}}}    final: {"path":"/usr/bin:/bin"}, see THE LOGIN SHELL
  *
  *   GIT = {"program": "/usr/bin/git", "args": ["status"], "cwd": "/repo",
  *          "env": {"PATH": "/usr/bin"},        the complete environment, nothing is inherited
@@ -67,9 +69,9 @@
  *
  * ERRORS. {"kind":"...","fields":{...}}. The kinds: "cancelled", "timeout", "launch_failed" {message},
  * "host_failed" {cause}, "git_failed" {class, exit_code, signal, stderr_tail}, "stdout_too_large" {limit, exit_code},
- * "invalid_message" {line, column} or {field}, "too_large", "no_handle", "no_host", "panic" {at}, those of HOST KEYS,
- * and any kind the host itself answers with. The answer to "process_started" is different: "no_host" or the host's own
- * kind is then the cause of a "host_failed".
+ * "invalid_message" {line, column} or {field}, "too_large", "no_handle", "no_host", "panic" {at}, those of HOST KEYS
+ * and FINDING GIT, and any kind the host itself answers with. The answer to "process_started" is different: "no_host" or
+ * the host's own kind is then the cause of a "host_failed".
  *
  *   CLASS = "host_key" | "index_lock" | "non_fast_forward" | "conflict" | "auth" | "other"
  *           What git ran into, read from the last 8 KB of both streams. The end of stdout stays in the core.
@@ -79,7 +81,7 @@
  *   quote its arguments, and tokens outside of URLs are the host's to redact.
  *
  * The core itself never puts an argument, an environment value or stdin into an error; a wrong path or option is named
- * by its field.
+ * by its field. Only "git.find" names the path of a git that does not run.
  *
  * THREADS. Every function may be called from any thread, also from inside a callback. The core holds no lock while a
  * callback runs. A callback must not throw, unwind or longjmp into the core. Never unload the library.
@@ -311,6 +313,59 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  * The errors, none with fields: "invalid_host", "invalid_port", "no_keys", and "key_changed" when known_hosts has
  * another key of the same type for the host. A line that is no key of the host is an "invalid_message" with the field
  * "lines".
+ */
+
+/*
+ * FINDING GIT, and on Windows OpenSSH.
+ *
+ *   FIND = {"search": {"folders": ["/opt/homebrew/bin", "/usr/bin"]} | {"paths": ["/opt/git/bin/git"]},
+ *           "on_unusable": "stop" | "next", "stop_mode": "interrupt" | "kill_tree"}
+ *          "folders": looks for git (git.exe on Windows) in each, in order. A folder counts once, and is left out when
+ *                     it is not absolute, or on Windows a UNC or device path; nothing touches the disk for those.
+ *                     Folders without an executable git are passed over.
+ *          "paths":   gits that the host has chosen, such as the one from the settings, with any ~ expanded. One that
+ *                     is not absolute (as above) or not executable is a "git_not_executable".
+ *          "on_unusable": what follows a git that cannot be used: "stop" ends with its error; "next" goes on, and when
+ *                     no git can be used the first error comes. Missing Command Line Tools never end the search.
+ *          "stop_mode": as in GIT.
+ *
+ *   {"git.find": FIND}                  for hc_start
+ *       final: {"path":"/usr/bin/git","version":[2,39,5]}, a git that ran and is 2.36 or later. Each one tried takes a
+ *       "git --version" with a small environment of the core's own and a limit of 5 s. On macOS /usr/bin/git, also
+ *       behind a link, takes an "xcode-select -p" first; then "path" is the git in the folder that names.
+ *   {"git.version": {"output": "git version 2.39.5 (Apple Git-154)"}}
+ *       reply: {"version":[2,39,5]}, or {"version":null}
+ *   {"git.windows_folders": {"path": "...", "program_files": "...", "program_files_x86": "...",
+ *                            "local_app_data": "...", "user_profile": "..."}}
+ *       The values of PATH, ProgramFiles, ProgramFiles(x86), LOCALAPPDATA and USERPROFILE, each null or left out when
+ *       unset. Works on any system.
+ *       reply: {"folders":["C:\Program Files\Git\cmd"]}, where to look for git, for "git.find" to filter
+ *   {"ssh.windows_folders": {"system_root": "C:\Windows", "git": "C:\Program Files\Git\cmd\git.exe"}}
+ *       SystemRoot and the git found, either null or left out. Works on any system.
+ *       reply: as above, where to look for ssh and its tools
+ *
+ * The errors of "git.find": "cancelled",
+ *   "git_not_found", without fields,
+ *   "git_tools_missing", without fields: the only git is /usr/bin/git, and the Command Line Tools are not installed,
+ *   "git_not_executable" {path}: also for a program that could not be started,
+ *   "git_too_old" {version}, as [2,35,1],
+ *   "git_unrecognized" {output}: "git --version" failed, took too long or printed no version. The output is that of an
+ *       unknown program, untrimmed and up to 64 KB: clean and cut it before it is shown.
+ */
+
+/*
+ * THE LOGIN SHELL, whose PATH has the user's own tools. Not on Windows, where these are unknown requests.
+ *
+ *   {"login_shell.path": {"env": {"SHELL": "/bin/zsh", "HOME": "/Users/me"}}}    for hc_start
+ *       "env" is the complete environment of the app. Runs SHELL, or without one the shell of the account.
+ *       final: {"path":"/usr/bin:/bin"}, as the shell printed it, so check or merge it; {"path":null} when the shell
+ *       failed or gave none within 8 s. Nothing says why, and nothing else of the environment comes out.
+ *       The answer does not wait until the shell ends. It then gets SIGTERM, and the core reaps it in the background.
+ *   {"login_shell.is_valid": {"path": "/usr/bin:/bin"}}
+ *       reply: {"valid":true} for a list of absolute folders without an empty entry, a line break or a NUL
+ *   {"login_shell.merged": {"path": ".:/usr/bin"}}
+ *       reply: {"path":"/usr/bin:/opt/homebrew/bin:/usr/local/bin"}, with Homebrew's folders, each folder once, without
+ *       empty and relative ones
  */
 
 /* Frees what hc_call wrote to `reply` and empties it, so a second call does nothing. Null does nothing. */

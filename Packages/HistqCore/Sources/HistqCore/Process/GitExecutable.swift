@@ -1,9 +1,8 @@
-// Finds the git binary Histq runs: the path set in Settings, else the first `git` in a fixed list of folders
-// (Homebrew on Apple silicon, then Intel, then `/usr/bin`), so no read waits for the login shell (see
-// `LoginShellPath`). `/usr/bin/git` is only a shim: without the Command Line Tools it pops the
-// installer, so it is never run before `xcode-select -p` succeeds; then the real binary in the developer folder it
-// names runs instead (the shim's own `xcrun` lookup costs ~10 ms per git process). Git older than 2.36 is rejected:
-// `GIT_CONFIG_COUNT` needs 2.31, `worktree list --porcelain -z` and a boolean `core.fsmonitor` need 2.36.
+// The git binary Histq runs: the path set in Settings, else the first `git` in a fixed list of folders (Homebrew on
+// Apple silicon, then Intel, then `/usr/bin`), so no read waits for the login shell (see `LoginShellPath`). The Rust
+// core (core/histq-core/src/toolchain.rs) looks for it and checks that it runs and is recent enough. `/usr/bin/git` is
+// only a shim, which pops an installer without the Command Line Tools: the core asks `xcode-select -p` first, and then
+// takes the real binary in the developer folder that names.
 import Foundation
 
 /// A git version such as `2.39.5`.
@@ -21,12 +20,17 @@ public struct GitVersion: Comparable, Sendable, CustomStringConvertible {
     /// Parses `git --version` output: `git version 2.39.5 (Apple Git-154)`, `git version 2.47.0.rc1`,
     /// `git version 2.45.0.windows.1`.
     public init?(parsing output: String) {
-        guard let marker = output.range(of: "git version ") else { return nil }
-        let token = output[marker.upperBound...].prefix { !$0.isWhitespace }
-        let numbers = token.split(separator: ".", omittingEmptySubsequences: false).prefix(3)
-            .map { Int($0.prefix { $0.isASCII && $0.isNumber }) }
-        guard numbers.count >= 2, let major = numbers[0], let minor = numbers[1] else { return nil }
-        self.init(major, minor, numbers.count == 3 ? numbers[2] ?? 0 : 0)
+        struct Reply: Decodable { let version: [Int]? }
+        let reply = RustCore.must {
+            try RustCore.call(CoreMessage("git.version", ["output": output])) { try $0.decode(Reply.self) }
+        }
+        guard let version = reply.version else { return nil }
+        self.init(version)
+    }
+
+    /// Major, minor and patch, as the core sends a version.
+    fileprivate init(_ numbers: [Int]) {
+        self.init(numbers[0], numbers[1], numbers[2])
     }
 
     public var description: String { "\(major).\(minor).\(patch)" }
@@ -52,8 +56,8 @@ public enum GitExecutableError: Error, Equatable, Sendable {
 
 /// A git binary that was checked to run and to be recent enough.
 public struct GitExecutable: Sendable, Equatable {
+    /// For the texts that name it: the core checks against its own `GitVersion::MINIMUM`, which must be the same.
     public static let minimumVersion = GitVersion(2, 36)
-    static let appleGitPath = "/usr/bin/git"
 
     public let url: URL
     public let version: GitVersion
@@ -68,68 +72,71 @@ public struct GitExecutable: Sendable, Equatable {
     /// `directories` (`searchDirectories` by default). An override that is not executable throws instead of
     /// falling back, so Settings can show the problem. A `/usr/bin/git` found while the Command Line Tools are
     /// missing is skipped; if nothing else is found the result is `.commandLineToolsMissing`. It never waits
-    /// for the login shell: it takes a `git --version` (and `xcode-select -p` for `/usr/bin/git`).
+    /// for the login shell: it takes a `git --version` (and `xcode-select -p` for `/usr/bin/git`). In a cancelled
+    /// task it stops them and throws `CancellationError`.
     public static func resolve(
         override: String? = nil, directories: [String] = searchDirectories
     ) async throws -> GitExecutable {
         if let override = override?.trimmingCharacters(in: .whitespacesAndNewlines), !override.isEmpty {
             let path = (override as NSString).expandingTildeInPath
-            guard isExecutable(path) else { throw GitExecutableError.notExecutable(path: path) }
+            // A relative path would be looked up in the app's current folder.
+            var isDirectory: ObjCBool = false
+            guard path.hasPrefix("/"),
+                  FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory), !isDirectory.boolValue,
+                  FileManager.default.isExecutableFile(atPath: path)
+            else { throw GitExecutableError.notExecutable(path: path) }
             return try await validate(at: URL(filePath: path))
         }
-        var seen = Set<String>()
-        var toolsMissing = false
-        for directory in directories where directory.hasPrefix("/") && seen.insert(directory).inserted {
-            let candidate = URL(filePath: directory).appending(path: "git")
-            guard isExecutable(candidate.path) else { continue }
-            do {
-                return try await validate(at: candidate)
-            } catch GitExecutableError.commandLineToolsMissing {
-                toolsMissing = true
-            }
-        }
-        throw toolsMissing ? GitExecutableError.commandLineToolsMissing : GitExecutableError.notFound
+        return try await find(["folders": directories])
     }
 
     /// Checks the git at `url`: the Command Line Tools first when it is `/usr/bin/git` (symlinks resolved), which
     /// is then replaced by the git of the developer folder `xcode-select -p` names when there is one; then
     /// `git --version` against `minimumVersion`.
     public static func validate(at url: URL) async throws -> GitExecutable {
-        var url = url
-        if url.resolvingSymlinksInPath().path == appleGitPath {
-            guard let developer = await developerDirectory() else { throw GitExecutableError.commandLineToolsMissing }
-            let real = URL(filePath: developer).appending(path: "usr/bin/git")
-            if isExecutable(real.path) { url = real }
+        try await find(["paths": [url.path]])
+    }
+
+    /// `search` is the one in `FIND` of histq_core.h.
+    private static func find(_ search: [String: [String]]) async throws -> GitExecutable {
+        struct Request: Encodable {
+            let search: [String: [String]]
+            let on_unusable = "stop"
+            let stop_mode = "interrupt"
         }
-        guard let outcome = await ChildProcess.capture(
-            url, arguments: ["--version"], environment: minimalEnvironment, timeout: .seconds(5))
-        else { throw GitExecutableError.notExecutable(path: url.path) }
-        let output = String(decoding: outcome.stdout, as: UTF8.self)
-        guard outcome.reason == .exit, outcome.status == 0, !outcome.timedOut,
-              let version = GitVersion(parsing: output)
-        else { throw GitExecutableError.unrecognizedVersion(output.trimmingCharacters(in: .whitespacesAndNewlines)) }
-        guard version >= minimumVersion else { throw GitExecutableError.tooOld(version) }
-        return GitExecutable(url: url, version: version)
+        struct Reply: Decodable {
+            let path: String
+            let version: [Int]
+        }
+        do {
+            let reply: Reply = try await RustCore.run(CoreMessage("git.find", Request(search: search))).decode()
+            return GitExecutable(
+                url: URL(filePath: reply.path, directoryHint: .notDirectory), version: GitVersion(reply.version))
+        } catch {
+            throw Self.error(error)
+        }
     }
 
-    private static let minimalEnvironment = [
-        "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": NSHomeDirectory(), "LC_ALL": "C",
-    ]
-
-    /// The developer folder `xcode-select -p` prints (the Command Line Tools' or Xcode's); nil when neither is
-    /// installed. It never runs the installer, unlike the `/usr/bin/git` shim.
-    static func developerDirectory() async -> String? {
-        let outcome = await ChildProcess.capture(
-            URL(filePath: "/usr/bin/xcode-select"), arguments: ["-p"], environment: minimalEnvironment,
-            timeout: .seconds(5))
-        guard let outcome, outcome.reason == .exit, outcome.status == 0, !outcome.timedOut else { return nil }
-        let path = String(decoding: outcome.stdout, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-        return path.hasPrefix("/") ? path : nil
-    }
-
-    private static func isExecutable(_ path: String) -> Bool {
-        var isDirectory: ObjCBool = false
-        return FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory) && !isDirectory.boolValue
-            && FileManager.default.isExecutableFile(atPath: path)
+    /// The core's error as a `GitExecutableError`; one that says nothing about a git is a `GitError`.
+    private static func error(_ error: any Error) -> any Error {
+        struct Reply: Decodable {
+            struct Fields: Decodable {
+                let path: String?
+                let version: [Int]?
+                let output: String?
+            }
+            let fields: Fields
+        }
+        guard let failure = error as? CoreFailure else { return error }
+        let fields = (try? JSONDecoder().decode(Reply.self, from: failure.json))?.fields
+        switch (failure.kind, fields?.path, fields?.version, fields?.output) {
+        case ("git_tools_missing", _, _, _): return GitExecutableError.commandLineToolsMissing
+        case ("git_not_found", _, _, _): return GitExecutableError.notFound
+        case ("git_not_executable", let path?, _, _): return GitExecutableError.notExecutable(path: path)
+        case ("git_too_old", _, let version?, _): return GitExecutableError.tooOld(GitVersion(version))
+        case ("git_unrecognized", _, _, let output?):
+            return GitExecutableError.unrecognizedVersion(output.trimmingCharacters(in: .whitespacesAndNewlines))
+        default: return GitError.from(failure)
+        }
     }
 }

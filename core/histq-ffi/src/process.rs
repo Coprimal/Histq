@@ -1,4 +1,5 @@
-//! The ops and calls around processes: git, the write lane, the keys of ssh hosts. The header has their messages.
+//! The ops and calls around processes: git, the write lane, the keys of ssh hosts, the search for git, the login shell.
+//! The header has their messages.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
@@ -12,6 +13,7 @@ use histq_core::process::{
     FailureClass, GitCommand, GitError, GitOutput, Lane, Line, LineSplitter, NoTurn, Source,
     StopMode, Ticket,
 };
+use histq_core::toolchain::{self, GitVersion, OnUnusable, ToolchainError, WindowsPlaces};
 use serde::{Deserialize, Serialize};
 
 use crate::text::Text;
@@ -47,6 +49,18 @@ pub(crate) struct Git {
 enum StopModeName {
     Interrupt,
     KillTree,
+}
+
+impl StopModeName {
+    fn mode(&self) -> Result<StopMode, Error> {
+        match self {
+            Self::KillTree => Ok(StopMode::KillTree),
+            #[cfg(unix)]
+            Self::Interrupt => Ok(StopMode::Interrupt),
+            #[cfg(not(unix))]
+            Self::Interrupt => Err(Error::invalid_field("stop_mode")),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -119,13 +133,7 @@ fn new_command(
     env: BTreeMap<String, String>,
     stop_mode: &StopModeName,
 ) -> Result<GitCommand, Error> {
-    let stop_mode = match stop_mode {
-        StopModeName::KillTree => StopMode::KillTree,
-        #[cfg(unix)]
-        StopModeName::Interrupt => StopMode::Interrupt,
-        #[cfg(not(unix))]
-        StopModeName::Interrupt => return Err(Error::invalid_field("stop_mode")),
-    };
+    let stop_mode = stop_mode.mode()?;
     // A relative one could find a program that the opened repository brings along.
     for (field, path) in [("program", &program), ("cwd", &cwd)] {
         if !Path::new(path).is_absolute() {
@@ -589,5 +597,207 @@ impl Addition<'_> {
             json: Vec::new(),
             bytes: hostkey::addition(&self.host.into(), &self.lines, known_hosts)?,
         })
+    }
+}
+
+// MARK: - Finding git
+
+/// Major, minor and patch.
+#[derive(Serialize)]
+struct Version(i32, i32, i32);
+
+impl From<GitVersion> for Version {
+    fn from(version: GitVersion) -> Self {
+        Self(version.major, version.minor, version.patch)
+    }
+}
+
+impl From<ToolchainError> for Error {
+    fn from(error: ToolchainError) -> Self {
+        match error {
+            ToolchainError::Cancelled => Self::cancelled(),
+            ToolchainError::ToolsMissing => Self::new("git_tools_missing"),
+            ToolchainError::NotFound => Self::new("git_not_found"),
+            ToolchainError::NotExecutable(path) => {
+                Self::new("git_not_executable").with("path", path)
+            }
+            ToolchainError::TooOld(version) => {
+                let Version(major, minor, patch) = version.into();
+                Self::new("git_too_old").with("version", vec![major, minor, patch])
+            }
+            ToolchainError::UnrecognizedVersion(output) => {
+                Self::new("git_unrecognized").with("output", output)
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FindGit {
+    search: Search,
+    on_unusable: OnUnusableName,
+    stop_mode: StopModeName,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Search {
+    Folders(Vec<String>),
+    Paths(Vec<String>),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum OnUnusableName {
+    Stop,
+    Next,
+}
+
+#[derive(Serialize)]
+struct FoundGit {
+    path: String,
+    version: Version,
+}
+
+impl FindGit {
+    pub fn run(self, op: &Op) -> Result<Message, Error> {
+        let stop_mode = self.stop_mode.mode()?;
+        let on_unusable = match self.on_unusable {
+            OnUnusableName::Stop => OnUnusable::Stop,
+            OnUnusableName::Next => OnUnusable::Next,
+        };
+        let cancel = op.cancel();
+        let git = match self.search {
+            Search::Folders(folders) => {
+                toolchain::find(toolchain::gits_in(&folders), on_unusable, stop_mode, cancel)
+            }
+            Search::Paths(paths) => toolchain::find(paths, on_unusable, stop_mode, cancel),
+        }?;
+        let found = FoundGit {
+            path: git.path,
+            version: git.version.into(),
+        };
+        Ok(Message::new(&found, Vec::new()))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ParseVersion<'a> {
+    #[serde(borrow)]
+    output: Text<'a>,
+}
+
+#[derive(Serialize)]
+struct Parsed {
+    version: Option<Version>,
+}
+
+impl ParseVersion<'_> {
+    pub fn run(&self) -> Message {
+        let version = GitVersion::parse(&self.output).map(Into::into);
+        Message::new(&Parsed { version }, Vec::new())
+    }
+}
+
+#[derive(Serialize)]
+struct Folders {
+    folders: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WindowsGitFolders {
+    path: Option<String>,
+    program_files: Option<String>,
+    program_files_x86: Option<String>,
+    local_app_data: Option<String>,
+    user_profile: Option<String>,
+}
+
+impl WindowsGitFolders {
+    pub fn run(&self) -> Message {
+        let folders = toolchain::windows_git_folders(&WindowsPlaces {
+            path: self.path.as_deref(),
+            program_files: self.program_files.as_deref(),
+            program_files_x86: self.program_files_x86.as_deref(),
+            local_app_data: self.local_app_data.as_deref(),
+            user_profile: self.user_profile.as_deref(),
+        });
+        Message::new(&Folders { folders }, Vec::new())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WindowsSshFolders {
+    system_root: Option<String>,
+    git: Option<String>,
+}
+
+impl WindowsSshFolders {
+    pub fn run(&self) -> Message {
+        let (root, git) = (self.system_root.as_deref(), self.git.as_deref());
+        let folders = toolchain::windows_ssh_folders(root, git);
+        Message::new(&Folders { folders }, Vec::new())
+    }
+}
+
+// MARK: - The login shell
+
+#[cfg(unix)]
+pub(crate) use shell::{AskShell, ShellPath};
+
+#[cfg(unix)]
+mod shell {
+    use super::*;
+    use histq_core::login_shell;
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct AskShell {
+        env: BTreeMap<String, String>,
+    }
+
+    #[derive(Serialize)]
+    struct Answer {
+        path: Option<String>,
+    }
+
+    impl AskShell {
+        pub fn run(self, op: &Op) -> Result<Message, Error> {
+            let env = self.env.into_iter();
+            let env = env.map(|(name, value)| (name.into(), value.into()));
+            let path = login_shell::path(env.collect(), login_shell::TIMEOUT, op.cancel());
+            if op.cancel().is_cancelled() {
+                return Err(Error::cancelled());
+            }
+            Ok(Message::new(&Answer { path }, Vec::new()))
+        }
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct ShellPath<'a> {
+        #[serde(borrow)]
+        path: Text<'a>,
+    }
+
+    #[derive(Serialize)]
+    struct Checked {
+        valid: bool,
+    }
+
+    impl ShellPath<'_> {
+        pub fn check(&self) -> Message {
+            let valid = login_shell::is_valid(&self.path);
+            Message::new(&Checked { valid }, Vec::new())
+        }
+
+        pub fn merge(&self) -> Message {
+            let path = Some(login_shell::merged_path(&self.path));
+            Message::new(&Answer { path }, Vec::new())
+        }
     }
 }

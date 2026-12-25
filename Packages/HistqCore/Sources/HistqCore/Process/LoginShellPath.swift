@@ -2,7 +2,8 @@
 // gpg, credential helpers and hooks find the user's tools. A GUI app only gets launchd's minimal PATH, and the
 // login shell (`$SHELL -ilc`) takes seconds, so the last PATH is kept in a cache file whose location the app
 // injects: a launch uses it at once and refreshes it in the background. Without a cache, `value()` waits for
-// the shell. Automatic reads never use this PATH: they use `GitExecutable.fixedPath`.
+// the shell. Automatic reads never use this PATH: they use `GitExecutable.fixedPath`. The Rust core
+// (core/histq-core/src/login_shell.rs) runs the shell, and checks and merges PATHs; the cache is kept here.
 //
 // The cache is data only: one PATH string, never executed nor evaluated by a shell. A file that is not a
 // valid PATH (see `isValid(_:)`) is ignored.
@@ -43,13 +44,14 @@ public actor LoginShellPath {
     }
 
     /// A cache value is a PATH: not empty, no empty entry, every entry an absolute path, no newline, carriage
-    /// return or NUL. The folders need not exist (a PATH may name missing ones). Checked on bytes, as the OS
-    /// splits PATH: `\r\n` or `:` plus a combining mark is one Swift Character but two bytes.
+    /// return or NUL. The folders need not exist (a PATH may name missing ones).
     public static func isValid(_ path: String) -> Bool {
-        let bytes = path.utf8
-        guard !bytes.isEmpty, !bytes.contains(where: { $0 == 0x0A || $0 == 0x0D || $0 == 0 }) else { return false }
-        return bytes.split(separator: UInt8(ascii: ":"), omittingEmptySubsequences: false)
-            .allSatisfy { $0.first == UInt8(ascii: "/") }
+        struct Reply: Decodable { let valid: Bool }
+        return RustCore.must {
+            try RustCore.call(CoreMessage("login_shell.is_valid", ["path": path])) {
+                try $0.decode(Reply.self).valid
+            }
+        }
     }
 
     // MARK: - Cache
@@ -104,91 +106,22 @@ public actor LoginShellPath {
     }
 
     /// `base` plus Homebrew's folders, without duplicates, empty or relative entries (a relative entry such as `.`
-    /// would run a program from the repo git works in). Split on bytes, as `isValid(_:)`.
+    /// would run a program from the repo git works in).
     static func mergedPath(_ base: String) -> String {
-        var seen = Set<String>()
-        let directories = base.utf8.split(separator: UInt8(ascii: ":")).map { String(decoding: $0, as: UTF8.self) }
-            + ["/opt/homebrew/bin", "/usr/local/bin"]
-        return directories.filter { $0.utf8.first == UInt8(ascii: "/") && seen.insert($0).inserted }
-            .joined(separator: ":")
+        struct Reply: Decodable { let path: String }
+        return RustCore.must {
+            try RustCore.call(CoreMessage("login_shell.merged", ["path": base])) { try $0.decode(Reply.self).path }
+        }
     }
 
-    // MARK: - Login shell (ported from EchoKit's ShellEnvironment)
+    // MARK: - Login shell
 
     /// The PATH printed by `$SHELL -ilc`, or nil when the shell failed or timed out (8 s).
     public static func shellPath() async -> String? {
-        let output = await captureShell(
-            URL(filePath: loginShell()), arguments: ["-ilc", "echo __BEGIN__; command env; echo __END__"],
-            timeout: .seconds(8), until: Data("\n__END__\n".utf8))
-        return parsePath(String(decoding: output, as: UTF8.self))
-    }
-
-    /// The `PATH=` line between the markers of the login shell's output (rc files may print around them).
-    static func parsePath(_ output: String) -> String? {
-        guard let begin = output.range(of: "__BEGIN__\n") else { return nil }
-        for line in output[begin.upperBound...].split(separator: "\n") {
-            if line == "__END__" { break }
-            if line.hasPrefix("PATH=") {
-                let path = line.dropFirst(5).replacing(/\u{1B}\[[0-9;?]*[A-Za-z]/, with: "")
-                return path.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-        }
-        return nil
-    }
-
-    private static func loginShell() -> String {
-        if let shell = ProcessInfo.processInfo.environment["SHELL"], !shell.isEmpty { return shell }
-        if let entry = getpwuid(getuid()), let shell = entry.pointee.pw_shell { return String(cString: shell) }
-        return "/bin/zsh"
-    }
-
-    /// Stdout of the shell (empty stdin) up to `marker` or EOF, for at most `timeout`; the shell is
-    /// terminated if still running. It does not wait for the exit: a daemon started by an rc file can keep
-    /// the pipe open, and an interactive shell may ignore SIGTERM.
-    private static func captureShell(
-        _ executable: URL, arguments: [String], timeout: Duration, until marker: Data
-    ) async -> Data {
-        #if DEBUG
-        dispatchPrecondition(condition: .notOnQueue(.main))
-        #endif
-        let process = Process()
-        process.executableURL = executable
-        process.arguments = arguments
-        process.standardInput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        let stdout = Pipe()
-        process.standardOutput = stdout
-        let output = ShellOutput()
-        let (finished, finish) = AsyncStream<Void>.makeStream()
-        stdout.fileHandleForReading.readabilityHandler = { handle in
-            let chunk = handle.availableData
-            if chunk.isEmpty || output.append(chunk, until: marker) { finish.finish() }
-        }
-        defer { stdout.fileHandleForReading.readabilityHandler = nil }
-        do { try process.run() } catch { return Data() }
-        let timer = Task {
-            try await Task.sleep(for: timeout)
-            finish.finish()
-        }
-        for await _ in finished {}
-        timer.cancel()
-        if process.isRunning { process.terminate() }
-        return output.data
-    }
-}
-
-/// The login shell's stdout, filled from the pipe's handler thread.
-private final class ShellOutput: @unchecked Sendable {
-    private let lock = NSLock()
-    private var buffer = Data()
-
-    var data: Data { lock.withLock { buffer } }
-
-    /// Appends `chunk`; true once `marker` has been seen.
-    func append(_ chunk: Data, until marker: Data) -> Bool {
-        lock.withLock {
-            buffer.append(chunk)
-            return buffer.range(of: marker) != nil
-        }
+        struct Reply: Decodable { let path: String? }
+        // The environment can hold secrets, so no error of this request leaves here.
+        let request = ["env": ProcessInfo.processInfo.environment]
+        let reply = try? await RustCore.run(CoreMessage("login_shell.path", request)).decode(Reply.self)
+        return reply?.path
     }
 }

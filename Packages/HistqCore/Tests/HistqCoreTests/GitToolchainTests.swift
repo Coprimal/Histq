@@ -89,6 +89,14 @@ struct GitToolchainTests {
         }
     }
 
+    @Test("a relative gitPath override is refused, also when it leads to a git")
+    func relativeOverrideIsRefused() async throws {
+        let path = String(repeating: "../", count: 40) + "usr/bin/git"
+        await #expect(throws: GitExecutableError.notExecutable(path: path)) {
+            try await GitExecutable.resolve(override: path)
+        }
+    }
+
     @Test("the default folders are Homebrew (Apple silicon, then Intel), then /usr/bin")
     func defaultSearchOrder() {
         #expect(GitExecutable.searchDirectories == ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"])

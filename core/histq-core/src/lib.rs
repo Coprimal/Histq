@@ -5,10 +5,13 @@ pub mod fuzzy;
 pub mod hostkey;
 pub mod icons;
 pub mod log_store;
+#[cfg(unix)]
+pub mod login_shell;
 pub mod process;
 pub mod shortcuts;
 pub mod syntax;
 pub mod tabs;
+pub mod toolchain;
 
 /// How text is compared, where the two apps have always differed. The host chooses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
