@@ -5,6 +5,7 @@
 # Usage:
 #   scripts/perf-ux.sh stamp                 writes the source-state checksum to build/qa/perf/ux/app-perf/STAMP
 #   scripts/perf-ux.sh check-stamp           exit 0 when that STAMP matches the current source state, else 1
+#                                            (STAMP_FILE=<path> takes the place of that file, for both)
 #   scripts/perf-ux.sh <Histq.app> launch <seconds> <repo…> [-- <app args…>]
 #                                            one background launch on <repo…>, quit after <seconds> (or earlier
 #                                            once every walk/run driver in the app args logged its end); prints
@@ -30,10 +31,11 @@
 # (make-fixtures.sh, --perf-extra for the large ones), build/qa/perf/ux/base (big-cg, self) and, read only, the 1M
 # fixtures build/qa/perf/big-cg (with a commit-graph) and build/qa/perf/big (without).
 #
-# The source state is HEAD's trees of App, Packages and project.yml, the uncommitted diff of those paths (without
-# Packages/HistqCore/Package.resolved, which builds and tests rewrite, and the package's tests) and the untracked
-# files under App and Packages but not their tests. Scripts and docs do not count (editing the harness never forces a
-# rebuild). HEAD's trees include the tests, so a commit always changes the stamp: re-stamp after each phase commit.
+# The source state is HEAD's trees of App, Packages, project.yml and the Rust core (core, Cargo.toml, Cargo.lock,
+# rust-toolchain.toml), the uncommitted diff of those paths (without Packages/HistqCore/Package.resolved, which builds
+# and tests rewrite, the tests and core/spike) and the untracked files under App, Packages and core with the same
+# exceptions. Scripts and docs do not count (editing the harness never forces a rebuild). HEAD's trees include the
+# tests, so a commit always changes the stamp: re-stamp after each phase commit.
 #
 # Launches are background only: open -g -n with -HistqBackground YES and a state dir, the front app is checked
 # before and after. Use the perf build (Release with HISTQ_SEAMS='HISTQ_PERF DEBUG') or a Debug build; a plain
@@ -51,20 +53,22 @@ usage() {
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 UX="$ROOT/build/qa/perf/ux"
-STAMP_FILE="$UX/app-perf/STAMP"
+STAMP_FILE="${STAMP_FILE:-$UX/app-perf/STAMP}"
 
 # ---- Stamp ----
 
 # The checksum of the source state the app is built from (see the header).
 stamp_now() {
+  # Never part of the app.
+  local not_app=(':(exclude,glob)Packages/*/Tests/**' ':(exclude,glob)core/*/tests/**' ':(exclude)core/spike')
   (
     cd "$ROOT"
-    git rev-parse HEAD:App HEAD:Packages HEAD:project.yml
-    # Package.resolved is left out (Xcode builds and `swift test` each rewrite it to their own version), and so are
-    # the package's tests (never part of the app).
-    git diff --no-ext-diff --no-textconv --no-color HEAD -- App Packages project.yml \
-      ':(exclude)Packages/HistqCore/Package.resolved' ':(exclude,glob)Packages/*/Tests/**'
-    git ls-files -z --others --exclude-standard -- App Packages ':(exclude,glob)Packages/*/Tests/**' | while IFS= read -r -d '' f; do
+    git rev-parse HEAD:App HEAD:Packages HEAD:project.yml HEAD:core HEAD:Cargo.toml HEAD:Cargo.lock \
+      HEAD:rust-toolchain.toml
+    # Package.resolved is left out: Xcode builds and `swift test` each rewrite it to their own version.
+    git diff --no-ext-diff --no-textconv --no-color HEAD -- App Packages project.yml core Cargo.toml Cargo.lock \
+      rust-toolchain.toml ':(exclude)Packages/HistqCore/Package.resolved' "${not_app[@]}"
+    git ls-files -z --others --exclude-standard -- App Packages core "${not_app[@]}" | while IFS= read -r -d '' f; do
       printf 'untracked %s\n' "$f"
       cat -- "$f"
     done

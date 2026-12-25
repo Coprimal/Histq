@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
-# The go/no-go gate of the Rust core: builds the Rust slices, runs the Swift and C# harnesses, judges S1 to S11.
+# The go/no-go gate of the Rust core: builds the Rust slices, runs the C# harness, judges S1 to S11.
 # Throwaway: goes away with core/spike/.
+#
+# The gate passed on 2026-12-24. Its Swift harness, the Mac side of the gate, is gone since (git history,
+# core/spike/swift), and S2, S3 and S9 with it: nothing measures them any more. They stay listed below.
 #
 # Usage: core/spike/run-gate.sh --dry-run                 lists S1 to S11 with their thresholds, runs nothing
 #        core/spike/run-gate.sh --build                   builds the slices and judges S1
-#        core/spike/run-gate.sh --mac [S2 S4 ...]         builds, S1, then the Swift harness: S2 to S5, S7 to S11
+#        core/spike/run-gate.sh --mac [S4 S5 ...]         builds, S1, then the C# harness on this Mac, as information:
+#                                                         S4, S5, S7, S8, S10, S11
 #        WINVM=<vm id> core/spike/run-gate.sh --windows [S4 ...] [--win-repo <path>] [--win-file <path>]
 #                                                         builds, S1, then the C# harness in the VM: S4 to S8, S10, S11,
 #                                                         on arm64 and, emulated, on x64
@@ -12,9 +16,9 @@
 #   --win-file  the 2 MB Swift file there, C:\HistqQA\fx\big-file\Sources\Big.swift when left out (fx-big-file.zip)
 #
 # One PASS or FAIL line per experiment (and architecture) on stdout. Exit 0: all passed, 1: one failed, 2: cannot run.
-# The numbers come only from thresholds.json; there is no option to change one. --mac also runs the C# harness, when it
-# is there: lines that start with INFO, which never change the exit code. --windows never starts, stops or takes over a
-# VM; hold the lock of the Windows VM yourself.
+# The numbers come only from thresholds.json; there is no option to change one. The lines of the C# harness on the Mac
+# start with INFO and never change the exit code. --windows never starts, stops or takes over a VM; hold the lock of the
+# Windows VM yourself.
 #
 # BUILD OUTPUT, core/out/spike/ (gitignored)
 #   apple/                        libhistq_spike.a, histq_core.h, histq_spike.h (spike_start, spike_call) and
@@ -27,7 +31,7 @@
 #   Each library folder has a build-info.txt, whose hash= is also the "hash" of hc_build_info().
 #
 # HARNESS PROTOCOL
-#   Swift: core/spike/swift, product CoreSpike. C#: core/spike/dotnet/CoreSpike.csproj, net10.0, assembly CoreSpike.
+#   C#: core/spike/dotnet/CoreSpike.csproj, net10.0, assembly CoreSpike.
 #
 #   CoreSpike --self-test         Needs no fixture. Exits non-zero on any problem, also when the peak memory of both
 #                                 sides comes from one pid.
@@ -112,7 +116,7 @@
 #       request {"echo":{"text":...}} of --size bytes, spike_call, read the reply, hc_free.
 #         calls, message_bytes (of one request), p95_us
 #
-# Test hook: HISTQ_GATE_FAKE=<program> takes the place of the Swift harness for --mac, HISTQ_GATE_FAKE_LIMIT_S=<n> then
+# Test hook: HISTQ_GATE_FAKE=<program> takes the place of the C# harness for --mac, HISTQ_GATE_FAKE_LIMIT_S=<n> then
 # shortens the time limit. Every line and the results folder say FAKE, and the exit code is never 0 (3 = all passed).
 set -euo pipefail
 
@@ -145,12 +149,13 @@ while [ $# -gt 0 ]; do
   shift
 done
 case "$MODE" in
-  mac) ALL="S1 S2 S3 S4 S5 S7 S8 S9 S10 S11" ;;
+  mac) ALL="S1 S4 S5 S7 S8 S10 S11" ;;
   windows) ALL="S1 S4 S5 S6 S7 S8 S10 S11" ;;
   dry-run | build) ALL="" ;;
   *) usage ;;
 esac
 for experiment in $WANTED; do
+  case "$MODE:$experiment" in mac:S[239]) die "$experiment needs the Swift harness, which is gone" ;; esac
   case " $ALL " in *" $experiment "*) ;; *) die "--$MODE does not run $experiment" ;; esac
 done
 WANTED="${WANTED:-$ALL}"
@@ -837,7 +842,6 @@ tar.exe -xf (Join-Path \$env:USERPROFILE 'Downloads\\$ZIP') -C '$GUEST'; exit \$
 # --- the Mac ---------------------------------------------------------------------------------------------------------
 
 PERF="$ROOT/build/qa/perf"
-SMALL="$ROOT/build/qa/spike-50k"
 BIG_FILE="$PERF/ux/fx/big-file/Sources/Big.swift"
 
 # run_mac <label> <experiments> [--info] -- <harness command...>
@@ -845,45 +849,23 @@ run_mac() {
   local label="$1" experiments="$2"
   shift 2
   judged run "$RESULTS" --label "$label" --platform mac --hash "$HISTQ_CORE_HASH" --repo "cg=$PERF/big-cg" \
-    --repo "no-cg=$PERF/big" --repo "50k=$SMALL/big" --file "$BIG_FILE" --experiments "$experiments" "$@"
+    --file "$BIG_FILE" --experiments "$experiments" "$@"
 }
 
-# A harness with an older library fails by its core_hash.
-build_swift_harness() {
-  swift build -c release --package-path core/spike/swift --product CoreSpike >&2 || return 1
-  SWIFT_HARNESS="$(swift build -c release --package-path core/spike/swift --show-bin-path)/CoreSpike"
-}
-
-run_mac_harnesses() {
-  local also="" experiment gate
-  [ -f "$OUT/apple/libhistq_spike.a" ] || die "there is no library for this Mac: see S1"
-  if wants S2 S3 S4 S9 S10; then [ -d "$PERF/big-cg/.git" ] || die "no repo $PERF/big-cg"; fi
-  if wants S2 S3; then [ -d "$PERF/big/.git" ] || die "no repo $PERF/big"; fi
+run_mac_harness() {
+  local gate
+  [ -f "$OUT/host/libhistq_spike.dylib" ] || die "there is no library for this Mac: see S1"
+  if wants S4 S10; then [ -d "$PERF/big-cg/.git" ] || die "no repo $PERF/big-cg"; fi
   if wants S8; then [ -f "$BIG_FILE" ] || die "no $BIG_FILE"; fi
-  if wants S2 && [ ! -d "$SMALL/big/.git" ]; then
-    note "making the 50,000-commit repo in $SMALL"
-    scripts/make-fixtures.sh "$SMALL" --big 50000 >&2 || die "cannot make the 50,000-commit repo"
-  fi
 
   if [ -n "$FAKE" ]; then
     run_mac fake "$1" -- "$FAKE"
     return
   fi
-  build_swift_harness || die "the Swift harness does not build"
-  run_mac swift "$1" -- "$SWIFT_HARNESS"
-
-  # The C# harness on this Mac is extra information.
-  for experiment in S4 S5 S7 S8 S10 S11; do
-    if wants $experiment; then also="$also $experiment"; fi
-  done
-  if [ -z "$also" ] || [ ! -f core/spike/dotnet/CoreSpike.csproj ]; then return; fi
-  "$DOTNET" build core/spike/dotnet/CoreSpike.csproj -c Release >&2 || {
-    note "the C# harness does not build on this Mac: no INFO lines"
-    return
-  }
+  "$DOTNET" build core/spike/dotnet/CoreSpike.csproj -c Release >&2 || die "the C# harness does not build"
   cp "$OUT/host/libhistq_spike.dylib" core/spike/dotnet/bin/Release/net10.0/
   gate=$FAILED
-  run_mac csharp-mac "$also" --info -- "$DOTNET" core/spike/dotnet/bin/Release/net10.0/CoreSpike.dll
+  run_mac csharp-mac "$1" --info -- "$DOTNET" core/spike/dotnet/bin/Release/net10.0/CoreSpike.dll
   FAILED=$gate
 }
 
@@ -899,7 +881,7 @@ export MACOSX_DEPLOYMENT_TARGET
 build_mac
 build_windows arm64 aarch64-pc-windows-msvc
 build_windows x64 x86_64-pc-windows-msvc
-# SwiftPM takes the deployment target from the package.
+# Only the builds above need it.
 unset MACOSX_DEPLOYMENT_TARGET
 judged s1 "$RESULTS" "$(printf \
   '{"outputs_linked":%d,"machine_arm64":"%s","machine_x64":"%s","vc_runtime_imports":%d,"missing_exports":%d}' \
@@ -908,7 +890,7 @@ judged s1 "$RESULTS" "$(printf \
 REST=""
 for experiment in $WANTED; do [ "$experiment" = S1 ] || REST="$REST $experiment"; done
 case "$MODE:$REST" in
-  mac:?*) run_mac_harnesses "$REST" ;;
+  mac:?*) run_mac_harness "$REST" ;;
   windows:?*) run_windows "$REST" ;;
 esac
 note "results: $RESULTS"

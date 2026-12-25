@@ -14,6 +14,10 @@ enum HistqApp {
 
     static func main() {
         UITiming.markLaunch()
+        // While nothing else uses the Rust core, this line also keeps it in the binary, where a release script finds
+        // its hash.
+        Logger(subsystem: "com.math2it.histq", category: "launch")
+            .notice("Rust core: \(RustCore.buildInfo, privacy: .public)")
         #if DEBUG || HISTQ_PERF
         MainStallWatchdog.start()
         #endif

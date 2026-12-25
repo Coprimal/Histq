@@ -268,7 +268,9 @@ impl CancelToken {
         Self::default()
     }
 
-    /// Returns at once; the running command ends with `GitError::Cancelled` when git is gone.
+    /// Does not wait for git's end; the running command ends with `GitError::Cancelled` when git is gone. On Windows
+    /// this call itself ends the process tree, with at least two snapshots of all processes, and holds the locks of
+    /// the token and the child meanwhile: not for a UI thread.
     pub fn cancel(&self) {
         let mut state = lock(&self.0);
         state.cancelled = true;
@@ -1072,6 +1074,7 @@ mod sys {
     impl Descendant {
         /// `None` unless `pid` is a child of `parent`, whose handle the caller holds. Checked on the opened process:
         /// since the snapshot its pid may have gone to another one, and `parent` may be the reused pid of an older one.
+        /// The times are wall-clock times: a child started after the clock was set back looks older and is missed.
         fn open(pid: u32, parent: u32, parent_created: u64) -> Option<Self> {
             let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE;
             // SAFETY: passes no memory.

@@ -3,6 +3,7 @@
 #   host                       libhistq_ffi.dylib, for the C# tests on this Mac
 #   apple                      libhistq_ffi.a (arm64), histq_core.h, module.modulemap, for Swift
 #   windows-arm64, windows-x64 histq_ffi.dll
+# --apple also writes what the Swift package links, Packages/HistqCore/Binaries/HistqCoreFFI.xcframework (gitignored).
 # Each folder also gets a build-info.txt: hash= (of core/, Cargo.toml, Cargo.lock and rust-toolchain.toml), clean= (true
 # when git has no uncommitted change in them) and rustc=. hc_build_info() in the library reports the same three values.
 #
@@ -40,6 +41,8 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 cd "$ROOT"
 SOURCES=(core Cargo.toml Cargo.lock rust-toolchain.toml)
 INFO=build-info.txt
+# SwiftPM takes a local binary target only from inside its package.
+PACKAGE_OUT=Packages/HistqCore/Binaries
 
 # --- source hash -----------------------------------------------------------------------------------------------------
 
@@ -59,23 +62,24 @@ source_hash() {
 
 # --- check -----------------------------------------------------------------------------------------------------------
 
-# check_output <folder in core/out> <library>
+# check_output <folder> <library>
 check_output() {
-  local out="core/out/$1" built
+  local out="$1" built
   [ -f "$out/$2" ] && [ -f "$out/$INFO" ] || die "$out is missing: run scripts/build-core.sh --$MODE"
   built="$(sed -n 's/^hash=//p' "$out/$INFO")"
   [ "$built" = "$HASH" ] ||
     die "$out is out of date (built from $built, the source is $HASH): run scripts/build-core.sh --$MODE"
+  LC_ALL=C grep -aqF "$HASH" "$out/$2" || die "$out/$2 does not contain its hash: delete $out and build again"
 }
 
 if [ $CHECK -eq 1 ]; then
   HASH="$(source_hash)" || die "cannot hash ${SOURCES[*]}"
   case "$MODE" in
-    host) check_output host libhistq_ffi.dylib ;;
-    apple) check_output apple libhistq_ffi.a ;;
+    host) check_output core/out/host libhistq_ffi.dylib ;;
+    apple) check_output "$PACKAGE_OUT" HistqCoreFFI.xcframework/macos-arm64/libhistq_ffi.a ;;
     windows)
-      check_output windows-arm64 histq_ffi.dll
-      check_output windows-x64 histq_ffi.dll
+      check_output core/out/windows-arm64 histq_ffi.dll
+      check_output core/out/windows-x64 histq_ffi.dll
       ;;
   esac
   exit 0
@@ -142,6 +146,18 @@ check_dll() {
   note "$1: machine $2, $(wc -w <<<"$FUNCTIONS" | tr -d ' ') hc_ exports, no C runtime import"
 }
 
+# publish <folder>: puts $STAGE there as a whole. An unchanged folder stays, so Xcode does not link again. The old one is
+# renamed before it is deleted: an interrupted run leaves no half of it.
+publish() {
+  if diff -rq "$STAGE" "$1" >/dev/null 2>&1; then
+    rm -rf "$STAGE"
+  else
+    [ ! -e "$1" ] || mv "$1" "$STAGE.old"
+    mv "$STAGE" "$1"
+    rm -rf "$STAGE.old"
+  fi
+}
+
 # build <triple> <folder in core/out> <library> [more files for the folder…]
 build() {
   local triple="$1" out="core/out/$2" library="$3" flags hash changes
@@ -180,13 +196,7 @@ build() {
   [ "$(source_hash)" = "$hash" ] || die "the source changed during the build: run it again"
   printf 'hash=%s\nclean=%s\nrustc=%s\n' "$hash" "$HISTQ_CORE_CLEAN" "$RUSTC_VERSION" >"$STAGE/$INFO"
 
-  # Library and info move as one folder. An unchanged output stays, so Xcode does not link again.
-  if diff -rq "$STAGE" "$out" >/dev/null 2>&1; then
-    rm -rf "$STAGE"
-  else
-    rm -rf "$out"
-    mv "$STAGE" "$out"
-  fi
+  publish "$out"
   note "$out: $hash, clean=$HISTQ_CORE_CLEAN"
 }
 
@@ -194,6 +204,16 @@ build_apple_library() { build aarch64-apple-darwin "$@"; }
 build_host() { build_apple_library host libhistq_ffi.dylib; }
 build_apple() {
   build_apple_library apple libhistq_ffi.a core/histq-ffi/include/histq_core.h core/histq-ffi/include/module.modulemap
+  STAGE="core/out/.package.$$"
+  # In a folder of their own: Xcode puts the headers of every xcframework into one include/, where another
+  # module.modulemap would clash with this one.
+  mkdir -p "$STAGE/include/HistqCoreFFI"
+  cp core/out/apple/histq_core.h core/out/apple/module.modulemap "$STAGE/include/HistqCoreFFI/"
+  xcodebuild -create-xcframework -library core/out/apple/libhistq_ffi.a -headers "$STAGE/include" \
+    -output "$STAGE/HistqCoreFFI.xcframework" >/dev/null || die "cannot create the xcframework"
+  rm -rf "$STAGE/include"
+  cp "core/out/apple/$INFO" "$STAGE/"
+  publish "$PACKAGE_OUT"
 }
 build_windows() {
   build aarch64-pc-windows-msvc windows-arm64 histq_ffi.dll
@@ -214,7 +234,7 @@ export MACOSX_DEPLOYMENT_TARGET
 FUNCTIONS="$(sed -nE 's/^[a-z][a-z0-9_ ]*[ *](hc_[a-z_]+)\(.*/\1/p' core/histq-ffi/include/histq_core.h)"
 
 STAGE=""
-trap '[ -z "$STAGE" ] || rm -rf "$STAGE"' EXIT
+trap '[ -z "$STAGE" ] || rm -rf "$STAGE" "$STAGE.old"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 

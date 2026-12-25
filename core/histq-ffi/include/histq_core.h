@@ -35,9 +35,10 @@
  *
  * ERRORS. {"kind":"...","fields":{...}}. The kinds: "cancelled", "timeout", "launch_failed" {message},
  * "host_failed" {cause}, "git_failed" {exit_code, stdout_tail, stderr_tail}, "invalid_message" {line, column} or
- * {field}, "no_handle", "no_host", "panic" {at}, and any kind the host itself answers with. The core never puts an
- * argument, an environment value or stdin into an error; but the two tails, the last 8 KB of each stream, are git's own
- * text, which may quote its arguments.
+ * {field}, "no_handle", "no_host", "panic" {at}, and any kind the host itself answers with. The answer to
+ * "process_started" is different: "no_host" or the host's own kind is then the cause of a "host_failed". The core never
+ * puts an argument, an environment value or stdin into an error; but the two tails, the last 8 KB of each stream, are
+ * git's own text, which may quote its arguments.
  *
  * THREADS. Every function may be called from any thread, also from inside a callback. The core holds no lock while a
  * callback runs. A callback must not throw, unwind or longjmp into the core. Never unload the library.
@@ -120,8 +121,11 @@ typedef void (*hc_event_callback)(void *HC_NULLABLE context, uint64_t op, int32_
 uint64_t hc_start(const hc_message *request, hc_event_callback HC_NULLABLE callback HC_SENDABLE,
                   void *HC_NULLABLE context);
 
-/* Asks an op to end, and returns at once. The final event still comes, once git is gone: "cancelled", or the result when
- * the op had just finished. Any number of calls is fine, also for a finished or unknown op. */
+/* Asks an op to end, and does not wait until it has. The final event still comes, once git is gone: "cancelled", or the
+ * result when the op had just finished. Any number of calls is fine, also for a finished or unknown op.
+ *
+ * On Windows this call itself ends git's process tree, with at least two snapshots of all processes: never make it on
+ * the UI thread there. */
 void hc_cancel(uint64_t op);
 
 /* Asks the host for something on behalf of an op. Runs on a thread of that op, which waits for the answer; so it never
@@ -133,7 +137,9 @@ void hc_cancel(uint64_t op);
  *                                      its children, and the op fails with "host_failed".
  *
  * Answer every request with hc_host_reply, from this callback or later from any thread. When the op is cancelled it no
- * longer waits. Its final event then says that the host can drop what it still does for the op. */
+ * longer waits. Its final event then says that the host can drop what it still does for the op. Nothing else ends the
+ * wait: "timeout_ms" cannot fire during "process_started", though the time counts, so a late answer can end in
+ * "timeout". */
 typedef void (*hc_host_callback)(void *HC_NULLABLE context, uint64_t request, uint64_t op,
                                  void *HC_NULLABLE op_context, const hc_message *message);
 

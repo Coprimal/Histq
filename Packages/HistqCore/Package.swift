@@ -14,9 +14,12 @@ let package = Package(
         .package(url: "https://github.com/swiftlang/swift-cmark.git", revision: "08ddb528923cc1a6527e02b7a1aee9e516ca749a"),
     ],
     targets: [
+        // The Rust core (core/), written by `scripts/build-core.sh --apple`; not in git.
+        .binaryTarget(name: "HistqCoreFFI", path: "Binaries/HistqCoreFFI.xcframework"),
         .target(
             name: "HistqCore",
             dependencies: [
+                "HistqCoreFFI",
                 .product(name: "Markdown", package: "swift-markdown"),
                 .product(name: "cmark-gfm", package: "swift-cmark"),
                 .product(name: "cmark-gfm-extensions", package: "swift-cmark"),

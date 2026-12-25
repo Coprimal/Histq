@@ -6,8 +6,14 @@ You need Xcode 27 (the version `project.yml` names; the app compiles macOS 26 AP
 2.36 or later, and XcodeGen. `project.yml` is the source of truth: `Histq.xcodeproj` is generated from it and
 git-ignored. Run `xcodegen generate` again after you change `project.yml` or add, move or delete a source file.
 
+The app links the Rust core (`core/`), whose built library is not in git. Build it once after a clone and in every new
+worktree, before `swift test`, `xcodegen`, `xcodebuild` or opening the project. It needs
+[rustup](https://rustup.rs) and the config of [Cargo build cache](#cargo-build-cache). `--all` also builds the Windows
+libraries, with `cargo-xwin` and Homebrew's `llvm`; for the Mac app alone, `--apple` is enough and needs neither.
+
 ```sh
-brew install xcodegen
+brew install xcodegen llvm && cargo install cargo-xwin
+scripts/build-core.sh --all   # after creating .cargo/config.toml, see "Cargo build cache"
 xcodegen generate
 open Histq.xcodeproj
 ```
@@ -20,6 +26,11 @@ From the repository root:
 xcodegen generate && xcodebuild -project Histq.xcodeproj -scheme Histq -configuration Debug -skipPackagePluginValidation build
 cd Packages/HistqCore && swift test   # core tests (Swift Testing)
 ```
+
+Both need the Rust core's library (see [Setup](#setup)). Without it they stop with `local binary target 'HistqCoreFFI'
+at '…' does not contain a binary artifact`: run `scripts/build-core.sh --all`. From then on `xcodebuild` and Xcode
+rebuild the library by themselves when the Rust source changes. `swift test` alone does not: after such a change, run
+`scripts/build-core.sh --apple` first.
 
 `-skipPackagePluginValidation` is needed because the terminal uses SwiftTerm, whose package has a build-tool plugin.
 Xcode asks you once to trust a package plugin; `xcodebuild` cannot ask, so without the flag the build fails on plugin
@@ -195,9 +206,9 @@ scripts/make-fixtures.sh build/qa/perf/ux/fx-mr --big 50000 --many-refs && mv bu
 
 Measure on the measurement build: Release with the DEBUG launch seams on the app target only (`HISTQ_SEAMS`, which no
 package target reads), copied to `app-perf` and stamped with the source state it was built from. Scenario mode refuses
-an app under `app-perf` whose stamp no longer matches `App`, `Packages` and `project.yml` (`scripts/perf-ux.sh
-check-stamp` exits 1: build it again). After measuring, always build plain Release again, so DerivedData never keeps
-the measurement build:
+an app under `app-perf` whose stamp no longer matches `App`, `Packages`, `project.yml` and the Rust core (`core`,
+`Cargo.toml`, `Cargo.lock` and `rust-toolchain.toml`; `scripts/perf-ux.sh check-stamp` exits 1: build it again). After
+measuring, always build plain Release again, so DerivedData never keeps the measurement build:
 
 ```sh
 xcodebuild -project Histq.xcodeproj -scheme Histq -configuration Release -skipPackagePluginValidation \
