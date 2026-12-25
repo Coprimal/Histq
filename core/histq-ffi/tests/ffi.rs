@@ -122,7 +122,8 @@ mod unix {
         const COMMITS: u64 = 30_000;
         let seen = env::temp_dir().join(format!("histq-ffi-seen-{}", process::id()));
         let _ = fs::remove_file(&seen);
-        // Waits after the first page until the test has read it, so git still runs then.
+        // Waits after the first page until the test has read it, so git still runs then; for 30 s at most, or a test that
+        // was killed would leave it behind.
         let script = format!(
             r#"$| = 1;
             # Reversed: the first bytes place a hash in the index, so they must differ.
@@ -131,7 +132,7 @@ mod unix {
                 my @parents = $i == {COMMITS} ? () : $i % 7 ? ($i + 1) : ($i + 1, $i + 5);
                 printf "%s\x1f%s\x1f%d\x1f%d\x1fAda %d\x1fa\@b\x1fEve\x1fe\@b\x1fCommit %d\x1fbody\n\0",
                     hash($i), join(" ", map {{ hash($_) }} @parents), $i, $i + 1, $i % 50, $i;
-                if ($i == 500) {{ select undef, undef, undef, 0.01 until -e "{}" }}
+                if ($i == 500) {{ for (1..3000) {{ last if -e "{}"; select undef, undef, undef, 0.01 }} }}
             }}"#,
             seen.display()
         );

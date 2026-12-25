@@ -230,7 +230,8 @@ public sealed class GitRunner
 
     public string Executable { get; }
 
-    /// <summary>For tests: called with the arguments and the environment of each command before git starts.</summary>
+    /// <summary>For tests: called with the arguments and the environment of each command before git starts, but not for
+    /// a <see cref="LogRequest"/>, whose arguments the core makes.</summary>
     internal Action<IReadOnlyList<string>, IReadOnlyDictionary<string, string>>? OnCommand { get; init; }
 
     /// <summary>
@@ -390,6 +391,19 @@ public sealed class GitRunner
         return CoreMessage.Request(name, git, stdin);
     }
 
+    /// <summary>The <c>GIT</c> of an op of the log, which makes the arguments of its git commands itself, unless they
+    /// cannot be launched. The op's host requests go to <see cref="Started"/>, and when <paramref name="isObserved"/> its
+    /// items without bytes to <see cref="Report"/>.</summary>
+    internal GitRequest LogRequest(string cwd, IReadOnlyDictionary<string, string> env, bool isObserved)
+    {
+        RequireLaunchable(Executable, env);
+        return new GitRequest(Executable, [], cwd, env)
+        {
+            ReportStart = _onStarted is not null,
+            ReportFinish = isObserved,
+        };
+    }
+
     /// <summary>Throws <see cref="GitErrorKind.LaunchFailed"/> for a program or an environment that must not reach the
     /// core. Never a bare name, for which the OS would search; and of two keys that differ only in case the core would
     /// silently keep one.</summary>
@@ -419,7 +433,7 @@ public sealed class GitRunner
             : null;
 
     /// <summary>The <c>GIT</c> of histq_core.h. Always <c>kill_tree</c>, also where the tests run on the Mac.</summary>
-    private sealed record GitRequest(
+    internal sealed record GitRequest(
         string Program, IReadOnlyList<string> Args, string Cwd, IReadOnlyDictionary<string, string> Env)
     {
         public string StopMode => "kill_tree";
@@ -457,7 +471,7 @@ public sealed class GitRunner
 
     /// <summary>Hands the <c>FINISHED</c> of histq_core.h to <paramref name="observer"/>. It comes before the final event,
     /// so also before the caller of the command goes on.</summary>
-    private static void Report(CoreView item, Action<string, double, string, int, int?> observer)
+    internal static void Report(CoreView item, Action<string, double, string, int, int?> observer)
     {
         var finished = item.Decode<FinishedItem>().Finished;
         observer(finished.Verb, finished.Ms, finished.Folder, finished.ExitCode, null);
@@ -469,7 +483,7 @@ public sealed class GitRunner
 
     /// <summary>Gives the process of a <c>process_started</c> request to the caller's hook. The id stays git's until this
     /// returns, and a throw kills git.</summary>
-    private void Started(CoreView request)
+    internal void Started(CoreView request)
     {
         if (_onStarted is null)
         {

@@ -1,5 +1,7 @@
-// The graph line drawn through one commit, so a click on a lane line can focus it and fade the rest.
-// Ported from LaneLine.swift at ee39bcc.
+// The graph line drawn through one commit, so a click on a lane line can focus it and fade the rest. The walk along the
+// line is in the Rust core (core/histq-core/src/graph/reach.rs), which gets only the commits of its lane.
+using System.Runtime.InteropServices;
+
 namespace Histq.Core;
 
 public static class LaneLine
@@ -21,46 +23,75 @@ public static class LaneLine
         }
 
         var lane = rows[through].Lane;
-        // Gathered in a list and hashed into the set once at its final size: a line can hold most of a 1M-commit log,
-        // and growing the set insert by insert rehashes it about 20 times.
-        var line = new List<int> { through };
-
-        // Down: first parents in the same lane; a parent always comes after its child. When every hash is unique (one
-        // `commitIndex` entry per commit), the lane's next row is tried first, without hashing: the first parent
-        // continues the lane there. Else `commitIndex` decides.
-        var unique = commitIndex.Count == commits.Count;
-        var bottom = through;
-        while (commits[bottom].Parents is [var parent, ..])
+        int NextInLane(int at)
         {
-            var at = unique ? bottom + 1 : rows.Count;
             while (at < rows.Count && rows[at].Lane != lane)
-                at++;
-            if (at == rows.Count || commits[at].Hash != parent)
             {
-                if (!commitIndex.TryGetValue(parent, out var found) || found <= bottom || found >= commits.Count
-                    || commits[found].Hash != parent || rows[found].Lane != lane)
+                at++;
+            }
+
+            return at;
+        }
+
+        // With one entry per commit, no hash comes twice and hardly one needs a lookup: the first parent, which continues
+        // the lane, is the next commit there or none of the lane. Else the commits above are told by hash.
+        var unique = commitIndex.Count == commits.Count;
+        var above = new Dictionary<string, int>(StringComparer.Ordinal);
+        if (!unique)
+        {
+            for (var i = NextInLane(0); i <= through; i = NextInLane(i + 1))
+            {
+                above[commits[i].Hash] = i;
+            }
+        }
+
+        // For each commit of the lane: its position, the one of its hash (another one when the log lists it twice), and
+        // its first parent's; -1 for none.
+        var numbers = new List<int>();
+        var bottom = through;
+        var at = NextInLane(0);
+        while (at < rows.Count)
+        {
+            var next = NextInLane(at + 1);
+            var parent = -1;
+            if (commits[at].Parents is [var hash, ..])
+            {
+                if (unique && next < rows.Count && commits[next].Hash == hash)
+                {
+                    parent = next;
+                }
+                else if (at < through)
+                {
+                    parent = above.GetValueOrDefault(hash, -1);
+                }
+                else if (commitIndex.TryGetValue(hash, out var found) && found >= 0 && found < commits.Count
+                    && commits[found].Hash == hash)
+                {
+                    parent = found;
+                }
+            }
+
+            numbers.Add(at);
+            numbers.Add(unique ? at : above.GetValueOrDefault(commits[at].Hash, at));
+            numbers.Add(parent);
+            if (at == bottom)
+            {
+                // The line ends here: the rest of the lane is other lines.
+                if (parent <= at || rows[parent].Lane != lane)
                 {
                     break;
                 }
 
-                at = found;
+                bottom = parent;
             }
 
-            line.Add(at);
-            bottom = at;
+            at = next;
         }
 
-        // Up: the child above whose first parent is the line's top, in the same lane. One pass, O(through).
-        var topHash = commits[through].Hash;
-        for (var i = through - 1; i >= 0; i--)
-        {
-            if (rows[i].Lane == lane && commits[i].Parents is [var first, ..] && first == topHash)
-            {
-                line.Add(i);
-                topHash = commits[i].Hash;
-            }
-        }
-
-        return new HashSet<int>(line);
+        var request = CoreMessage.Request("graph.lane_line", new { at = through });
+        // Hashed into the set once at its final size: a line can hold most of a 1M-commit log.
+        return NativeCore.Call(
+            request.Json, MemoryMarshal.AsBytes(CollectionsMarshal.AsSpan(numbers)),
+            reply => new HashSet<int>(reply.Array<int>()));
     }
 }

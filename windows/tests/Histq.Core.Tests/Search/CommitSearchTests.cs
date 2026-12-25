@@ -1,6 +1,7 @@
 // Key feature tests for the graph's commit search: a subject matches whatever its case, every query word must be in the
 // message in any order, separators and diacritics fold, the body is searched, and a hash prefix (or any other part of
-// it) finds its commit from 4 hex characters on, never from 3. Ported from CommitSearchTests.swift at 6fa6d40.
+// it) finds its commit from 4 hex characters on, never from 3. The Rust core does the work; the tests of its size limit
+// and of its fold are in core/histq-core/tests/commit_search.rs.
 namespace Histq.Core.Tests;
 
 public sealed class CommitSearchTests
@@ -125,18 +126,18 @@ public sealed class CommitSearchTests
         Assert.Equal([2], Find(commits, "ee12"));
     }
 
-    // Bug regression: a buffer that would grow past what one array holds is refused (the index stops there) instead of
-    // overflowing int or throwing; below that it doubles, clamped to Array.MaxLength.
+    // A log of several calls to the core is indexed whole and in order; a cancelled build gives an empty index.
     [Fact]
-    public void BufferGrowthNeverOverflows()
+    public void LongLogIsIndexedWholeUnlessCancelled()
     {
-        Assert.Equal(64, CommitSearch.GrownCapacity(64, 10));
-        Assert.Equal(128, CommitSearch.GrownCapacity(64, 65));
-        Assert.Equal(1000, CommitSearch.GrownCapacity(64, 1000));
-        Assert.Equal(Array.MaxLength, CommitSearch.GrownCapacity(1 << 30, (1L << 30) + 1));
-        Assert.Equal(Array.MaxLength, CommitSearch.GrownCapacity(int.MaxValue / 2 + 1, Array.MaxLength));
-        Assert.Equal(-1, CommitSearch.GrownCapacity(1 << 30, Array.MaxLength + 1L));
-        Assert.Equal(-1, CommitSearch.GrownCapacity(Array.MaxLength, (long)int.MaxValue + int.MaxValue));
-        Assert.False(new CommitSearch.Index([Make("1111111111111111111111111111111111111111", "Fix")]).IsTruncated);
+        var commits = Enumerable.Range(0, 5000).Select(i => Make($"{i:x40}", $"Step {i}.")).ToArray();
+        var index = new CommitSearch.Index(commits, TestContext.Current.CancellationToken);
+        Assert.Equal((5000, false), (index.Count, index.IsTruncated));
+        Assert.Equal([4095, 4096, 4999], new[] { "4095.", "4096.", "4999." }
+            .SelectMany(query => CommitSearch.Matches(index, query, TestContext.Current.CancellationToken)));
+
+        var cancelled = new CommitSearch.Index(commits, new CancellationToken(canceled: true));
+        Assert.Equal((0, false), (cancelled.Count, cancelled.IsTruncated));
+        Assert.Empty(CommitSearch.Matches(cancelled, "step", TestContext.Current.CancellationToken));
     }
 }

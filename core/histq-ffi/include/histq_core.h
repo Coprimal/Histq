@@ -57,8 +57,9 @@
  *   {"git.classify": {"stderr_tail": "...", "stdout_tail": "..."}}            only for hc_call
  *                           reply: {"class":"auth"}, a CLASS, for a git that did not run here
  *
- *   The calls on text (syntax colours, fuzzy ranking) stand further down, at TEXT CALLS, those on tabs, shortcuts and
- *   tab icons at MODEL CALLS, and those on the log and its graph at THE LOG and THE GRAPH.
+ *   The calls on text (syntax colours, fuzzy ranking, folding) stand further down, at TEXT CALLS, those on tabs,
+ *   shortcuts and tab icons at MODEL CALLS, those on the log and its graph at THE LOG and THE GRAPH, and those that find
+ *   commits at THE COMMIT SEARCH.
  *
  * An unknown key is an error, so a misspelled option cannot go unnoticed.
  *
@@ -83,7 +84,7 @@
  *
  * MEMORY. What the host passes in is read only during the call. What a callback gets is valid only until it returns:
  * copy it. The host frees only what hc_call wrote (hc_free) and the handles it was given (hc_release): versions of a
- * log, graphs, first-parent lines, lanes and tickets.
+ * log, graphs, first-parent lines, commit searches, lanes and tickets.
  */
 #ifndef HISTQ_CORE_H
 #define HISTQ_CORE_H
@@ -170,6 +171,9 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *       Both lowercase. reply: {"score":2}, higher is better, or {"score":null} for no hit
  *   {"fuzzy.keywords": {"query": "Chk  dev", "rules": RULES}}
  *       reply: {"keywords":["chk","dev"]}, none for an empty query
+ *   {"text.fold": {"text": "Café", "rules": RULES}}
+ *       reply: {"text":"cafe"}, without case and diacritics, as THE COMMIT SEARCH folds messages and queries before it
+ *       joins their separators. "canonical" does what Foundation's folding does, "ordinal" what the C# app did.
  *
  *   RULES = "canonical" | "ordinal"    Compares text as Swift's String or as .NET does (TextRules in histq-core). In the
  *                                      scanner it matters only for a Kelvin sign and half a surrogate pair.
@@ -403,6 +407,33 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  * The errors: "no_handle", also for a handle of another kind; "graph_too_wide" {lanes}, what the row needs;
  * "graph_failed" for every later call on a graph with that error, which only hc_release is good for; "too_large" for a
  * reply over 4 GB.
+ */
+
+/*
+ * THE COMMIT SEARCH finds the commits of a log by message or hash. All for hc_call. It keeps its own copy of the
+ * messages, so the log can be released.
+ *
+ *   {"search.new": {"rules": RULES, "limit": 268435456}}         reply: {"handle":7}
+ *       An empty search. RULES as in TEXT CALLS. "limit" is optional: the most bytes the folded messages may take.
+ *   {"search.add": {"handle": 7}}       bytes: COMMIT_TEXTS
+ *       reply: {"len":500,"truncated":false}
+ *       Adds the next commits of the log; "len" counts all of them. The first that does not fit in the limit or in
+ *       memory makes the search "truncated": neither it nor any later one is added, by this call or another. A call
+ *       cannot be cancelled, so send a few thousand at a time.
+ *   {"search.add_log": {"handle": 7, "log": 8}}                  reply: as above
+ *       Adds all commits of a version (THE LOG): 0.1 to 0.4 s for a million, 1 to 2 s when none is plain ASCII.
+ *   {"search.find": {"handle": 7, "query": "fix parser"}}
+ *       reply: no JSON; i32 position[...], in the order the commits were added, each once.
+ *       The message (subject and body) has every word of the query, in any order and also inside a longer word; or the
+ *       query is 4 or more hex digits, and the hash has them anywhere. Spaces, tabs, line breaks, "-", "_" and "/" all
+ *       separate words. None for an empty query. 1 to 30 ms for a million commits.
+ *
+ *   COMMIT_TEXTS = u32 commit count | { TEXT hash | TEXT subject | TEXT body }[commit count], nothing behind them
+ *   TEXT         = u32 length in bytes | UTF-8, the hash in lowercase hex digits
+ *                  The hashes have the length of the first one: a longer one is cut.
+ *
+ * Finds on one handle can run at the same time, on several threads. An add waits for them, and they for it. Damaged
+ * COMMIT_TEXTS are an "invalid_message" and add nothing.
  */
 
 /*

@@ -74,6 +74,7 @@ dependencies = [
  "base64",
  "hmac",
  "libc",
+ "memchr",
  "serde_json",
  "sha1",
  "sha2",

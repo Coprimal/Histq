@@ -1,12 +1,16 @@
 // Streams the commit history for the graph: every ref but the stash and notes, children before parents (by date or
 // by branch, `LogReader.Order`), parsed as git writes it and published in pages so the first rows can show before git
-// has finished.
+// has finished. The Rust core (core/histq-core/src/read/log.rs) makes git's arguments, runs it and parses its output;
+// this makes `Commit`s of the result.
 //
 // Also holds `ReadParsing`, the Swift-compatible splitting and number parsing every reader shares (Swift's `split`
 // omits empty pieces unless told not to, and its empty pieces do not count toward `maxSplits`).
+using System.Buffers;
 using System.Globalization;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading.Channels;
 
 namespace Histq.Core;
 
@@ -49,6 +53,14 @@ public static class LogReader
 {
     public const int DefaultPageSize = 500;
 
+    /// <summary>The most commits of a batch of the core.</summary>
+    private const int BatchSize = 8192;
+
+    /// <summary>Made on first use, and a failure is not kept: a library that does not load must fail the read, not this
+    /// type.</summary>
+    private static readonly Lazy<IReadOnlyList<string>> WholeHistory =
+        new(() => ArgumentsFor([], []), LazyThreadSafetyMode.PublicationOnly);
+
     /// <summary>The order of the log's commits; both list every commit above its parents.</summary>
     public enum Order
     {
@@ -74,13 +86,7 @@ public static class LogReader
     /// <c>\x1f</c>, which git does not escape: the fixed-format fields come first and the body last, so a stray
     /// <c>\x1f</c> in a name or message cannot shift the hash, parents or dates (see <see cref="LogParser"/>).
     /// </summary>
-    public static IReadOnlyList<string> Arguments { get; } =
-    [
-        "log", "-z", "--exclude=refs/stash", "--exclude=refs/notes/*", "--exclude=refs/prefetch/*",
-        "--exclude=refs/remotes/*/HEAD", "--all",
-        "--topo-order",
-        "--format=%H%x1f%P%x1f%at%x1f%ct%x1f%an%x1f%ae%x1f%cn%x1f%ce%x1f%s%x1f%b",
-    ];
+    public static IReadOnlyList<string> Arguments => WholeHistory.Value;
 
     /// <summary>
     /// <see cref="Arguments"/> with refs hidden or branches soloed, and with the <paramref name="alsoFrom"/> hashes (see
@@ -98,92 +104,19 @@ public static class LogReader
         IReadOnlyList<string> hidden, IReadOnlyList<string> solo, IReadOnlyList<string>? alsoFrom = null,
         Order order = Order.Branch)
     {
-        var revisions = (alsoFrom ?? []).Where(IsHex).ToList();
-        var excludes = hidden.Where(IsHideableRef).Select(name => "--exclude=" + name).ToList();
-        var soloed = solo.Where(IsBranchRef).ToList();
-        var command = Arguments.ToList();
-        if (order == Order.Date && command.IndexOf("--topo-order") is var topo and >= 0)
-        {
-            command[topo] = "--date-order";
-        }
-
-        var all = command.IndexOf("--all");
-        if (soloed.Count == 0)
-        {
-            command.InsertRange(all, excludes);
-            command.AddRange(revisions);
-            return command;
-        }
-
-        command.RemoveAt(all);
-        command.InsertRange(all, excludes);
-        command.Add("--end-of-options");
-        command.AddRange(soloed);
-        command.Add("HEAD");
-        command.AddRange(revisions);
-        command.Add("--");
-        return command;
+        var request = CoreMessage.Request("log.arguments", new { query = Query(hidden, solo, alsoFrom, order) });
+        return NativeCore.Call(request, reply => reply.Decode<ArgumentsReply>().Arguments);
     }
 
-    /// <summary>
-    /// A full branch or remote-tracking ref name git accepts (<c>git check-ref-format</c>), checked on its UTF-8 bytes
-    /// so a combining character cannot hide a forbidden one. The name after the prefix cannot start with <c>-</c>.
-    /// </summary>
-    internal static bool IsBranchRef(string name) => IsRef(name, ["refs/heads/", "refs/remotes/"]);
+    private sealed record ArgumentsReply(IReadOnlyList<string> Arguments);
 
-    /// <summary>A full branch, remote-tracking or tag ref name git accepts, as <see cref="IsBranchRef"/> checks it.</summary>
-    internal static bool IsHideableRef(string name) => IsRef(name, ["refs/heads/", "refs/remotes/", "refs/tags/"]);
+    /// <summary>The <c>QUERY</c> of histq_core.h.</summary>
+    private sealed record LogQuery(
+        string Order, IReadOnlyList<string> Hidden, IReadOnlyList<string> Solo, IReadOnlyList<string> AlsoFrom);
 
-    /// <summary><paramref name="name"/> starts with one of <paramref name="prefixes"/> and git accepts it; a
-    /// remote-tracking name needs a remote and a branch.</summary>
-    private static bool IsRef(string name, string[] prefixes)
-    {
-        var prefix = prefixes.FirstOrDefault(candidate => name.StartsWith(candidate, StringComparison.Ordinal));
-        if (prefix is null)
-        {
-            return false;
-        }
-
-        ReadOnlySpan<byte> rest = Encoding.UTF8.GetBytes(name)[Encoding.UTF8.GetByteCount(prefix)..];
-        if (!rest.IsEmpty && (rest[0] == (byte)'-'))
-        {
-            return false;
-        }
-
-        if (!rest.IsEmpty && rest[^1] == (byte)'.')
-        {
-            return false;
-        }
-
-        foreach (var b in rest)
-        {
-            if (b < 0x20 || b == 0x7F || " ~^:?*[\\"u8.Contains(b))
-            {
-                return false;
-            }
-        }
-
-        if (rest.IndexOf(".."u8) >= 0 || rest.IndexOf("@{"u8) >= 0)
-        {
-            return false;
-        }
-
-        if (prefix == "refs/remotes/" && !rest.Contains((byte)'/'))
-        {
-            return false;
-        }
-
-        foreach (var part in ReadParsing.Split(rest, (byte)'/', omitEmpty: false))
-        {
-            var component = rest[part];
-            if (component.IsEmpty || component[0] == (byte)'.' || component.EndsWith(".lock"u8))
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
+    private static LogQuery Query(
+        IReadOnlyList<string>? hidden, IReadOnlyList<string>? solo, IReadOnlyList<string>? alsoFrom, Order order) =>
+        new(order == Order.Date ? "date" : "branch", hidden ?? [], solo ?? [], alsoFrom ?? []);
 
     /// <summary>
     /// Streams the history of the repository at <paramref name="cwd"/> in pages of up to <paramref name="pageSize"/>
@@ -206,23 +139,54 @@ public static class LogReader
         IReadOnlyList<string>? solo = null, Order order = Order.Branch,
         [EnumeratorCancellation] CancellationToken ct = default)
     {
-        var command = ArgumentsFor(hidden ?? [], solo ?? [], alsoFrom, order);
+        ct.ThrowIfCancellationRequested();
+        var observer = GitRunner.ProcessObserver;
+        var request = CoreMessage.Request("log.commits", new
+        {
+            git = runner.LogRequest(cwd, env, isObserved: observer is not null),
+            query = Query(hidden, solo, alsoFrom, order),
+            // The first batch comes early, so it is the first page.
+            firstRows = Math.Clamp(pageSize, 1, BatchSize),
+        });
         var capacity = Math.Clamp(pageSize, 0, DefaultPageSize * 4);
+        // Filled over the borders of the batches, so that only the last page can be short.
         var page = new List<Commit>(capacity);
         var names = new Dictionary<string, string>(StringComparer.Ordinal);
-        await foreach (var line in runner.StreamAsync(command, cwd, env, delimiter: 0, ct: ct).ConfigureAwait(false))
+        // On the core's thread: git waits meanwhile, so no batch piles up as bytes beside its commits.
+        void AddBatch(CoreView item, ChannelWriter<IReadOnlyList<Commit>> pages)
         {
-            if (line.Source != GitRunner.LineSource.Stdout || LogParser.Parse(line.Text, names) is not { } commit)
+            if (item.Bytes.IsEmpty)
             {
-                continue;
+                if (observer is not null)
+                {
+                    GitRunner.Report(item, observer);
+                }
+
+                return;
             }
 
-            page.Add(commit);
-            if (page.Count >= pageSize)
+            var batch = new PackedCommits(item, names);
+            for (var i = 0; i < batch.Count; i++)
             {
-                yield return page;
-                page = new List<Commit>(capacity);
+                page.Add(batch[i]);
+                if (page.Count >= pageSize)
+                {
+                    if (!pages.TryWrite(page))
+                    {
+                        // Nobody reads any more.
+                        return;
+                    }
+
+                    page = new List<Commit>(capacity);
+                }
             }
+        }
+
+        var full = NativeCore.StreamAsync<IReadOnlyList<Commit>>(
+            request, AddBatch, ct, runner.Started, error => error is CoreException core ? GitError.From(core) : error);
+        await foreach (var commits in full.ConfigureAwait(false))
+        {
+            yield return commits;
         }
 
         ct.ThrowIfCancellationRequested();
@@ -239,28 +203,10 @@ public static class LogReader
     /// </summary>
     public static IReadOnlyList<string> Tips(IReadOnlyList<Commit> commits, IReadOnlyDictionary<string, int> index)
     {
-        var isParent = new bool[commits.Count];
-        foreach (var commit in commits)
-        {
-            foreach (var parent in commit.Parents)
-            {
-                if (index.TryGetValue(parent, out var position))
-                {
-                    isParent[position] = true;
-                }
-            }
-        }
-
-        var tips = new List<string>();
-        for (var i = 0; i < commits.Count; i++)
-        {
-            if (!isParent[i])
-            {
-                tips.Add(commits[i].Hash);
-            }
-        }
-
-        return tips;
+        // Null only for a cancelled token.
+        var history = PackedHistory.Of(commits, index)!;
+        return history.Ask("""{"log.tips_of":{}}"""u8, reply =>
+            Array.ConvertAll(reply.Array<int>(), position => commits[position].Hash));
     }
 
     /// <summary>
@@ -271,15 +217,19 @@ public static class LogReader
     /// </summary>
     public static IReadOnlyList<string> TipsAdding(IReadOnlyList<Commit> delta, IReadOnlyList<string> previous)
     {
-        var parents = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var commit in delta)
+        var ids = new ArrayBufferWriter<byte>();
+        ids.WriteNumber(previous.Count);
+        foreach (var tip in previous)
         {
-            parents.UnionWith(commit.Parents);
+            ids.WriteId(tip);
         }
 
-        return delta.Select(commit => commit.Hash).Where(hash => !parents.Contains(hash))
-            .Concat(previous.Where(hash => !parents.Contains(hash)))
-            .ToList();
+        ids.WriteCommits(delta, 0, delta.Count);
+        // Places in the new commits followed by the previous tips.
+        return NativeCore.Call("""{"log.tips_adding":{}}"""u8, ids.WrittenSpan, reply =>
+            Array.ConvertAll(
+                reply.Array<int>(),
+                place => place < delta.Count ? delta[place].Hash : previous[place - delta.Count]));
     }
 
     /// <summary>
@@ -295,37 +245,54 @@ public static class LogReader
     public static IReadOnlyList<Commit> MergedByDate(
         IReadOnlyList<Commit> delta, IReadOnlyList<Commit> previous, IReadOnlyDictionary<string, int> index)
     {
-        // Per old commit, how many new commits not listed yet name it as a parent: it waits for them.
-        var children = new int[previous.Count];
-        foreach (var commit in delta)
+        // For each new commit, where its parents in the old log start and where the last one's end; then the parents.
+        var starts = new int[delta.Count + 1];
+        var parents = new List<int>(delta.Count);
+        for (var i = 0; i < delta.Count; i++)
         {
-            foreach (var parent in commit.Parents)
+            foreach (var parent in delta[i].Parents)
             {
-                if (index.TryGetValue(parent, out var position))
+                if (index.TryGetValue(parent, out var position) && position >= 0 && position < previous.Count)
                 {
-                    children[position]++;
+                    parents.Add(position);
                 }
             }
+
+            starts[i + 1] = parents.Count;
         }
+
+        // u32 new count | u32 old count | i64 time[new count] | i64 time[old count] | u32 start[...] | i32 parent[...]
+        // The core only compares the times, so they are ticks: a date that did not come from git can have a fraction.
+        var startsAt = checked(8 * (1 + delta.Count + previous.Count));
+        var bytes = new byte[checked(startsAt + (4 * (starts.Length + parents.Count)))];
+        MemoryMarshal.Write(bytes, delta.Count);
+        MemoryMarshal.Write(bytes.AsSpan(4), previous.Count);
+        var times = MemoryMarshal.Cast<byte, long>(bytes.AsSpan(8, startsAt - 8));
+        for (var i = 0; i < delta.Count; i++)
+        {
+            times[i] = delta[i].CommitterDate.UtcTicks;
+        }
+
+        for (var i = 0; i < previous.Count; i++)
+        {
+            times[delta.Count + i] = previous[i].CommitterDate.UtcTicks;
+        }
+
+        MemoryMarshal.AsBytes(starts.AsSpan()).CopyTo(bytes.AsSpan(startsAt));
+        MemoryMarshal.AsBytes(CollectionsMarshal.AsSpan(parents)).CopyTo(bytes.AsSpan(startsAt + (4 * starts.Length)));
+        // For each new commit, how many old ones come before it.
+        var above = NativeCore.Call("""{"log.merge_by_date":{}}"""u8, bytes, reply => reply.Array<int>());
 
         var merged = new List<Commit>(delta.Count + previous.Count);
         var old = 0;
-        foreach (var commit in delta)
+        for (var i = 0; i < delta.Count; i++)
         {
-            while (old < previous.Count && children[old] == 0 && previous[old].CommitterDate > commit.CommitterDate)
+            for (; old < above[i]; old++)
             {
                 merged.Add(previous[old]);
-                old++;
             }
 
-            merged.Add(commit);
-            foreach (var parent in commit.Parents)
-            {
-                if (index.TryGetValue(parent, out var position))
-                {
-                    children[position]--;
-                }
-            }
+            merged.Add(delta[i]);
         }
 
         for (; old < previous.Count; old++)
@@ -362,56 +329,105 @@ public static class LogReader
         IReadOnlyList<string>? alsoFrom = null, IReadOnlyList<string>? hidden = null, Order order = Order.Branch,
         CancellationToken ct = default)
     {
-        if (previousTips.Count == 0 || !previousTips.All(IsHex))
+        ct.ThrowIfCancellationRequested();
+        var observer = GitRunner.ProcessObserver;
+        var request = CoreMessage.Request("log.new_commits", new
         {
-            return null;
-        }
-
-        var extra = (alsoFrom ?? []).Where(IsHex).ToList();
-        // The log's own command, so the delta leaves out what a full read leaves out (stash, notes, prefetch refs, a
-        // remote's HEAD, the hidden refs).
-        var command = ArgumentsFor(hidden ?? [], [], extra, order);
-        var excludes = command.Where(argument => argument.StartsWith("--exclude=", StringComparison.Ordinal));
-        var replaced = await runner.RunAsync(
-            ["for-each-ref", "--count=1", "--format=%(refname)", "refs/replace/"], cwd, env, ct: ct)
-            .ConfigureAwait(false);
-        if (replaced.Text.Trim().Length > 0)
-        {
-            return null;
-        }
-
-        // Every previous commit must still be reachable. `--stdin` comes before `--not`, and git reads the revisions on
-        // stdin as given whatever `--not` says on the command line, so the previous tips count as positive and the refs
-        // (with the same exclusions as the log) and `extra` as negative.
-        var check = await runner.RunAsync(
-            ["rev-list", "--count", "--stdin", "--not", .. excludes, "--all", .. extra], cwd, env,
-            stdin: Encoding.UTF8.GetBytes(string.Concat(previousTips.Select(tip => tip + "\n"))), ct: ct)
-            .ConfigureAwait(false);
-        if (!string.Equals(check.Text.Trim(), "0", StringComparison.Ordinal))
-        {
-            return null;
-        }
-
+            git = runner.LogRequest(cwd, env, isObserved: observer is not null),
+            query = Query(hidden, solo: null, alsoFrom, order),
+            tips = previousTips,
+        });
         var commits = new List<Commit>();
         var names = new Dictionary<string, string>(StringComparer.Ordinal);
-        var lines = runner.StreamAsync(
-            [.. command, "--stdin"], cwd, env,
-            stdin: Encoding.UTF8.GetBytes(string.Concat(previousTips.Select(tip => "^" + tip + "\n"))), delimiter: 0,
-            ct: ct);
-        await foreach (var line in lines.ConfigureAwait(false))
+        void AddBatch(CoreView item)
         {
-            if (line.Source == GitRunner.LineSource.Stdout && LogParser.Parse(line.Text, names) is { } commit)
+            if (item.Bytes.IsEmpty)
             {
-                commits.Add(commit);
+                if (observer is not null)
+                {
+                    GitRunner.Report(item, observer);
+                }
+
+                return;
+            }
+
+            var batch = new PackedCommits(item, names);
+            commits.EnsureCapacity(commits.Count + batch.Count);
+            for (var i = 0; i < batch.Count; i++)
+            {
+                commits.Add(batch[i]);
             }
         }
 
-        ct.ThrowIfCancellationRequested();
-        return commits;
+        try
+        {
+            var reply = await NativeCore.RunAsync(request, ct, AddBatch, runner.Started).ConfigureAwait(false);
+            return reply.Decode<NewCommitsReply>().Complete ? commits : null;
+        }
+        catch (CoreException error)
+        {
+            throw GitError.From(error);
+        }
     }
 
-    /// <summary>A non-empty string of ASCII hex digits (either case).</summary>
-    private static bool IsHex(string text) => text.Length > 0 && text.All(char.IsAsciiHexDigit);
+    private sealed record NewCommitsReply(bool Complete);
+
+    /// <summary>The <c>COMMITS</c> of histq_core.h.</summary>
+    private readonly ref struct PackedCommits
+    {
+        private const int HeaderSize = 16;
+        private const int CommitSize = 64;
+
+        private readonly CoreView _reply;
+        private readonly int _hashLength;
+        private readonly string[] _names;
+
+        /// <param name="names">The names and emails the read has seen (<see cref="LogParser.Intern"/>), so the commits of
+        /// one author share one string in all of its batches.</param>
+        public PackedCommits(CoreView reply, Dictionary<string, string> names)
+        {
+            _reply = reply;
+            Count = reply.Read<int>(0);
+            _hashLength = reply.Read<int>(8);
+            _names = new string[reply.Read<int>(4)];
+            var ranges = HeaderSize + (Count * CommitSize);
+            for (var i = 0; i < _names.Length; i++)
+            {
+                _names[i] = LogParser.Intern(Text(reply.Read<PackedRange>(ranges + (i * 8))), names);
+            }
+        }
+
+        public int Count { get; }
+
+        public Commit this[int index]
+        {
+            get
+            {
+                var commit = _reply.Read<PackedCommit>(HeaderSize + (index * CommitSize));
+                string[] parents = commit.Parents.Count == 0 ? [] : new string[commit.Parents.Count];
+                for (var i = 0; i < parents.Length; i++)
+                {
+                    parents[i] = _reply.Text(commit.Parents.Start + (i * _hashLength), _hashLength);
+                }
+
+                return new Commit(
+                    Text(commit.Hash), parents, _names[commit.AuthorName], _names[commit.AuthorEmail],
+                    ReadParsing.UnixDate(commit.AuthorTime), ReadParsing.UnixDate(commit.CommitterTime),
+                    Text(commit.Subject), Text(commit.Body), _names[commit.CommitterName],
+                    _names[commit.CommitterEmail]);
+            }
+        }
+
+        private string Text(PackedRange range) => _reply.Text(range.Start, range.Count);
+    }
+
+    /// <summary>A commit of <c>COMMITS</c>. The names and emails are places in its list of names.</summary>
+    private readonly record struct PackedCommit(
+        long AuthorTime, long CommitterTime, PackedRange Hash, PackedRange Parents, PackedRange Subject, PackedRange Body,
+        int AuthorName, int AuthorEmail, int CommitterName, int CommitterEmail);
+
+    /// <summary>The <c>RANGE</c> of histq_core.h.</summary>
+    private readonly record struct PackedRange(int Start, int Count);
 }
 
 /// <summary>

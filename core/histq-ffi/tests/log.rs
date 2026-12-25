@@ -1184,6 +1184,53 @@ mod unix {
         hc_release(store);
     }
 
+    #[test]
+    fn a_search_of_a_version_finds_what_one_of_its_commits_finds() {
+        let folder = TempFolder::new("search");
+        let file = folder.0.join("log");
+        fs::write(&file, records(9_000)).unwrap();
+        let layout = json!({"coloring": "branch"});
+        let (store, count) = read_store(&listing(&file), &json!({"order": "date"}), &layout);
+        let commits = commits_at(store, 0, count as u64);
+        let mut texts = u32s([count as u32]);
+        for commit in &commits {
+            for text in [&commit.hashes[0], &commit.texts[0], &commit.texts[1]] {
+                texts.extend(u32s([text.len() as u32]));
+                texts.extend(text.as_bytes());
+            }
+        }
+
+        let new = json!({"search.new": {"rules": "canonical"}});
+        let [by_log, by_texts] = [(); 2].map(|()| json_of(&new)["handle"].as_u64().unwrap());
+        let add_log = json!({"search.add_log": {"handle": by_log, "log": store}});
+        let added = json!({"len": count, "truncated": false});
+        assert_eq!(json_of(&add_log), added);
+        let (status, reply, _) = call_core(&json!({"search.add": {"handle": by_texts}}), &texts);
+        assert_eq!((status, reply), (0, added.to_string()));
+        let foreign = json!({"search.add_log": {"handle": store, "log": store}});
+        assert_eq!(error_of(&foreign, &[]), NO_HANDLE);
+        // Each search has its own copy.
+        let released = json!({"search.add_log": {"handle": by_log, "log": store}});
+        hc_release(store);
+        for (query, count) in [
+            ("no. 8765", 1),
+            ("B a", 9_000),
+            (&commits[70].hashes[0][..9], 1),
+        ] {
+            let found = [by_log, by_texts].map(|search| {
+                bytes_of(
+                    &json!({"search.find": {"handle": search, "query": query}}),
+                    &[],
+                )
+            });
+            assert_eq!(found[0], found[1], "{query}");
+            assert_eq!(read_i32s(&found[0]).len(), count, "{query}");
+        }
+        hc_release(by_log);
+        hc_release(by_texts);
+        assert_eq!(error_of(&released, &[]), NO_HANDLE);
+    }
+
     /// The bytes themselves, as Swift and C# read them.
     #[test]
     fn the_commits_keep_their_layout() {

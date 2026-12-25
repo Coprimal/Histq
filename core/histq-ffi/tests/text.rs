@@ -139,6 +139,14 @@ fn the_messages_keep_their_shape() {
             r#"{"fuzzy.keywords":{"query":" ","rules":"ordinal"}}"#,
             r#"{"keywords":[]}"#,
         ),
+        (
+            r#"{"text.fold":{"text":"CAF\u00c9-が","rules":"canonical"}}"#,
+            r#"{"text":"cafe-が"}"#,
+        ),
+        (
+            r#"{"text.fold":{"text":"CAF\u00c9-が","rules":"ordinal"}}"#,
+            r#"{"text":"cafe-か"}"#,
+        ),
     ] {
         assert_eq!(call(request, &[]), (0, reply.into(), Vec::new()));
     }

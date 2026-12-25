@@ -1,9 +1,11 @@
-// Lays out the commit graph as a streaming fold over `LogReader` pages: lanes are slots waiting for a parent hash, so
-// each row needs only the open lanes, never the rows above it, and a page can be laid out as soon as git delivers it.
-// Free slots are reused, which keeps the width bounded by the number of branches open at that point of the history.
-// Ported from GraphLayout.swift at 6fa6d40.
+// Lays out the commit graph as a streaming fold over `LogReader` pages, in the Rust core
+// (core/histq-core/src/graph/mod.rs): lanes are slots waiting for a parent hash, so each row needs only the open lanes,
+// never the rows above it, and a page can be laid out as soon as git delivers it. Free slots are reused, which keeps the
+// width bounded by the number of branches open at that point of the history.
+using System.Buffers;
 using System.Collections.Immutable;
 using System.Runtime.InteropServices;
+using System.Text;
 
 namespace Histq.Core;
 
@@ -149,49 +151,20 @@ public sealed class GraphLayout
     /// </summary>
     public const int MaxLanes = 4096;
 
-    /// <summary>
-    /// Above this many parents a merge dedupes its parents and finds their lanes through hash lookups instead of
-    /// scans; both give the same rows, the scans being cheaper for the usual 2 or 3 parents.
-    /// </summary>
-    private const int SmallMerge = 8;
+    /// <summary>The commits of one call to the core, which cannot be cancelled: its reply is then small, however long the
+    /// log.</summary>
+    private const int ChunkSize = 4096;
 
-    /// <summary>
-    /// Which kind of edge a lane is waiting along; when several lanes wait for the same commit, the node continues the
-    /// most important one so a branch's first-parent chain keeps its lane and color.
-    /// </summary>
-    private enum Edge : byte
-    {
-        FirstParent,
-        MergeParent,
-        Synthetic,
-    }
-
-    /// <summary>One slot; free when <see cref="WaitingFor"/> is null.</summary>
-    private readonly record struct Lane(string? WaitingFor, int Color, Edge Edge, int Owner);
-
-    private readonly Coloring coloring;
-
-    /// <summary>Lanes <c>0..&lt;reserved</c> are kept for the pinned branches' first-parent chains.</summary>
-    private readonly int reserved;
-
-    /// <summary>Each pinned tip's lane, until the tip is laid out.</summary>
-    private readonly Dictionary<string, int> pins;
-
-    /// <summary>The open slots are <c>lanes[0..&lt;laneCount]</c>; every slot past <c>laneCount</c> is free.</summary>
-    private Lane[] lanes;
-
-    private int laneCount;
-
-    /// <summary>The next color <see cref="Coloring.Branch"/> hands out.</summary>
-    private int nextColor;
+    private readonly CoreHandle graph;
 
     /// <summary>Hung rows whose base has not come yet, in the order they were hung.</summary>
     private readonly List<GraphSyntheticRow> waiting;
 
-    private readonly HashSet<string> waitingBases;
-
     /// <summary>The hung rows laid out so far, top first.</summary>
     private readonly List<GraphHungRow> hung;
+
+    /// <summary>Every row hung so far: the core numbers them in this order.</summary>
+    private readonly List<GraphSyntheticRow> allHung;
 
     /// <summary>Commits laid out so far.</summary>
     private int placed;
@@ -199,14 +172,8 @@ public sealed class GraphLayout
     /// <summary>The last row's bottom half, which equal halves of the next row reuse (one shared buffer).</summary>
     private GraphSegment[] lastBottom = [];
 
-    // Per-row scratch buffers: a row's halves are built here and copied out only when they differ from the last row's.
-    private GraphSegment[] scratchTop = new GraphSegment[8];
-    private GraphSegment[] scratchBottom = new GraphSegment[8];
-    private GraphSegment[] outgoing = new GraphSegment[4];
-    private int[] opened = new int[4];
-
-    /// <summary><c>isOpened[lane]</c>: the current merge opened that lane (<see cref="PassingSegments"/> skips it).</summary>
-    private bool[] isOpened = new bool[8];
+    /// <summary>The memory for the commits of a call, kept for the next one.</summary>
+    private readonly ArrayBufferWriter<byte> ids = new();
 
     /// <summary>
     /// <paramref name="pinned"/> are the tips of the pinned branches, in pin order: each tip and its first-parent chain
@@ -215,35 +182,32 @@ public sealed class GraphLayout
     /// </summary>
     public GraphLayout(IReadOnlyList<string>? pinned = null, Coloring coloring = Coloring.Branch)
     {
-        pinned ??= [];
-        reserved = pinned.Count;
-        this.coloring = coloring;
-        pins = new Dictionary<string, int>(StringComparer.Ordinal);
-        for (var lane = 0; lane < pinned.Count; lane++)
+        graph = NewGraph(CoreMessage.Request("graph.new", new
         {
-            pins.TryAdd(pinned[lane], lane);
-        }
-
-        lanes = new Lane[Math.Max(8, reserved)];
+            coloring = coloring == Coloring.Column ? "column" : "branch",
+            pinned = pinned ?? [],
+            maxLanes = MaxLanes,
+        }));
         waiting = [];
-        waitingBases = new HashSet<string>(StringComparer.Ordinal);
         hung = [];
+        allHung = [];
     }
 
     private GraphLayout(GraphLayout other)
     {
-        coloring = other.coloring;
-        reserved = other.reserved;
-        pins = new Dictionary<string, int>(other.pins, StringComparer.Ordinal);
-        lanes = (Lane[])other.lanes.Clone();
-        laneCount = other.laneCount;
-        nextColor = other.nextColor;
+        graph = NewGraph(CoreMessage.Request("graph.clone", new { handle = other.graph.Id }));
+        GC.KeepAlive(other.graph);
         waiting = [.. other.waiting];
-        waitingBases = new HashSet<string>(other.waitingBases, StringComparer.Ordinal);
         hung = [.. other.hung];
+        allHung = [.. other.allHung];
         placed = other.placed;
         lastBottom = other.lastBottom; // Never written to once handed out.
     }
+
+    private static CoreHandle NewGraph(CoreMessage request) =>
+        NativeCore.Call(request, reply => new CoreHandle(reply.Decode<NewGraphReply>().Handle));
+
+    private sealed record NewGraphReply(ulong Handle);
 
     /// <summary>Hung rows whose base has not come yet, in the order they were hung.</summary>
     public IReadOnlyList<GraphSyntheticRow> Waiting => waiting;
@@ -258,11 +222,8 @@ public sealed class GraphLayout
     public GraphRow[] Append(IReadOnlyList<GraphSyntheticRow> synthetic)
     {
         var rows = new GraphRow[synthetic.Count];
-        for (var i = 0; i < rows.Length; i++)
-        {
-            rows[i] = Place(synthetic[i]);
-        }
-
+        Call(SyntheticRequest("graph.append_synthetic", synthetic), [], reply =>
+            Read(reply, rows, i => GraphNode.Synthetic(synthetic[i])));
         return rows;
     }
 
@@ -273,14 +234,9 @@ public sealed class GraphLayout
     /// </summary>
     public void Hang(IReadOnlyList<GraphSyntheticRow> synthetic)
     {
+        Call(SyntheticRequest("graph.hang", synthetic), [], _ => { });
         waiting.AddRange(synthetic);
-        foreach (var row in synthetic)
-        {
-            if (row.Base is { } baseHash)
-            {
-                waitingBases.Add(baseHash);
-            }
-        }
+        allHung.AddRange(synthetic);
     }
 
     /// <summary>
@@ -292,351 +248,171 @@ public sealed class GraphLayout
     public GraphRow[] Append(IReadOnlyList<Commit> commits, CancellationToken ct = default)
     {
         var rows = new GraphRow[commits.Count];
-        for (var i = 0; i < rows.Length; i++)
+        var request = CoreMessage.Request("graph.append", new { handle = graph.Id }).Json;
+        for (var start = 0; start < rows.Length; start += ChunkSize)
         {
             ct.ThrowIfCancellationRequested();
-            var commit = commits[i];
-            if (waitingBases.Count > 0 && waitingBases.Remove(commit.Hash))
+            var first = start;
+            var end = Math.Min(start + ChunkSize, rows.Length);
+            ids.ResetWrittenCount();
+            ids.WriteCommits(commits, start, end);
+            Call(request, ids.WrittenSpan, reply => Read(reply, rows.AsSpan(first..end), i =>
             {
-                HangAbove(commit.Hash);
-            }
-
-            rows[i] = Place(commit, ct);
-            placed++;
+                var commit = commits[first + i];
+                return GraphNode.Commit(commit.Hash, commit.IsMerge);
+            }));
+            placed += end - start;
         }
 
         return rows;
     }
 
-    /// <summary>Lays out the waiting rows whose base is <paramref name="hash"/>, in the order they were hung.</summary>
-    private void HangAbove(string hash)
-    {
-        for (var i = 0; i < waiting.Count; i++)
+    /// <summary>The request of a call with synthetic rows, <c>SYNTHETIC</c> of histq_core.h.</summary>
+    private byte[] SyntheticRequest(string name, IReadOnlyList<GraphSyntheticRow> synthetic) =>
+        CoreMessage.Request(name, new
         {
-            var row = waiting[i];
-            if (string.Equals(row.Base, hash, StringComparison.Ordinal))
+            handle = graph.Id,
+            rows = synthetic.Select(row => new
             {
-                hung.Add(new GraphHungRow(placed, row, Place(row)));
-            }
-        }
-
-        waiting.RemoveAll(row => string.Equals(row.Base, hash, StringComparison.Ordinal));
-    }
-
-    private GraphRow Place(GraphSyntheticRow row)
-    {
-        var lane = FreeSlot();
-        var color = row.Kind == GraphSyntheticRowKind.Wip ? NewColor(lane) : StashColor;
-        var topCount = PassingSegments(ref scratchTop, 0);
-        if (row.Base is { } baseHash)
-        {
-            lanes[lane] = new Lane(baseHash, color, Edge.Synthetic, -1);
-        }
-
-        TrimFreeSlots();
-        var bottomCount = PassingSegments(ref scratchBottom, 0);
-        return MakeRow(
-            GraphNode.Synthetic(row), lane, color, scratchTop.AsSpan(0, topCount), scratchBottom.AsSpan(0, bottomCount));
-    }
-
-    private GraphRow Place(Commit commit, CancellationToken ct)
-    {
-        var hash = commit.Hash;
-        // Lanes waiting for this commit end at its node; the node continues the best of them.
-        var node = -1;
-        var best = Edge.FirstParent;
-        for (var index = 0; index < laneCount; index++)
-        {
-            var lane = lanes[index];
-            if (lane.WaitingFor is null || !string.Equals(lane.WaitingFor, hash, StringComparison.Ordinal))
-            {
-                continue;
-            }
-
-            // Among the lines of synthetic rows, this worktree's WIP's (colored) wins over a grey one's.
-            if (node < 0 || lane.Edge < best || (lane.Edge == best && lanes[node].Color == StashColor))
-            {
-                node = index;
-                best = lane.Edge;
-            }
-        }
-
-        // A pinned tip moves to its reserved lane, unless it continues a lane further left (another pin's).
-        var pin = reserved > 0 && pins.Remove(hash, out var pinLane) ? pinLane : -1;
-        // The color of the lane the node continues; a tip, or a commit only grey rows hang from, gets its own.
-        var continued = node >= 0 && lanes[node].Color != StashColor ? lanes[node].Color : -1;
-        if (node < 0 && pin < 0)
-        {
-            node = FreeSlot();
-        }
-
-        if (pin >= 0 && (node < 0 || pin < node))
-        {
-            node = pin;
-            if (laneCount <= pin)
-            {
-                Grow(pin + 1);
-            }
-        }
-
-        var color = coloring == Coloring.Column ? NewColor(node) : continued >= 0 ? continued : NewColor(node);
-        var topCount = 0;
-        for (var index = 0; index < laneCount; index++)
-        {
-            var lane = lanes[index];
-            if (lane.WaitingFor is null)
-            {
-                continue;
-            }
-
-            var dashed = lane.Edge == Edge.Synthetic;
-            if (string.Equals(lane.WaitingFor, hash, StringComparison.Ordinal))
-            {
-                var shape = index == node ? GraphSegmentShape.Straight : GraphSegmentShape.BendIn;
-                Add(ref scratchTop, ref topCount, new GraphSegment(shape, index, node, lane.Color, dashed, lane.Owner));
-                lanes[index] = default;
-            }
-            else
-            {
-                Add(ref scratchTop, ref topCount,
-                    new GraphSegment(GraphSegmentShape.Straight, index, index, lane.Color, dashed, lane.Owner));
-            }
-        }
-
-        // The first parent continues the node's lane; the others join a lane already waiting for them, or open one.
-        var parents = commit.Parents;
-        var outgoingCount = 0;
-        var openedCount = 0;
-        var owner = placed;
-        if (parents.Count > 0)
-        {
-            lanes[node] = new Lane(parents[0], color, Edge.FirstParent, owner);
-        }
-
-        // A wide merge: a parent seen once, and the lane each hash is waiting in (the leftmost, as the scan finds it).
-        // Lanes the loop opens wait for parents already seen, so the map stays right through the loop.
-        HashSet<string>? seen = null;
-        Dictionary<string, int>? waitingIn = null;
-        if (parents.Count > SmallMerge)
-        {
-            seen = new HashSet<string>(StringComparer.Ordinal) { parents[0] };
-            waitingIn = new Dictionary<string, int>(StringComparer.Ordinal);
-            for (var index = 0; index < laneCount; index++)
-            {
-                var lane = lanes[index];
-                if (lane.WaitingFor is not null && lane.Edge != Edge.Synthetic)
+                kind = row.Kind switch
                 {
-                    waitingIn.TryAdd(lane.WaitingFor, index);
-                }
-            }
-        }
+                    GraphSyntheticRowKind.Wip => "wip",
+                    GraphSyntheticRowKind.Stash => "stash",
+                    _ => "worktree_wip",
+                },
+                @base = row.Base,
+            }),
+        }).Json;
 
-        for (var p = 1; p < parents.Count; p++)
-        {
-            if ((p & 0x3FF) == 0)
-            {
-                ct.ThrowIfCancellationRequested();
-            }
+    private delegate void Reader(CoreView reply);
 
-            var parent = parents[p];
-            if (seen is null ? IsRepeated(parents, p) : !seen.Add(parent))
-            {
-                continue;
-            }
-
-            var target = -1;
-            if (waitingIn is not null)
-            {
-                target = waitingIn.GetValueOrDefault(parent, -1);
-            }
-            else
-            {
-                for (var index = 0; index < laneCount; index++)
-                {
-                    var lane = lanes[index];
-                    if (lane.WaitingFor is not null && lane.Edge != Edge.Synthetic
-                        && string.Equals(lane.WaitingFor, parent, StringComparison.Ordinal))
-                    {
-                        target = index;
-                        break;
-                    }
-                }
-            }
-
-            if (target < 0)
-            {
-                // Slots fill left to right in the loop, so a wide merge looks right of the last one it opened.
-                target = FreeSlot(waitingIn is not null && openedCount > 0 ? opened[openedCount - 1] + 1 : reserved);
-                lanes[target] = new Lane(parent, NewColor(target), Edge.MergeParent, owner);
-                if (openedCount == opened.Length)
-                {
-                    Array.Resize(ref opened, opened.Length * 2);
-                }
-
-                opened[openedCount++] = target;
-            }
-
-            Add(ref outgoing, ref outgoingCount,
-                new GraphSegment(GraphSegmentShape.BendOut, node, target, lanes[target].Color, false, owner));
-        }
-
-        TrimFreeSlots();
-
-        var bottomCount = PassingSegments(ref scratchBottom, openedCount);
-        for (var i = 0; i < outgoingCount; i++)
-        {
-            Add(ref scratchBottom, ref bottomCount, outgoing[i]);
-        }
-
-        return MakeRow(
-            GraphNode.Commit(hash, commit.IsMerge), node, color, scratchTop.AsSpan(0, topCount),
-            scratchBottom.AsSpan(0, bottomCount));
-    }
-
-    /// <summary><paramref name="parents"/>[<paramref name="at"/>] is also listed before it (a parent counts once).</summary>
-    private static bool IsRepeated(IReadOnlyList<string> parents, int at)
+    /// <summary>Runs a request on <see cref="graph"/>.</summary>
+    private void Call(ReadOnlySpan<byte> request, ReadOnlySpan<byte> bytes, Reader read)
     {
-        var parent = parents[at];
-        for (var i = 0; i < at; i++)
+        try
         {
-            if (string.Equals(parents[i], parent, StringComparison.Ordinal))
+            NativeCore.Call(request, bytes, reply =>
             {
+                read(reply);
                 return true;
-            }
+            });
+        }
+        catch (CoreException error) when (error.Kind == "graph_too_wide")
+        {
+            throw new GraphTooWideException(
+                CoreMessage.Decode<TooWideError>(Encoding.UTF8.GetBytes(error.Json)).Fields.Lanes);
         }
 
-        return false;
+        GC.KeepAlive(graph);
+    }
+
+    private sealed record TooWideError(TooWideFields Fields);
+
+    private sealed record TooWideFields(int Lanes);
+
+    /// <summary><c>ROW</c> of histq_core.h.</summary>
+    private readonly record struct PackedRow(
+        int Lane, int Width, int Color, int Reserved, int TopStart, int TopCount, int BottomStart, int BottomCount)
+    {
+        public const int Size = 32;
+    }
+
+    /// <summary><c>PLACED</c> of histq_core.h.</summary>
+    private readonly record struct PackedPlaced(int List, int Number, int Above, int IsAtTop, PackedRow Row)
+    {
+        public const int Size = 48;
+    }
+
+    /// <summary><c>hc_log_segment</c>, whose shapes have the numbers of <see cref="GraphSegmentShape"/>.</summary>
+    private readonly record struct PackedSegment(
+        int From, int To, int Owner, byte Color, GraphSegmentShape Shape, byte Dashed, byte Reserved)
+    {
+        public const int Size = 16;
     }
 
     /// <summary>
-    /// Writes a straight segment for every open lane, except the first <paramref name="skipped"/> of
-    /// <see cref="opened"/>, into <paramref name="buffer"/>; returns how many.
+    /// Reads <c>ROWS</c> of histq_core.h into <paramref name="rows"/>, whose row <c>i</c> has the node
+    /// <paramref name="nodeAt"/><c>(i)</c>, and moves the hung rows from <see cref="waiting"/> to <see cref="hung"/>.
     /// </summary>
-    private int PassingSegments(ref GraphSegment[] buffer, int skipped)
+    private void Read(CoreView reply, Span<GraphRow> rows, Func<int, GraphNode> nodeAt)
     {
-        if (skipped > 0 && isOpened.Length < laneCount)
+        const int header = 16;
+        var halves = new Halves(reply, lastBottom);
+        // A hung row stands right above its base, so its halves are read (and shared) in that place.
+        var hungAt = header + (rows.Length * PackedRow.Size);
+        var hungEnd = hungAt + (reply.Read<int>(4) * PackedPlaced.Size);
+        HashSet<string>? bases = null;
+        for (var i = 0; i < rows.Length; i++)
         {
-            Array.Resize(ref isOpened, Math.Max(laneCount, isOpened.Length * 2));
-        }
-
-        for (var i = 0; i < skipped; i++)
-        {
-            isOpened[opened[i]] = true;
-        }
-
-        var count = 0;
-        for (var index = 0; index < laneCount; index++)
-        {
-            var lane = lanes[index];
-            if (lane.WaitingFor is null || (skipped > 0 && isOpened[index]))
+            for (; hungAt < hungEnd; hungAt += PackedPlaced.Size)
             {
-                continue;
+                var row = reply.Read<PackedPlaced>(hungAt);
+                if (row.Above != placed + i)
+                {
+                    break;
+                }
+
+                var synthetic = allHung[row.Number];
+                hung.Add(new GraphHungRow(row.Above, synthetic, halves.Row(row.Row, GraphNode.Synthetic(synthetic))));
+                (bases ??= new HashSet<string>(StringComparer.Ordinal)).Add(synthetic.Base!);
             }
 
-            Add(ref buffer, ref count, new GraphSegment(
-                GraphSegmentShape.Straight, index, index, lane.Color, lane.Edge == Edge.Synthetic, lane.Owner));
+            rows[i] = halves.Row(reply.Read<PackedRow>(header + (i * PackedRow.Size)), nodeAt(i));
         }
 
-        for (var i = 0; i < skipped; i++)
+        if (bases is not null)
         {
-            isOpened[opened[i]] = false;
+            // All that wait for a commit are laid out with it.
+            waiting.RemoveAll(row => row.Base is { } baseHash && bases.Contains(baseHash));
         }
 
-        return count;
+        lastBottom = halves.Last;
     }
 
-    private static void Add(ref GraphSegment[] buffer, ref int count, GraphSegment segment)
+    /// <summary>Makes the rows of one reply, with one array for halves that are the same range of it.</summary>
+    private ref struct Halves(CoreView reply, GraphSegment[] last)
     {
-        if (count == buffer.Length)
+        private readonly CoreView _reply = reply;
+
+        /// <summary>Where <see cref="Last"/> starts; -1 for that of an earlier reply.</summary>
+        private int _start = -1;
+
+        /// <summary>The half read last.</summary>
+        public GraphSegment[] Last { get; private set; } = last;
+
+        public GraphRow Row(in PackedRow row, GraphNode node)
         {
-            Array.Resize(ref buffer, buffer.Length * 2);
+            var top = Half(row.TopStart, row.TopCount);
+            var bottom = Half(row.BottomStart, row.BottomCount);
+            return new GraphRow(
+                node, row.Lane, row.Color, ImmutableCollectionsMarshal.AsImmutableArray(top),
+                ImmutableCollectionsMarshal.AsImmutableArray(bottom), row.Width);
         }
 
-        buffer[count++] = segment;
-    }
-
-    private GraphRow MakeRow(
-        GraphNode node, int lane, int color, ReadOnlySpan<GraphSegment> top, ReadOnlySpan<GraphSegment> bottom)
-    {
-        // On a straight stretch both halves equal the last row's bottom: keep one buffer for all of them.
-        var topArray = top.SequenceEqual(lastBottom) ? lastBottom : top.ToArray();
-        var bottomArray = bottom.SequenceEqual(topArray) ? topArray : bottom.ToArray();
-        lastBottom = bottomArray;
-        var highest = lane;
-        foreach (var segment in topArray)
+        private GraphSegment[] Half(int start, int count)
         {
-            highest = Math.Max(highest, Math.Max(segment.From, segment.To));
-        }
-
-        foreach (var segment in bottomArray)
-        {
-            highest = Math.Max(highest, Math.Max(segment.From, segment.To));
-        }
-
-        return new GraphRow(
-            node, lane, color, ImmutableCollectionsMarshal.AsImmutableArray(topArray),
-            ImmutableCollectionsMarshal.AsImmutableArray(bottomArray), highest + 1);
-    }
-
-    /// <summary>
-    /// The leftmost free slot right of the reserved lanes, growing the lane list when none is free. The slot stays
-    /// free until set. <paramref name="from"/> skips slots known to be taken.
-    /// </summary>
-    private int FreeSlot(int from = 0)
-    {
-        if (laneCount < reserved)
-        {
-            Grow(reserved);
-        }
-
-        for (var index = Math.Max(from, reserved); index < laneCount; index++)
-        {
-            if (lanes[index].WaitingFor is null)
+            if (start == _start && count == Last.Length)
             {
-                return index;
+                return Last;
             }
+
+            GraphSegment[] segments = count == 0 ? [] : new GraphSegment[count];
+            for (var i = 0; i < count; i++)
+            {
+                var segment = _reply.Read<PackedSegment>(start + (i * PackedSegment.Size));
+                segments[i] = new GraphSegment(
+                    segment.Shape, segment.From, segment.To, segment.Color, segment.Dashed != 0, segment.Owner);
+            }
+
+            // The core cannot tell that a reply goes on with the half the one before ended with.
+            if (_start >= 0 || !segments.AsSpan().SequenceEqual(Last))
+            {
+                Last = segments;
+            }
+
+            _start = start;
+            return Last;
         }
-
-        Grow(laneCount + 1);
-        return laneCount - 1;
-    }
-
-    /// <summary>Opens free slots up to <paramref name="count"/>.</summary>
-    private void Grow(int count)
-    {
-        if (count > MaxLanes)
-        {
-            throw new GraphTooWideException(count);
-        }
-
-        if (lanes.Length < count)
-        {
-            Array.Resize(ref lanes, Math.Max(count, lanes.Length * 2));
-        }
-
-        Array.Clear(lanes, laneCount, count - laneCount);
-        laneCount = count;
-    }
-
-    private void TrimFreeSlots()
-    {
-        while (laneCount > 0 && lanes[laneCount - 1].WaitingFor is null)
-        {
-            laneCount--;
-        }
-    }
-
-    /// <summary>A new line's color in column <paramref name="lane"/>: the column's, or the next in turn.</summary>
-    private int NewColor(int lane)
-    {
-        if (coloring != Coloring.Branch)
-        {
-            return lane % coloring.ColorCount;
-        }
-
-        var color = nextColor;
-        nextColor = (nextColor + 1) % coloring.ColorCount;
-        return color;
     }
 }
 

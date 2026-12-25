@@ -24,7 +24,7 @@ use crate::process::{Git, no_handle};
 use crate::text::{Reader, Rules, bad_bytes, too_large};
 use crate::{Error, Message, Op, from_handle, lock, new_handle};
 
-fn store(handle: u64) -> Result<Arc<LogStore>, Error> {
+pub(crate) fn store(handle: u64) -> Result<Arc<LogStore>, Error> {
     from_handle(handle).ok_or_else(no_handle)
 }
 
@@ -388,7 +388,7 @@ impl LayOut {
 // MARK: - Packing
 
 /// A reply that is nothing but numbers.
-fn packed<const N: usize>(numbers: impl ExactSizeIterator<Item = [u8; N]>) -> Message {
+pub(crate) fn packed<const N: usize>(numbers: impl ExactSizeIterator<Item = [u8; N]>) -> Message {
     let mut bytes = Vec::with_capacity(numbers.len() * N);
     for number in numbers {
         bytes.extend_from_slice(&number);
@@ -825,8 +825,8 @@ fn with_graph<T>(
 }
 
 #[derive(Serialize)]
-struct NewHandle {
-    handle: u64,
+pub(crate) struct NewHandle {
+    pub handle: u64,
 }
 
 fn new_graph(layout: Layout) -> Message {

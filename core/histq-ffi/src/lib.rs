@@ -9,6 +9,7 @@
 mod log;
 mod model;
 mod process;
+mod search;
 mod text;
 
 use std::any::Any;
@@ -544,6 +545,14 @@ enum CallRequest<'a> {
     GraphFirstParents(log::FirstParents),
     #[serde(rename = "graph.places")]
     GraphPlaces(log::Places),
+    #[serde(rename = "search.new")]
+    SearchNew(search::NewSearch),
+    #[serde(rename = "search.add")]
+    SearchAdd { handle: u64 },
+    #[serde(rename = "search.add_log")]
+    SearchAddLog(search::AddLog),
+    #[serde(rename = "search.find", borrow)]
+    SearchFind(search::FindCommits<'a>),
     #[serde(rename = "git.classify", borrow)]
     GitClassify(process::Classify<'a>),
     #[serde(rename = "lane.new")]
@@ -584,6 +593,8 @@ enum CallRequest<'a> {
     FuzzyScore(text::Score<'a>),
     #[serde(rename = "fuzzy.keywords", borrow)]
     FuzzyKeywords(text::Keywords<'a>),
+    #[serde(rename = "text.fold", borrow)]
+    TextFold(text::Fold<'a>),
     #[serde(rename = "tabs.normalized")]
     TabsNormalized {},
     #[serde(rename = "tabs.segments")]
@@ -646,6 +657,10 @@ fn run_call_on(json: &[u8], bytes: &[u8]) -> Result<Message, Error> {
         CallRequest::GraphLaneLine(request) => request.run(bytes),
         CallRequest::GraphFirstParents(request) => request.run(),
         CallRequest::GraphPlaces(request) => request.run(bytes),
+        CallRequest::SearchNew(request) => Ok(request.run()),
+        CallRequest::SearchAdd { handle } => search::add(handle, bytes),
+        CallRequest::SearchAddLog(request) => request.run(),
+        CallRequest::SearchFind(request) => request.run(),
         CallRequest::GitClassify(request) => Ok(request.run()),
         CallRequest::LaneNew {} => Ok(process::new_lane()),
         CallRequest::LaneEnter(request) => request.run(),
@@ -667,6 +682,7 @@ fn run_call_on(json: &[u8], bytes: &[u8]) -> Result<Message, Error> {
         CallRequest::FuzzyRank(request) => request.run(bytes),
         CallRequest::FuzzyScore(request) => Ok(request.run()),
         CallRequest::FuzzyKeywords(request) => Ok(request.run()),
+        CallRequest::TextFold(request) => Ok(request.run()),
         CallRequest::TabsNormalized {} => model::normalized(bytes),
         CallRequest::TabsSegments {} => model::segments(bytes),
         CallRequest::TabsDestinations {} => model::destinations(bytes),

@@ -377,6 +377,17 @@ internal readonly unsafe ref struct CoreView(NativeCore.HcMessage* message)
     public T[] Array<T>(int offset, int count)
         where T : unmanaged =>
         MemoryMarshal.Cast<byte, T>(Bytes.Slice(offset, checked(count * sizeof(T)))).ToArray();
+
+    /// <summary>The same for a reply whose byte section is nothing but these elements.</summary>
+    public T[] Array<T>()
+        where T : unmanaged => Array<T>(0, Bytes.Length / sizeof(T));
+
+    /// <summary>The number or record at <paramref name="offset"/> of the byte section, which may lie unaligned.</summary>
+    public T Read<T>(int offset)
+        where T : unmanaged => MemoryMarshal.Read<T>(Bytes[offset..]);
+
+    /// <summary>The UTF-8 text of <paramref name="count"/> bytes at <paramref name="offset"/>.</summary>
+    public string Text(int offset, int count) => Encoding.UTF8.GetString(Bytes.Slice(offset, count));
 }
 
 /// <summary>A message with its own memory: a request, or a copy of what the core sent.</summary>

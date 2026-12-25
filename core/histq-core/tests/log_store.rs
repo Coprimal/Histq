@@ -1,14 +1,15 @@
-//! Reads real and scripted logs through `LogStore`.
-#![cfg(unix)]
+//! Reads real and scripted logs through `LogStore`. On Windows only the reloads run: the scripts are for a shell.
+#![cfg_attr(windows, allow(dead_code, unused_imports))]
 
 use std::ffi::OsString;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use std::{env, fs, panic, process, thread};
 
+use histq_core::TextRules;
 use histq_core::base::ids::Oid;
+use histq_core::commit_search::CommitSearch;
 use histq_core::graph::{
     GraphSegment, LaneColoring, LayoutError, SegmentShape, SyntheticKind, SyntheticRow,
 };
@@ -39,7 +40,6 @@ impl Drop for TempFolder {
 /// The environment of `Support/Fixtures.swift`: no user or system config, no prompts, no signing.
 fn hermetic_environment(home: &Path) -> Vec<(OsString, OsString)> {
     let mut env: Vec<(OsString, OsString)> = [
-        ("PATH", "/usr/bin:/bin:/usr/sbin:/sbin"),
         ("GIT_CONFIG_GLOBAL", "/dev/null"),
         ("GIT_CONFIG_NOSYSTEM", "1"),
         ("GIT_TERMINAL_PROMPT", "0"),
@@ -53,11 +53,26 @@ fn hermetic_environment(home: &Path) -> Vec<(OsString, OsString)> {
     .map(|(name, value)| (name.into(), value.into()))
     .into();
     env.push(("HOME".into(), home.into()));
+    if cfg!(windows) {
+        env.extend(["PATH", "SystemRoot"].map(|name| (name.into(), env::var_os(name).unwrap())));
+    } else {
+        env.push(("PATH".into(), "/usr/bin:/bin:/usr/sbin:/sbin".into()));
+    }
     env
 }
 
+/// The git on the PATH on Windows.
+fn git_program() -> PathBuf {
+    if cfg!(unix) {
+        return "/usr/bin/git".into();
+    }
+    let path = env::var_os("PATH").unwrap();
+    let mut gits = env::split_paths(&path).map(|folder| folder.join("git.exe"));
+    gits.find(|git| git.is_file()).expect("git on the PATH")
+}
+
 fn git(repo: &Path, home: &Path) -> GitCommand {
-    let mut git = GitCommand::new("/usr/bin/git", repo, StopMode::KillTree);
+    let mut git = GitCommand::new(git_program(), repo, StopMode::KillTree);
     git.env = hermetic_environment(home);
     git
 }
@@ -131,6 +146,7 @@ fn rows_json(store: &LogStore, count: usize) -> Vec<String> {
 /// `graph-rows.json` was written by a throwaway Swift program: `LogReader.pages` and `GraphLayout` of `HistqCore`, over
 /// the `graph` repo of `scripts/make-fixtures.sh` in this environment, one row per line.
 #[test]
+#[cfg(unix)]
 fn rows_equal_the_swift_rows_of_the_graph_fixture() {
     let folder = TempFolder::new("graph-rows");
     let crate_root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -209,6 +225,7 @@ fn wait_for(file: &Path) -> String {
 /// The scripted git waits until the test has seen the first page, so the first version is published while git still
 /// runs, and is read during the whole rest of the log.
 #[test]
+#[cfg(unix)]
 fn a_version_does_not_change_while_a_later_one_is_built() {
     const COMMITS: usize = 30_000;
     let folder = TempFolder::new("versions");
@@ -290,6 +307,7 @@ fn read_subjects(repo: &Path, home: &Path) -> Vec<(String, String)> {
 
 /// The environment here sets no `i18n.logOutputEncoding`, so only the log's own arguments can keep the repo's out.
 #[test]
+#[cfg(unix)]
 fn a_repos_output_encoding_puts_no_nul_into_the_records() {
     let folder = TempFolder::new("encoding");
     let (repo, hash) = signed_repo(&folder);
@@ -303,7 +321,9 @@ fn a_repos_output_encoding_puts_no_nul_into_the_records() {
 
 /// As above, for `log.showSignature`: git would run the repo's own `gpg.program`.
 #[test]
+#[cfg(unix)]
 fn a_repos_signature_program_does_not_run() {
+    use std::os::unix::fs::PermissionsExt;
     let folder = TempFolder::new("signature");
     let (repo, hash) = signed_repo(&folder);
     let (program, marker) = (folder.0.join("evil"), folder.0.join("marker"));
@@ -345,6 +365,7 @@ fn a_repos_signature_program_does_not_run() {
 }
 
 #[test]
+#[cfg(unix)]
 fn a_hosts_first_page_can_have_any_size() {
     let folder = TempFolder::new("read-commits");
     for (first_rows, expected) in [
@@ -431,6 +452,7 @@ fn full_input() -> LayoutInput {
 }
 
 #[test]
+#[cfg(unix)]
 fn a_layout_of_old_commits_equals_a_read_with_the_same_input() {
     let folder = TempFolder::new("lay-out");
     let query = query(LogOrder::Date);
@@ -469,6 +491,7 @@ fn a_layout_of_old_commits_equals_a_read_with_the_same_input() {
 
 /// A line to a base that never comes would run through the whole graph.
 #[test]
+#[cfg(unix)]
 fn a_top_row_loses_a_base_that_a_complete_log_does_not_have() {
     let folder = TempFolder::new("missing-base");
     let mut wip = input(LaneColoring::Branch);
@@ -490,6 +513,7 @@ fn a_top_row_loses_a_base_that_a_complete_log_does_not_have() {
 
 /// The base may still come, so nothing is known to be missing.
 #[test]
+#[cfg(unix)]
 fn a_first_page_keeps_the_rows_whose_base_may_come() {
     let folder = TempFolder::new("first-page");
     let seen = folder.0.join("seen");
@@ -517,6 +541,7 @@ fn a_first_page_keeps_the_rows_whose_base_may_come() {
 }
 
 #[test]
+#[cfg(unix)]
 fn a_graph_that_is_too_wide_is_an_error() {
     let folder = TempFolder::new("too-wide");
     let query = query(LogOrder::Date);
@@ -561,6 +586,7 @@ fn read_error(
 
 /// Git writes far more than a pipe holds before the input comes: it must not wait for it.
 #[test]
+#[cfg(unix)]
 fn git_is_read_on_until_the_input_comes() {
     let folder = TempFolder::new("late-input");
     let ended = folder.0.join("ended");
@@ -586,6 +612,7 @@ fn git_is_read_on_until_the_input_comes() {
 }
 
 #[test]
+#[cfg(unix)]
 fn an_error_or_a_cancel_ends_a_read_and_its_git() {
     let folder = TempFolder::new("ended-read");
     let waiting = || scripted(&folder, 1000, "sleep 60 if $i == 600;");
@@ -627,6 +654,7 @@ fn an_error_or_a_cancel_ends_a_read_and_its_git() {
 
 /// The read waits for git's thread, and that git waits for something only the caller does.
 #[test]
+#[cfg(unix)]
 fn a_panic_of_the_caller_ends_a_read_and_its_git() {
     let folder = TempFolder::new("panic");
     let start = Instant::now();
@@ -817,6 +845,7 @@ fn a_reload_that_proves_nothing_gives_none() {
 }
 
 #[test]
+#[cfg(unix)]
 fn a_reload_passes_on_what_stops_it() {
     let folder = TempFolder::new("stopped-reload");
     let (query, layout) = (query(LogOrder::Date), input(LaneColoring::Branch));
@@ -855,6 +884,7 @@ fn record(commit: usize, parent: usize, time: usize) -> String {
 }
 
 #[test]
+#[cfg(unix)]
 fn small_reloads_share_most_chunks_and_make_no_tiny_ones() {
     const COMMITS: usize = 20_000;
     let folder = TempFolder::new("small-reloads");
@@ -925,6 +955,7 @@ fn small_reloads_share_most_chunks_and_make_no_tiny_ones() {
 /// `HISTQ_BIG_FIXTURE=<repo> cargo test --release -p histq-core --test log_store -- --ignored --nocapture`, with
 /// `HISTQ_BIG_RELOAD=<a copy of it with new commits>` for a reload that finds some.
 #[test]
+#[cfg(unix)]
 #[ignore = "a benchmark: needs HISTQ_BIG_FIXTURE and a release build"]
 fn big_fixture_benchmark() {
     let repo = env::var_os("HISTQ_BIG_FIXTURE").expect("HISTQ_BIG_FIXTURE names a repository");
@@ -979,4 +1010,40 @@ fn big_fixture_benchmark() {
         git_time,
         start.elapsed() - git_time
     );
+}
+
+// MARK: - The commit search
+
+#[test]
+#[cfg(unix)]
+fn a_search_of_a_log_equals_one_of_its_commits() {
+    const COUNT: usize = CHUNK_ROWS + 1000;
+    let folder = TempFolder::new("search");
+    let git = scripted(&folder, COUNT, "");
+    let versions = read(git, &query(LogOrder::Date), &input(LaneColoring::Branch));
+    let log = versions.last().unwrap();
+    // The second one ends in the middle of the log.
+    for limit in [None, Some(100_000)] {
+        let mut by_log = CommitSearch::new(TextRules::Canonical, limit);
+        let mut by_commit = CommitSearch::new(TextRules::Canonical, limit);
+        assert_eq!(by_log.add_log(log), limit.is_none());
+        for commit in log.chunks().iter().flat_map(|chunk| chunk.commits()) {
+            by_commit.add(&commit.hash().to_string(), commit.subject(), commit.body());
+        }
+        assert_eq!(by_log.len(), by_commit.len());
+        assert_eq!(by_log.is_truncated(), by_commit.is_truncated());
+        assert_eq!(by_log.len() == COUNT, limit.is_none());
+        let last = by_log.len();
+        let hashes = [1, 0xABCD % COUNT, last, last + 1].map(scripted_hash);
+        let words = ["commit 77", "body", "77 body commit", "321c", "nothing"];
+        for query in words.into_iter().chain(hashes.iter().map(String::as_str)) {
+            assert_eq!(by_log.find(query), by_commit.find(query), "{query}");
+        }
+        assert_eq!(by_log.find("body").len(), last);
+        assert_eq!(by_log.find(&hashes[2]), [last as u32 - 1]);
+        assert!(by_log.find(&hashes[3]).is_empty());
+        // The stashes' rows follow the log.
+        assert_eq!(by_log.add("abc", "WIP on main", ""), limit.is_none());
+        assert_eq!(by_log.find("wip").len(), usize::from(limit.is_none()));
+    }
 }

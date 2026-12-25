@@ -81,9 +81,9 @@ public sealed class NativeCoreTests
         }
     }
 
-    // A stream delivers its items, and a call answers about them.
+    // A stream delivers its items, and a call answers or throws the error of the core.
     [Fact]
-    public async Task StreamDeliversItemsAndACallAnswersAboutThem()
+    public async Task StreamDeliversItemsAndACallAnswers()
     {
         using var copy = await Fixtures.CopyAsync();
         var repo = copy.Repo("graph");

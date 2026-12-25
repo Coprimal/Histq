@@ -1,8 +1,9 @@
-//! The calls on text: syntax colours and the fuzzy ranking. The header has their messages.
+//! The calls on text: syntax colours, the fuzzy ranking and the fold of the commit search. The header has their messages.
 
 use std::borrow::Cow;
 
 use histq_core::TextRules;
+use histq_core::commit_search;
 use histq_core::fuzzy;
 use histq_core::syntax::{Language, OldLines, ScanState, scan_line, scan_text};
 use serde::{Deserialize, Serialize};
@@ -46,6 +47,12 @@ impl<'a> Reader<'a> {
 
     pub fn number(&mut self) -> Result<u32, Error> {
         Ok(u32::from_le_bytes(self.groups(1)?[0]))
+    }
+
+    /// A length and a text.
+    pub fn text(&mut self) -> Result<&'a str, Error> {
+        let length = self.number()?;
+        str::from_utf8(self.take(length as usize)?).map_err(|_| bad_bytes())
     }
 }
 
@@ -246,9 +253,7 @@ impl Rank<'_> {
         while !bytes.0.is_empty() {
             let count = bytes.number()?;
             for _ in 0..count {
-                let length = bytes.number()?;
-                let text = str::from_utf8(bytes.take(length as usize)?);
-                texts.push(text.map_err(|_| bad_bytes())?);
+                texts.push(bytes.text()?);
             }
             counts.push(count as usize);
         }
@@ -311,5 +316,27 @@ impl Keywords<'_> {
     pub fn run(&self) -> Message {
         let keywords = fuzzy::keywords(&self.query, self.rules.into());
         Message::new(&FoundKeywords { keywords }, Vec::new())
+    }
+}
+
+// MARK: - Folding
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Fold<'a> {
+    #[serde(borrow)]
+    text: Text<'a>,
+    rules: Rules,
+}
+
+#[derive(Serialize)]
+struct Folded {
+    text: String,
+}
+
+impl Fold<'_> {
+    pub fn run(&self) -> Message {
+        let text = commit_search::fold(&self.text, self.rules.into());
+        Message::new(&Folded { text }, Vec::new())
     }
 }
