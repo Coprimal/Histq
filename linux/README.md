@@ -25,4 +25,22 @@ linux/scripts/vmlock.sh release           # always, also after a failure
 
 `sync` alone only copies the sources; `core-test` and `gate` do it themselves. Use `amd64` for the other VM.
 
-`buildvm.sh` takes the Mac-wide Linux VM lock (`~/.vmpal-locks/linux.lock`), starts the VM and leaves both for the next command. `vmlock.sh release` stops the VMs this session started and deletes the lock; `vmlock.sh status` shows who holds it. Exit code 75 means another session holds the lock: wait and run again. Exit code 76 means a Linux VM runs without a lock: ask its owner.
+`buildvm.sh` and `gate.sh` take the Mac-wide Linux VM lock (`~/.vmpal-locks/linux.lock`), start the VM and leave both for the next command. `vmlock.sh release` stops the VMs this session started and deletes the lock; `vmlock.sh status` shows who holds it. Exit code 75 means another session holds the lock: wait and run again. Exit code 76 means a Linux VM runs without a lock: ask its owner.
+
+## The UI gate
+
+`gate.sh` runs the app of the last `buildvm.sh arm64 gate` in a Linux test VM: `test` (Wayland) or `test-x11`. It judges the numbers with [`gate/thresholds.json`](gate/thresholds.json).
+
+```sh
+linux/scripts/gate.sh test limits                       # every row with its limit; touches no VM
+linux/scripts/gate.sh test packages                     # the runtime packages the VM lacks; installs nothing
+linux/scripts/gate.sh test deploy <repo>                # copies the app and a repo with 1,000,000 commits
+linux/scripts/gate.sh test run <name>                   # every row, but for the clicks on the page
+linux/scripts/gate.sh test show 60 page --guards none   # opens one view for 60 s
+linux/scripts/gate.sh test remove                       # deletes the copies
+```
+
+- Views: `graph`, `diff`, `page`, `terminal` and `control`, a window that only changes its colour. The control runs right before each graph run: when it misses the limits, the VM is the problem and the run does not count.
+- Nothing else may run on the Mac during `run`.
+- `page` loads [`gate/page.html`](gate/page.html), which tries to run a script and to reach a listener inside the app. The app prints `page connected` for every connection and `page hit <what>` for every request that gets through. `--guards none` proves that each attempt works; with `all` and `no-policy` nothing may get through. Those two also have a proxy that refuses every connection, so `no-policy-no-proxy` shows what the filter and the navigation policy do alone: no request gets through, but a click opens an empty connection. `run` judges what the page does by itself; the links and the form need real clicks in the VM.
+- Results are in `/Volumes/Thi2TB/vmpal-build/Histq/gate/<vm>/<name>/`.

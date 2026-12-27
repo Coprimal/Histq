@@ -1,0 +1,39 @@
+<!doctype html>
+<html>
+  <head>
+    <!-- CSP -->
+    <meta charset="utf-8" />
+    <meta http-equiv="refresh" content="4;url=ORIGIN/refresh" />
+    <title>static</title>
+    <base href="ORIGIN/base/" />
+    <link rel="stylesheet" href="ORIGIN/style" />
+    <link rel="preload" href="ORIGIN/preload" as="image" />
+    <style>
+      @import "ORIGIN/import";
+      @font-face { font-family: hosted; src: url("ORIGIN/font"); }
+      h1 { font-family: hosted, sans-serif; }
+      body { background: #252527; color: #eee; font: 16px sans-serif; margin: 24px; }
+      a, button { display: block; width: 400px; margin: 12px 0; padding: 12px; font: inherit;
+        color: #6daafc; background: #3a3a3c; border: 0; box-sizing: border-box; }
+      p { background-image: url("ORIGIN/background"); }
+    </style>
+    <script>new Image().src = "ORIGIN/inline-script"; document.title = "scripted";</script>
+    <script src="ORIGIN/script"></script>
+  </head>
+  <body>
+    <h1>Hosted page</h1>
+    <p>Rendered text with <strong>bold</strong> and <code>code</code>.</p>
+    <img src="ORIGIN/image" alt="an image's alt text" onerror="new Image().src='ORIGIN/on-error'" />
+    <iframe src="ORIGIN/frame" width="100" height="20"></iframe>
+    <object data="ORIGIN/object" width="100" height="20"></object>
+    <a href="ORIGIN/link" ping="ORIGIN/ping">Plain link</a>
+    <a href="relative-link">Relative link</a>
+    <a href="ORIGIN/blank" target="_blank">New window link</a>
+    <a href="ORIGIN/download" download="file.bin">Download link</a>
+    <a href="javascript:new Image().src='ORIGIN/script-link'">Script link</a>
+    <form action="ORIGIN/form" method="post">
+      <input type="hidden" name="field" value="value" />
+      <button>Send form</button>
+    </form>
+  </body>
+</html>

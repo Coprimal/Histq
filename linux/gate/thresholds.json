@@ -1,0 +1,12 @@
+{
+  "commits": 1000000,
+  "runs": 3,
+  "seconds": 10,
+  "wheelSteps": 200,
+  "drawnFrames": 0.9,
+  "presentedFrames": 0.9,
+  "intervalMs": { "median": 17.5, "p95": 33.4, "max": 100 },
+  "drawP95Ms": 8,
+  "wholeDrawP95Ms": 8,
+  "wholeDrawCountsWhenControlP95Ms": 1
+}
