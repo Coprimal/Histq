@@ -194,28 +194,19 @@ fn check(result: i32) -> io::Result<()> {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-pub fn spawn(command: &GitCommand) -> io::Result<Spawned> {
-    use std::os::unix::process::CommandExt;
-    super::std_spawn(
-        command,
-        |std| {
-            std.process_group(0);
-        },
-        |child| Process {
-            pid: child.id().cast_signed(),
-        },
-    )
-}
-
 /// `std` leaks every descriptor of the app that is not close-on-exec into git, and from there into long-lived ssh
-/// masters. `POSIX_SPAWN_CLOEXEC_DEFAULT` lets only the three standard streams through.
-#[cfg(target_os = "macos")]
+/// masters. Here only the three standard streams get through.
 pub fn spawn(command: &GitCommand) -> io::Result<Spawned> {
     use std::ffi::CString;
     use std::os::fd::OwnedFd;
     use std::os::unix::ffi::OsStrExt;
     use std::ptr::null_mut;
+
+    #[cfg(target_os = "macos")]
+    const CLOSE_OTHERS: libc::c_int = libc::POSIX_SPAWN_CLOEXEC_DEFAULT;
+    /// A file action does it there.
+    #[cfg(not(target_os = "macos"))]
+    const CLOSE_OTHERS: libc::c_int = 0;
 
     /// posix_spawn's functions return the error instead of setting errno.
     fn ok(error: i32) -> io::Result<()> {
@@ -229,14 +220,14 @@ pub fn spawn(command: &GitCommand) -> io::Result<Spawned> {
     struct Attributes(libc::posix_spawnattr_t);
     impl Drop for Attributes {
         fn drop(&mut self) {
-            // SAFETY: a valid place; the call refuses a value that is still null.
+            // SAFETY: a valid place; the call does nothing to a value that is still zero.
             unsafe { libc::posix_spawnattr_destroy(&raw mut self.0) };
         }
     }
     struct Actions(libc::posix_spawn_file_actions_t);
     impl Drop for Actions {
         fn drop(&mut self) {
-            // SAFETY: a valid place; the call refuses a value that is still null.
+            // SAFETY: a valid place; the call does nothing to a value that is still zero.
             unsafe { libc::posix_spawn_file_actions_destroy(&raw mut self.0) };
         }
     }
@@ -276,10 +267,12 @@ pub fn spawn(command: &GitCommand) -> io::Result<Spawned> {
     let (our_stderr, stderr) = pipes.stderr.unzip();
     let stderr = stderr.map(|pipe| above_streams(pipe.into())).transpose()?;
 
-    let mut actions = Actions(null_mut());
+    // SAFETY: a pointer or a plain struct, for which zero is a valid value.
+    let mut actions = Actions(unsafe { std::mem::zeroed() });
     // SAFETY: a valid place for the new value.
     ok(unsafe { libc::posix_spawn_file_actions_init(&raw mut actions.0) })?;
-    let mut attributes = Attributes(null_mut());
+    // SAFETY: as above.
+    let mut attributes = Attributes(unsafe { std::mem::zeroed() });
     // SAFETY: a valid place for the new value.
     ok(unsafe { libc::posix_spawnattr_init(&raw mut attributes.0) })?;
     let mut pid = 0;
@@ -310,6 +303,8 @@ pub fn spawn(command: &GitCommand) -> io::Result<Spawned> {
             actions,
             cwd.as_ptr(),
         ))?;
+        #[cfg(not(target_os = "macos"))]
+        ok(libc::posix_spawn_file_actions_addclosefrom_np(actions, 3))?;
 
         // The app may ignore or block signals; git starts with neither.
         let attributes = &raw mut attributes.0;
@@ -325,7 +320,7 @@ pub fn spawn(command: &GitCommand) -> io::Result<Spawned> {
             &raw const signals,
         ))?;
         ok(libc::posix_spawnattr_setpgroup(attributes, 0))?;
-        let flags = libc::POSIX_SPAWN_CLOEXEC_DEFAULT
+        let flags = CLOSE_OTHERS
             | libc::POSIX_SPAWN_SETPGROUP
             | libc::POSIX_SPAWN_SETSIGDEF
             | libc::POSIX_SPAWN_SETSIGMASK;

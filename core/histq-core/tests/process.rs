@@ -222,7 +222,7 @@ fn a_child_that_holds_the_pipes_does_not_hold_the_command() {
 }
 
 #[test]
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 fn git_does_not_inherit_open_descriptors() {
     // `open` without O_CLOEXEC: what a host's C library may hold open.
     // SAFETY: a valid C string.

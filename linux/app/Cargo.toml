@@ -1,0 +1,17 @@
+[package]
+name = "histq"
+description = "Histq for Linux."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# The features name the versions of Ubuntu 24.04, the oldest supported system.
+[dependencies]
+adw = { package = "libadwaita", version = "0.9.2", features = ["v1_5"] }
+futures-channel = "0.3.34"
+gtk = { package = "gtk4", version = "0.11.5", features = ["v4_14"] }
+histq-core = { path = "../../core/histq-core" }
+serde_json = "1.0.157"
+vte = { package = "vte4", version = "0.10.0", features = ["v0_76"] }
+webkit = { package = "webkit6", version = "0.6.1", features = ["v2_44"] }

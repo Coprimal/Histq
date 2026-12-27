@@ -1,6 +1,9 @@
 //! Reads real and scripted logs through `LogStore`. On Windows only the reloads run: the scripts are for a shell.
 #![cfg_attr(windows, allow(dead_code, unused_imports))]
 
+#[cfg(unix)]
+mod script;
+
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -154,6 +157,7 @@ fn rows_equal_the_swift_rows_of_the_graph_fixture() {
     let output = process::Command::new("/bin/bash")
         .arg(crate_root.join("../../scripts/make-fixtures.sh"))
         .arg(folder.0.join("fx"))
+        .arg("--portable")
         .env_clear()
         .envs(hermetic_environment(&folder.0))
         .output()
@@ -324,13 +328,10 @@ fn a_repos_output_encoding_puts_no_nul_into_the_records() {
 #[test]
 #[cfg(unix)]
 fn a_repos_signature_program_does_not_run() {
-    use std::os::unix::fs::PermissionsExt;
     let folder = TempFolder::new("signature");
     let (repo, hash) = signed_repo(&folder);
     let (program, marker) = (folder.0.join("evil"), folder.0.join("marker"));
-    let script = format!("#!/bin/sh\ntouch '{}'\n", marker.display());
-    fs::write(&program, script).unwrap();
-    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    script::write(&program, &format!("touch '{}'", marker.display()));
     for (name, value) in [
         ("log.showSignature", "true"),
         ("gpg.program", program.to_str().unwrap()),

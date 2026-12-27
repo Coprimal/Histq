@@ -791,7 +791,7 @@ impl StandardPipes {
 }
 
 /// Starts git where `std` can do it as we need it.
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
 fn std_spawn(
     command: &GitCommand,
     configure: impl FnOnce(&mut std::process::Command),

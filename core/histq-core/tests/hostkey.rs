@@ -1,5 +1,8 @@
 //! Host keys, with the cases of the Swift and the C# suite. Never the network, never the user's `~/.ssh`.
 
+#[cfg(unix)]
+mod script;
+
 use histq_core::hostkey::{Host, HostKeyError, Key, addition, is_key_changed, key_lines};
 
 /// Throwaway public keys, and what `ssh-keygen -lf` printed for them.
@@ -337,7 +340,6 @@ fn a_changed_key_is_refused() {
 #[cfg(unix)]
 mod tools {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::{env, fs, process};
@@ -411,12 +413,8 @@ mod tools {
     fn fake_keyscan(folder: &Folder, script: &str) -> GitCommand {
         let program = folder.0.join("ssh-keyscan");
         let args = folder.0.join("args");
-        let script = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n{script}\n",
-            args.display()
-        );
-        fs::write(&program, script).unwrap();
-        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        let script = format!("printf '%s\\n' \"$@\" > '{}'\n{script}", args.display());
+        script::write(&program, &script);
         let mut command = GitCommand::new(program, &folder.0, StopMode::KillTree);
         command.env = vec![("PATH".into(), "/usr/bin:/bin".into())];
         command

@@ -1,0 +1,21 @@
+# The Linux app's own workspace, with its own lock file: the root workspace (the core, built on macOS and Windows too)
+# never sees GTK. Built by linux/scripts/buildvm.sh.
+[workspace]
+resolver = "3"
+members = ["app"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+# keep identical to ~/.cargo/config.toml
+[profile.dev]
+opt-level = 1
+split-debuginfo = "off"
+incremental = false
+
+[profile.dev.package."*"]
+debug = "line-tables-only"
+incremental = false

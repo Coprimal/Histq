@@ -1,6 +1,9 @@
 //! The contract of `histq_core.h`, through the C functions. Small scripts stand in for git.
 
 mod host;
+#[cfg(unix)]
+#[path = "../../histq-core/tests/script/mod.rs"]
+mod script;
 
 use histq_ffi::{Error, HcMessage, Message, Op, call, hc_call, hc_free, start};
 use serde_json::{Value, json};
@@ -915,10 +918,7 @@ mod unix {
         let program = folder.join("ssh-keyscan");
         let ran = folder.join("ran");
         let line = format!("[example.com]:2222 ssh-ed25519 {KEY}");
-        let script = format!("#!/bin/sh\n: > '{}'\necho '{line}'\n", ran.display());
-        fs::write(&program, script).unwrap();
-        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o700);
-        fs::set_permissions(&program, mode).unwrap();
+        script::write(&program, &format!(": > '{}'\necho '{line}'", ran.display()));
         let scan = |name: &str, port: i64, program: &std::path::Path| {
             run(&json!({"hostkey.scan": {
                 "program": program,
@@ -957,9 +957,7 @@ mod unix {
         let _ = fs::remove_dir_all(&folder);
         fs::create_dir(&folder).unwrap();
         let program = folder.join(name);
-        fs::write(&program, format!("#!/bin/sh\n{script}\n")).unwrap();
-        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o700);
-        fs::set_permissions(&program, mode).unwrap();
+        script::write(&program, script);
         (folder, program.into_os_string().into_string().unwrap())
     }
 
