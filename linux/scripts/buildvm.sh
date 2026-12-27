@@ -32,8 +32,11 @@ ROOT=/build/Histq
 ROOTFS=$ROOT/rootfs
 BUILD_USER=builder
 BASE_VERSION=24.04.5
-# git, perl and ssh-keygen (openssh-client): the tests of core/.
-IMAGE_PACKAGES=(build-essential ca-certificates clang curl git openssh-client perl pkg-config rsync)
+# The oldest git that Histq runs with: the image's own (2.34) has no `worktree list -z`.
+GIT_VERSION=2.36.6
+GIT_SHA256=3a54356dd0a6b23d7d0742952d5c86958ad8f797cbe41bd1952bc83ec429ea94
+# git, perl and ssh-keygen (openssh-client): the tests of core/. xz-utils and zlib1g-dev: the git above.
+IMAGE_PACKAGES=(build-essential ca-certificates clang curl git openssh-client perl pkg-config rsync xz-utils zlib1g-dev)
 # libgcc-13-dev: clang links with the rootfs's own libgcc.
 ROOTFS_PACKAGES=(libgtk-4-dev libadwaita-1-dev libwebkitgtk-6.0-dev libvte-2.91-gtk4-dev libgcc-13-dev)
 
@@ -84,7 +87,7 @@ setup_root() {
   local base="$ROOT/incoming/ubuntu-base-$BASE_VERSION-base-$ARCH.tar.gz" node
   ensure_packages image / "${IMAGE_PACKAGES[@]}"
   install -d -o root -g root "$ROOT"
-  install -d -o "$BUILD_USER" -g "$BUILD_USER" "$ROOT"/{src,target,home,cache,cargo,rustup}
+  install -d -o "$BUILD_USER" -g "$BUILD_USER" "$ROOT"/{src,target,home,cache,cargo,rustup,git}
   install -d -o root -g root "$ROOT/incoming"
   # Left by the trial of 2026-12-27.
   remove_dir "$ROOT/probe"
@@ -127,6 +130,26 @@ setup_rust() {
   cargo clippy --version
 }
 
+# Without https, which the tests don't use.
+setup_git() {
+  local tar="$ROOT/cache/git-$GIT_VERSION.tar.xz" src="$ROOT/cache/git-$GIT_VERSION"
+  if [[ "$("$ROOT/git/bin/git" --version 2>/dev/null)" == "git version $GIT_VERSION" ]]; then
+    echo "git: already installed"
+    return
+  fi
+  echo "git: building $GIT_VERSION"
+  curl --proto '=https' -fsSL -o "$tar" "https://mirrors.edge.kernel.org/pub/software/scm/git/${tar##*/}"
+  echo "$GIT_SHA256  $tar" | sha256sum --check --quiet || { rm -f -- "$tar"; fail "wrong sha256: ${tar##*/}"; }
+  remove_dir "$src"
+  tar -xJf "$tar" -C "$ROOT/cache"
+  make -s -C "$src" -j"$(nproc)" prefix="$ROOT/git" \
+    NO_CURL=1 NO_EXPAT=1 NO_GETTEXT=1 NO_OPENSSL=1 NO_PYTHON=1 NO_TCLTK=1 install >"$ROOT/cache/git-build.log" 2>&1 ||
+    { tail -20 "$ROOT/cache/git-build.log"; fail "git: the build failed"; }
+  remove_dir "$src"
+  rm -f -- "$tar"
+  "$ROOT/git/bin/git" --version
+}
+
 check_rootfs() {
   local version arch audit
   # shellcheck disable=SC2016  # expanded in the rootfs
@@ -160,6 +183,7 @@ build_env() {
 
 test_core() {
   build_env
+  export HISTQ_TEST_GIT="$ROOT/git/bin/git"
   cd "$ROOT/src"
   cargo test --workspace --locked --no-fail-fast --target-dir "$ROOT/target/core"
 }
@@ -240,8 +264,8 @@ clean_target() {
 vm_script() {
   echo 'set -euo pipefail'
   declare -p ARCH MACHINE RUST_TARGET RUST_CHANNEL ROOT ROOTFS BUILD_USER BASE_VERSION BASE_SHA256 \
-    IMAGE_PACKAGES ROOTFS_PACKAGES
-  declare -f fail remove_dir ensure_packages setup_root setup_rust check_rootfs sync_src build_env test_core \
+    GIT_VERSION GIT_SHA256 IMAGE_PACKAGES ROOTFS_PACKAGES
+  declare -f fail remove_dir ensure_packages setup_root setup_rust setup_git check_rootfs sync_src build_env test_core \
     build_app in_rootfs test_app release_programs check_libraries clean_target
   echo "$1"
 }
@@ -258,6 +282,7 @@ vm_build() {
 do_setup() {
   vm_root setup_root
   vm_build setup_rust
+  vm_build setup_git
   vm_root check_rootfs
 }
 

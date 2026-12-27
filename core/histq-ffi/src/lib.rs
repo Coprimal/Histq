@@ -10,6 +10,7 @@ mod log;
 mod log_queries;
 mod model;
 mod process;
+mod read;
 mod search;
 mod text;
 
@@ -229,12 +230,12 @@ fn guard<T>(body: impl FnOnce() -> T) -> Result<T, Error> {
                     .map(|at| *at = place.unwrap_or_default())
                     .is_some()
             });
-            // The threads of a log read, which a guarded call waits for.
-            let is_log_read = matches!(
+            // The threads of a log read and of several gits at once, which a guarded call waits for.
+            let is_waited_for = matches!(
                 thread::current().name(),
-                Some("histq-log-git" | "histq-log-input")
+                Some("histq-log-git" | "histq-log-input" | "histq-git-together")
             );
-            if !is_guarded && !is_log_read {
+            if !is_guarded && !is_waited_for {
                 default(info);
             }
         }));
@@ -480,6 +481,24 @@ enum StartRequest {
     LogRowsBy(log_queries::RowsBy),
     #[serde(rename = "log.catch_up")]
     LogCatchUp(log_queries::CatchUp),
+    #[serde(rename = "status.read")]
+    StatusRead(read::ReadAll),
+    #[serde(rename = "refs.read")]
+    RefsRead(read::ReadAll),
+    #[serde(rename = "reflog.read")]
+    ReflogRead(read::ReadAll),
+    #[serde(rename = "stashes.read")]
+    StashesRead(read::ReadAll),
+    #[serde(rename = "worktrees.read")]
+    WorktreesRead(read::ReadWorktrees),
+    #[serde(rename = "commit_stats.read")]
+    CommitStatsRead(read::ReadCommitStats),
+    #[serde(rename = "file_history.pages")]
+    FileHistoryPages(read::ReadHistory),
+    #[serde(rename = "blame.lines")]
+    BlameLines(read::BlameFile),
+    #[serde(rename = "blame.read")]
+    BlameRead(read::BlameFile),
     #[serde(rename = "search.add_log")]
     SearchAddLog(search::AddLog),
     #[serde(rename = "lane.wait")]
@@ -511,6 +530,15 @@ pub fn run_op(op: &Op, request: Message) -> Result<Message, Error> {
         StartRequest::LogAuthors(authors) => authors.run(op, &request),
         StartRequest::LogRowsBy(rows) => rows.run(op, &request),
         StartRequest::LogCatchUp(catch_up) => catch_up.run(op, &request),
+        StartRequest::StatusRead(read) => read.status(op, &request),
+        StartRequest::RefsRead(read) => read.refs(op, &request),
+        StartRequest::ReflogRead(read) => read.reflog(op, &request),
+        StartRequest::StashesRead(read) => read.stashes(op, &request),
+        StartRequest::WorktreesRead(read) => read.run(op, &request),
+        StartRequest::CommitStatsRead(read) => read.run(op, &request),
+        StartRequest::FileHistoryPages(read) => read.run(op, &request),
+        StartRequest::BlameLines(file) => file.lines(op, &request),
+        StartRequest::BlameRead(file) => file.read(op, &request),
         StartRequest::SearchAddLog(add) => add.run(op.cancel()),
     }
 }
@@ -562,6 +590,12 @@ enum CallRequest<'a> {
     GraphFirstParents(log::FirstParents),
     #[serde(rename = "graph.places")]
     GraphPlaces(log::Places),
+    #[serde(rename = "worktrees.parse")]
+    WorktreesParse(read::ParseWorktrees),
+    #[serde(rename = "commit_stats.parse")]
+    CommitStatsParse {},
+    #[serde(rename = "blame.parse")]
+    BlameParse {},
     #[serde(rename = "search.new")]
     SearchNew(search::NewSearch),
     #[serde(rename = "search.add")]
@@ -676,6 +710,9 @@ fn run_call_on(json: &[u8], bytes: &[u8]) -> Result<Message, Error> {
         CallRequest::GraphLaneLine(request) => request.run(bytes),
         CallRequest::GraphFirstParents(request) => request.run(),
         CallRequest::GraphPlaces(request) => request.run(bytes),
+        CallRequest::WorktreesParse(request) => request.run(bytes),
+        CallRequest::CommitStatsParse {} => read::pack_commit_stats(bytes),
+        CallRequest::BlameParse {} => read::pack_blame(bytes),
         CallRequest::SearchNew(request) => Ok(request.run()),
         CallRequest::SearchAdd { handle } => search::add(handle, bytes),
         CallRequest::SearchAddLog(request) => request.run(&CancelToken::new()),

@@ -7,7 +7,7 @@ use std::{env, process, thread};
 #[cfg(unix)]
 use histq_core::process::GitOutput;
 use histq_core::process::{
-    CancelToken, FailureClass, Finished, GitCommand, GitError, Source, StopMode,
+    CancelToken, FailureClass, Finished, GitCommand, GitError, Source, StopMode, run_together,
 };
 
 /// `sh` running `script`, with the hermetic environment of `Support/Fixtures.swift`.
@@ -734,4 +734,99 @@ fn a_report_names_only_the_verb() {
     assert_eq!(verb(&["--exec-path=/secret"]), "--exec-path");
     assert_eq!(verb(&["-c"]), "-c");
     assert_eq!(verb(&[]), "");
+}
+
+// MARK: - Several at once
+
+/// Far more than the tests need. A git that nothing stops ends after it, so only the time tells that from a cancel.
+const TOO_LONG: Duration = Duration::from_secs(20);
+
+#[test]
+fn a_cancel_ends_every_git_that_runs_together() {
+    let endless = || {
+        let mut command = fake_git(ENDLESS, StopMode::KillTree);
+        command.timeout = Some(TOO_LONG);
+        command
+    };
+    let start = Instant::now();
+    let cancel = CancelToken::new();
+    let (started, starts) = channel();
+    let (ended, ends) = channel();
+    let other = |token: &CancelToken| {
+        let mut command = endless();
+        let started = started.clone();
+        command.on_started = Some(Box::new(move |_| {
+            started.send(()).map_err(|error| error.to_string())
+        }));
+        let result = command.stream(token, |_, _| {});
+        ended.send(result.as_ref().err().cloned()).unwrap();
+        result
+    };
+    let result = run_together(
+        &cancel,
+        |token| {
+            for _ in 0..2 {
+                starts.recv_timeout(TOO_LONG).unwrap();
+            }
+            // The end of one git leaves the others within reach.
+            fake_git("exit 0", StopMode::KillTree).run(token)?;
+            let result = endless().stream(token, |_, _| cancel.cancel());
+            // Before this read fails, which would stop them too.
+            for _ in 0..2 {
+                let error = ends.recv_timeout(TOO_LONG).unwrap();
+                assert_eq!(error, Some(GitError::Cancelled));
+            }
+            result
+        },
+        other,
+        other,
+    );
+    assert_eq!(result.unwrap_err(), GitError::Cancelled);
+    let time = start.elapsed();
+    assert!(time < TOO_LONG, "took {time:?}");
+}
+
+/// The error is that of the first one in order, which nothing but the caller's cancel stops, and not the earliest one.
+#[test]
+fn a_failure_stops_the_gits_after_it() {
+    let late = |exit_code| {
+        if cfg!(windows) {
+            format!("ping -n 2 127.0.0.1 >nul& exit {exit_code}")
+        } else {
+            format!("/bin/sleep 0.5; exit {exit_code}")
+        }
+    };
+    for (first, second, exit_code, stopped) in [
+        ("exit 1", ENDLESS, 1, 2),
+        (&late(1), "exit 2", 1, 1),
+        (&late(0), "exit 2", 2, 1),
+    ] {
+        let start = Instant::now();
+        let cancel = CancelToken::new();
+        let (sender, errors) = channel();
+        let run = |script| {
+            let sender = sender.clone();
+            move |token: &CancelToken| {
+                let mut command = fake_git(script, StopMode::KillTree);
+                command.timeout = Some(TOO_LONG);
+                let result = command.stream(token, |_, _| {});
+                sender.send(result.as_ref().err().cloned()).unwrap();
+                result
+            }
+        };
+        let error = run_together(&cancel, run(first), run(second), run(ENDLESS)).unwrap_err();
+        let is_first =
+            matches!(error, GitError::Failed { exit_code: code, .. } if code == exit_code);
+        assert!(is_first, "{first}, {second}: {error:?}");
+        // All of them have ended, and the caller's own token is as it was.
+        let errors: Vec<_> = errors.try_iter().collect();
+        let cancelled = |error: &&Option<GitError>| **error == Some(GitError::Cancelled);
+        assert_eq!(errors.len(), 3, "{errors:?}");
+        // More on a machine so loaded that the second one is not over before the late first one fails.
+        let count = errors.iter().filter(cancelled).count();
+        assert!(count >= stopped, "{errors:?}");
+        assert!(!cancel.is_cancelled());
+        let time = start.elapsed();
+        assert!(time < TOO_LONG, "{first}, {second}: took {time:?}");
+    }
 }

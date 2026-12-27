@@ -10,6 +10,7 @@
  *                                  5 ms for more to join it
  *                           final: {"exit_code":0,"stderr_tail":""}
  *   {"log.read": ...} and four more read a log or lay it out, and three ask about many commits, see THE LOG
+ *   {"status.read": ...} and eight more read refs, worktrees, file histories, blames and so on, see THE READERS
  *   {"search.add_log": ...}         also for hc_call, see THE COMMIT SEARCH
  *   {"lane.wait": {"ticket": 9}}    final: {}, see THE WRITE LANE
  *   {"hostkey.scan": SCAN}          final: {"keys":[HOST_KEY]}, see HOST KEYS
@@ -34,8 +35,8 @@
  *          "env" is also what keeps a downloaded repository from running its own programs. For a read, send the whole
  *          read environment (GitInvocation builds it: core.fsmonitor=false, core.hooksPath=/dev/null, no external diff,
  *          no filter or diff driver, no transport): "git.run" and "git.stream" add nothing to it.
- *          For the ops of THE LOG the args come before the verb, for -c options, "stdin" is refused like the options of
- *          "git.run" and "git.stream", and the rest counts for each git that the op runs.
+ *          For the ops of THE LOG and THE READERS the args come before the verb, for -c options, "stdin" is refused like
+ *          the options of "git.run" and "git.stream", and the rest counts for each git that the op runs.
  *          Without "stdin" git reads an empty one.
  *
  *   LINES = { u32 length | u8 source: 0 stdout, 1 stderr | u8 1 when cut, else 0 | u16 0 | the line }[...], as many as
@@ -49,18 +50,18 @@
  *           URL with a password. Redact it before it is shown or logged.
  *
  *   FINISHED = {"finished":{"verb":"status","ms":12.3,"folder":"repo","exit_code":0,"signal":null}}
- *           Once for every git that ran, in their order, right before the final event: also after a failure, a cancel
- *           or a timeout, but not with "launch_failed" or for a cancel before the start. "verb" is the first argument
- *           behind git's own options and the only one that is told; "ms" the time from the start to the end; "folder"
- *           the last part of "cwd", "-" for a root; "exit_code" 128 + "signal" when a signal ended git, else "signal"
- *           is null.
+ *           Once for every git that ran, in the order they ended, right before the final event: also after a failure, a
+ *           cancel or a timeout, but not with "launch_failed" or for a cancel before the start. "verb" is the first
+ *           argument behind git's own options and the only one that is told; "ms" the time from the start to the end;
+ *           "folder" the last part of "cwd", "-" for a root; "exit_code" 128 + "signal" when a signal ended git, else
+ *           "signal" is null.
  *
  *   {"git.classify": {"stderr_tail": "...", "stdout_tail": "..."}}            only for hc_call
  *                           reply: {"class":"auth"}, a CLASS, for a git that did not run here
  *
  *   The calls on text (syntax colours, fuzzy ranking, folding) stand further down, at TEXT CALLS, those on tabs,
- *   shortcuts and tab icons at MODEL CALLS, those on the log and its graph at THE LOG and THE GRAPH, and those that find
- *   commits at THE COMMIT SEARCH.
+ *   shortcuts and tab icons at MODEL CALLS, those on the log and its graph at THE LOG and THE GRAPH, those on other
+ *   output of git at THE READERS, and those that find commits at THE COMMIT SEARCH.
  *
  * An unknown key is an error, so a misspelled option cannot go unnoticed.
  *
@@ -456,6 +457,122 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  */
 
 /*
+ * THE READERS: what else git tells about a repository. RANGE, COMMITS and PACKED as in THE LOG, GIT as above.
+ *
+ * TEXTS. Every text here is git's own bytes from the repository, which are not always UTF-8: the core changes nothing.
+ * Decode each one by itself and put U+FFFD in place of what is invalid, as String(decoding:as:) and Encoding.UTF8 do.
+ * Only the texts of COMMITS have that done already. Show texts, never trust them. A RANGE that starts at 0 says that
+ * there is no text, which is not the same as an empty one. Ranges can overlap: a short name lies in its full name.
+ *
+ * For hc_start. The git arguments are the core's own. The replies have no JSON, only what is named here:
+ *
+ *   {"status.read": {"git": GIT}}                            final: STATUS, without the changes inside submodules
+ *   {"refs.read": {"git": GIT}}                              final: REFS
+ *       Runs three gits at once. When several fail, the error is always that of the same one. The two that ask for HEAD
+ *       may also end with 1, whatever "allowed_exit_codes" says: that is a detached HEAD, or a branch without a commit.
+ *   {"reflog.read": {"git": GIT}}                            final: REFLOG, that of HEAD, the newest first
+ *   {"stashes.read": {"git": GIT}}                           final: STASHES, the newest first
+ *   {"worktrees.read": {"git": GIT, "refuse": REFUSE}}       final: WORKTREES
+ *   {"commit_stats.read": {"git": GIT, "hashes": ["<hash>"]}}    final: COMMIT_STATS
+ *       What is no hash is left out, as is a commit that the repository does not have. No git runs when none is left.
+ *   {"file_history.pages": {"git": GIT, "path": "src/a.c", "revision": "main", "follow": false, "page": 200,
+ *                           "first_ms": 100}}
+ *       The commits that changed "path", from the root of the worktree and never a pattern, the newest first.
+ *       "revision" is optional, HEAD when left out or null; "follow", false when left out, goes on with the old path
+ *       below a rename.
+ *       items: {"commits":200,"files":[24000,8000]} and COMMITS, without bodies; HISTORY_FILES are at "files", with
+ *       ranges that count from the start of the byte section too
+ *       They come while git still runs: the first one with "page" commits or once "first_ms" have passed, each later
+ *       one when "first_ms" have passed since the one before, and what is left at the end. None is empty, and none has
+ *       more than 8192 commits. A commit goes out when git writes the next one. After a cancel no more come.
+ *       final: {}
+ *   {"blame.lines": {"git": GIT, "path": "src/a.c", "revision": "main"}}
+ *       Where the lines come from, as git finds it, without their text. Without "revision", or with null, the file as it
+ *       is in the worktree.
+ *       items: {"runs":12} and BLAME_RUNS, at most every 100 ms, none of them empty. After a cancel no more come.
+ *       final: {}
+ *   {"blame.read": {"git": GIT, "path": "src/a.c", "revision": "main"}}    final: BLAME, with the text of the lines
+ *       With "revision" these two run a git before that names its commit. One that is no commit is a "git_failed",
+ *       which does not say the revision.
+ *
+ * For hc_call, for output of a git that did not run here, in the bytes. The replies are the same:
+ *
+ *   {"worktrees.parse": {"refuse": REFUSE}}    git worktree list --porcelain -z
+ *   {"commit_stats.parse": {}}                 git log --numstat -z --format=%x1e%H%x1f%P
+ *   {"blame.parse": {}}                        git blame --porcelain, also when it was cut
+ *
+ *   REFUSE = "none" | "posix" | "windows"
+ *            The worktrees that are only counted: by these rules, those whose path is not absolute, or on Windows is a
+ *            network or device path. An entry of a repository can name any path, and to look at a share already tells
+ *            its server who the user is.
+ *
+ * PACKED. Times are Unix seconds. "0 without" says that the number is 0 when there is none.
+ *
+ *   STATUS  = 48 bytes: 0 i64 ahead    8 i64 behind, 0 without
+ *                      16 RANGE commit, none on a branch without one    24 RANGE branch, none for a detached HEAD
+ *                      32 RANGE upstream, such as origin/main
+ *                      40 u32 flags: 1 "ahead" is known, 2 "behind" is known    44 u32 entry count
+ *             { 32 bytes: 0 i64 similarity of a rename or copy in percent, 0 without
+ *                         8 RANGE path    16 RANGE path before a rename or copy
+ *                        24 u8 kind: 0 ordinary, 1 renamed, 2 copied, 3 unmerged, 4 untracked, 5 ignored
+ *                        25 u8 index    26 u8 worktree: git's letter for the change, one of MTADRCU, or "."    27 u8 0
+ *                        28 u32 flags: 1 submodule, 2 "similarity" is known }[entry count]
+ *             the texts. The entries are in git's order.
+ *   REFS    = 32 bytes: 0 u32 local count    4 u32 remote count    8 u32 tag count
+ *                      12 u32 HEAD: 0 on a branch, 1 detached, 2 on a branch without a commit
+ *                      16 RANGE short name of HEAD's branch, none when detached    24 RANGE HEAD's commit, none for 2
+ *             { 64 bytes: 0 i64 ahead    8 i64 behind    16 i64 committer time of its commit, 0 without
+ *                        24 RANGE full name    32 RANGE short name    40 RANGE commit    48 RANGE upstream, short
+ *                        56 u32 flags: 1 the time is known, 2 the upstream is gone, 4 HEAD is on it
+ *                        60 u32 0 }[local count]
+ *             { 48 bytes: 0 i64 committer time, 0 without    8 RANGE full name    16 RANGE short name
+ *                        24 RANGE remote, the short name up to its first "/"    32 RANGE commit
+ *                        40 u32 flags: 1 the time is known    44 u32 0 }[remote count]
+ *             { 36 bytes: 0 RANGE full name    8 RANGE short name    16 RANGE target, the tag object of an annotated tag
+ *                        24 RANGE commit, none for the tag of a tree or a blob    32 u32 1 when annotated }[tag count]
+ *             the texts. Each list is in the order of the full names, and a remote's HEAD is left out.
+ *   REFLOG  = u32 count | u32 0
+ *             { 40 bytes: 0 i64 time    8 i64 n of HEAD@{n}    16 RANGE hash, where HEAD went
+ *                        24 RANGE action, such as "commit (amend)", empty without one    32 RANGE message }[count]
+ *             the texts
+ *   STASHES = u32 count | u32 0
+ *             { 40 bytes: 0 i64 time    8 RANGE hash    16 RANGE base, the commit it was made on    24 RANGE message
+ *                        32 RANGE other parents, count RANGEs of a hash each: the index, the untracked files }[count]
+ *             The place in the list is n of stash@{n}. Behind it the RANGEs of the other parents, then the texts.
+ *   WORKTREES = u32 count | u32 refused count
+ *             { 44 bytes: 0 RANGE path, as git writes it: C:/Users/... on Windows
+ *                         8 RANGE commit, none in a bare repository and on a branch without one
+ *                        16 RANGE full name of the branch, none for a detached HEAD
+ *                        24 RANGE why it is locked, empty without a reason, none when it is not locked
+ *                        32 RANGE why git could prune it, none when it could not
+ *                        40 u32 flags: 1 detached, 2 bare, 4 the main one }[count]
+ *             the texts. Git lists the main one first; when that is refused, no other one takes its place.
+ *   COMMIT_STATS = u32 commit count | u32 file count
+ *             { 20 bytes: 0 RANGE hash    8 RANGE files, count of the records below
+ *                        16 u32 1 for a merge, which has no files }[commit count]
+ *             { 40 bytes: 0 i64 lines added    8 i64 lines deleted, 0 without
+ *                        16 RANGE path    24 RANGE path before a rename
+ *                        32 u32 flags: 1 "added" is not known, 2 "deleted" is not known, both for a binary file
+ *                        36 u32 0 }[file count]
+ *             the texts. Of two commits with one hash the last one counts.
+ *   HISTORY_FILES = { 20 bytes: 0 RANGE path    8 RANGE path before a rename or copy
+ *                              16 u32 git's letter, one of AMDRCT, 0 when git lists no file, as for a merge }[...]
+ *             the texts. One for each of the COMMITS before them, in their order.
+ *   BLAME_COMMIT = 32 bytes: 0 i64 author time    8 RANGE hash, all zeros for lines that are in no commit yet
+ *                           16 RANGE author name    24 RANGE summary
+ *   BLAME_RUNS = u32 commit count | u32 run count | BLAME_COMMIT[commit count]
+ *             { 16 bytes: 0 u32 line in the file    4 u32 line in the commit    8 u32 line count
+ *                        12 u32 commit: its place among those of all items so far, from 0 on }[run count]
+ *             the texts. A run is neighbouring lines from one commit, and lines count from 1. The runs are in no order,
+ *             and a commit comes only in the item with its first run. The lines may be more than the host's own file
+ *             has: it can change meanwhile.
+ *   BLAME   = u32 commit count | u32 line count | BLAME_COMMIT[commit count]
+ *             { 20 bytes: 0 u32 line in the file    4 u32 line in the commit    8 u32 commit, its place here
+ *                        12 RANGE text without its line feed }[line count]
+ *             the texts. No line number of a blame, up to the end of a run, is over 2^31 - 1.
+ */
+
+/*
  * THE COMMIT SEARCH finds the commits of a log by message or hash. All for hc_call, "search.add_log" also for hc_start.
  * It keeps its own copy of the messages, so the log can be released.
  *
@@ -619,12 +736,14 @@ void hc_cancel(uint64_t op);
  *   {"log_layout":{}}                  What the graph shows besides the commits. Answer with a LAYOUT. After a failure
  *                                      the op stops its git and fails with that error.
  *
- * An op can ask both at the same time, on two threads.
+ * An op can ask several at the same time, each on a thread of its own: a log read both, and "refs.read" up to three
+ * "process_started", one for each git.
  *
  * Answer every request with hc_host_reply, from this callback or later from any thread. When the op is cancelled it no
  * longer waits. Its final event then says that the host can drop what it still does for the op. Nothing else ends the
  * wait: "timeout_ms" cannot fire during "process_started", though the time counts, so a late answer can end in
- * "timeout"; and when git fails during "log_layout", the op's error comes only after the answer. */
+ * "timeout"; and when a git fails during "log_layout" or the "process_started" of another one, the op's error comes only
+ * after the answer. */
 typedef void (*hc_host_callback)(void *HC_NULLABLE context, uint64_t request, uint64_t op,
                                  void *HC_NULLABLE op_context, const hc_message *message);
 
