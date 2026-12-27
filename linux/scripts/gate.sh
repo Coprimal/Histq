@@ -79,13 +79,14 @@ stay_awake() {
 
 # Says which of WebKit's processes have a process namespace of their own, as its sandbox (bubblewrap) gives them.
 check_sandbox() {
-  local pid
+  local pid job
   app 8 page &
+  job=$!
   sleep 5
   for pid in $(pgrep -x 'WebKitWebProces|WebKitNetworkPr'); do
     echo "sandbox $(cat "/proc/$pid/comm") $(awk '/^NSpid:/ { print (NF > 2 ? "on" : "none") }' "/proc/$pid/status")"
   done
-  wait
+  wait "$job"
 }
 
 remove_copies() {
@@ -144,6 +145,11 @@ check() {
   printf '%s\t%s\t%s\n' "$verdict" "$1" "$2" | tee -a "$RESULTS/rows.tsv"
 }
 
+# crashed <guards> <exit code>: a page that ends the app early is a MISS, and the run goes on.
+crashed() {
+  check "page, guards $1, stays open" "exit $2" "exit 0"
+}
+
 do_limits() {
   jq . "$LINUX/gate/thresholds.json"
   cat <<'END'
@@ -191,13 +197,13 @@ do_run() {
   # shellcheck disable=SC2064  # the value of now
   trap "in_vm gsettings set org.gnome.desktop.session idle-delay $idle" EXIT
 
-  in_vm check_sandbox >"$RESULTS/page-all.log"
+  in_vm check_sandbox >"$RESULTS/page-all.log" || crashed all $?
   grep '^sandbox ' "$RESULTS/page-all.log" || true
   # The process that reads the page. WebKit never puts its network process in the sandbox; the log shows both.
   check "sandbox" "$(sed -n 's/^sandbox WebKitWebProces //p' "$RESULTS/page-all.log")" on
   check_page all "$RESULTS/page-all.log"
   for guards in no-policy no-policy-no-proxy none; do
-    in_vm app 8 page --guards "$guards" >"$RESULTS/page-$guards.log"
+    in_vm app 8 page --guards "$guards" >"$RESULTS/page-$guards.log" || crashed "$guards" $?
     check_page "$guards" "$RESULTS/page-$guards.log"
   done
   APP_ENV=GDK_DEBUG=opengl in_vm app 5 control >"$RESULTS/opengl.log"
@@ -209,7 +215,6 @@ do_run() {
     measure "graph-$run" 120 graph --repo "$repo" --probe "$SECONDS_PER_RUN"
     judge "graph-$run" "$control" || missed=1
   done
-  measure "diff" 60 diff --repo "$repo" --probe 5
 
   measure "terminal" 6 terminal
   found="$(jq -r '.terminal | "\(.program == .realShell) \(.commandLine[0:1])"' "$RESULTS/terminal.json")"

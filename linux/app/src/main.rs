@@ -1,11 +1,10 @@
 //! Histq for Linux: for now the app of the UI gate, which shows whether GTK can do what Histq needs.
 //!
-//! `histq <view> [options]`, with the views `graph`, `diff`, `page`, `terminal` and `control`:
+//! `histq <view> [options]`, with the views `graph`, `page`, `terminal` and `control`:
 //!
-//! - `--repo <path>`: the repo of `graph` and `diff`
-//! - `--commit <name>`: the commit of `diff`, HEAD without it
+//! - `--repo <path>`: the repo of `graph`
 //! - `--guards <all|no-policy|no-policy-no-proxy|none>`: the guards of `page`
-//! - `--probe <seconds>`: scroll `graph`, `diff` or `control` for that long, print the numbers and quit
+//! - `--probe <seconds>`: scroll `graph` or `control` for that long, print the numbers and quit
 //! - `--fds`: open the page and the terminal beside the view, print what a git child inherits and quit
 //!
 //! What it finds is printed as lines `result <json>`, `page ...` and `failed ...`.
@@ -18,7 +17,6 @@ mod graph;
 mod html_view;
 mod palette;
 mod probe;
-mod spike_diff;
 mod terminal;
 mod text;
 mod window;
@@ -36,7 +34,6 @@ const APP_ID: &str = "com.math2it.histq";
 struct Options {
     view: String,
     repo: Option<PathBuf>,
-    commit: String,
     guards: Guards,
     probe: Option<f64>,
     fds: bool,
@@ -73,7 +70,6 @@ fn read_options(mut args: impl Iterator<Item = String>) -> Result<Options, Strin
     let mut options = Options {
         view: args.next().unwrap_or_else(|| "graph".into()),
         repo: None,
-        commit: "HEAD".into(),
         guards: Guards::All,
         probe: None,
         fds: false,
@@ -86,7 +82,6 @@ fn read_options(mut args: impl Iterator<Item = String>) -> Result<Options, Strin
         let value = args.next().ok_or(format!("{name} needs a value"))?;
         match &*name {
             "--repo" => options.repo = Some(value.into()),
-            "--commit" => options.commit = value,
             "--probe" => {
                 let seconds = value.parse().ok().filter(|seconds| *seconds > 0.0);
                 options.probe = Some(seconds.ok_or("--probe needs seconds")?);

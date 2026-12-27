@@ -40,7 +40,9 @@ linux/scripts/gate.sh test show 60 page --guards none   # opens one view for 60 
 linux/scripts/gate.sh test remove                       # deletes the copies
 ```
 
-- Views: `graph`, `diff`, `page`, `terminal` and `control`, a window that only changes its colour. The control runs right before each graph run: when it misses the limits, the VM is the problem and the run does not count.
+- Views: `graph`, `page`, `terminal` and `control`, a window that only changes its colour. The control runs right before each graph run: when it misses the limits, the VM is the problem and the run does not count.
 - Nothing else may run on the Mac during `run`.
 - `page` loads [`gate/page.html`](gate/page.html), which tries to run a script and to reach a listener inside the app. The app prints `page connected` for every connection and `page hit <what>` for every request that gets through. `--guards none` proves that each attempt works; with `all` and `no-policy` nothing may get through. Those two also have a proxy that refuses every connection, so `no-policy-no-proxy` shows what the filter and the navigation policy do alone: no request gets through, but a click opens an empty connection. `run` judges what the page does by itself; the links and the form need real clicks in the VM.
+- On Ubuntu 24.04 WebKit can't make its sandbox, and aborts the app, unless an AppArmor profile lets the program create user namespaces. `test-x11` therefore needs a profile like Ubuntu's own `/etc/apparmor.d/epiphany` for `~/Downloads/histq-gate/histq`. The package of the real app has to install one.
+- GNOME may lock the screen as soon as `run` ends and gives the idle delay back: unlock it before the next run.
 - Results are in `/Volumes/Thi2TB/vmpal-build/Histq/gate/<vm>/<name>/`.

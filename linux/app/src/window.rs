@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use crate::canvas::Canvas;
 use crate::control::ControlRows;
 use crate::graph::GraphRows;
-use crate::{Options, fd_check, graph, html_view, probe, spike_diff, terminal};
+use crate::{Options, fd_check, graph, html_view, probe, terminal};
 
 /// The time a new window gets to settle before it is measured.
 const SETTLE: Duration = Duration::from_secs(2);
@@ -59,12 +59,6 @@ async fn show(
             found["lanes"] = store.lanes().into();
             found["loadMs"] = (time.as_millis() as u64).into();
             canvas.set_rows(GraphRows::new(store));
-        }
-        "diff" => {
-            content.append(&canvas);
-            let rows = spike_diff::load(repo?, options.commit.clone()).await?;
-            canvas.set_rows(rows);
-            found["contentHeight"] = canvas.content_height().into();
         }
         "control" => {
             content.append(&canvas);

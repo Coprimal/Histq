@@ -19,9 +19,6 @@ pub const LANES: [RGBA; 8] = [
     rgb(0xEF6856),
 ];
 
-pub const ADDED: RGBA = rgb(0x5CC98A);
-pub const REMOVED: RGBA = rgb(0xF0605C);
-
 pub const fn rgb(hex: u32) -> RGBA {
     const fn part(hex: u32, shift: u32) -> f32 {
         ((hex >> shift) & 0xFF) as f32 / 255.0
