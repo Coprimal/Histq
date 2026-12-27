@@ -802,3 +802,96 @@ fn the_first_page_and_batch_come_while_git_runs() {
     .unwrap();
     assert_eq!((runs, commits), (3, 1));
 }
+
+/// The exact git commands of every reader: what a repository names, as a path or a revision, is never an option or a
+/// pattern, and nothing but git itself runs for a read.
+#[test]
+#[cfg(unix)]
+fn each_reader_runs_these_commands() {
+    let folder = TempFolder::new("readers-commands");
+    let program = folder.0.join("git");
+    let hash = "a".repeat(40);
+    // `rev-parse --verify --end-of-options <revision>` gets a hash, all else nothing.
+    let script = format!(
+        r#"printf '%s|' "$@" > run.$$; /bin/cat > /dev/null; [ "$3" != --end-of-options ] || echo {hash}"#
+    );
+    script::write(&program, &script);
+    let git = || GitCommand::new(&program, &folder.0, StopMode::KillTree);
+    let never = &CancelToken::new();
+    let check = |expected: &[&str]| {
+        let mut runs = Vec::new();
+        for entry in fs::read_dir(&folder.0).unwrap() {
+            let path = entry.unwrap().path();
+            if path != program {
+                runs.push(fs::read_to_string(&path).unwrap());
+                fs::remove_file(path).unwrap();
+            }
+        }
+        runs.sort();
+        assert_eq!(runs, expected);
+    };
+
+    read_status(git(), never).unwrap();
+    check(&["status|--porcelain=v2|-z|--branch|--untracked-files=all|--ignore-submodules=dirty|"]);
+
+    read_refs(git, never).unwrap();
+    check(&[
+        "for-each-ref|--format=%(refname)%1f%(objectname)%1f%(objecttype)%1f%(*objectname)%1f%(*objecttype)%1f\
+         %(upstream:short)%1f%(upstream:track,nobracket)%1f%(symref)%1f%(committerdate:unix)|refs/heads|refs/remotes|\
+         refs/tags|",
+        "rev-parse|-q|--verify|HEAD|",
+        "symbolic-ref|-q|HEAD|",
+    ]);
+
+    read_reflog(git(), never).unwrap();
+    check(&[
+        "log|-g|-z|--no-show-signature|--date=unix|--format=%H%x1f%gd%x1f%gs|--end-of-options|HEAD|--|",
+    ]);
+
+    read_stashes(git(), never).unwrap();
+    check(&["stash|list|--no-show-signature|--format=%H%x1f%P%x1f%ct%x1f%gs|"]);
+
+    read_worktrees(git(), never).unwrap();
+    check(&["worktree|list|--porcelain|-z|"]);
+
+    read_commit_stats(git(), std::slice::from_ref(&hash), never).unwrap();
+    check(&[
+        "log|--no-show-signature|--ignore-missing|--no-walk=unsorted|--stdin|--no-ext-diff|--no-textconv|--root|-M|\
+             --numstat|-z|--format=%x1e%H%x1f%P|",
+    ]);
+
+    let history = |path: &str, revision: Option<&str>, follow| {
+        let query = HistoryQuery {
+            path: path.into(),
+            revision: revision.map(Into::into),
+            follow,
+        };
+        read_history(git(), &query, 200, LONG, never, |_| {}).unwrap();
+    };
+    let log = "--literal-pathspecs|log|--no-show-signature|--encoding=UTF-8|-z|--no-ext-diff|--no-textconv|\
+               --format=%x1e%H%x1f%P%x1f%at%x1f%ct%x1f%an%x1f%ae%x1f%cn%x1f%ce%x1f%s|--name-status";
+    history("-rf", Some("--all"), false);
+    check(&[&format!("{log}|--no-follow|--end-of-options|--all|--|-rf|")]);
+    history(":(glob)*", None, true);
+    check(&[&format!(
+        "{log}|--follow|--end-of-options|HEAD|--|:(glob)*|"
+    )]);
+
+    let resolve = "rev-parse|--verify|--end-of-options|--output=x^{commit}|";
+    for format in ["--incremental", "--porcelain"] {
+        let blame = |path, revision| {
+            if format == "--porcelain" {
+                read_blame(git, path, revision, never).unwrap();
+            } else {
+                read_blame_batches(git, path, revision, LONG, never, |_| {}).unwrap();
+            }
+        };
+        blame("-rf", None);
+        check(&[&format!("blame|{format}|--no-textconv|--|-rf|")]);
+        blame("docs/*.md", Some("--output=x"));
+        check(&[
+            &format!("blame|{format}|--no-textconv|{hash}|--|docs/*.md|"),
+            resolve,
+        ]);
+    }
+}

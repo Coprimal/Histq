@@ -924,6 +924,26 @@ public sealed class GitInvocationTests
             Assert.False(sandbox.MarkerExists, $"`git {string.Join(' ', args)}` ran the marker");
             Assert.True(File.GetLastWriteTimeUtc(index) == indexDate, $"`git {string.Join(' ', args)}` wrote the index");
         }
+
+        // The app's own reads: the core builds their arguments, `reads` only has copies.
+        try
+        {
+            await StatusReader.ReadAsync(sandbox.Runner, built.Repo, env, Token);
+        }
+        catch (GitError) when (readsMayFail)
+        {
+        }
+
+        try
+        {
+            await RefReader.ReadAsync(sandbox.Runner, built.Repo, env, Token);
+        }
+        catch (GitError) when (readsMayFail)
+        {
+        }
+
+        Assert.False(sandbox.MarkerExists, "a reader ran the marker");
+        Assert.True(File.GetLastWriteTimeUtc(index) == indexDate, "a reader wrote the index");
     }
 
     /// <summary>The two environments hold the same variables with the same values.</summary>

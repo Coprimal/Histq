@@ -1,9 +1,12 @@
 // Reads `git blame --porcelain` of one file, at a commit or of the working tree, as runs of consecutive lines that come
 // from the same commit; or streams `git blame --incremental` (no text) onto the file's own lines (`BlameMap`), so the
-// first lines show before git has finished. Ported from BlameReader.swift at 52c12c9.
+// first lines show before git has finished. The Rust core (core/histq-core/src/read/history.rs) runs git and parses its
+// output; this makes the groups of the result.
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Text;
+using System.Threading.Channels;
+using PackedRange = Histq.Core.LogReader.PackedRange;
 
 namespace Histq.Core;
 
@@ -33,23 +36,11 @@ public sealed record BlameGroup(
 
 public static class BlameReader
 {
-    private static readonly TimeSpan DefaultInterval = TimeSpan.FromMilliseconds(100);
+    /// <summary>How long the core keeps groups before it sends them.</summary>
+    private static readonly TimeSpan CoreInterval = TimeSpan.FromMilliseconds(100);
 
-    public static IReadOnlyList<string> ResolveArguments(string revision) =>
-        ["rev-parse", "--verify", "--end-of-options", revision + "^{commit}"];
-
-    /// <summary>
-    /// No <c>--end-of-options</c>: after it, git 2.54 blame reads <c>--</c> as a path (<c>fatal: bad revision</c>).
-    /// <paramref name="commit"/> is always an object ID <see cref="ResolveArguments"/> checked, so it can never be read as
-    /// an option.
-    /// </summary>
-    public static IReadOnlyList<string> BlameArguments(string path, string? commit) =>
-        ["blame", "--porcelain", "--no-textconv", .. commit is null ? [] : new[] { commit }, "--", path];
-
-    /// <summary><see cref="BlameArguments"/> with <c>--incremental</c>: groups as git finds them, without the lines'
-    /// text.</summary>
-    public static IReadOnlyList<string> IncrementalArguments(string path, string? commit) =>
-        ["blame", "--incremental", "--no-textconv", .. commit is null ? [] : new[] { commit }, "--", path];
+    /// <summary>What the core says of a revision that names no commit; it puts no argument into an error.</summary>
+    private static readonly GitError NotACommit = GitError.Other(1, "Not a commit");
 
     /// <summary>
     /// The lines of a file's bytes as blame numbers them: split on <c>\n</c> only (a <c>\r</c> stays in its line), empty
@@ -74,37 +65,61 @@ public static class BlameReader
     }
 
     /// <summary>
-    /// <see cref="ReadAsync"/>'s blame as <c>git blame --incremental</c> finds it, in batches: the groups parsed since
-    /// the last batch once <paramref name="interval"/> (100 ms when null) has passed since it (or since the start,
-    /// checked as each group completes), the rest at the end; each batch is a new list. Same <paramref name="env"/>
-    /// rules and errors as <see cref="ReadAsync"/>; the enumeration throws <see cref="GitError"/> when git fails. Ending
-    /// the enumeration early stops git; cancelling <paramref name="ct"/> stops it too and throws
+    /// <see cref="ReadAsync"/>'s blame as <c>git blame --incremental</c> finds it, in batches: the groups found since
+    /// the last batch once <paramref name="interval"/> (100 ms when null) has passed since it (or since the start), the
+    /// rest at the end; each batch is a new list. The core sends groups every 100 ms, so a shorter interval brings none
+    /// of them sooner, but with zero each group is a batch of its own. Same <paramref name="env"/> rules and errors as
+    /// <see cref="ReadAsync"/>; the enumeration throws <see cref="GitError"/> when git fails. Ending the enumeration
+    /// early stops git; cancelling <paramref name="ct"/> stops it too and throws
     /// <see cref="OperationCanceledException"/> (the last batch is never yielded then).
     /// </summary>
     public static async IAsyncEnumerable<IReadOnlyList<BlameChunk>> BatchesAsync(
         string path, GitRunner runner, string cwd, IReadOnlyDictionary<string, string> env, string? revision = null,
         TimeSpan? interval = null, [EnumeratorCancellation] CancellationToken ct = default)
     {
-        var every = interval ?? DefaultInterval;
-        var commit = revision is null ? null : await ResolveAsync(revision, runner, cwd, env, ct).ConfigureAwait(false);
-        var parser = new BlameIncrementalParser();
+        var every = interval ?? CoreInterval;
+        // Those of all items so far: a run names its commit by the place here.
+        var commits = new List<BlameMap.Commit>();
         var batch = new List<BlameChunk>();
         var last = Stopwatch.GetTimestamp();
-        var lines = runner.StreamAsync(IncrementalArguments(path, commit), cwd, env, ct: ct);
-        await foreach (var line in lines.ConfigureAwait(false))
+        // On the core's thread, one item at a time.
+        void AddRuns(CoreView item, ChannelWriter<IReadOnlyList<BlameChunk>> batches)
         {
-            if (line.Source != GitRunner.LineSource.Stdout || parser.Feed(line.Text) is not { } chunk)
+            void Publish()
             {
-                continue;
-            }
-
-            batch.Add(chunk);
-            if (Stopwatch.GetElapsedTime(last) >= every)
-            {
-                yield return batch;
+                batches.TryWrite(batch);
                 batch = [];
                 last = Stopwatch.GetTimestamp();
             }
+
+            var runsAt = UnpackCommits(item, commits);
+            var count = item.Read<int>(4);
+            for (var i = 0; i < count; i++)
+            {
+                var run = item.Read<PackedRun>(runsAt + (i * PackedRun.Size));
+                var commit = commits[run.Commit];
+                batch.Add(new BlameChunk(
+                    commit.Hash, commit.AuthorName, commit.AuthorDate, commit.Summary, run.OriginalLine, run.FinalLine,
+                    run.Count));
+                if (every <= TimeSpan.Zero)
+                {
+                    Publish();
+                }
+            }
+
+            // Up to the core's own interval by its clock alone: another one could keep the item until the next.
+            if (batch.Count > 0 && (every <= CoreInterval || Stopwatch.GetElapsedTime(last) >= every))
+            {
+                Publish();
+            }
+        }
+
+        var full = CoreReads.StreamAsync<IReadOnlyList<BlameChunk>>(
+            "blame.lines", git => new { git, path, revision }, AddRuns, runner, cwd, env, ct,
+            error => WithRevision(error, revision));
+        await foreach (var chunks in full.ConfigureAwait(false))
+        {
+            yield return chunks;
         }
 
         ct.ThrowIfCancellationRequested();
@@ -126,125 +141,85 @@ public static class BlameReader
         string path, GitRunner runner, string cwd, IReadOnlyDictionary<string, string> env, string? revision = null,
         CancellationToken ct = default)
     {
-        var commit = revision is null ? null : await ResolveAsync(revision, runner, cwd, env, ct).ConfigureAwait(false);
-        return Parse((await runner.RunAsync(BlameArguments(path, commit), cwd, env, ct: ct).ConfigureAwait(false)).Stdout);
+        try
+        {
+            return await CoreReads.RunAsync(
+                "blame.read", git => new { git, path, revision }, Unpack, runner, cwd, env, ct).ConfigureAwait(false);
+        }
+        catch (GitError error) when (error.Equals(NotACommit))
+        {
+            throw WithRevision(error, revision);
+        }
     }
 
-    private static async Task<string> ResolveAsync(
-        string revision, GitRunner runner, string cwd, IReadOnlyDictionary<string, string> env, CancellationToken ct)
+    private static GitError WithRevision(GitError error, string? revision) =>
+        error.Equals(NotACommit) ? GitError.Other(1, $"Not a commit: {revision}") : error;
+
+    /// <summary>The blame of an output of <c>git blame --porcelain</c>, also of one that was cut.</summary>
+    internal static IReadOnlyList<BlameGroup> Parse(byte[] output) =>
+        NativeCore.Call("""{"blame.parse":{}}"""u8, output, Unpack);
+
+    private static IReadOnlyList<BlameGroup> Unpack(CoreView reply)
     {
-        var oid = (await runner.RunAsync(ResolveArguments(revision), cwd, env, ct: ct).ConfigureAwait(false)).Text
-            .Trim('\n', '\r');
-        return GitOperations.IsObjectID(oid) ? oid : throw GitError.Other(1, $"Not a commit: {revision}");
+        var commits = new List<BlameMap.Commit>();
+        var linesAt = UnpackCommits(reply, commits);
+        var count = reply.Read<int>(4);
+        var groups = new List<BlameGroup>();
+        var next = 0;
+        while (next < count)
+        {
+            var place = reply.Read<PackedLine>(linesAt + (next * PackedLine.Size)).Commit;
+            var lines = new List<BlameGroup.Line>();
+            for (; next < count; next++)
+            {
+                var line = reply.Read<PackedLine>(linesAt + (next * PackedLine.Size));
+                if (line.Commit != place)
+                {
+                    break;
+                }
+
+                lines.Add(new BlameGroup.Line(line.OriginalLine, line.FinalLine, reply.Text(line.Text)));
+            }
+
+            var commit = commits[place];
+            groups.Add(new BlameGroup(commit.Hash, commit.AuthorName, commit.AuthorDate, commit.Summary, lines));
+        }
+
+        return groups;
     }
 
-    /// <summary>
-    /// Porcelain gives each line a <c>&lt;hash&gt; &lt;original&gt; &lt;final&gt;[ &lt;count&gt;]</c> header, the
-    /// commit's <c>key value</c> lines only the first time the commit shows up, then the line's text after a TAB.
-    /// </summary>
-    internal static IReadOnlyList<BlameGroup> Parse(byte[] output)
+    /// <summary>Adds the commits of a <c>BLAME</c> or <c>BLAME_RUNS</c> to <paramref name="commits"/>; where its other
+    /// records start.</summary>
+    private static int UnpackCommits(CoreView reply, List<BlameMap.Commit> commits)
     {
-        var infos = new Dictionary<string, BlameInfo>(StringComparer.Ordinal);
-        var runs = new List<(string Hash, List<BlameGroup.Line> Lines)>();
-        string? hash = null;
-        var original = 0;
-        var final = 0;
-        ReadOnlySpan<byte> data = output;
-        foreach (var range in ReadParsing.Split(data, (byte)'\n'))
+        const int headerSize = 8;
+        const int commitSize = 32;
+        var count = reply.Read<int>(0);
+        for (var i = 0; i < count; i++)
         {
-            var raw = data[range];
-            if (raw[0] == (byte)'\t')
-            {
-                if (hash is null)
-                {
-                    continue;
-                }
-
-                var line = new BlameGroup.Line(original, final, Encoding.UTF8.GetString(raw[1..]));
-                if (runs.Count > 0 && runs[^1].Hash == hash)
-                {
-                    runs[^1].Lines.Add(line);
-                }
-                else
-                {
-                    runs.Add((hash, [line]));
-                }
-
-                hash = null;
-                continue;
-            }
-
-            var text = Encoding.UTF8.GetString(raw);
-            var space = text.IndexOf(' ', StringComparison.Ordinal);
-            if (space < 0)
-            {
-                continue;
-            }
-
-            var key = text[..space];
-            var value = text[(space + 1)..];
-            if (hash is null)
-            {
-                var numbers = ReadParsing.SplitText(value, ' ');
-                if (LogParser.IsHash(key) && numbers.Count >= 2
-                    && ReadParsing.Integer(numbers[0]) is { } originalLine
-                    && ReadParsing.Integer(numbers[1]) is { } finalLine)
-                {
-                    hash = key;
-                    original = originalLine;
-                    final = finalLine;
-                }
-
-                continue;
-            }
-
-            BlameInfo.Take(infos, hash, key, value);
+            var commit = reply.Read<PackedCommit>(headerSize + (i * commitSize));
+            commits.Add(new BlameMap.Commit(
+                reply.Text(commit.Hash), reply.Text(commit.Author), ReadParsing.UnixDate(commit.AuthorTime),
+                reply.Text(commit.Summary)));
         }
 
-        return runs.Select(run =>
-        {
-            var info = infos.GetValueOrDefault(run.Hash) ?? new BlameInfo();
-            return new BlameGroup(run.Hash, info.Author, ReadParsing.UnixDate(info.Time), info.Summary, run.Lines);
-        }).ToList();
+        return headerSize + (count * commitSize);
     }
-}
 
-/// <summary>A commit's <c>author</c>, <c>author-time</c> and <c>summary</c> lines of a blame output.</summary>
-internal sealed class BlameInfo
-{
-    public string Author { get; private set; } = "";
+    /// <summary>The <c>BLAME_COMMIT</c> of histq_core.h.</summary>
+    private readonly record struct PackedCommit(
+        long AuthorTime, PackedRange Hash, PackedRange Author, PackedRange Summary);
 
-    public double Time { get; private set; }
-
-    public string Summary { get; private set; } = "";
-
-    /// <summary>Stores <paramref name="key"/>'s <paramref name="value"/> in <paramref name="hash"/>'s info when it is one
-    /// of the three; the rest are ignored.</summary>
-    public static void Take(Dictionary<string, BlameInfo> infos, string hash, string key, string value)
+    /// <summary>A run of <c>BLAME_RUNS</c>.</summary>
+    private readonly record struct PackedRun(int FinalLine, int OriginalLine, int Count, int Commit)
     {
-        if (key is not ("author" or "author-time" or "summary"))
-        {
-            return;
-        }
+        public const int Size = 16;
+    }
 
-        if (!infos.TryGetValue(hash, out var info))
-        {
-            info = new BlameInfo();
-            infos[hash] = info;
-        }
-
-        switch (key)
-        {
-            case "author":
-                info.Author = value;
-                break;
-            case "author-time":
-                info.Time = ReadParsing.Seconds(value) ?? 0;
-                break;
-            default:
-                info.Summary = value;
-                break;
-        }
+    /// <summary>A line of <c>BLAME</c>.</summary>
+    private readonly record struct PackedLine(int FinalLine, int OriginalLine, int Commit, PackedRange Text)
+    {
+        public const int Size = 20;
     }
 }
 
@@ -256,53 +231,6 @@ internal sealed class BlameInfo
 public sealed record BlameChunk(
     string Hash, string AuthorName, DateTimeOffset AuthorDate, string Summary, int OriginalLine, int FinalLine,
     int Count);
-
-/// <summary>
-/// Reads <c>git blame --incremental</c> a line at a time: a <c>&lt;hash&gt; &lt;original&gt; &lt;final&gt;
-/// &lt;count&gt;</c> header opens a group, the commit's <c>key value</c> lines follow only the first time the commit
-/// shows up (later groups of it reuse them), and a <c>filename</c> line closes the group.
-/// </summary>
-internal sealed class BlameIncrementalParser
-{
-    private readonly Dictionary<string, BlameInfo> _infos = new(StringComparer.Ordinal);
-    private (string Hash, int Original, int Final, int Count)? _open;
-
-    /// <summary>Feeds one line; the group it closes, if any.</summary>
-    public BlameChunk? Feed(string line)
-    {
-        var space = line.IndexOf(' ', StringComparison.Ordinal);
-        if (space < 0)
-        {
-            return null;
-        }
-
-        var key = line[..space];
-        var value = line[(space + 1)..];
-        if (_open is not { } group)
-        {
-            // Only a header opens a group, so a commit's `summary` can never be read as one.
-            var numbers = ReadParsing.SplitText(value, ' ');
-            if (LogParser.IsHash(key) && numbers.Count == 3 && ReadParsing.Integer(numbers[0]) is { } original
-                && ReadParsing.Integer(numbers[1]) is { } final && ReadParsing.Integer(numbers[2]) is { } count)
-            {
-                _open = (key, original, final, count);
-            }
-
-            return null;
-        }
-
-        if (key != "filename")
-        {
-            BlameInfo.Take(_infos, group.Hash, key, value);
-            return null;
-        }
-
-        _open = null;
-        var info = _infos.GetValueOrDefault(group.Hash) ?? new BlameInfo();
-        return new BlameChunk(group.Hash, info.Author, ReadParsing.UnixDate(info.Time), info.Summary, group.Original,
-            group.Final, group.Count);
-    }
-}
 
 /// <summary>
 /// A file's lines and, as blame groups arrive in any order, the commit of each: <see cref="Commits"/> in first-seen

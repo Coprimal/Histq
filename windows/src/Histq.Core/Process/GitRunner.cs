@@ -391,9 +391,9 @@ public sealed class GitRunner
         return CoreMessage.Request(name, git, stdin);
     }
 
-    /// <summary>The <c>GIT</c> of an op of the log, which makes the arguments of its git commands itself, unless they
-    /// cannot be launched. The op's host requests go to <see cref="Started"/>, and when <paramref name="isObserved"/> its
-    /// items without bytes to <see cref="Report"/>.</summary>
+    /// <summary>The <c>GIT</c> of an op of the log or a reader, which makes the arguments of its git commands itself,
+    /// unless they cannot be launched. The op's host requests go to <see cref="Started"/>, and when
+    /// <paramref name="isObserved"/> its items without bytes to <see cref="Report"/>.</summary>
     internal GitRequest LogRequest(string cwd, IReadOnlyDictionary<string, string> env, bool isObserved)
     {
         RequireLaunchable(Executable, env);

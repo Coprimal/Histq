@@ -1,6 +1,7 @@
 // Reads the working tree status (`git status --porcelain=v2 -z`): the branch header and one entry per
 // changed, renamed, conflicted or untracked path. Paths are taken byte for byte (NUL-separated, never
-// quoted), so names such as `-rf` or names with spaces come through unchanged.
+// quoted), so names such as `-rf` or names with spaces come through unchanged. The Rust core
+// (core/histq-core/src/read) runs git and parses its output, for all readers here; they make their types of the result.
 import Foundation
 
 public struct WorkingStatus: Sendable, Hashable {
@@ -98,7 +99,7 @@ public struct StatusEntry: Sendable, Hashable {
 
 public enum StatusReader {
     /// `--ignore-submodules=dirty`: git never recurses into a submodule's working tree (whose config could
-    /// name other filters); submodule commit changes still show.
+    /// name other filters); submodule commit changes still show. The core has its own copy, this is for the tests.
     public static let arguments = [
         "status", "--porcelain=v2", "-z", "--branch", "--untracked-files=all", "--ignore-submodules=dirty",
     ]
@@ -106,87 +107,77 @@ public enum StatusReader {
     /// Reads the status of the worktree at `cwd`. `env` must be the read environment built by
     /// `GitInvocation.readEnvironment` for this `cwd`. Throws `GitError`.
     public static func read(runner: GitRunner, cwd: URL, env: [String: String]) async throws -> WorkingStatus {
-        parse(try await runner.run(arguments, cwd: cwd, env: env).stdout)
+        try await runner.runReader("status.read", cwd: cwd, env: env) { reply in
+            let counts = reply.u32(at: 40)
+            let branch = WorkingStatus.Branch(
+                commit: reply.textIfAny(rangeAt: 16), name: reply.textIfAny(rangeAt: 24),
+                upstream: reply.textIfAny(rangeAt: 32), ahead: counts & 1 == 0 ? nil : reply.integer(at: 0),
+                behind: counts & 2 == 0 ? nil : reply.integer(at: 8))
+            return WorkingStatus(
+                branch: branch, entries: (0..<reply.u32(at: 44)).map { entry(reply, at: 48 + $0 * 32) })
+        }
     }
 
-    static func parse(_ output: Data) -> WorkingStatus {
-        var commit: String?
-        var name: String?
-        var upstream: String?
-        var ahead: Int?
-        var behind: Int?
-        var entries: [StatusEntry] = []
-        var fields = output.split(separator: 0, omittingEmptySubsequences: false).makeIterator()
-        while let field = fields.next() {
-            guard let type = field.first else { continue }
-            switch type {
-            case UInt8(ascii: "#"):
-                let parts = text(field).split(separator: " ", maxSplits: 2).map(String.init)
-                guard parts.count == 3 else { continue }
-                switch parts[1] {
-                case "branch.oid": commit = parts[2] == "(initial)" ? nil : parts[2]
-                case "branch.head": name = parts[2] == "(detached)" ? nil : parts[2]
-                case "branch.upstream": upstream = parts[2]
-                case "branch.ab":
-                    let counts = parts[2].split(separator: " ")
-                    if counts.count == 2 {
-                        ahead = Int(counts[0].dropFirst())
-                        behind = Int(counts[1].dropFirst())
-                    }
-                default: break
-                }
-            case UInt8(ascii: "1"):
-                // 1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>
-                let parts = split(field, count: 9)
-                guard parts.count == 9 else { continue }
-                entries.append(entry(.ordinary, xy: parts[1], sub: parts[2], path: parts[8]))
-            case UInt8(ascii: "2"):
-                // 2 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <X><score> <path>, then <origPath> as the next field
-                let parts = split(field, count: 10)
-                let original = fields.next().map(text)
-                guard parts.count == 10 else { continue }
-                let score = parts[8]
-                let kind: StatusEntry.Kind = score.first == UInt8(ascii: "C") ? .copied : .renamed
-                entries.append(entry(
-                    kind, xy: parts[1], sub: parts[2], path: parts[9], originalPath: original,
-                    similarity: Int(text(score.dropFirst()))))
-            case UInt8(ascii: "u"):
-                // u <XY> <sub> <m1> <m2> <m3> <mW> <h1> <h2> <h3> <path>
-                let parts = split(field, count: 11)
-                guard parts.count == 11 else { continue }
-                entries.append(entry(.unmerged, xy: parts[1], sub: parts[2], path: parts[10]))
-            case UInt8(ascii: "?"), UInt8(ascii: "!"):
-                guard field.count > 2 else { continue }
-                entries.append(StatusEntry(
-                    kind: type == UInt8(ascii: "?") ? .untracked : .ignored, path: text(field.dropFirst(2))))
-            default:
-                continue
-            }
-        }
-        let branch = WorkingStatus.Branch(commit: commit, name: name, upstream: upstream, ahead: ahead, behind: behind)
-        return WorkingStatus(branch: branch, entries: entries)
-    }
+    /// In the order of the core's numbers.
+    private static let kinds: [StatusEntry.Kind] = [.ordinary, .renamed, .copied, .unmerged, .untracked, .ignored]
 
-    private static func entry(
-        _ kind: StatusEntry.Kind, xy: Data.SubSequence, sub: Data.SubSequence, path: Data.SubSequence,
-        originalPath: String? = nil, similarity: Int? = nil
-    ) -> StatusEntry {
-        let codes = Array(xy)
-        let change = { (index: Int) -> StatusEntry.Change in
-            codes.count == 2 ? StatusEntry.Change(rawValue: Character(UnicodeScalar(codes[index]))) ?? .unmodified
-                : .unmodified
+    private static func entry(_ reply: CoreView, at offset: Int) -> StatusEntry {
+        let change = { (offset: Int) -> StatusEntry.Change in
+            let letter = Character(UnicodeScalar(reply.load(at: offset, as: UInt8.self)))
+            return StatusEntry.Change(rawValue: letter) ?? .unmodified
         }
+        let flags = reply.u32(at: offset + 28)
         return StatusEntry(
-            kind: kind, path: text(path), originalPath: originalPath, index: change(0), worktree: change(1),
-            isSubmodule: sub.first == UInt8(ascii: "S"), similarity: similarity)
+            kind: kinds[Int(reply.load(at: offset + 24, as: UInt8.self))], path: reply.text(rangeAt: offset + 8),
+            originalPath: reply.textIfAny(rangeAt: offset + 16), index: change(offset + 25),
+            worktree: change(offset + 26), isSubmodule: flags & 1 != 0,
+            similarity: flags & 2 == 0 ? nil : reply.integer(at: offset))
     }
+}
 
-    /// Splits a record on spaces into at most `count` parts; the last part (the path) keeps its spaces.
-    private static func split(_ field: Data.SubSequence, count: Int) -> [Data.SubSequence] {
-        field.split(separator: UInt8(ascii: " "), maxSplits: count - 1, omittingEmptySubsequences: false)
-    }
+// MARK: - For all readers
 
-    private static func text(_ bytes: Data.SubSequence) -> String {
-        String(decoding: bytes, as: UTF8.self)
+extension GitRunner {
+    /// Runs the op `name` of THE READERS in histq_core.h to its end, where `read` makes the result of its reply.
+    /// `fields`: what its request has besides the GIT. Throws what `run` does.
+    nonisolated func runReader<R>(
+        _ name: String, _ fields: some Encodable = [String: String](), cwd: URL, env: [String: String],
+        _ read: (CoreView) -> R
+    ) async throws -> R {
+        let observer = Self.processObserver
+        let git = logRequest(cwd: cwd, env: env, observed: observer != nil)
+        do {
+            let request = try CoreMessage(name, ReaderRequest(git: git, fields: fields))
+            return try await RustCore.run(request) { try Self.report($0, to: observer) }.withView(read)
+        } catch {
+            throw GitError.from(error)
+        }
     }
+}
+
+/// The request of one of THE READERS in histq_core.h: `fields` beside "git".
+struct ReaderRequest<Fields: Encodable>: Encodable {
+    let git: GitRequest
+    let fields: Fields
+
+    private enum Key: CodingKey { case git }
+
+    func encode(to encoder: any Encoder) throws {
+        try fields.encode(to: encoder)
+        var container = encoder.container(keyedBy: Key.self)
+        try container.encode(git, forKey: .git)
+    }
+}
+
+extension CoreView {
+    func integer(at offset: Int) -> Int { Int(load(at: offset, as: Int64.self)) }
+
+    /// The Unix time at `offset`.
+    func date(at offset: Int) -> Date { Date(timeIntervalSince1970: TimeInterval(integer(at: offset))) }
+
+    /// The text whose RANGE is at `offset`.
+    func text(rangeAt offset: Int) -> String { text(at: u32(at: offset), count: u32(at: offset + 4)) }
+
+    /// The same, nil when there is none, which is not the same as an empty one.
+    func textIfAny(rangeAt offset: Int) -> String? { u32(at: offset) == 0 ? nil : text(rangeAt: offset) }
 }

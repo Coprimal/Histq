@@ -1,7 +1,8 @@
 // Reads the stashes (each with the commit it was made on, where the graph attaches its row) and the worktrees of a
-// repository. git prints a worktree's path in its own form (`C:/Users/...` on Windows); it becomes a native path here.
+// repository. The Rust core (core/histq-core/src/read/refs.rs) runs git and parses its output; this makes the records of
+// the result. git prints a worktree's path in its own form (`C:/Users/...` on Windows); it becomes a native path here.
 using System.Globalization;
-using System.Text;
+using PackedRange = Histq.Core.LogReader.PackedRange;
 
 namespace Histq.Core;
 
@@ -55,101 +56,98 @@ public sealed record Worktree(
 
 public static class StashWorktreeReader
 {
-    /// <summary><c>stash list</c> walks the <c>refs/stash</c> reflog (and handles a repo without stashes). The message
-    /// comes last: reflog messages are single-line.</summary>
-    public static IReadOnlyList<string> StashArguments { get; } = ["stash", "list", "--format=%H%x1f%P%x1f%ct%x1f%gs"];
-
     public static IReadOnlyList<string> WorktreeArguments { get; } = ["worktree", "list", "--porcelain", "-z"];
 
     /// <summary>
     /// The stashes, newest first. <paramref name="env"/> must be the read environment built by
     /// <see cref="GitInvocation.ReadEnvironmentAsync"/> for this <paramref name="cwd"/>. Throws <see cref="GitError"/>.
     /// </summary>
-    public static async Task<IReadOnlyList<Stash>> StashesAsync(
+    public static Task<IReadOnlyList<Stash>> StashesAsync(
         GitRunner runner, string cwd, IReadOnlyDictionary<string, string> env, CancellationToken ct = default) =>
-        ParseStashes((await runner.RunAsync(StashArguments, cwd, env, ct: ct).ConfigureAwait(false)).Text);
+        CoreReads.RunAsync("stashes.read", git => new { git }, UnpackStashes, runner, cwd, env, ct);
 
     /// <summary>
     /// The worktrees, the main one first; those whose path is a network, device or relative one are left out and
     /// counted (<see cref="WorktreeList.Refused"/>). <paramref name="env"/> must be the read environment built by
     /// <see cref="GitInvocation.ReadEnvironmentAsync"/> for this <paramref name="cwd"/>. Throws <see cref="GitError"/>.
     /// </summary>
-    public static async Task<WorktreeList> WorktreesAsync(
+    public static Task<WorktreeList> WorktreesAsync(
         GitRunner runner, string cwd, IReadOnlyDictionary<string, string> env, CancellationToken ct = default) =>
-        ParseWorktrees(
-            (await runner.RunAsync(WorktreeArguments, cwd, env, ct: ct).ConfigureAwait(false)).Stdout, PathFlavor.Host);
+        CoreReads.RunAsync(
+            "worktrees.read", git => new { git, refuse = Refuse(PathFlavor.Host) },
+            reply => UnpackWorktrees(reply, PathFlavor.Host), runner, cwd, env, ct);
 
-    internal static IReadOnlyList<Stash> ParseStashes(string output)
+    private static IReadOnlyList<Stash> UnpackStashes(CoreView reply)
     {
-        var stashes = new List<Stash>();
-        foreach (var line in ReadParsing.SplitText(output, '\n'))
+        const int headerSize = 8;
+        const int stashSize = 40;
+        const int rangeSize = 8;
+        var stashes = new Stash[reply.Read<int>(0)];
+        for (var i = 0; i < stashes.Length; i++)
         {
-            var fields = ReadParsing.SplitText(line, '\u001F', maxSplits: 3, omitEmpty: false);
-            if (fields.Count != 4 || !LogParser.IsHash(fields[0]))
+            var stash = reply.Read<PackedStash>(headerSize + (i * stashSize));
+            string[] others = stash.OtherParents.Count == 0 ? [] : new string[stash.OtherParents.Count];
+            for (var other = 0; other < others.Length; other++)
             {
-                continue;
+                others[other] = reply.Text(reply.Read<PackedRange>(stash.OtherParents.Start + (other * rangeSize)));
             }
 
-            var parents = ReadParsing.SplitText(fields[1], ' ');
-            if (parents.Count == 0)
-            {
-                continue;
-            }
-
-            var date = ReadParsing.UnixDate(ReadParsing.Seconds(fields[2]) ?? 0);
-            stashes.Add(new Stash(stashes.Count, fields[0], parents[0], parents[1..], fields[3], date));
+            stashes[i] = new Stash(
+                i, reply.Text(stash.Hash), reply.Text(stash.Base), others, reply.Text(stash.Message),
+                ReadParsing.UnixDate(stash.Time));
         }
 
         return stashes;
     }
 
-    /// <summary>Each attribute ends with NUL and an empty attribute ends a worktree. git lists the main worktree first:
-    /// only the first entry is the main one, also when it is refused. <paramref name="flavor"/>'s path rules decide
-    /// which paths are refused (<see cref="IsRefusedPath"/>).</summary>
-    internal static WorktreeList ParseWorktrees(ReadOnlySpan<byte> output, PathFlavor flavor)
+    /// <summary>A stash of <c>STASHES</c> of histq_core.h.</summary>
+    private readonly record struct PackedStash(
+        long Time, PackedRange Hash, PackedRange Base, PackedRange Message, PackedRange OtherParents);
+
+    /// <summary>The worktrees of an output of <see cref="WorktreeArguments"/>. <paramref name="flavor"/>'s path rules
+    /// decide which paths are refused (<see cref="IsRefusedPath"/>).</summary>
+    internal static WorktreeList ParseWorktrees(ReadOnlySpan<byte> output, PathFlavor flavor) =>
+        NativeCore.Call(
+            CoreMessage.Request("worktrees.parse", new { refuse = Refuse(flavor) }).Json, output,
+            reply => UnpackWorktrees(reply, flavor));
+
+    /// <summary>The <c>REFUSE</c> of histq_core.h.</summary>
+    private static string Refuse(PathFlavor flavor) => flavor == PathFlavor.Windows ? "windows" : "posix";
+
+    /// <summary>The core has refused paths as git printed them. Here each one is checked again, and as the native path
+    /// that Histq would open. git lists the main worktree first; when that is refused, on either side, no other one is
+    /// the main one.</summary>
+    private static WorktreeList UnpackWorktrees(CoreView reply, PathFlavor flavor)
     {
-        var worktrees = new List<Worktree>();
-        var attributes = new List<byte[]>();
-        var entries = 0;
-        var refused = 0;
-
-        void Make()
+        const int headerSize = 8;
+        const int worktreeSize = 44;
+        var count = reply.Read<int>(0);
+        var refused = reply.Read<int>(4);
+        var worktrees = new List<Worktree>(count);
+        for (var i = 0; i < count; i++)
         {
-            var worktree = MakeWorktree(attributes, isMain: entries == 0, flavor, out var isRefused);
-            if (worktree is not null)
-            {
-                worktrees.Add(worktree);
-            }
-
-            if (worktree is not null || isRefused)
-            {
-                entries++;
-            }
-
-            if (isRefused)
+            var worktree = reply.Read<PackedWorktree>(headerSize + (i * worktreeSize));
+            var path = reply.Text(worktree.Path);
+            if (IsRefusedPath(path, flavor))
             {
                 refused++;
+                continue;
             }
 
-            attributes.Clear();
+            worktrees.Add(new Worktree(
+                NativePath(path), reply.TextOrNull(worktree.Head), reply.TextOrNull(worktree.Branch),
+                IsDetached: (worktree.Flags & 1) != 0, IsBare: (worktree.Flags & 2) != 0,
+                reply.TextOrNull(worktree.LockReason), reply.TextOrNull(worktree.PrunableReason),
+                IsMain: (worktree.Flags & 4) != 0));
         }
 
-        foreach (var range in ReadParsing.Split(output, (byte)0, omitEmpty: false))
-        {
-            var field = output[range];
-            if (field.IsEmpty)
-            {
-                Make();
-            }
-            else
-            {
-                attributes.Add(field.ToArray());
-            }
-        }
-
-        Make();
         return new WorktreeList(worktrees, refused);
     }
+
+    /// <summary>A worktree of <c>WORKTREES</c> of histq_core.h.</summary>
+    private readonly record struct PackedWorktree(
+        PackedRange Path, PackedRange Head, PackedRange Branch, PackedRange LockReason, PackedRange PrunableReason,
+        uint Flags);
 
     /// <summary>
     /// A worktree path git printed (<paramref name="path"/>, raw) that Histq never opens: a UNC or device path, or a
@@ -188,56 +186,6 @@ public static class StashWorktreeReader
         {
             return path;
         }
-    }
-
-    /// <summary>An attribute is <c>&lt;key&gt;</c> or <c>&lt;key&gt; &lt;value&gt;</c>, split as bytes so a value keeps
-    /// every character. A worktree whose path <see cref="IsRefusedPath"/> refuses is not made (null, with
-    /// <paramref name="refused"/> set).</summary>
-    private static Worktree? MakeWorktree(List<byte[]> attributes, bool isMain, PathFlavor flavor, out bool refused)
-    {
-        string? path = null;
-        string? head = null;
-        string? branch = null;
-        var detached = false;
-        var bare = false;
-        string? lockReason = null;
-        string? prunableReason = null;
-        foreach (var attribute in attributes)
-        {
-            ReadOnlySpan<byte> bytes = attribute;
-            var parts = ReadParsing.Split(bytes, (byte)' ', maxSplits: 1, omitEmpty: false);
-            var key = Encoding.UTF8.GetString(bytes[parts[0]]);
-            var value = parts.Count > 1 ? Encoding.UTF8.GetString(bytes[parts[1]]) : "";
-            switch (key)
-            {
-                case "worktree":
-                    path = value;
-                    break;
-                case "HEAD":
-                    head = value.All(c => c == '0') ? null : value;
-                    break;
-                case "branch":
-                    branch = value;
-                    break;
-                case "detached":
-                    detached = true;
-                    break;
-                case "bare":
-                    bare = true;
-                    break;
-                case "locked":
-                    lockReason = value;
-                    break;
-                case "prunable":
-                    prunableReason = value;
-                    break;
-            }
-        }
-
-        refused = path is not null && IsRefusedPath(path, flavor);
-        return path is null || refused
-            ? null
-            : new Worktree(NativePath(path), head, branch, detached, bare, lockReason, prunableReason, isMain);
     }
 }
 

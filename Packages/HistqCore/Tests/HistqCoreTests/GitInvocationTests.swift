@@ -925,6 +925,15 @@ struct GitInvocationTests {
             #expect(!sandbox.markerExists, "`git \(args.joined(separator: " "))` ran the marker")
             #expect(try Sandbox.modificationDate(index) == indexDate, "`git \(args.joined(separator: " "))` wrote the index")
         }
+        // The app's own reads: the core builds their arguments, `reads` only has copies.
+        do {
+            _ = try await StatusReader.read(runner: sandbox.runner, cwd: built.repo, env: env)
+        } catch where readsMayFail {}
+        do {
+            _ = try await RefReader.read(runner: sandbox.runner, cwd: built.repo, env: env)
+        } catch where readsMayFail {}
+        #expect(!sandbox.markerExists, "a reader ran the marker")
+        #expect(try Sandbox.modificationDate(index) == indexDate, "a reader wrote the index")
     }
 }
 

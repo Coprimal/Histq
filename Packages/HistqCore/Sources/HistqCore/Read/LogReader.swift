@@ -298,28 +298,8 @@ struct PackedCommits {
     }
 }
 
-/// Turns NUL-terminated records into commits, one record each, for the readers that run git themselves.
+/// For the names and hashes in git's output.
 enum LogParser {
-    /// A record needs a hash, parents and both dates, or it is no commit. The body takes everything after
-    /// the ninth `\x1f`, so a stray `\x1f` in a name, email or subject only misplaces text. `names` is the
-    /// stream's cache of names and emails (`intern`), so the commits of one author share one String.
-    static func parse(_ record: Substring, names: inout [Substring: String]) -> Commit? {
-        let fields = record.split(separator: "\u{1F}", maxSplits: 9, omittingEmptySubsequences: false)
-        guard fields.count >= 4, isHash(fields[0]),
-              let authorTime = TimeInterval(fields[2]), let commitTime = TimeInterval(fields[3])
-        else { return nil }
-        let parents = fields[1].split(separator: " ")
-        guard parents.allSatisfy(isHash) else { return nil }
-        let text = { (index: Int) in index < fields.count ? fields[index] : "" }
-        var body = text(9)
-        while body.last == "\n" { body.removeLast() }
-        return Commit(
-            hash: String(fields[0]), parents: parents.map(String.init), authorName: intern(text(4), &names),
-            authorEmail: intern(text(5), &names), authorDate: Date(timeIntervalSince1970: authorTime),
-            committerDate: Date(timeIntervalSince1970: commitTime), subject: String(text(8)), body: String(body),
-            committerName: intern(text(6), &names), committerEmail: intern(text(7), &names))
-    }
-
     /// `field` as the String `names` already holds for it, so equal names and emails share one storage. Up to
     /// 15 UTF-8 bytes a String is stored inline and is not cached; `names` stops growing at 10,000 entries. Each
     /// key is a slice of its own value, never of the record, so the cache keeps no record alive. Strings compare

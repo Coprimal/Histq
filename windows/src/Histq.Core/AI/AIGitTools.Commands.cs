@@ -291,7 +291,7 @@ public static partial class AIGitTools
         string commit, string path, (int Start, int End) range, Git git)
     {
         var lines = $"-L{range.Start}," + (range.End == MaxLineNumber ? "" : $"{range.End}");
-        // No `--end-of-options`: blame then reads `--` as a path (see `BlameReader.BlameArguments`); `commit` is an id.
+        // No `--end-of-options`: blame then reads `--` as a path (see the core's `blame_arguments`); `commit` is an id.
         string[] args =
         [
             "--literal-pathspecs", "blame", "--porcelain", "--no-textconv", "--no-color-lines", "--no-color-by-age",

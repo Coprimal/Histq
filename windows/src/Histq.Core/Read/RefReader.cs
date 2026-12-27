@@ -1,5 +1,8 @@
 // Reads the refs the graph labels: local branches with their upstream and ahead/behind counts, remote branches, tags
-// (annotated ones peeled to their commit) and HEAD.
+// (annotated ones peeled to their commit) and HEAD. The Rust core (core/histq-core/src/read/refs.rs) runs git and parses
+// its output; this makes the records of the result.
+using PackedRange = Histq.Core.LogReader.PackedRange;
+
 namespace Histq.Core;
 
 /// <param name="Name">The short name, e.g. <c>main</c> or <c>fix/login</c>.</param>
@@ -104,7 +107,8 @@ public sealed record Refs(
 public static class RefReader
 {
     /// <summary>
-    /// Fields separated by <c>\x1f</c> (<c>%1f</c>); ref names cannot contain control characters or newlines.
+    /// The arguments of the core's read, but for those of HEAD. Fields separated by <c>\x1f</c> (<c>%1f</c>); ref names
+    /// cannot contain control characters or newlines.
     /// <c>%(*objectname)</c>/<c>%(*objecttype)</c> are the peeled object of an annotated tag (empty otherwise).
     /// <c>%(committerdate:unix)</c> comes last and is empty for an annotated tag.
     /// </summary>
@@ -116,136 +120,78 @@ public static class RefReader
         "refs/heads", "refs/remotes", "refs/tags",
     ];
 
-    /// <summary>The newline characters Swift's <c>CharacterSet.newlines</c> holds.</summary>
-    private static readonly char[] Newlines = ['\n', '\u000B', '\u000C', '\r', '\u0085', '\u2028', '\u2029'];
-
     /// <summary>
     /// Reads the refs and HEAD of the repository (worktree) at <paramref name="cwd"/>. <paramref name="env"/> must be
     /// the read environment built by <see cref="GitInvocation.ReadEnvironmentAsync"/> for this <paramref name="cwd"/>.
-    /// Throws <see cref="GitError"/>.
+    /// Three gits run at once; when several fail, the error is always that of the same one. Throws
+    /// <see cref="GitError"/>.
     /// </summary>
-    public static async Task<Refs> ReadAsync(
-        GitRunner runner, string cwd, IReadOnlyDictionary<string, string> env, CancellationToken ct = default)
+    public static Task<Refs> ReadAsync(
+        GitRunner runner, string cwd, IReadOnlyDictionary<string, string> env, CancellationToken ct = default) =>
+        CoreReads.RunAsync("refs.read", git => new { git }, Unpack, runner, cwd, env, ct);
+
+    private static Refs Unpack(CoreView reply)
     {
-        // The three run at once; awaited in this order, so a failure throws the same error as one after another. When
-        // one fails, the others are cancelled and awaited before the error is thrown.
-        using var others = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        var refs = runner.RunAsync(Arguments, cwd, env, ct: others.Token);
-        var symbolic = runner.RunAsync(
-            ["symbolic-ref", "-q", "HEAD"], cwd, env, allowedExitCodes: [0, 1], ct: others.Token);
-        var verified = runner.RunAsync(
-            ["rev-parse", "-q", "--verify", "HEAD"], cwd, env, allowedExitCodes: [0, 1], ct: others.Token);
-        try
+        const int headerSize = 32;
+        const int localSize = 64;
+        const int remoteSize = 48;
+        const int tagSize = 36;
+        var header = reply.Read<PackedRefs>(0);
+        var locals = new LocalBranch[header.LocalCount];
+        var remotes = new RemoteBranch[header.RemoteCount];
+        var tags = new TagRef[header.TagCount];
+        var at = headerSize;
+        for (var i = 0; i < locals.Length; i++, at += localSize)
         {
-            var output = (await refs.ConfigureAwait(false)).Text;
-            var headRef = (await symbolic.ConfigureAwait(false)).Text.Trim(Newlines);
-            var headCommit = (await verified.ConfigureAwait(false)).Text.Trim(Newlines);
-            return Parse(output, headRef, headCommit);
-        }
-        catch
-        {
-            await others.CancelAsync().ConfigureAwait(false);
-            try
-            {
-                await Task.WhenAll(refs, symbolic, verified).ConfigureAwait(false);
-            }
-            catch (Exception)
-            {
-                // Only observed: the error of the first failed read, in Swift's order, is the one thrown.
-            }
-
-            throw;
-        }
-    }
-
-    /// <summary>
-    /// <paramref name="headRef"/> is the output of <c>symbolic-ref -q HEAD</c> (empty when detached),
-    /// <paramref name="headCommit"/> that of <c>rev-parse -q --verify HEAD</c> (empty when unborn).
-    /// </summary>
-    internal static Refs Parse(string output, string headRef, string headCommit)
-    {
-        var locals = new List<LocalBranch>();
-        var remotes = new List<RemoteBranch>();
-        var tags = new List<TagRef>();
-        foreach (var line in ReadParsing.SplitText(output, '\n'))
-        {
-            var f = ReadParsing.SplitText(line, '\u001F', omitEmpty: false);
-            if (f.Count < 8)
-            {
-                continue;
-            }
-
-            var (refName, @object, type, peeled, peeledType, upstream, track, symref) =
-                (f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]);
-            var tipDate = f.Count > 8 && ReadParsing.Seconds(f[8]) is { } seconds
-                ? ReadParsing.UnixDate(seconds)
-                : (DateTimeOffset?)null;
-            if (DropPrefix(refName, "refs/heads/") is { } localName)
-            {
-                var counts = ParseTrack(track);
-                locals.Add(new LocalBranch(
-                    localName, refName, @object, upstream.Length == 0 ? null : upstream, counts.Ahead, counts.Behind,
-                    counts.Gone, string.Equals(refName, headRef, StringComparison.Ordinal), tipDate));
-            }
-            else if (DropPrefix(refName, "refs/remotes/") is { } remoteName)
-            {
-                if (symref.Length > 0)
-                {
-                    continue;
-                }
-
-                var remote = ReadParsing.SplitText(remoteName, '/', maxSplits: 1).FirstOrDefault() ?? remoteName;
-                remotes.Add(new RemoteBranch(remoteName, refName, remote, @object, tipDate));
-            }
-            else if (DropPrefix(refName, "refs/tags/") is { } tagName)
-            {
-                var annotated = string.Equals(type, "tag", StringComparison.Ordinal);
-                var commit = annotated
-                    ? (string.Equals(peeledType, "commit", StringComparison.Ordinal) ? peeled : null)
-                    : (string.Equals(type, "commit", StringComparison.Ordinal) ? @object : null);
-                tags.Add(new TagRef(tagName, refName, @object, annotated, commit));
-            }
+            var branch = reply.Read<PackedLocal>(at);
+            locals[i] = new LocalBranch(
+                reply.Text(branch.Name), reply.Text(branch.RefName), reply.Text(branch.Commit),
+                reply.TextOrNull(branch.Upstream), CoreReads.Int32(branch.Ahead) ?? 0,
+                CoreReads.Int32(branch.Behind) ?? 0,
+                UpstreamGone: (branch.Flags & 2) != 0, IsHead: (branch.Flags & 4) != 0,
+                TipDate(branch.TipTime, branch.Flags));
         }
 
-        Head head = DropPrefix(headRef, "refs/heads/") is { } branch
-            ? headCommit.Length == 0 ? new Head.Unborn(branch) : new Head.Branch(branch, headCommit)
-            : new Head.Detached(headCommit);
+        for (var i = 0; i < remotes.Length; i++, at += remoteSize)
+        {
+            var branch = reply.Read<PackedRemote>(at);
+            remotes[i] = new RemoteBranch(
+                reply.Text(branch.Name), reply.Text(branch.RefName), reply.Text(branch.Remote),
+                reply.Text(branch.Commit), TipDate(branch.TipTime, branch.Flags));
+        }
+
+        for (var i = 0; i < tags.Length; i++, at += tagSize)
+        {
+            var tag = reply.Read<PackedTag>(at);
+            tags[i] = new TagRef(
+                reply.Text(tag.Name), reply.Text(tag.RefName), reply.Text(tag.Target), IsAnnotated: tag.IsAnnotated != 0,
+                reply.TextOrNull(tag.Commit));
+        }
+
+        Head head = header.Head switch
+        {
+            0 => new Head.Branch(reply.Text(header.HeadName), reply.Text(header.HeadCommit)),
+            1 => new Head.Detached(reply.Text(header.HeadCommit)),
+            _ => new Head.Unborn(reply.Text(header.HeadName)),
+        };
         return new Refs(head, locals, remotes, tags);
     }
 
-    /// <summary><c>ahead N</c>, <c>behind N</c>, <c>ahead N, behind M</c>, <c>gone</c> or empty (in sync or no upstream).</summary>
-    internal static (int Ahead, int Behind, bool Gone) ParseTrack(string track)
-    {
-        if (string.Equals(track, "gone", StringComparison.Ordinal))
-        {
-            return (0, 0, true);
-        }
+    private static DateTimeOffset? TipDate(long time, uint flags) =>
+        (flags & 1) != 0 ? ReadParsing.UnixDate(time) : null;
 
-        var ahead = 0;
-        var behind = 0;
-        foreach (var part in ReadParsing.SplitText(track, ','))
-        {
-            var words = ReadParsing.SplitText(part, ' ');
-            if (words.Count != 2 || ReadParsing.Integer(words[1]) is not { } count)
-            {
-                continue;
-            }
+    /// <summary>The start of <c>REFS</c> of histq_core.h.</summary>
+    private readonly record struct PackedRefs(
+        int LocalCount, int RemoteCount, int TagCount, uint Head, PackedRange HeadName, PackedRange HeadCommit);
 
-            if (string.Equals(words[0], "ahead", StringComparison.Ordinal))
-            {
-                ahead = count;
-            }
-            else if (string.Equals(words[0], "behind", StringComparison.Ordinal))
-            {
-                behind = count;
-            }
-        }
+    private readonly record struct PackedLocal(
+        long Ahead, long Behind, long TipTime, PackedRange RefName, PackedRange Name, PackedRange Commit,
+        PackedRange Upstream, uint Flags, uint Zero);
 
-        return (ahead, behind, false);
-    }
+    private readonly record struct PackedRemote(
+        long TipTime, PackedRange RefName, PackedRange Name, PackedRange Remote, PackedRange Commit, uint Flags,
+        uint Zero);
 
-    /// <summary>The rest of <paramref name="text"/> after <paramref name="prefix"/>, or null when it does not start with
-    /// it (compared ordinally, so a name starting with a combining mark still matches).</summary>
-    private static string? DropPrefix(string text, string prefix) =>
-        text.StartsWith(prefix, StringComparison.Ordinal) ? text[prefix.Length..] : null;
+    private readonly record struct PackedTag(
+        PackedRange RefName, PackedRange Name, PackedRange Target, PackedRange Commit, uint IsAnnotated);
 }

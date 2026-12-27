@@ -21,38 +21,6 @@ struct FileHistoryBlameTests {
         }
     }
 
-    // MARK: - Arguments
-
-    @Test(
-        "history keeps a dash or star path literal after --, the rev after --end-of-options, --follow only when asked")
-    func historyArguments() {
-        for path in ["-rf", "docs/*.md"] {
-            let args = FileHistoryReader.arguments(path: path, revision: "--all", follow: false)
-            #expect(args.first == "--literal-pathspecs")
-            #expect(Array(args.suffix(2)) == ["--", path])
-            let end = args.firstIndex(of: "--end-of-options")
-            #expect(end.map { args[$0 + 1] } == "--all")
-            #expect(args.contains("--no-ext-diff") && args.contains("--no-textconv"))
-            #expect(!args.contains("--follow"))
-        }
-        #expect(FileHistoryReader.arguments(path: "a", revision: nil, follow: false).suffix(4)
-            == ["--end-of-options", "HEAD", "--", "a"])
-        let follow = FileHistoryReader.arguments(path: "a", revision: nil, follow: true)
-        #expect(follow.filter { $0 == "--follow" }.count == 1)
-        #expect(follow.firstIndex(of: "--follow")! < follow.firstIndex(of: "--end-of-options")!)
-    }
-
-    @Test("blame resolves the rev after --end-of-options and passes the path after -- without --end-of-options")
-    func blameArguments() {
-        #expect(BlameReader.resolveArguments("--output=x")
-            == ["rev-parse", "--verify", "--end-of-options", "--output=x^{commit}"])
-        #expect(BlameReader.blameArguments(path: "-rf", commit: nil)
-            == ["blame", "--porcelain", "--no-textconv", "--", "-rf"])
-        let oid = String(repeating: "a", count: 40)
-        #expect(BlameReader.blameArguments(path: "docs/*.md", commit: oid)
-            == ["blame", "--porcelain", "--no-textconv", oid, "--", "docs/*.md"])
-    }
-
     // MARK: - Real reads
 
     @Test("blame at a commit oid groups the guide's lines by the two commits that wrote them")
@@ -175,6 +143,25 @@ struct FileHistoryBlameTests {
         #expect(batches >= 4)
         #expect(map.blamed == 7 && map.commits.count == 3)
         #expect(map.groups == porcelain)
+    }
+
+    @Test("a path that starts with a combining mark is blamed: the mark does not hide the space git writes before it")
+    func blameCombiningMarkPath() async throws {
+        let graph = try await Graph()
+        defer { graph.copy.remove() }
+        // Otherwise git writes such a path in quotes, with the mark escaped.
+        try await graph.copy.git(["config", "core.quotePath", "false"], in: graph.repo)
+        let path = "\u{301}a.txt"
+        try "a1\na2\n".write(to: graph.repo.appending(path: path), atomically: true, encoding: .utf8)
+        try await graph.copy.git(["add", "--", path], in: graph.repo)
+        try await graph.copy.git(["commit", "-q", "-m", "Add marked", "--", path], in: graph.repo)
+
+        var map = BlameMap(text: ["a1", "a2"])
+        for try await batch in BlameReader.batches(path, runner: graph.runner, cwd: graph.repo, env: graph.env) {
+            map.apply(batch)
+        }
+        #expect(map.blamed == 2)
+        #expect(map.commits.map(\.summary) == ["Add marked"])
     }
 
     @Test("with log.follow=true in the repo config, Follow off still stops the history at the rename (task 3.2)")

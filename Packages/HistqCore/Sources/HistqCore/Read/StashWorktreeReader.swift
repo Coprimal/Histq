@@ -64,80 +64,47 @@ public struct Worktree: Sendable, Hashable {
 }
 
 public enum StashWorktreeReader {
-    /// `stash list` walks the `refs/stash` reflog (and handles a repo without stashes). The message comes
-    /// last: reflog messages are single-line.
-    public static let stashArguments = ["stash", "list", "--format=%H%x1f%P%x1f%ct%x1f%gs"]
+    /// For the output that `parseWorktrees` takes.
     public static let worktreeArguments = ["worktree", "list", "--porcelain", "-z"]
 
     /// The stashes, newest first. `env` must be the read environment built by
     /// `GitInvocation.readEnvironment` for this `cwd`. Throws `GitError`.
     public static func stashes(runner: GitRunner, cwd: URL, env: [String: String]) async throws -> [Stash] {
-        parseStashes(try await runner.run(stashArguments, cwd: cwd, env: env).text)
+        try await runner.runReader("stashes.read", cwd: cwd, env: env) { reply in
+            (0..<reply.u32(at: 0)).map { index in
+                let at = 8 + index * 40
+                let parents = reply.u32(at: at + 32)
+                return Stash(
+                    index: index, hash: reply.text(rangeAt: at + 8), base: reply.text(rangeAt: at + 16),
+                    otherParents: (0..<reply.u32(at: at + 36)).map { reply.text(rangeAt: parents + $0 * 8) },
+                    message: reply.text(rangeAt: at + 24), date: reply.date(at: at))
+            }
+        }
     }
 
     /// The worktrees, the main one first. `env` must be the read environment built by
     /// `GitInvocation.readEnvironment` for this `cwd`. Throws `GitError`.
     public static func worktrees(runner: GitRunner, cwd: URL, env: [String: String]) async throws -> [Worktree] {
-        parseWorktrees(try await runner.run(worktreeArguments, cwd: cwd, env: env).stdout)
+        try await runner.runReader("worktrees.read", refuseNone, cwd: cwd, env: env, worktrees)
     }
 
-    static func parseStashes(_ output: String) -> [Stash] {
-        var stashes: [Stash] = []
-        for line in output.split(separator: "\n") {
-            let fields = line.split(separator: "\u{1F}", maxSplits: 3, omittingEmptySubsequences: false)
-            guard fields.count == 4, LogParser.isHash(fields[0]) else { continue }
-            let parents = fields[1].split(separator: " ").map(String.init)
-            guard let base = parents.first else { continue }
-            stashes.append(Stash(
-                index: stashes.count, hash: String(fields[0]), base: base, otherParents: Array(parents.dropFirst()),
-                message: String(fields[3]), date: Date(timeIntervalSince1970: TimeInterval(fields[2]) ?? 0)))
-        }
-        return stashes
-    }
-
-    /// Each attribute ends with NUL and an empty attribute ends a worktree.
+    /// The worktrees in the output of a git that already ran with `worktreeArguments`.
     static func parseWorktrees(_ output: Data) -> [Worktree] {
-        var worktrees: [Worktree] = []
-        var attributes: [Data] = []
-        for field in output.split(separator: 0, omittingEmptySubsequences: false) {
-            if field.isEmpty {
-                if let worktree = worktree(from: attributes, isMain: worktrees.isEmpty) { worktrees.append(worktree) }
-                attributes.removeAll()
-            } else {
-                attributes.append(field)
-            }
-        }
-        if let worktree = worktree(from: attributes, isMain: worktrees.isEmpty) { worktrees.append(worktree) }
-        return worktrees
+        RustCore.must { try RustCore.call(CoreMessage("worktrees.parse", refuseNone, bytes: output), worktrees) }
     }
 
-    /// An attribute is `<key>` or `<key> <value>`, split as bytes so a value keeps every character.
-    private static func worktree(from attributes: [Data], isMain: Bool) -> Worktree? {
-        var path: String?
-        var head: String?
-        var branch: String?
-        var detached = false
-        var bare = false
-        var lockReason: String?
-        var prunableReason: String?
-        for attribute in attributes {
-            let parts = attribute.split(separator: UInt8(ascii: " "), maxSplits: 1, omittingEmptySubsequences: false)
-            let key = String(decoding: parts[0], as: UTF8.self)
-            let value = parts.count > 1 ? String(decoding: parts[1], as: UTF8.self) : ""
-            switch key {
-            case "worktree": path = value
-            case "HEAD": head = value.allSatisfy { $0 == "0" } ? nil : value
-            case "branch": branch = value
-            case "detached": detached = true
-            case "bare": bare = true
-            case "locked": lockReason = value
-            case "prunable": prunableReason = value
-            default: break
-            }
+    /// Every path that git lists is taken.
+    private static let refuseNone = ["refuse": "none"]
+
+    private static func worktrees(_ reply: CoreView) -> [Worktree] {
+        (0..<reply.u32(at: 0)).map { place in
+            let at = 8 + place * 44
+            let flags = reply.u32(at: at + 40)
+            return Worktree(
+                path: reply.text(rangeAt: at), head: reply.textIfAny(rangeAt: at + 8),
+                branch: reply.textIfAny(rangeAt: at + 16), isDetached: flags & 1 != 0, isBare: flags & 2 != 0,
+                lockReason: reply.textIfAny(rangeAt: at + 24), prunableReason: reply.textIfAny(rangeAt: at + 32),
+                isMain: flags & 4 != 0)
         }
-        guard let path else { return nil }
-        return Worktree(
-            path: path, head: head, branch: branch, isDetached: detached, isBare: bare, lockReason: lockReason,
-            prunableReason: prunableReason, isMain: isMain)
     }
 }
