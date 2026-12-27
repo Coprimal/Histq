@@ -1134,6 +1134,7 @@ mod unix {
         let made = process::Command::new("/bin/bash")
             .arg(script)
             .arg(folder.0.join("fx"))
+            .arg("--portable")
             .env_clear()
             .envs(hermetic_environment(&folder.0))
             .output()

@@ -1,5 +1,8 @@
 //! The search for git, with the cases of the Swift and the C# suite. Shell scripts stand in for git.
 
+#[cfg(unix)]
+mod script;
+
 use histq_core::base::paths::PathRules;
 use histq_core::toolchain::{
     GitVersion, WindowsPlaces, usable_folders, windows_git_folders, windows_ssh_folders,
@@ -168,8 +171,7 @@ mod unix {
             let folder = self.0.join(name);
             fs::create_dir(&folder).unwrap();
             let git = folder.join("git");
-            fs::write(&git, format!("#!/bin/sh\n{script}\n")).unwrap();
-            fs::set_permissions(&git, fs::Permissions::from_mode(0o700)).unwrap();
+            script::write(&git, script);
             folder.into_os_string().into_string().unwrap()
         }
     }

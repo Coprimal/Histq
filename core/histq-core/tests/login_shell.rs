@@ -1,7 +1,8 @@
 //! The PATH of the login shell. Shell scripts stand in for it: never the user's own shell and its files.
 #![cfg(unix)]
 
-use std::os::unix::fs::PermissionsExt;
+mod script;
+
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use std::{env, fs, process, thread};
@@ -23,8 +24,7 @@ impl Shell {
         let _ = fs::remove_dir_all(&folder);
         fs::create_dir(&folder).unwrap();
         let program = folder.join("shell");
-        fs::write(&program, format!("#!/bin/sh\n{script}\n")).unwrap();
-        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        script::write(&program, script);
         Self(folder)
     }
 
