@@ -22,6 +22,9 @@ public enum CommitSearch {
         /// The commits indexed.
         public let count: Int
 
+        /// The build failed, so a search finds nothing. False for a cancelled one.
+        public let didFail: Bool
+
         /// The most commits of one call to the core, which cannot be cancelled.
         private static let chunkSize = 4096
         /// The most bytes of the messages of one call. A longer message goes alone.
@@ -38,10 +41,11 @@ public enum CommitSearch {
             let added = Self.add(commits, to: search, after: Added())
             self.search = added == nil ? nil : search
             count = added?.len ?? 0
+            didFail = false
         }
 
         /// Indexes the commits of `log`, then `others`, such as the stashes: their positions come after the log's. A
-        /// cancelled task gets an empty index, and so does one whose op fails, such as when no thread is left.
+        /// cancelled task gets an empty index, and so does one whose op fails (`didFail`), such as when no thread is left.
         public init(_ log: LogStore, then others: [Commit] = []) async {
             struct Request: Encodable {
                 let handle: UInt64
@@ -49,17 +53,20 @@ public enum CommitSearch {
             }
             let search = Self.newSearch()
             var added: Added?
+            var didFail = false
             do {
                 let ofLog: Added? = try await log.run(
                     "search.add_log", { Request(handle: search.id, log: $0) }) { try $0.decode() }
                 added = Self.add(others, to: search, after: ofLog ?? Added())
             } catch {
                 if !(error is CancellationError) {
+                    didFail = true
                     logger.error("search index failed: \(error, privacy: .public)")
                 }
             }
             self.search = added == nil ? nil : search
             count = added?.len ?? 0
+            self.didFail = didFail
         }
 
         private static func newSearch() -> CoreHandle {

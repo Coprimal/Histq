@@ -75,6 +75,8 @@ final class GraphSearch: FindBarModel {
     private(set) var current: Int?
     /// `matches` belong to the current query.
     private(set) var isFresh = true
+    /// The last search failed: there are no matches to show, and the next one builds the index again.
+    private(set) var didFail = false
     /// What the graph dims.
     private(set) var dimming = GraphDimming()
     /// New with each open (⌘F, also while open): the bar focuses its field and selects its text.
@@ -175,10 +177,12 @@ final class GraphSearch: FindBarModel {
     var fieldTitle: String { "Find commits" }
     var fieldPrompt: String { "Find commit or stash message, or hash" }
 
-    /// "3 of 12", "No results", or nothing without a query; with " · loading" while the log is still being read.
+    /// "3 of 12", "No results", "Search failed", or nothing without a query; with " · loading" while the log is still
+    /// being read.
     var summary: String {
         guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return "" }
-        let text = matches.isEmpty ? (isFresh ? "No results" : "") : "\(current.map { $0 + 1 } ?? 0) of \(matches.count)"
+        let text = didFail ? "Search failed" : matches.isEmpty ? (isFresh ? "No results" : "")
+            : "\(current.map { $0 + 1 } ?? 0) of \(matches.count)"
         let loading = session?.log.value?.isComplete == false
         return loading ? (text.isEmpty ? "loading" : text + " · loading") : text
     }
@@ -221,6 +225,7 @@ final class GraphSearch: FindBarModel {
         generation &+= 1
         searchTask?.cancel()
         searchTask = nil
+        didFail = false
         let query = query
         let blank = query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         if jump || blank { pendingJump = !blank }
@@ -240,6 +245,10 @@ final class GraphSearch: FindBarModel {
         searchTask = Task.detached(priority: .userInitiated) { [weak self] in
             let index = await indexTask.value
             guard !Task.isCancelled else { return }
+            if index.didFail {
+                await self?.fail(generation: generation)
+                return
+            }
             let found = Self.placed(CommitSearch.matches(in: index, query: query), in: log)
             guard !Task.isCancelled else { return }
             await self?.adopt(found, key: key, generation: generation, jump: jump)
@@ -319,6 +328,22 @@ final class GraphSearch: FindBarModel {
             if current == nil { currentItem = nil }
             logResult()
         }
+    }
+
+    /// The index could not be built (`CommitSearch.Index` logged why). `searched` is nil then, so the next log update
+    /// searches again, and so does typing; `pendingJump` and `currentItem` are kept for it.
+    private func fail(generation: Int) {
+        guard generation == self.generation else { return }
+        Self.release(indexTask.take())
+        indexKey = nil
+        Self.release((matches, dimming))
+        matches = []
+        current = nil
+        searched = nil
+        isFresh = true
+        didFail = true
+        if dimming.matched != nil { dimming = GraphDimming(token: dimming.token &+ 1) }
+        logResult()
     }
 
     /// `matches`' index of the first match at or after the selected row (the WIP row is above every match), else the

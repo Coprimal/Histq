@@ -191,6 +191,9 @@ internal sealed class GraphSearch : IFindModel
     /// <summary>The current match, kept across a new snapshot.</summary>
     private GraphItem? _currentItem;
 
+    /// <summary>The last search failed: there are no matches to show, and the next one builds the index again.</summary>
+    private bool _failed;
+
     /// <summary>The typed query has not gone to a match yet: the next result, also of a new snapshot, goes to its first.</summary>
     private bool _pendingJump;
 
@@ -222,14 +225,15 @@ internal sealed class GraphSearch : IFindModel
 
     public string Placeholder => "Find commit or stash message, or hash";
 
-    /// <summary>"3 of 12", "No results", or nothing without a query; with " · loading" while the log is still read.</summary>
+    /// <summary>"3 of 12", "No results", "Search failed", or nothing without a query; with " · loading" while the log is
+    /// still read.</summary>
     public string Summary
     {
         get
         {
             if (string.IsNullOrWhiteSpace(_query))
                 return string.Empty;
-            string text = Matches.Count == 0
+            string text = _failed ? "Search failed" : Matches.Count == 0
                 ? (IsFresh ? "No results" : string.Empty)
                 : string.Create(CultureInfo.CurrentCulture, $"{(Current ?? -1) + 1} of {Matches.Count}");
             bool loading = _graph.Data?.Snapshot.IsComplete == false;
@@ -337,6 +341,7 @@ internal sealed class GraphSearch : IFindModel
         _cancel?.Cancel();
         _cancel?.Dispose();
         _cancel = null;
+        _failed = false;
         string query = _query;
         bool blank = string.IsNullOrWhiteSpace(query);
         if (jump || blank)
@@ -377,15 +382,8 @@ internal sealed class GraphSearch : IFindModel
             }
             catch (Exception error)
             {
-                CrashLog.Recovered("GraphSearch (no results shown)", error);
-                _dispatcher.TryEnqueue(() =>
-                {
-                    if (generation != _generation)
-                        return;
-                    // The next search builds the index again.
-                    StopIndex();
-                    Adopt(new Found([], [], []), key, generation, jump);
-                });
+                CrashLog.Recovered("GraphSearch", error);
+                _dispatcher.TryEnqueue(() => Fail(generation));
             }
         }, CancellationToken.None);
         Changed?.Invoke();
@@ -459,6 +457,22 @@ internal sealed class GraphSearch : IFindModel
                 _currentItem = null;
         }
 
+        Changed?.Invoke();
+    }
+
+    /// <summary>A search failed. <see cref="_searched"/> is null then, so the next update of the graph's data searches
+    /// again, and so does typing; the pending jump and the current item are kept for it.</summary>
+    private void Fail(int generation)
+    {
+        if (generation != _generation)
+            return;
+        StopIndex();
+        Matches = [];
+        Current = null;
+        _searched = null;
+        IsFresh = true;
+        _failed = true;
+        _graph.SetDimming(null);
         Changed?.Invoke();
     }
 
