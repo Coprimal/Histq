@@ -1,0 +1,21 @@
+# cargo-about config of scripts/core-notices.sh. The Rust core as both apps link it. Every crate offers one of these
+# licenses: a new crate that does not makes the script fail.
+accepted = ["MIT", "Unicode-3.0", "GPL-3.0-only"]
+targets = ["aarch64-apple-darwin", "aarch64-pc-windows-msvc", "x86_64-pc-windows-msvc"]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+# The workspace's own crates (publish = false).
+private = { ignore = true }
+
+# Their license-mit is not recognized, and the generic text has no copyright line.
+[windows-sys.clarify]
+license = "MIT"
+[[windows-sys.clarify.files]]
+path = "license-mit"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+
+[windows-link.clarify]
+license = "MIT"
+[[windows-link.clarify.files]]
+path = "license-mit"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"

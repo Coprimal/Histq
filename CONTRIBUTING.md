@@ -65,6 +65,8 @@ twice.
 - **The SSD mounts as `Thi2TB 1`:** another volume has the same name. Eject that one, then mount the SSD again.
 - **Free space:** run `cargo sweep` in the repository root; it follows the same config.
 
+After a change of `Cargo.lock`, run `scripts/core-notices.sh`: it writes the crates' licenses into both apps' notices.
+
 ## Signing
 
 Debug is signed with Developer ID like Release (team in `project.yml`), so Keychain items (the GitHub token, AI keys)

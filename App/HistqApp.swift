@@ -1271,7 +1271,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         NSApp.orderFrontStandardAboutPanel(options: [.credits: Self.aboutCredits])
     }
 
-    /// The description, the license and the website link, centered under the version.
+    /// The description, the license, the website link and the third-party notices, centered under the version.
     private static var aboutCredits: NSAttributedString {
         let paragraph = NSMutableParagraphStyle()
         paragraph.alignment = .center
@@ -1285,6 +1285,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         var link = attributes
         link[.link] = URL(string: "https://histq.coprimal.dev")!
         credits.append(NSAttributedString(string: "histq.coprimal.dev", attributes: link))
+        if let notices = Bundle.main.url(forResource: "THIRD-PARTY-NOTICES", withExtension: "txt") {
+            link[.link] = notices
+            credits.append(NSAttributedString(string: "\n", attributes: attributes))
+            credits.append(NSAttributedString(string: "Third-party notices", attributes: link))
+        }
         return credits
     }
 
