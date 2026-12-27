@@ -51,6 +51,7 @@ public sealed class RepoSnapshotRowsTests
             Enumerable.Range(0, 8).Select(row => Label(row)).ToArray());
         Assert.Null(snapshot.EntryAt(-1));
         Assert.Null(snapshot.EntryAt(8));
+        Assert.Equal([-1, -1, 0, -1, -1, 1, 2, -1, 3, -1], Enumerable.Range(-1, 10).Select(row => snapshot.CommitIndexAt(row)));
 
         Assert.Equal([1L, 4, 5, 7], Enumerable.Range(0, 4).Select(snapshot.RowOfCommit).ToArray());
         Assert.Equal(0, snapshot.RowOfSynthetic(GraphSyntheticRowKind.Wip, "wip"));

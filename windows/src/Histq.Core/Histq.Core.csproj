@@ -4,7 +4,32 @@
     <TargetFramework>net10.0</TargetFramework>
     <RootNamespace>Histq.Core</RootNamespace>
     <AssemblyName>Histq.Core</AssemblyName>
+    <!-- Only for Interop/NativeCore.cs; the compiler has no narrower switch. -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
+
+  <!-- The Rust core (scripts/build-core.sh), copied next to the output and into the publish of every project that
+       references this one. The Platform chooses it, because the SDK passes no RuntimeIdentifier to a referenced
+       library: a build for a RID other than this machine's needs its -p:Platform too. Without a Platform (the tests)
+       it is the one for the .NET that builds, which also runs them. -->
+  <PropertyGroup>
+    <NativeCoreTarget Condition="'$(Platform)' == 'ARM64'">windows-arm64</NativeCoreTarget>
+    <NativeCoreTarget Condition="'$(Platform)' == 'x64'">windows-x64</NativeCoreTarget>
+    <NativeCoreTarget Condition="'$(NativeCoreTarget)' == '' And $([MSBuild]::IsOSPlatform('Windows'))">windows-$([System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString().ToLowerInvariant())</NativeCoreTarget>
+    <NativeCoreTarget Condition="'$(NativeCoreTarget)' == ''">host</NativeCoreTarget>
+    <NativeCoreName Condition="'$(NativeCoreTarget)' == 'host'">libhistq_ffi.dylib</NativeCoreName>
+    <NativeCoreName Condition="'$(NativeCoreTarget)' != 'host'">histq_ffi.dll</NativeCoreName>
+    <NativeCoreFile>$([MSBuild]::NormalizePath('$(MSBuildThisFileDirectory)../../../core/out/$(NativeCoreTarget)/$(NativeCoreName)'))</NativeCoreFile>
+    <NativeCoreFlag Condition="'$(NativeCoreTarget)' == 'host'">--host</NativeCoreFlag>
+    <NativeCoreFlag Condition="'$(NativeCoreTarget)' != 'host'">--windows</NativeCoreFlag>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- Always: a newer file of the other platform in the same output folder must not stay. -->
+    <None Include="$(NativeCoreFile)" Link="$(NativeCoreName)" CopyToOutputDirectory="Always" CopyToPublishDirectory="Always" />
+  </ItemGroup>
+  <Target Name="CheckNativeCore" BeforeTargets="BeforeBuild">
+    <Error Condition="!Exists('$(NativeCoreFile)')" Text="The Rust core is missing ($(NativeCoreFile)): run scripts/build-core.sh $(NativeCoreFlag)." />
+  </Target>
   <ItemGroup>
     <InternalsVisibleTo Include="Histq.Core.Tests" />
   </ItemGroup>

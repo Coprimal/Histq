@@ -1,8 +1,9 @@
 name: Windows
 
-# Tests the Windows port (windows/) on x64 and ARM64: the Histq.Core tests, which build their fixture repos with
-# scripts/make-fixtures.sh through the runner's Git for Windows (Git Bash). Publishes an unpackaged, self-contained
-# app folder per architecture for the QA VM (artifact Histq-win-<arch>).
+# Tests the Windows port (windows/) and the Rust core it links (core/) on x64 and ARM64: `cargo test`, then the Histq.Core
+# tests, which build their fixture repos with scripts/make-fixtures.sh through the runner's Git for Windows (Git Bash).
+# Publishes an unpackaged, self-contained app folder per architecture for the QA VM (artifact Histq-win-<arch>).
+# Every job builds the core's DLLs from source (scripts/build-core.sh); they are not in git.
 # No MSIX, no signing, no certificate and no secrets: the app runs straight from the folder.
 
 # No push trigger: day-to-day builds and tests run in the Windows VM (windows/scripts/vm-build.sh). Run this by hand
@@ -11,6 +12,11 @@ on:
   pull_request:
     paths:
       - 'windows/**'
+      - 'core/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'scripts/build-core.sh'
       - 'scripts/make-fixtures.sh'
       - '.github/workflows/windows.yml'
   workflow_dispatch:
@@ -57,6 +63,20 @@ jobs:
         run: |
           git --version
           where.exe git
+
+      # histq_ffi.dll for both architectures in core/out/windows-<arch>: every build of Histq.Core needs its own. The
+      # toolchain is rust-toolchain.toml's, and the runner's MSVC links both. Without llvm-readobj build-core.sh would skip
+      # its checks of the DLLs. shell: bash is Git Bash (`bash` in pwsh can be WSL's).
+      - name: Build the Rust core
+        shell: bash
+        run: |
+          command -v llvm-readobj || { echo '::error::llvm-readobj is not on the PATH'; exit 1; }
+          rustup toolchain install
+          scripts/build-core.sh --windows --no-ssd
+
+      # The core's own tests, natively.
+      - name: Rust tests
+        run: cargo test --workspace --locked
 
       # histq-askpass.exe for the network probes (WindowsGitProbeTests fail without it): GIT_ASKPASS of every network
       # environment in the tests points at this real exe through HISTQ_ASKPASS_EXE.
@@ -109,6 +129,20 @@ jobs:
           "Runner: $env:RUNNER_ARCH, OS arch: $([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture)"
           git --version
           where.exe git
+
+      # histq_ffi.dll for both architectures in core/out/windows-<arch>: every build of Histq.Core needs its own. The
+      # toolchain is rust-toolchain.toml's, and the runner's MSVC links both. Without llvm-readobj build-core.sh would skip
+      # its checks of the DLLs. shell: bash is Git Bash (`bash` in pwsh can be WSL's).
+      - name: Build the Rust core
+        shell: bash
+        run: |
+          command -v llvm-readobj || { echo '::error::llvm-readobj is not on the PATH'; exit 1; }
+          rustup toolchain install
+          scripts/build-core.sh --windows --no-ssd
+
+      # The core's own tests, natively.
+      - name: Rust tests
+        run: cargo test --workspace --locked
 
       # histq-askpass.exe for the network probes (WindowsGitProbeTests fail without it): GIT_ASKPASS of every network
       # environment in the tests points at this real exe through HISTQ_ASKPASS_EXE.
@@ -169,6 +203,16 @@ jobs:
           # the download feed yet (10.0.403 on 2026-10-25), which fails every job. global.json still rolls forward.
           dotnet-version: 10.0.402
 
+      # histq_ffi.dll for both architectures in core/out/windows-<arch>: every build of Histq.Core needs its own. The
+      # toolchain is rust-toolchain.toml's, and the runner's MSVC links both. Without llvm-readobj build-core.sh would skip
+      # its checks of the DLLs. shell: bash is Git Bash (`bash` in pwsh can be WSL's).
+      - name: Build the Rust core
+        shell: bash
+        run: |
+          command -v llvm-readobj || { echo '::error::llvm-readobj is not on the PATH'; exit 1; }
+          rustup toolchain install
+          scripts/build-core.sh --windows --no-ssd
+
       # Unpackaged (WindowsPackageType None) and self-contained (.NET and the Windows App SDK runtime are copied
       # next to Histq.exe), so the published folder runs on a clean machine without installing any runtime.
       # histq-askpass.exe (git/ssh askpass, same .NET runtime) is published into the same folder.
@@ -194,7 +238,8 @@ jobs:
 
       # Fails unless the folder is a runnable unpackaged self-contained WinUI app for this architecture: the Windows
       # App SDK runtime and WinUI binaries, a .pri resource index, and the WinRT activatable-class registrations (an
-      # unpackaged app has no package manifest, so they must be in the app's own manifest).
+      # unpackaged app has no package manifest, so they must be in the app's own manifest). The Rust core in it must be
+      # the one this job built.
       - name: Check artifact contents
         run: |
           function Get-PeMachine([string]$path) {
@@ -211,18 +256,27 @@ jobs:
           $expected = if ($env:ARCH -eq 'arm64') { 0xAA64 } else { 0x8664 }
           $errors = @()
 
-          foreach ($name in @('Histq.exe', 'histq-askpass.exe', 'Microsoft.WindowsAppRuntime.dll', 'Microsoft.ui.xaml.dll')) {
+          foreach ($name in @('Histq.exe', 'histq-askpass.exe', 'histq_ffi.dll', 'Microsoft.WindowsAppRuntime.dll', 'Microsoft.ui.xaml.dll')) {
             if (-not (Test-Path -LiteralPath (Join-Path $env:APP_DIR $name))) {
               $errors += "Missing $name in the publish folder (is the app still unpackaged and self-contained?)"
             }
           }
 
-          foreach ($name in @('Histq.exe', 'histq-askpass.exe', 'Microsoft.ui.xaml.dll')) {
+          foreach ($name in @('Histq.exe', 'histq-askpass.exe', 'histq_ffi.dll', 'Microsoft.ui.xaml.dll')) {
             $path = Join-Path $env:APP_DIR $name
             if (-not (Test-Path -LiteralPath $path)) { continue }
             $machine = Get-PeMachine $path
             '{0,-30} 0x{1:X4}' -f $name, $machine
             if ($machine -ne $expected) { $errors += ('{0}: machine 0x{1:X4}, expected 0x{2:X4}' -f $name, $machine, $expected) }
+          }
+
+          $info = "core/out/windows-$env:ARCH/build-info.txt"
+          $hash = @(Get-Content -LiteralPath $info) -match '^hash=[0-9a-f]{40}$' -replace '^hash='
+          if (-not $hash) { throw "No core hash in $info" }
+          $core = Join-Path $env:APP_DIR 'histq_ffi.dll'
+          if (Test-Path -LiteralPath $core) {
+            if ([IO.File]::ReadAllText($core, [Text.Encoding]::Latin1).Contains("$hash")) { "Rust core: $hash" }
+            else { $errors += "histq_ffi.dll does not contain the hash of the Rust core this job built ($hash)" }
           }
 
           $pri = @(Get-ChildItem -LiteralPath $env:APP_DIR -File -Filter '*.pri')

@@ -50,28 +50,62 @@ internal static class Fixtures
         return ResolveLinks(path);
     }
 
-    /// <summary>Deletes <paramref name="path"/> and everything in it; best effort (git objects are read-only on Windows).</summary>
+    /// <summary>What <see cref="RemoveTempDirectory"/> could not delete: tried again when the test process exits.</summary>
+    private static readonly System.Collections.Concurrent.ConcurrentBag<string> Leftovers = [];
+
+    static Fixtures() => AppDomain.CurrentDomain.ProcessExit += (_, _) =>
+    {
+        foreach (var path in Leftovers)
+        {
+            TryRemove(path);
+        }
+    };
+
+    /// <summary>Deletes <paramref name="path"/> and everything in it; best effort. On Windows a file stays while a process
+    /// that is just ending still has it open, so there it is tried a few times, and once more at the end.</summary>
     public static void RemoveTempDirectory(string path)
+    {
+        var tries = OperatingSystem.IsWindows() ? 5 : 1;
+        while (!TryRemove(path))
+        {
+            if (--tries == 0)
+            {
+                Leftovers.Add(path);
+                return;
+            }
+
+            Thread.Sleep(100);
+        }
+    }
+
+    private static bool TryRemove(string path)
     {
         try
         {
             if (!Directory.Exists(path))
             {
-                return;
+                return true;
             }
 
             if (OperatingSystem.IsWindows())
             {
-                foreach (var file in Directory.EnumerateFiles(path, "*", SearchOption.AllDirectories))
+                // Git's objects are read-only. Not through links: a broken one would end the loop.
+                var files = new EnumerationOptions
+                {
+                    RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint, IgnoreInaccessible = true,
+                };
+                foreach (var file in Directory.EnumerateFiles(path, "*", files))
                 {
                     File.SetAttributes(file, FileAttributes.Normal);
                 }
             }
 
             Directory.Delete(path, recursive: true);
+            return true;
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
+            return false;
         }
     }
 
@@ -183,6 +217,39 @@ internal static class Fixtures
             .Order(StringComparer.Ordinal)
             .ToArray();
 
+    private static readonly Lock ObserverLock = new();
+
+    /// <summary>Gives <paramref name="observer"/> the verb, the exit code and the signal of every git process that
+    /// finishes in a folder named <paramref name="folder"/>, until disposed. <see cref="GitRunner.ProcessObserver"/> is
+    /// one for all tests, which run side by side, so each needs a folder name of its own.</summary>
+    public static IDisposable ObserveProcesses(string folder, Action<string, int, int?> observer)
+    {
+        Action<string, double, string, int, int?> own = (verb, _, name, exitCode, signal) =>
+        {
+            if (name == folder)
+            {
+                observer(verb, exitCode, signal);
+            }
+        };
+        lock (ObserverLock)
+        {
+            GitRunner.ProcessObserver += own;
+        }
+
+        return new Observation(own);
+    }
+
+    private sealed class Observation(Action<string, double, string, int, int?> own) : IDisposable
+    {
+        public void Dispose()
+        {
+            lock (ObserverLock)
+            {
+                GitRunner.ProcessObserver -= own;
+            }
+        }
+    }
+
     /// <summary>Writes a <c>#!/bin/sh</c> script, executable off Windows.</summary>
     public static void WriteScript(string body, string path)
     {
@@ -232,7 +299,7 @@ internal static class Fixtures
         var script = FindScript();
         var bash = await BashAsync().ConfigureAwait(false);
         var root = MakeTempDirectory("HistqFixtures");
-        AppDomain.CurrentDomain.ProcessExit += (_, _) => RemoveTempDirectory(root);
+        Leftovers.Add(root);
         var home = MakeTempDirectory("HistqFixturesHome");
         try
         {

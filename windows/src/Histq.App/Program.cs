@@ -56,6 +56,9 @@ public static class Program
             return;
         }
 
+        // The first window asks the Rust core for its keys, its tabs' order and their icons.
+        _ = Task.Run(WarmUpRustCore);
+
         // Load probes every tab's folder on disk: a worker reads it while XAML starts; OnLaunched waits for it before
         // it makes the first window.
         Task<SessionStore.Loaded?> sessionLoad = Task.Run(() =>
@@ -117,6 +120,25 @@ public static class Program
             SpikeHarness.Start(args);
 #endif
         });
+    }
+
+    /// <summary>Logs which Rust core this launch runs, or why it could not be loaded, and makes the first calls: they
+    /// load the DLL, warm up JSON and get what never changes. Worker thread, so the UI thread waits at most for the rest
+    /// of a call already under way; never throws.</summary>
+    private static void WarmUpRustCore()
+    {
+        try
+        {
+            System.Diagnostics.Trace.WriteLine($"Histq: Rust core: {NativeCore.BuildInfo}");
+            _ = ShortcutCommands.Reserved;
+            _ = KeyCombo.Parse("@k");
+            _ = CustomIcon.Prefix;
+            _ = LanguageTable.LanguageForPath("");
+        }
+        catch (Exception error)
+        {
+            System.Diagnostics.Trace.WriteLine($"Histq: Rust core not loaded: {error.Message}");
+        }
     }
 
     /// <summary>

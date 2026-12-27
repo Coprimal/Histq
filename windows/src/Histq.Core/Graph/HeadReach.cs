@@ -1,6 +1,6 @@
 // The commits of the log HEAD reaches, one bit each, so a Shift click on the checked-out branch keeps its commits
-// without walking the log. One pass over the log from HEAD down, O(n).
-// Ported from HeadReach.swift at 52c12c9.
+// without walking the log. The pass over the log is in the Rust core (core/histq-core/src/graph/reach.rs); the bits stay
+// here, where the graph reads them row by row: a call for each would cost far more than the read.
 using System.Numerics;
 
 namespace Histq.Core;
@@ -25,52 +25,42 @@ public sealed class HeadReach
     /// The commits reachable from <paramref name="head"/> (through every parent) in <paramref name="commits"/>, which
     /// is in log order (children first, in either <see cref="LogReader.Order"/>); <paramref name="index"/> is each
     /// hash's position in <paramref name="commits"/>. A head outside the log reaches nothing. A cancelled token gets a
-    /// partial result early.
+    /// partial result early (no bits).
     /// </summary>
     public HeadReach(
         IReadOnlyList<Commit> commits, IReadOnlyDictionary<string, int> index, string? head,
         CancellationToken ct = default)
     {
         Count = commits.Count;
-        _words = new ulong[(commits.Count + 63) >> 6];
-        if (head is null || !index.TryGetValue(head, out var start) || start < 0 || start >= Count)
+        if (head is null || !index.TryGetValue(head, out var start) || start < 0 || start >= Count
+            || PackedHistory.Of(commits, index, from: start, ct) is not { } history)
         {
+            _words = new ulong[(Count + 63) >> 6];
             return;
         }
 
-        _words[start >> 6] |= 1UL << (start & 63);
-        var position = start;
-        var steps = 0;
-        while (position < Count)
-        {
-            // Only a reached commit reaches its parents, which come after it: a word with no bit left from here has
-            // none to come.
-            var rest = _words[position >> 6] >> (position & 63);
-            if (rest == 0)
-            {
-                position = (position | 63) + 1;
-                continue;
-            }
-
-            position += BitOperations.TrailingZeroCount(rest);
-            steps++;
-            if ((steps & 0xFFFF) == 0 && ct.IsCancellationRequested)
-            {
-                return;
-            }
-
-            var parents = commits[position].Parents;
-            for (var p = 0; p < parents.Count; p++)
-            {
-                if (index.TryGetValue(parents[p], out var at) && at > position && at < Count)
-                {
-                    _words[at >> 6] |= 1UL << (at & 63);
-                }
-            }
-
-            position++;
-        }
+        history.Add(head, index);
+        _words = history.Ask("""{"graph.head_reach":{}}"""u8, reply => reply.Array<ulong>());
     }
+
+    private HeadReach(int count, ulong[] words)
+    {
+        Count = count;
+        _words = words;
+    }
+
+    /// <summary>The same for the commits of <paramref name="log"/>.</summary>
+    public static HeadReach Of(RepoSnapshot log, string? head, CancellationToken ct = default) =>
+        log.Store is { } store ? Of(store, head, ct) : new HeadReach(log.Commits, log.CommitIndex, head, ct);
+
+    internal static HeadReach Of(LogStore log, string? head, CancellationToken ct) => new(
+        log.Count,
+        ct.IsCancellationRequested
+            ? new ulong[(log.Count + 63) >> 6]
+            : log.Ask(
+                id => CoreMessage.Request(
+                    "graph.head_reach", new { handle = id, tips = new[] { LogStore.HashOrNull(head) } }),
+                reply => reply.Array<ulong>()));
 
     /// <summary>Whether HEAD reaches <c>commits[index]</c>; false outside the log.</summary>
     public bool Contains(int index) =>

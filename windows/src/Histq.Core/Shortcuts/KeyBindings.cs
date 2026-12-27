@@ -1,13 +1,13 @@
-// Ported from KeyBindings.swift at d4ecc67. The keyboard shortcut registry: key combos, the command catalog with its
-// default keys, and the user's overrides (PrefKey.KeyboardShortcuts) with the rules that refuse or flag a new key. One
-// source for the app menu, the commit panel, the graph and diff tables, the Settings page and every on-screen hint.
-// UI-free: the app maps its key events in and out.
+// The keyboard shortcut registry: key combos, the command catalog with its default keys, and the user's overrides
+// (PrefKey.KeyboardShortcuts) with the rules that refuse or flag a new key. One source for the app menu, the commit
+// panel, the graph and diff tables, the Settings page and every on-screen hint. The catalog and the rules are the Rust
+// core's (core/histq-core/src/shortcuts.rs), with its table for Windows. UI-free: the app maps its key events in and out.
+// The Swift side is HistqCore's Shortcuts/KeyBindings.swift.
 //
 // Windows: Ctrl takes the Mac's ⌘ and ⌃, Alt its ⌥ (the defaults read ⌘ as Ctrl and ⌥ as Alt). The stored strings stay
 // the Mac's, so one prefs shape serves both: "@" is Ctrl, "~" Alt, "$" Shift; the Mac's "^" (⌃) reads as Ctrl and is
-// written back as "@". The AppKit event and menu-item mappings are not ported. The reserved keys are Windows' own.
-using System.Globalization;
-using System.Text;
+// written back as "@". The reserved keys are Windows' own.
+using System.Text.Json.Serialization;
 
 namespace Histq.Core;
 
@@ -30,10 +30,20 @@ public enum KeyModifiers
 /// </summary>
 public readonly record struct KeyCombo
 {
-    private KeyCombo(KeyModifiers modifiers, string key)
+    /// <summary>The last combo made: a held key asks for the same one again and again.</summary>
+    private static volatile Made? last;
+
+    private readonly string? stored;
+    private readonly string? display;
+
+    /// <summary>Only the core makes one, and JSON reads it from a reply.</summary>
+    [JsonConstructor]
+    private KeyCombo(KeyModifiers modifiers, string key, string stored, string display)
     {
         Modifiers = modifiers;
         Key = key;
+        this.stored = stored;
+        this.display = display;
     }
 
     /// <summary>The modifier keys.</summary>
@@ -48,16 +58,15 @@ public readonly record struct KeyCombo
     {
         if (token is null)
             return null;
-        if (Array.Exists(Named, entry => entry.Token == token))
-            return new KeyCombo(modifiers, token);
-        if (new StringInfo(token).LengthInTextElements != 1
-            || !string.Equals(token, token.ToLowerInvariant(), StringComparison.Ordinal)
-            || token.EnumerateRunes().Any(rune => Rune.IsWhiteSpace(rune) || Rune.IsControl(rune)
-                || rune.Value is >= 0xF700 and <= 0xF8FF))
-            return null;
-        if (string.Equals(token.ToUpperInvariant(), token, StringComparison.Ordinal))
-            modifiers &= ~KeyModifiers.Shift;
-        return new KeyCombo(modifiers, token);
+        if (last is not { } made || made.Modifiers != modifiers
+            || !string.Equals(made.Token, token, StringComparison.Ordinal))
+        {
+            var request = new ShortcutRequest { Combo = new ShortcutRequest.Given(modifiers, token) };
+            made = new Made(token, modifiers, request.Send<Found>("key").Combo);
+            last = made;
+        }
+
+        return made.Combo;
     }
 
     /// <summary>
@@ -66,81 +75,33 @@ public readonly record struct KeyCombo
     /// canonical order <c>^ ~ $ @</c> without repeats ("^@k" is Ctrl+K: both mean Ctrl); the rest must be a token. Null
     /// for null, an empty string or an unknown token.
     /// </summary>
-    public static KeyCombo? Parse(string? stored)
-    {
-        if (stored is null)
-            return null;
-        var rest = stored.AsSpan();
-        var modifiers = KeyModifiers.None;
-        var next = 0;
-        while (rest.Length > 1)
-        {
-            var first = rest[0];
-            var index = Array.FindIndex(StoredPrefixes, next, entry => entry.Prefix == first);
-            if (index < 0)
-                break;
-            modifiers |= StoredPrefixes[index].Modifier;
-            next = index + 1;
-            rest = rest[1..];
-        }
-
-        return Make(rest.ToString(), modifiers);
-    }
+    public static KeyCombo? Parse(string? stored) =>
+        stored is null ? null : new ShortcutRequest { Stored = stored }.Send<Found>("parse").Combo;
 
     /// <summary>The prefs form: <c>~</c> Alt, <c>$</c> Shift, <c>@</c> Ctrl in that order (the Mac's canonical order),
     /// then the token ("$@n", "~@j", "$@tab").</summary>
-    public string Stored
-    {
-        get
-        {
-            var text = new StringBuilder();
-            if (Modifiers.HasFlag(KeyModifiers.Alt))
-                text.Append('~');
-            if (Modifiers.HasFlag(KeyModifiers.Shift))
-                text.Append('$');
-            if (Modifiers.HasFlag(KeyModifiers.Control))
-                text.Append('@');
-            return text.Append(Key).ToString();
-        }
-    }
+    public string Stored => stored ?? "";
 
     /// <summary>How the key reads in menus, hints and Settings: Ctrl, Alt, Shift, then the key ("Ctrl+Shift+N",
     /// "Ctrl+Tab", "Ctrl+Enter", "F5").</summary>
-    public string Display
-    {
-        get
-        {
-            var text = new StringBuilder();
-            if (Modifiers.HasFlag(KeyModifiers.Control))
-                text.Append("Ctrl+");
-            if (Modifiers.HasFlag(KeyModifiers.Alt))
-                text.Append("Alt+");
-            if (Modifiers.HasFlag(KeyModifiers.Shift))
-                text.Append("Shift+");
-            var key = Key;
-            return text.Append(Array.Find(Named, entry => entry.Token == key).Display ?? Key.ToUpperInvariant())
-                .ToString();
-        }
-    }
+    public string Display => display ?? "";
 
     /// <summary>Ctrl: such a combo works from any focus, so it must be unique across the app.</summary>
     public bool HasControl => Modifiers.HasFlag(KeyModifiers.Control);
 
     /// <summary>F1…F19.</summary>
-    public bool IsFunctionKey => new StringInfo(Key).LengthInTextElements > 1 && Key.StartsWith('f');
+    public bool IsFunctionKey => Key is ['f', >= '1' and <= '9', ..];
 
-    private static readonly (KeyModifiers Modifier, char Prefix)[] StoredPrefixes =
-    [
-        (KeyModifiers.Control, '^'), (KeyModifiers.Alt, '~'), (KeyModifiers.Shift, '$'), (KeyModifiers.Control, '@'),
-    ];
+    /// <summary>The same key: the texts follow from it.</summary>
+    public bool Equals(KeyCombo other) =>
+        Modifiers == other.Modifiers && string.Equals(Key, other.Key, StringComparison.Ordinal);
 
-    /// <summary>The named keys with their Windows names.</summary>
-    private static readonly (string Token, string Display)[] Named =
-    [
-        ("return", "Enter"), ("tab", "Tab"), ("delete", "Backspace"), ("escape", "Esc"), ("space", "Space"),
-        ("up", "Up"), ("down", "Down"), ("left", "Left"), ("right", "Right"),
-        .. Enumerable.Range(1, 19).Select(number => ($"f{number}", $"F{number}")),
-    ];
+    public override int GetHashCode() => HashCode.Combine(Modifiers, Key);
+
+    /// <summary>A combo made from a token, or that there is none for it.</summary>
+    private sealed record Made(string Token, KeyModifiers Modifiers, KeyCombo? Combo);
+
+    private sealed record Found(KeyCombo? Combo);
 }
 
 /// <summary>Where a command's key works: a menu chord from any focus, a key of the focused graph or diff table, or a
@@ -169,7 +130,7 @@ public enum ShortcutGroup
 
 /// <summary>Every command a key can trigger. The stored id (<see cref="ShortcutCommands"/>' <c>Id</c>) is the member
 /// name with a lower-case first letter, the Mac's raw value: never rename a member, overrides are keyed by it. The member
-/// order is the Settings row order.</summary>
+/// order is the Settings row order. The ids and their order are the core's, too.</summary>
 public enum ShortcutCommand
 {
     Settings,
@@ -249,8 +210,7 @@ public static class ShortcutCommands
 
     /// <summary>Combos no command may take: Windows' own (Alt+F4, F10, Exit) and the text editing keys every field
     /// needs, Undo and Redo included.</summary>
-    public static IReadOnlyList<KeyCombo> Reserved { get; } =
-        ((string[])["@c", "@v", "@x", "@a", "@z", "@y", "$@z", "~f4", "f10", "@q"]).Select(Combo).ToArray();
+    public static IReadOnlyList<KeyCombo> Reserved => ShortcutCatalog.Shared.Reserved;
 
     private static readonly Dictionary<string, ShortcutCommand> ById =
         All.ToDictionary(command => command.Id, StringComparer.Ordinal);
@@ -261,170 +221,33 @@ public static class ShortcutCommands
     extension(ShortcutGroup group)
     {
         /// <summary>The section title ("In Context" for <see cref="ShortcutGroup.Context"/>).</summary>
-        public string Title => group == ShortcutGroup.Context ? "In Context" : group.ToString();
+        public string Title => ShortcutCatalog.Shared.Groups[(int)group].Title;
     }
 
     extension(ShortcutCommand command)
     {
         /// <summary>The stored id, as on the Mac (<c>showInFinder</c>).</summary>
-        public string Id
-        {
-            get
-            {
-                var name = command.ToString();
-                return char.ToLowerInvariant(name[0]) + name[1..];
-            }
-        }
+        public string Id => IdOf(command.ToString());
 
         /// <summary>The row and menu title.</summary>
-        public string Title => command switch
-        {
-            ShortcutCommand.Settings => "Settings…",
-            ShortcutCommand.KeyboardShortcuts => "Keyboard Shortcuts",
-            ShortcutCommand.CommandPalette => "Command Palette…",
-            ShortcutCommand.NewWindow => "New Window",
-            ShortcutCommand.NewTab => "New Tab",
-            ShortcutCommand.Open => "Open…",
-            ShortcutCommand.Clone => "Clone…",
-            ShortcutCommand.ApplyPatch => "Apply Patch…",
-            ShortcutCommand.ApplyClipboardPatch => "Apply Patch from Clipboard",
-            ShortcutCommand.NewWorkspace => "New Workspace",
-            ShortcutCommand.OpenWorkspace => "Open Workspace…",
-            ShortcutCommand.SaveWorkspaceAs => "Save Workspace As…",
-            ShortcutCommand.CloseWorkspace => "Close Workspace",
-            ShortcutCommand.Save => "Save",
-            ShortcutCommand.CloseTab => "Close Tab",
-            ShortcutCommand.ReopenClosedTab => "Reopen Closed Tab",
-            ShortcutCommand.CloseWindow => "Close Window",
-            ShortcutCommand.Find => "Find…",
-            ShortcutCommand.ToggleTerminal => "Toggle Terminal",
-            ShortcutCommand.ToggleSidebar => "Toggle Sidebar",
-            ShortcutCommand.ToggleDetail => "Toggle Detail",
-            ShortcutCommand.ToggleTabPosition => "Toggle Tab Position",
-            ShortcutCommand.LayoutClassic => "Classic Layout",
-            ShortcutCommand.LayoutStacked => "Stacked Layout",
-            ShortcutCommand.LayoutColumns => "Columns Layout",
-            ShortcutCommand.LayoutFocus => "Focus Layout",
-            ShortcutCommand.ResetLayout => "Reset Layout",
-            ShortcutCommand.ZoomIn => "Zoom In",
-            ShortcutCommand.ZoomOut => "Zoom Out",
-            ShortcutCommand.ActualSize => "Actual Size",
-            ShortcutCommand.NextTab => "Select Next Tab",
-            ShortcutCommand.PreviousTab => "Select Previous Tab",
-            >= ShortcutCommand.Tab1 and <= ShortcutCommand.Tab9 => $"Select Tab {command.Id[3..]}",
-            ShortcutCommand.FetchAll => "Fetch All",
-            ShortcutCommand.Pull => "Pull",
-            ShortcutCommand.Push => "Push",
-            ShortcutCommand.CreateBranch => "Create Branch…",
-            ShortcutCommand.Stash => "Stash",
-            ShortcutCommand.PopStash => "Pop Stash",
-            ShortcutCommand.FileHistory => "File History…",
-            ShortcutCommand.OpenInTerminal => "Open in Terminal",
-            ShortcutCommand.ShowInFinder => "Show in Explorer",
-            ShortcutCommand.NextCommit => "Next Commit",
-            ShortcutCommand.PreviousCommit => "Previous Commit",
-            ShortcutCommand.FirstCommit => "First Commit",
-            ShortcutCommand.LastCommit => "Last Commit",
-            ShortcutCommand.Commit => "Commit",
-            ShortcutCommand.StageAllAndCommit => "Stage All & Commit",
-            ShortcutCommand.StageAll => "Stage All",
-            ShortcutCommand.UnstageAll => "Unstage All",
-            ShortcutCommand.FocusCommitMessage => "Focus Commit Message",
-            ShortcutCommand.StageFile => "Stage File",
-            ShortcutCommand.UnstageFile => "Unstage File",
-            ShortcutCommand.ShowOnboarding => "Show Onboarding…",
-            ShortcutCommand.CheckForUpdates => "Check for Updates…",
-            ShortcutCommand.ContextEscape => "Close or Go Back",
-            ShortcutCommand.ContextCommentSubmit => "Send Reply / Save Comment",
-            ShortcutCommand.ContextAmendMessage => "Update Commit Message",
-            ShortcutCommand.ContextPreviousMatch => "Previous Match",
-            _ => throw new ArgumentOutOfRangeException(nameof(command), command, "Not a shortcut command."),
-        };
+        public string Title => command.Entry.Title;
 
         /// <summary>The Settings section the command is listed in.</summary>
-        public ShortcutGroup Group => command switch
-        {
-            <= ShortcutCommand.CommandPalette => ShortcutGroup.App,
-            <= ShortcutCommand.CloseWindow => ShortcutGroup.File,
-            ShortcutCommand.Find => ShortcutGroup.Edit,
-            <= ShortcutCommand.ActualSize => ShortcutGroup.View,
-            <= ShortcutCommand.Tab9 => ShortcutGroup.Tabs,
-            <= ShortcutCommand.ShowInFinder => ShortcutGroup.Repository,
-            <= ShortcutCommand.LastCommit => ShortcutGroup.Graph,
-            <= ShortcutCommand.UnstageFile => ShortcutGroup.Commit,
-            <= ShortcutCommand.CheckForUpdates => ShortcutGroup.Help,
-            _ => ShortcutGroup.Context,
-        };
+        public ShortcutGroup Group => command.Entry.InGroup;
 
         /// <summary>Where the command's key works: the graph commands and Stage / Unstage File in the tables, the In
         /// Context rows in their own view, the rest from any focus.</summary>
-        public ShortcutScope Scope => command.Group switch
-        {
-            ShortcutGroup.Graph => ShortcutScope.Table,
-            ShortcutGroup.Context => ShortcutScope.Context,
-            _ => command is ShortcutCommand.StageFile or ShortcutCommand.UnstageFile
-                ? ShortcutScope.Table
-                : ShortcutScope.Global,
-        };
+        public ShortcutScope Scope => command.Entry.InScope;
 
         /// <summary>The keys the command has with no override: the first is the one shown, the rest are hidden
         /// alternates. The Mac's, with ⌘ and ⌃ as Ctrl and ⌥ as Alt.</summary>
-        public IReadOnlyList<KeyCombo> Defaults
-        {
-            get
-            {
-                string[] stored = command switch
-                {
-                    ShortcutCommand.Settings => ["@,"],
-                    ShortcutCommand.KeyboardShortcuts => ["@/"],
-                    ShortcutCommand.CommandPalette => ["@k", "@p"],
-                    ShortcutCommand.NewWindow => ["$@n"],
-                    ShortcutCommand.NewTab => ["@t", "@n"],
-                    ShortcutCommand.Open => ["@o"],
-                    ShortcutCommand.Save => ["@s"],
-                    ShortcutCommand.CloseTab => ["@w"],
-                    ShortcutCommand.ReopenClosedTab => ["$@t"],
-                    ShortcutCommand.CloseWindow => ["$@w"],
-                    ShortcutCommand.Find => ["@f"],
-                    ShortcutCommand.ToggleTerminal => ["@`"],
-                    ShortcutCommand.ToggleSidebar => ["@j"],
-                    ShortcutCommand.ToggleDetail => ["~@j"],
-                    ShortcutCommand.LayoutFocus => ["~@f"],
-                    ShortcutCommand.ZoomIn => ["@=", "@+"],
-                    ShortcutCommand.ZoomOut => ["@-"],
-                    ShortcutCommand.ActualSize => ["@0"],
-                    ShortcutCommand.NextTab => ["@tab"],
-                    ShortcutCommand.PreviousTab => ["$@tab"],
-                    >= ShortcutCommand.Tab1 and <= ShortcutCommand.Tab9 => ["@" + command.Id[3..]],
-                    ShortcutCommand.FetchAll => ["@l"],
-                    ShortcutCommand.CreateBranch => ["@b"],
-                    ShortcutCommand.FileHistory => ["$@h"],
-                    ShortcutCommand.OpenInTerminal => ["~@t"],
-                    ShortcutCommand.ShowInFinder => ["~@o"],
-                    ShortcutCommand.NextCommit => ["j"],
-                    ShortcutCommand.PreviousCommit => ["k"],
-                    ShortcutCommand.FirstCommit => ["@up"],
-                    ShortcutCommand.LastCommit => ["@down"],
-                    ShortcutCommand.Commit => ["@return"],
-                    ShortcutCommand.StageAllAndCommit => ["$@return"],
-                    ShortcutCommand.StageAll => ["$@s"],
-                    ShortcutCommand.UnstageAll => ["$@u"],
-                    ShortcutCommand.FocusCommitMessage => ["$@m"],
-                    ShortcutCommand.StageFile => ["s"],
-                    ShortcutCommand.UnstageFile => ["u"],
-                    ShortcutCommand.ContextEscape => ["escape"],
-                    ShortcutCommand.ContextCommentSubmit or ShortcutCommand.ContextAmendMessage => ["@return"],
-                    ShortcutCommand.ContextPreviousMatch => ["$return"],
-                    _ => [],
-                };
-                return stored.Select(Combo).ToArray();
-            }
-        }
+        public IReadOnlyList<KeyCombo> Defaults => command.Entry.Defaults;
+
+        private ShortcutCatalog.Command Entry => ShortcutCatalog.Shared.Commands[(int)command];
     }
 
-    /// <summary>The registry's own literals, so a typo throws at once (the core tests read every default).</summary>
-    private static KeyCombo Combo(string stored) =>
-        KeyCombo.Parse(stored) ?? throw new InvalidOperationException($"Bad shortcut literal {stored}");
+    /// <summary>A member's id: its name with a lower-case first letter.</summary>
+    internal static string IdOf(string name) => char.ToLowerInvariant(name[0]) + name[1..];
 }
 
 /// <summary>
@@ -434,10 +257,8 @@ public static class ShortcutCommands
 /// </summary>
 public sealed class ShortcutBindings
 {
-    /// <summary>The most combos kept per command, and the longest stored string read: bounded input.</summary>
-    private const int MaxCombos = 8, MaxStoredLength = 16;
-
-    private readonly Dictionary<string, IReadOnlyList<string>> overrides = new(StringComparer.Ordinal);
+    /// <summary>With the combos ready: a view asks for them in every draw.</summary>
+    private readonly Dictionary<ShortcutCommand, Override> overrides = [];
 
     /// <summary>Drops unknown ids, the read-only In Context ids, strings over 16 characters, malformed combos and
     /// combos <see cref="Refusal"/> refuses (a file from a newer, hand-edited or tampered build), and keeps at most 8
@@ -445,53 +266,42 @@ public sealed class ShortcutBindings
     /// falls back to the defaults; an explicitly empty list stays.</summary>
     public ShortcutBindings(IReadOnlyDictionary<string, string[]>? overrides = null)
     {
-        foreach (var (id, list) in overrides ?? new Dictionary<string, string[]>())
-        {
-            if (ShortcutCommands.FromId(id) is not { } command || command.Scope == ShortcutScope.Context
-                || list is null)
-                continue;
-            var valid = list.Where(stored => stored is { Length: <= MaxStoredLength })
-                .Select(KeyCombo.Parse).OfType<KeyCombo>()
-                .Where(combo => Refusal(combo, command) is null)
-                .Take(MaxCombos).Select(combo => combo.Stored).ToArray();
-            if (valid.Length == 0 && list.Length > 0)
-                continue;
-            this.overrides[id] = valid;
-        }
+        if (overrides is not { Count: > 0 })
+            return;
+        foreach (var (id, one) in new ShortcutRequest { Overrides = overrides }.Send<Loaded>("load").Overrides)
+            this.overrides[ShortcutCommands.FromId(id)!.Value] = one;
     }
 
     /// <summary>What is stored in the prefs, the Mac's shape <c>{id: ["@k", ...]}</c>.</summary>
-    public IReadOnlyDictionary<string, IReadOnlyList<string>> Overrides => overrides;
+    public IReadOnlyDictionary<string, IReadOnlyList<string>> Overrides =>
+        overrides.ToDictionary(
+            entry => entry.Key.Id, IReadOnlyList<string> (entry) => entry.Value.Stored, StringComparer.Ordinal);
 
     /// <summary>The command's keys: the override, else the defaults.</summary>
     public IReadOnlyList<KeyCombo> Combos(ShortcutCommand command) =>
-        overrides.TryGetValue(command.Id, out var list)
-            ? list.Select(KeyCombo.Parse).OfType<KeyCombo>().ToArray()
-            : command.Defaults;
+        overrides.TryGetValue(command, out var one) ? one.Combos : command.Defaults;
 
     /// <summary>Whether the command has an override (an empty one included).</summary>
-    public bool IsOverridden(ShortcutCommand command) => overrides.ContainsKey(command.Id);
+    public bool IsOverridden(ShortcutCommand command) => overrides.ContainsKey(command);
 
     /// <summary>Stores <paramref name="combos"/> for the command; keys equal to the defaults (same order) drop the
     /// override, so later default changes reach it. As on load, an In Context command is never changed and combos
     /// <see cref="Refusal"/> refuses are left out (at most 8 kept), whatever the caller passes.</summary>
     public void Set(ShortcutCommand command, IReadOnlyList<KeyCombo> combos)
     {
-        if (command.Scope == ShortcutScope.Context)
-            return;
-        combos = combos.Where(combo => combo.Key is not null && Refusal(combo, command) is null).Take(MaxCombos)
-            .ToArray();
-        if (combos.SequenceEqual(command.Defaults))
-            overrides.Remove(command.Id);
+        var keys = combos.Where(combo => combo.Key is not null).Select(ShortcutRequest.Given.Of).ToArray();
+        var request = new ShortcutRequest { Command = command.Id, Combos = keys };
+        if (request.Send<Changed>("set").Override is { } one)
+            overrides[command] = one;
         else
-            overrides[command.Id] = combos.Select(combo => combo.Stored).ToArray();
+            overrides.Remove(command);
     }
 
     /// <summary>Removes every key of the command.</summary>
     public void Clear(ShortcutCommand command) => Set(command, []);
 
     /// <summary>Back to the command's defaults.</summary>
-    public void Reset(ShortcutCommand command) => overrides.Remove(command.Id);
+    public void Reset(ShortcutCommand command) => overrides.Remove(command);
 
     /// <summary>Back to every command's defaults.</summary>
     public void ResetAll() => overrides.Clear();
@@ -501,13 +311,9 @@ public sealed class ShortcutBindings
     /// with the graph or diff focused.</summary>
     public string? Refusal(KeyCombo combo, ShortcutCommand command)
     {
-        if (command.Scope == ShortcutScope.Context)
-            return "This key can't be changed.";
-        if (ShortcutCommands.Reserved.Contains(combo))
-            return $"{combo.Display} is reserved by Windows.";
-        if (command.Scope == ShortcutScope.Global && !combo.HasControl && !combo.IsFunctionKey)
-            return "Add Ctrl to this key.";
-        return null;
+        // No key at all is refused as a bare letter is.
+        var given = new ShortcutRequest.Given(combo.Modifiers, combo.Key ?? "a");
+        return new ShortcutRequest { Command = command.Id, Combo = given }.Send<Refused>("refusal").Refusal;
     }
 
     /// <summary>The command that already has <paramref name="combo"/>, other than <paramref name="excluding"/>. A Ctrl or
@@ -516,16 +322,86 @@ public sealed class ShortcutBindings
     /// own view.</summary>
     public ShortcutCommand? Conflict(KeyCombo combo, ShortcutCommand excluding)
     {
-        var anywhere = combo.HasControl || combo.IsFunctionKey;
-        if (!anywhere && excluding.Scope != ShortcutScope.Table)
+        if (combo.Key is null)
             return null;
-        foreach (var command in ShortcutCommands.All)
+        var request = new ShortcutRequest
         {
-            if (command != excluding && command.Scope != ShortcutScope.Context
-                && (anywhere || command.Scope == ShortcutScope.Table) && Combos(command).Contains(combo))
-                return command;
+            Command = excluding.Id,
+            Combo = ShortcutRequest.Given.Of(combo),
+            Overrides = overrides.ToDictionary(entry => entry.Key.Id, entry => entry.Value.Stored),
+        };
+        return request.Send<Conflicting>("conflict").Command is { } id ? ShortcutCommands.FromId(id) : null;
+    }
+
+    /// <summary>The keys of a command that has no longer its defaults, as the prefs keep them and ready.</summary>
+    private sealed record Override(string[] Stored, KeyCombo[] Combos);
+
+    private sealed record Loaded(Dictionary<string, Override> Overrides);
+
+    private sealed record Changed(Override? Override);
+
+    private sealed record Refused(string? Refusal);
+
+    private sealed record Conflicting(string? Command);
+}
+
+/// <summary>A call <c>shortcuts.*</c> of histq_core.h: the table, and of the others only its own.</summary>
+internal sealed record ShortcutRequest
+{
+    public string Table => "windows";
+
+    public string? Command { get; init; }
+
+    public string? Stored { get; init; }
+
+    public Given? Combo { get; init; }
+
+    public Given[]? Combos { get; init; }
+
+    public IReadOnlyDictionary<string, string[]>? Overrides { get; init; }
+
+    public T Send<T>(string call) =>
+        NativeCore.Call(CoreMessage.Request("shortcuts." + call, this), reply => reply.Decode<T>());
+
+    /// <summary>What the core reads of a <see cref="KeyCombo"/>.</summary>
+    internal sealed record Given(KeyModifiers Modifiers, string Key)
+    {
+        public static Given Of(KeyCombo combo) => new(combo.Modifiers, combo.Key);
+    }
+}
+
+/// <summary>What never changes, so it is loaded once. The groups and the commands stand in the order of their
+/// enums.</summary>
+internal sealed record ShortcutCatalog(
+    ShortcutCatalog.Section[] Groups, ShortcutCatalog.Command[] Commands, KeyCombo[] Reserved)
+{
+    /// <summary>Lazy, so that a missing library throws its own exception and not a type initializer's.</summary>
+    private static readonly Lazy<ShortcutCatalog> Loaded = new(() =>
+    {
+        var catalog = new ShortcutRequest().Send<ShortcutCatalog>("catalog");
+        if (!catalog.Groups.Select(group => group.Id)
+                .SequenceEqual(Enum.GetNames<ShortcutGroup>().Select(ShortcutCommands.IdOf))
+            || !catalog.Commands.Select(command => command.Id)
+                .SequenceEqual(ShortcutCommands.All.Select(command => command.Id)))
+        {
+            throw new InvalidOperationException(
+                "ShortcutGroup and ShortcutCommand need the ids of the Rust core's catalog, in its order.");
         }
 
-        return null;
+        return catalog;
+    });
+
+    public static ShortcutCatalog Shared => Loaded.Value;
+
+    internal sealed record Section(string Id, string Title);
+
+    internal sealed record Command(string Id, string Title, string Group, string Scope, KeyCombo[] Defaults)
+    {
+        // Not JSON's own enum converter, which takes 5 ms at its first use.
+        [JsonIgnore]
+        public ShortcutGroup InGroup { get; } = Enum.Parse<ShortcutGroup>(Group, ignoreCase: true);
+
+        [JsonIgnore]
+        public ShortcutScope InScope { get; } = Enum.Parse<ShortcutScope>(Scope, ignoreCase: true);
     }
 }

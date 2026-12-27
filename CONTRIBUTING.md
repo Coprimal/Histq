@@ -6,8 +6,14 @@ You need Xcode 27 (the version `project.yml` names; the app compiles macOS 26 AP
 2.36 or later, and XcodeGen. `project.yml` is the source of truth: `Histq.xcodeproj` is generated from it and
 git-ignored. Run `xcodegen generate` again after you change `project.yml` or add, move or delete a source file.
 
+The app links the Rust core (`core/`), whose built library is not in git. Build it once after a clone and in every new
+worktree, before `swift test`, `xcodegen`, `xcodebuild` or opening the project. It needs
+[rustup](https://rustup.rs) and the config of [Cargo build cache](#cargo-build-cache). `--all` also builds the Windows
+libraries, with `cargo-xwin` and Homebrew's `llvm`; for the Mac app alone, `--apple` is enough and needs neither.
+
 ```sh
-brew install xcodegen
+brew install xcodegen llvm && cargo install cargo-xwin --version 0.24.2 --locked
+scripts/build-core.sh --all   # after creating .cargo/config.toml, see "Cargo build cache"
 xcodegen generate
 open Histq.xcodeproj
 ```
@@ -21,12 +27,43 @@ xcodegen generate && xcodebuild -project Histq.xcodeproj -scheme Histq -configur
 cd Packages/HistqCore && swift test   # core tests (Swift Testing)
 ```
 
+Both need the Rust core's library (see [Setup](#setup)). Without it they stop with `local binary target 'HistqCoreFFI'
+at '…' does not contain a binary artifact`: run `scripts/build-core.sh --all`. From then on `xcodebuild` and Xcode
+rebuild the library by themselves when the Rust source changes. `swift test` alone does not: after such a change, run
+`scripts/build-core.sh --apple` first.
+
+The C# build and tests (`dotnet`, [windows/README.md](windows/README.md#local-checks-macos)) need the core as well. On
+the Mac that is `scripts/build-core.sh --host`, which `--all` includes; `dotnet` never rebuilds it, so run it again
+after a change to the Rust source.
+
 `-skipPackagePluginValidation` is needed because the terminal uses SwiftTerm, whose package has a build-tool plugin.
 Xcode asks you once to trust a package plugin; `xcodebuild` cannot ask, so without the flag the build fails on plugin
 validation. Pass it to every `xcodebuild` call on this project, including `-showBuildSettings`.
 
 Never pass `-derivedDataPath` to a local `xcodebuild`: the default DerivedData folder is the one Xcode uses, so a
 command-line build and Cmd-R in Xcode share one cache instead of building twice.
+
+## Cargo build cache
+
+The Rust core (`core/`) builds on an external SSD, never into a `target/` in the checkout. A repo-root
+`.cargo/config.toml` (gitignored, one per machine and per worktree) sets the folder for every build: `cargo test`,
+`cargo clippy`, rust-analyzer and the build scripts. Create it before the first cargo command:
+
+```sh
+cp .cargo/config.toml.example .cargo/config.toml   # set the volume path if it differs
+mkdir -p /Volumes/Thi2TB/cargo-target/Histq
+cargo metadata --no-deps --format-version 1 | jq -r .target_directory   # prints that folder
+```
+
+All worktrees share this folder, so build in one of them at a time. An environment `CARGO_TARGET_DIR` overrides the
+file: leave it unset. `rust-toolchain.toml` pins the Rust version, and rustup installs it on first use. The dev profile
+in the root `Cargo.toml` stays identical to the one in `~/.cargo/config.toml`; otherwise Cargo compiles each dependency
+twice.
+
+- **SSD unplugged:** builds fail, because `/Volumes` belongs to root and Cargo cannot create the folder. Nothing falls
+  back to the internal disk. Plug it in and run again; the cache stays valid.
+- **The SSD mounts as `Thi2TB 1`:** another volume has the same name. Eject that one, then mount the SSD again.
+- **Free space:** run `cargo sweep` in the repository root; it follows the same config.
 
 ## Signing
 
@@ -173,9 +210,9 @@ scripts/make-fixtures.sh build/qa/perf/ux/fx-mr --big 50000 --many-refs && mv bu
 
 Measure on the measurement build: Release with the DEBUG launch seams on the app target only (`HISTQ_SEAMS`, which no
 package target reads), copied to `app-perf` and stamped with the source state it was built from. Scenario mode refuses
-an app under `app-perf` whose stamp no longer matches `App`, `Packages` and `project.yml` (`scripts/perf-ux.sh
-check-stamp` exits 1: build it again). After measuring, always build plain Release again, so DerivedData never keeps
-the measurement build:
+an app under `app-perf` whose stamp no longer matches `App`, `Packages`, `project.yml` and the Rust core (`core`,
+`Cargo.toml`, `Cargo.lock` and `rust-toolchain.toml`; `scripts/perf-ux.sh check-stamp` exits 1: build it again). After
+measuring, always build plain Release again, so DerivedData never keeps the measurement build:
 
 ```sh
 xcodebuild -project Histq.xcodeproj -scheme Histq -configuration Release -skipPackagePluginValidation \
@@ -305,11 +342,9 @@ The lines they read (`timing.log`, ms):
   history and a blame stream: `first` is the history's first page or the blame's lines with empty gutters, `done` the
   stream's end; a refused blame and the reflog: `first` = `done`).
 - `menu-built <row|badge|sidebar> <ms>` (`sidebar`: a sidebar ref's menu, built when it opens), `shift-range <ms>` (later words are `key=value` extras), `restore-scroll <ms>
-  misses=<n>` (the anchor lookups that missed the log's index), `find-index <ms>` (the find bar's main-actor part) and
+  misses=<n>` (the anchor lookups of a commit the log does not have), `find-index <ms>` (the find bar's main-actor part) and
   `find-index-build <commits> <ms>` (its build off the main actor), `scroll-page <ms> rows=<n>` (the cells one scroll
   step made).
-- `log-freed <commits> <ms>`: an old log storage let go off the main thread (a storage whose commits a newer one
-  shares logs its full count too, though only its rows are freed).
 - `index-desync <hash>`: a published log's `commitIndex` maps a sampled commit (or a ref tip) to another commit, or
   misses it; nothing when consistent.
 - `row-draw <diff|blame> <ms> len=<chars>`: a diff or blame row over 10,000 characters built and drawn.
@@ -442,9 +477,8 @@ timings. In a state-dir run, Debug builds append `<ms since launch> <event> <det
 - `open`, `select`, `placeholder`, `spinner` (only when a load takes over about 150 ms) and `content` (for every
   select; `content log-complete <n>` when the whole history is laid out; `content branch-map <commits> <ms>` when the
   faded branch labels are computed, `content branch-map cancelled <ms>` when a newer one replaced them; `content
-  log-reload incremental <new commits> <ms> env=<ms> stashes=<ms> tips=<ms> delta=<ms> concat=<ms> index=<ms>
-  layout=<ms>` (the read's steps, the status's wait counted in `env`) or `content log-reload full <ms>` when a change
-  reloads the log).
+  log-reload incremental <new commits> <ms> env=<ms> stashes=<ms> reload=<ms> parents=<ms>` (the read's steps; the
+  status's wait counts in `reload`) or `content log-reload full <ms>` when a change reloads the log).
 - Log reloads: `log-start <generation> incremental|full` when a log load starts; `log-again synthetic|worktree` when a
   finished load starts another load or a worktree-row layout; `log-publish <ms>` for the main-actor work after a load;
   `branch-map-start <log generation>` when a branch attribution starts; `refresh-read <ms>` when a refresh has read

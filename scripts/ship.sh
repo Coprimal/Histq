@@ -31,7 +31,7 @@
 #   scripts/ship.sh
 #   scripts/ship.sh --windows                # also publish release/windows/<X.Y.Z>/ (macOS + Windows)
 #   NOTARY_PROFILE=my-profile scripts/ship.sh
-#   ARCHS="arm64 x86_64" GH_REPO=owner/repo scripts/ship.sh
+#   GH_REPO=owner/repo scripts/ship.sh
 #
 set -euo pipefail
 

@@ -76,10 +76,22 @@ internal sealed class ConflictPaneRows
         int columns = 0;
         int longest = -1;
         int longestLength = -1;
+        // The lines scanned last.
+        string[] shown = [];
         for (int i = 0; i < lines.Count; i++)
         {
             if ((i & 1023) == 0)
+            {
                 ct.ThrowIfCancellationRequested();
+                shown = new string[Math.Min(1024, lines.Count - i)];
+                for (int j = 0; j < shown.Length; j++)
+                    shown[j] = DiffRowBuilder.Display(WithoutNewline(lines[i + j]));
+                // A line too long is scanned as an empty one, which has no tokens and leaves the state as it is.
+                SyntaxScanner.ScanLines(
+                    Array.ConvertAll(shown, line => line.Length > MaxScannedLength ? "" : line), ref state, language)
+                    .CopyTo(rows.Tokens, i);
+            }
+
             string raw = lines[i];
             if (raw.Length > longestLength)
             {
@@ -87,13 +99,8 @@ internal sealed class ConflictPaneRows
                 longest = i;
             }
 
-            string line = DiffRowBuilder.Display(WithoutNewline(raw));
-            IReadOnlyList<SyntaxToken> tokens = line.Length > MaxScannedLength
-                ? Array.Empty<SyntaxToken>()
-                : SyntaxScanner.Scan(line, ref state, language);
-            DiffRowPaint paint = DiffRowPaint.Make(line, tokens, null);
+            DiffRowPaint paint = DiffRowPaint.Make(shown[i & 1023], rows.Tokens[i], null);
             rows.Paints[i] = paint;
-            rows.Tokens[i] = tokens;
             rows.Numbers[i] = (i + 1).ToString(CultureInfo.InvariantCulture);
             columns = Math.Max(columns, paint.Columns);
         }

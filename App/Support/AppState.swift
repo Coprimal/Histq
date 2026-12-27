@@ -488,8 +488,8 @@ enum UITiming {
         memory()
     }
     /// A repo's log was read again after a change: `content log-reload incremental <new commits> <ms> env=<ms>
-    /// stashes=<ms> tips=<ms> delta=<ms> concat=<ms> index=<ms> layout=<ms>` when only the new commits were read,
-    /// `content log-reload full <ms>` when the whole history was.
+    /// stashes=<ms> reload=<ms> parents=<ms>` when only the new commits were read (`reload`: git, the merge and the
+    /// layout; `parents`: finding every commit's parents), `content log-reload full <ms>` when the whole history was.
     static func logReload(_ detail: String) { record("content", "log-reload \(detail)") }
     /// A code host token request: `hosting refresh <host> start|ok|failed <reason>` (never a token).
     static func hosting(_ detail: String) { record("hosting", detail) }
@@ -576,8 +576,8 @@ enum UITiming {
         #endif
     }
     /// A Shift click's range was filtered to the checked-out branch (`headRange`): `shift-range <ms> bitset=<1|0>
-    /// walk=<ms> filter=<ms> in=<rows> out=<rows>`: whether HEAD's reach was ready (else the range's walk ran), the
-    /// time to bound the range and walk it (no walk with the reach), then to check the rows and keep HEAD's, and the
+    /// walk=<ms> filter=<ms> in=<rows> out=<rows>`: whether HEAD's reach was ready (else the core was asked for it), the
+    /// time to bound the range and get the reach, then to check the rows and keep HEAD's, and the
     /// rows proposed and kept.
     static func shiftRange(since start: UInt64, bitset: Bool, walked: UInt64, filtered: UInt64, in proposed: Int,
                            out kept: Int) {
@@ -591,14 +591,14 @@ enum UITiming {
         record("head-reach", "\(count) " + String(format: "%.1f", ms))
     }
     /// The graph kept its scroll anchor across a reload: `restore-scroll <ms> misses=<n>`, `n` the `row(of:)` calls
-    /// that missed the log's index and searched the commits.
+    /// for a commit the log does not have.
     static func restoreScroll(since start: UInt64, misses: Int) {
         #if DEBUG || HISTQ_PERF
         record("restore-scroll", ms(since: start) + " misses=\(misses)")
         #endif
     }
     /// The main actor's part of the find bar's index (the snapshot's key, the build's start): `find-index <ms>`. The
-    /// build off the main actor (the commits' list and the index) logs `find-index-build <commits> <ms>`.
+    /// build off the main actor logs `find-index-build <commits> <ms>`.
     static func findIndex(since start: UInt64) {
         #if DEBUG || HISTQ_PERF
         record("find-index", ms(since: start))

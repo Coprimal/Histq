@@ -626,6 +626,8 @@ final class GraphTableController: NSObject, NSTableViewDataSource, NSTableViewDe
     /// The last selection sent to `onSelect`: a click reports at mouse down (selection change) and again at mouse up
     /// (`action`), only the first goes out.
     private var reported: [GraphItem] = []
+    /// The last answer of `items(at:)`: every update asks for the selection's items, which can be the whole log.
+    private var selectedItems: (rows: IndexSet, log: LogStore, items: [GraphItem])?
     /// While `update` runs: a selection change it causes (a reload, `syncSelection`) is not a user's.
     private var isUpdating = false
     /// The last `GraphView.selection`; a new one is scrolled to once its rows exist.
@@ -645,6 +647,8 @@ final class GraphTableController: NSObject, NSTableViewDataSource, NSTableViewDe
     /// The line under the pointer after the dwell (`hoverLine`): drawn bold, a click focuses it. Its commits' indices
     /// (`LaneLine`), and the hash of the commit it was armed from.
     private var armedLine: Set<Int32>?
+    /// Finds the line to arm, off the main actor, once the dwell ended.
+    private var armTask: Task<Void, Never>?
     private var armedAnchor: String?
     /// The line owner under the pointer whose dwell runs (or whose line is armed), and the dwell. Moving along the
     /// line hands the dwell on to the next owner (`isLineStep`).
@@ -655,8 +659,10 @@ final class GraphTableController: NSObject, NSTableViewDataSource, NSTableViewDe
     /// The pointer is on the armed line (the last `hoverLine`): the table shows the pointing hand.
     private(set) var isOnArmedLine = false
     /// The focused line: `anchor` is the hash of the commit it was armed from (it is found again in a new log),
-    /// `commits` its commits' indices. Every other row, line and badge fades.
-    private var focusedLine: (anchor: String, commits: Set<Int32>)?
+    /// `commits` its commits' indices in `log`. Every other row, line and badge fades (`isOnFocusedLine`).
+    private var focusedLine: (anchor: String, commits: Set<Int32>, log: LogStore)?
+    /// Finds the focused line again in a new log, off the main actor.
+    private var focusTask: Task<Void, Never>?
 
     private static let rowViewID = NSUserInterfaceItemIdentifier("graphRow")
     /// The pasteboard type of a dragged branch badge (its `SidebarItem`, as `local:<name>` / `remote:<name>`).
@@ -674,10 +680,10 @@ final class GraphTableController: NSObject, NSTableViewDataSource, NSTableViewDe
     private var pressRow: (row: Int, stack: Int, selection: IndexSet, modifiers: NSEvent.ModifierFlags)?
     /// While a Shift press (without Command) is tracked: the row under it and the table's selection when it began.
     private var shiftPress: (row: Int, selection: IndexSet)?
-    /// DEBUG `-HistqShiftNoReach YES`: a Shift click walks the range as before HEAD's reach is ready.
+    /// DEBUG `-HistqShiftNoReach YES`: a Shift click asks for HEAD's reach as before it is ready.
     private let debugNoReach = AppState.launchFlag("-HistqShiftNoReach") == "YES"
     #if DEBUG || HISTQ_PERF
-    /// The `row(of:)` calls that missed the log's index and searched the commits (`restore-scroll … misses=<n>`).
+    /// The `row(of:)` calls for a commit the log does not have (`restore-scroll … misses=<n>`).
     private var rowMisses = 0
     #endif
     #if DEBUG
@@ -789,10 +795,8 @@ final class GraphTableController: NSObject, NSTableViewDataSource, NSTableViewDe
                 guard table.window != nil, self.rowCount > 0 else { continue }
                 try? await Task.sleep(for: .milliseconds(500))
                 let column = table.column(withIdentifier: GraphColumn.refs.identifier)
-                guard let row = (0..<self.rowCount).first(where: { row in
-                    guard case .commit(let index) = self.log.entry(at: row) else { return false }
-                    return self.badges[self.log.commits[index].hash]?.contains { $0.name == name } == true
-                }), column >= 0 else { return }
+                let hashes = self.badges.filter { $0.value.contains { $0.name == name } }.keys
+                guard let row = self.rows(of: hashes.map(GraphItem.commit)).first, column >= 0 else { return }
                 table.scrollRowToVisible(row)
                 let rect = table.frameOfCell(atColumn: column, row: row)
                 self.hoverRefs(at: NSPoint(x: rect.midX, y: rect.midY))
@@ -867,20 +871,19 @@ final class GraphTableController: NSObject, NSTableViewDataSource, NSTableViewDe
         Task { @MainActor [weak self] in
             guard await self?.debugWaitForLog() == true, let self else { return }
             UITiming.walk("start menu \(parts[0]) \(count) stride \(step)")
+            // The rows with a badge that has a ref menu.
+            let badgeRows = onBadge ? rows(of: badges.filter { $0.value.contains { $0.sidebarItem != nil } }
+                .keys.map(GraphItem.commit)) : []
             for start in stride(from: 0, to: rowCount, by: step).prefix(count) {
                 var row = start
-                var badge: RefBadge?
                 if onBadge {
-                    // The first row at or after `start` with a badge that has a ref menu.
-                    while row < rowCount, badge == nil {
-                        if case .commit(let index) = log.entry(at: row) {
-                            badge = badges[log.commits[index].hash]?.first { $0.sidebarItem != nil }
-                        }
-                        if badge == nil { row += 1 }
-                    }
-                    guard badge != nil else { break }
+                    guard let next = badgeRows.integerGreaterThanOrEqualTo(start) else { break }
+                    row = next
                 }
                 guard let item = item(at: row) else { continue }
+                let badge: RefBadge? = if onBadge, case .commit(let hash) = item {
+                    badges[hash]?.first { $0.sidebarItem != nil }
+                } else { nil }
                 _ = menu(for: item, badge: badge)
                 try? await Task.sleep(for: .milliseconds(50))
             }
@@ -1081,7 +1084,7 @@ final class GraphTableController: NSObject, NSTableViewDataSource, NSTableViewDe
             let anchor = old.rowCount > 0 && isPlaced ? scrollAnchor(table) : nil
             log = new
             lineLogChanged(reload: true)
-            // A load's first pages may need fewer lanes than the whole log: the column keeps the last log's until the
+            // A load's first page may need fewer lanes than the whole log: the column keeps the last log's until the
             // load completes, so it does not narrow and widen again on every refresh.
             logLanes = new.isComplete ? new.lanes : max(new.lanes, logLanes)
             hideStack()
@@ -1101,15 +1104,11 @@ final class GraphTableController: NSObject, NSTableViewDataSource, NSTableViewDe
             return
         }
         log = new
-        // Every update comes here: only a new page of the same load (more commits) changes the lines.
-        if new.commits.count != old.commits.count { lineLogChanged(reload: false) }
-        if new.isComplete, !old.isComplete {
-            logLanes = new.lanes
-        } else if new.rows.count > old.rows.count {
-            logLanes = max(logLanes, Self.lanes(of: new.rows[old.rows.count...]))
-        }
+        // Every update comes here: only the whole log after the first page of the same load changes the lines.
+        if new.store !== old.store { lineLogChanged(reload: false) }
+        if new.isComplete, !old.isComplete { logLanes = new.lanes }
         if new.rowCount > old.rowCount {
-            // Later pages of the same load: the rows above are unchanged (a stash row comes with its base's page).
+            // The whole log after its first page: the rows above are unchanged (a stash row comes with its base).
             table.insertRows(at: IndexSet(integersIn: old.rowCount..<rowCount), withAnimation: [])
         }
         if reloadVisible {
@@ -1121,11 +1120,6 @@ final class GraphTableController: NSObject, NSTableViewDataSource, NSTableViewDe
     }
 
     private var rowCount: Int { log.rowCount }
-
-    /// The most lanes one of `rows` draws in.
-    private static func lanes(of rows: ArraySlice<GraphRow>) -> Int {
-        rows.reduce(0) { max($0, $1.width) }
-    }
 
     // MARK: Graph column width
 
@@ -1371,6 +1365,41 @@ final class GraphTableController: NSObject, NSTableViewDataSource, NSTableViewDe
         case .commit(let index): return .commit(log.commits[index].hash)
         case nil: return nil
         }
+    }
+
+    /// The items of `rows`, a selection of any size, with one call to the core.
+    private func items(at rows: IndexSet) -> [GraphItem] {
+        if let selectedItems, selectedItems.log === log.store, selectedItems.rows == rows { return selectedItems.items }
+        var indices: [Int] = []
+        // The items that are no commit, each with the number of commits above it.
+        var others: [(above: Int, item: GraphItem)] = []
+        for range in rows.rangeView {
+            var row = range.lowerBound
+            while row < range.upperBound {
+                if case .commit(let index) = log.entry(at: row) {
+                    // The commits up to the next hung row.
+                    let next = log.hung.first { $0.above > index }?.above ?? log.commits.count
+                    let count = min(next - index, range.upperBound - row)
+                    indices += index..<index + count
+                    row += count
+                } else {
+                    if let item = item(at: row) { others.append((indices.count, item)) }
+                    row += 1
+                }
+            }
+        }
+        let hashes = log.store.hashes(at: indices)
+        var items: [GraphItem] = []
+        items.reserveCapacity(hashes.count + others.count)
+        var used = 0
+        for (above, item) in others {
+            items += hashes[used..<above].lazy.map(GraphItem.commit)
+            items.append(item)
+            used = above
+        }
+        items += hashes[used...].lazy.map(GraphItem.commit)
+        selectedItems = (rows, log.store, items)
+        return items
     }
 
     func numberOfRows(in tableView: NSTableView) -> Int { rowCount }
@@ -1760,6 +1789,8 @@ final class GraphTableController: NSObject, NSTableViewDataSource, NSTableViewDe
         }
         lineDwell?.cancel()
         lineDwell = nil
+        armTask?.cancel()
+        armTask = nil
         pendingLineOwner = if case .line(let owner) = hit { owner } else { nil }
         isOnArmedLine = false
         disarmLine()
@@ -1771,30 +1802,43 @@ final class GraphTableController: NSObject, NSTableViewDataSource, NSTableViewDe
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(150), execute: dwell)
     }
 
-    /// The dwell on `pendingLineOwner`'s line ended: its line arms, with the pointing hand unless the pointer is on one
-    /// of its nodes.
+    /// The dwell on `pendingLineOwner`'s line ended: its line, found off the main actor, arms, with the pointing hand
+    /// unless the pointer is on one of its nodes. Not when the pointer went to another line or off the lines meanwhile
+    /// (`hoverLine` cancels it), or when a new log came (`lineLogChanged`).
     private func armLine() {
         lineDwell = nil
         guard let owner = pendingLineOwner else { return }
         let index = Int(owner)
         guard log.commits.indices.contains(index) else { return }
-        let line = LaneLine.commits(through: index, commits: log.commits, rows: log.rows, commitIndex: log.commitIndex)
-        guard !line.isEmpty else { return }
-        armedLine = line
-        armedAnchor = log.commits[index].hash
-        isOnArmedLine = !isOnLineNode
-        redrawBoldLines()
-        (table as? GraphTableView)?.refreshCursor()
+        let store = log.store
+        armTask?.cancel()
+        armTask = Task { [weak self] in
+            let line = await Self.line(through: index, in: store)
+            guard !Task.isCancelled, let self else { return }
+            armTask = nil
+            // The pointer may have moved along the line.
+            guard let owner = pendingLineOwner, line.contains(owner) else { return }
+            armedLine = line
+            armedAnchor = store.commits[index].hash
+            isOnArmedLine = !isOnLineNode
+            redrawBoldLines()
+            (table as? GraphTableView)?.refreshCursor()
+        }
+    }
+
+    /// `LaneLine` through `commits[index]` of `log`: about 20 ms for a million commits.
+    @concurrent
+    private nonisolated static func line(through index: Int, in log: LogStore) async -> Set<Int32> {
+        LaneLine.commits(through: index, in: log)
     }
 
     /// `a` and `b` are next to each other on one line: one is the other's first parent, in the same lane. O(1).
     private func isLineStep(_ a: Int32, _ b: Int32) -> Bool {
         let i = Int(a), j = Int(b)
-        guard log.rows.count == log.commits.count, log.commits.indices.contains(i), log.commits.indices.contains(j),
-              log.rows[i].lane == log.rows[j].lane
+        guard log.commits.indices.contains(i), log.commits.indices.contains(j), log.rows[i].lane == log.rows[j].lane
         else { return false }
-        return log.commits[i].parents.first == log.commits[j].hash
-            || log.commits[j].parents.first == log.commits[i].hash
+        let (one, other) = (log.commits[i], log.commits[j])
+        return one.parents.first == other.hash || other.parents.first == one.hash
     }
 
     #if DEBUG
@@ -1812,7 +1856,10 @@ final class GraphTableController: NSObject, NSTableViewDataSource, NSTableViewDe
         disarmLine()
         pendingLineOwner = Int32(index)
         armLine()
-        request.step.done(request.index, "row=\(row) line=\(armedLine?.count ?? 0)")
+        Task { [weak self] in
+            await self?.armTask?.value
+            request.step.done(request.index, "row=\(row) line=\(self?.armedLine?.count ?? 0)")
+        }
     }
     #endif
 
@@ -1831,44 +1878,65 @@ final class GraphTableController: NSObject, NSTableViewDataSource, NSTableViewDe
     func toggleLineFocus(at point: NSPoint) -> Bool {
         guard let armedLine, let armedAnchor, case .line(let owner) = lineHit(at: point), armedLine.contains(owner)
         else { return false }
-        focusedLine = focusedLine?.commits.contains(owner) == true ? nil : (armedAnchor, armedLine)
+        focusedLine = isOnFocusedLine(Int(owner)) == true ? nil : (armedAnchor, armedLine, log.store)
+        // The whole log just followed its first page: the armed line is still the first page's part of it.
+        if armTask != nil { findFocusedLine() }
         redrawFades()
         refreshDimming()
         redrawBoldLines()
         return true
     }
 
-    /// A new log: the focused line is found again from its anchor commit, or goes when that commit is gone. A `reload`
-    /// (a new load or layout) also drops the armed line and its dwell. A new page of the same load only appends
-    /// commits, so the dwell's owner stays valid and the armed line is found again from its anchor, as the focused one.
+    /// A new log: the focused line is found again (`findFocusedLine`). A `reload` (a new load or layout) also drops the
+    /// armed line and its dwell. The whole log after the first page of the same load only appends commits, so the
+    /// dwell's owner and the armed line stay valid, and the armed line is found again to its end.
     private func lineLogChanged(reload: Bool) {
         if reload {
             lineDwell?.cancel()
             lineDwell = nil
+            armTask?.cancel()
+            armTask = nil
             pendingLineOwner = nil
             disarmLine()
-        } else if let armedAnchor {
-            if let line = line(through: armedAnchor) {
-                armedLine = line
-                redrawBoldLines()
-            } else {
-                disarmLine()
-            }
+        } else if armTask != nil || armedLine != nil {
+            armLine()
         }
-        guard let focused = focusedLine else { return }
-        let anchor = focused.anchor
-        focusedLine = line(through: anchor).map { (anchor, $0) }
-        redrawFades()
-        refreshDimming()
+        findFocusedLine()
     }
 
-    /// The line through the commit `anchor` (`LaneLine`): nil when that commit is not in the log.
-    private func line(through anchor: String) -> Set<Int32>? {
-        guard let index = log.commitIndex[anchor], log.commits.indices.contains(index),
-              log.commits[index].hash == anchor
-        else { return nil }
-        let line = LaneLine.commits(through: index, commits: log.commits, rows: log.rows, commitIndex: log.commitIndex)
-        return line.isEmpty ? nil : line
+    /// Finds the focused line in the log shown now from its anchor commit, off the main actor; without that commit the
+    /// line goes. Until it is found, `isOnFocusedLine` goes by the log it was found in.
+    private func findFocusedLine() {
+        focusTask?.cancel()
+        focusTask = nil
+        guard let anchor = focusedLine?.anchor else { return }
+        let store = log.store
+        guard let index = store.commitIndex[anchor] else {
+            focusedLine = nil
+            redrawFades()
+            refreshDimming()
+            return
+        }
+        focusTask = Task { [weak self] in
+            let line = await Self.line(through: index, in: store)
+            // Not when another line was focused, or none.
+            guard !Task.isCancelled, let self, focusedLine?.anchor == anchor else { return }
+            focusTask = nil
+            focusedLine = line.isEmpty ? nil : (anchor, line, store)
+            redrawFades()
+            refreshDimming()
+            redrawBoldLines()
+        }
+    }
+
+    /// `log.commits[index]` is on the focused line; nil without one. In a new log whose line is not found yet, the log
+    /// the line was found in answers, so the line stays as it is on screen; nil also for a commit that one lacks, which
+    /// then neither fades nor is bold.
+    private func isOnFocusedLine(_ index: Int) -> Bool? {
+        guard let focusedLine else { return nil }
+        guard focusedLine.log !== log.store else { return focusedLine.commits.contains(Int32(index)) }
+        guard log.commits.indices.contains(index) else { return nil }
+        return focusedLine.log.commitIndex[log.commits[index].hash].map { focusedLine.commits.contains(Int32($0)) }
     }
 
     /// What `point` (in the table) is on in the graph cell made for its row.
@@ -1905,7 +1973,7 @@ final class GraphTableController: NSObject, NSTableViewDataSource, NSTableViewDe
 
     /// `owner`'s segments are on the armed or the focused line: drawn bold.
     private func isLineBold(_ owner: Int32) -> Bool {
-        owner >= 0 && (armedLine?.contains(owner) == true || focusedLine?.commits.contains(owner) == true)
+        owner >= 0 && (armedLine?.contains(owner) == true || isOnFocusedLine(Int(owner)) == true)
     }
 
     /// `row`'s refs line is drawn bold: its commit is on the armed or the focused line, and it has one (`hasRefs`).
@@ -1938,8 +2006,7 @@ final class GraphTableController: NSObject, NSTableViewDataSource, NSTableViewDe
 
     /// `log.commits[index]` is off the focused line; its lines to its parents fade with it.
     private func isLineFaded(commit index: Int) -> Bool {
-        guard let focusedLine else { return false }
-        return !focusedLine.commits.contains(Int32(index))
+        isOnFocusedLine(index) == false
     }
 
     /// A row off the focused line: a commit not on it, or any WIP, stash or other worktree's row.
@@ -2088,13 +2155,13 @@ final class GraphTableController: NSObject, NSTableViewDataSource, NSTableViewDe
             wanted = selection
             needsScroll = true
         }
-        let current = table.selectedRowIndexes.compactMap(item(at:))
+        let current = items(at: table.selectedRowIndexes)
         reported = selection
         guard current != selection else {
             needsScroll = false
             return
         }
-        let rows = IndexSet(selection.compactMap(row(of:)))
+        let rows = rows(of: selection)
         table.selectRowIndexes(rows, byExtendingSelection: false)
         // Before the first position, `placeInitially` reveals it.
         if needsScroll, isPlaced, let first = rows.first {
@@ -2110,25 +2177,31 @@ final class GraphTableController: NSObject, NSTableViewDataSource, NSTableViewDe
         case .stash(let hash):
             return log.row { $0.kind == .stash && $0.id == hash }
         case .commit(let hash):
-            // The log's index first: a search move to a commit far down a 50,000-commit log stays instant.
-            if let index = log.commitIndex[hash].flatMap({
-                log.commits.indices.contains($0) && log.commits[$0].hash == hash ? $0 : nil
-            }) {
-                return log.row(ofCommit: index)
-            }
+            if let index = log.commitIndex[hash] { return log.row(ofCommit: index) }
             #if DEBUG || HISTQ_PERF
             rowMisses += 1
             #endif
-            return log.commits.firstIndex { $0.hash == hash }.map { log.row(ofCommit: $0) }
+            return nil
         case .worktree(let path):
             return log.row { $0.kind == .worktreeWIP && $0.id == path }
         }
     }
 
+    /// The table rows of `items`, a selection of any size, with one call to the core.
+    private func rows(of items: [GraphItem]) -> IndexSet {
+        var hashes: [String] = []
+        var rows = IndexSet()
+        for item in items {
+            if case .commit(let hash) = item { hashes.append(hash) } else if let row = row(of: item) { rows.insert(row) }
+        }
+        for case let index? in log.store.indices(of: hashes) { rows.insert(log.row(ofCommit: index)) }
+        return rows
+    }
+
     /// Another worktree's row is reported alone (its changes); among several rows the session leaves it out.
     private func reportSelection() {
         guard let table, !isUpdating else { return }
-        let items = table.selectedRowIndexes.compactMap(item(at:))
+        let items = items(at: table.selectedRowIndexes)
         guard items != reported, !items.isEmpty || table.selectedRowIndexes.isEmpty else { return }
         reported = items
         view?.onSelect(items)
@@ -2382,19 +2455,19 @@ final class GraphTableController: NSObject, NSTableViewDataSource, NSTableViewDe
     /// A Shift click on the checked-out branch (a commit HEAD reaches, or the WIP row) selects only that branch's
     /// commits of the range: the commits of other branches between, by date, and the other synthetic rows are left
     /// out. Only when the rows selected before the click are that branch's too; else, for a Shift click elsewhere, or
-    /// with the keys, the table's range stays. The commits come from HEAD's reach in the log (`headReach`); until it is
-    /// ready for this log and HEAD, from a walk down to the lowest commit of the range.
+    /// with the keys, the table's range stays. The commits come from HEAD's reach in the log (`headReach`), asked for here
+    /// until it is ready for this log and HEAD.
     private func headRange(_ proposed: IndexSet) -> IndexSet {
         guard let shiftPress, let head = refs?.head.commit, let headIndex = log.commitIndex[head] else { return proposed }
         let start = DispatchTime.now().uptimeNanoseconds
-        let reach = headReach.isFor(log, head: head) && !debugNoReach ? headReach.reach : nil
+        let isReady = headReach.isFor(log, head: head) && !debugNoReach
         var walked = start
         var result = proposed
         defer {
-            UITiming.shiftRange(since: start, bitset: reach != nil, walked: walked,
+            UITiming.shiftRange(since: start, bitset: isReady, walked: walked,
                                 filtered: DispatchTime.now().uptimeNanoseconds, in: proposed.count, out: result.count)
         }
-        // The lowest commit of the range bounds the walk: commits are in log order, children first.
+        // The lowest commit of the range.
         var lowest = headIndex
         for row in proposed.union(shiftPress.selection).reversed() {
             if case .commit(let index) = log.entry(at: row) {
@@ -2402,41 +2475,25 @@ final class GraphTableController: NSObject, NSTableViewDataSource, NSTableViewDe
                 break
             }
         }
-        let reached: (Int) -> Bool
-        if let reach {
-            reached = reach.contains
-        } else {
-            var walk = [Bool](repeating: false, count: lowest - headIndex + 1)
-            walk[0] = true
-            for index in headIndex...lowest where walk[index - headIndex] {
-                for parent in log.commits[index].parents {
-                    if let at = log.commitIndex[parent], at > index, at <= lowest { walk[at - headIndex] = true }
-                }
-            }
-            reached = { walk[$0 - headIndex] }
-        }
+        let reach = isReady ? headReach.reach : HeadReach(log: log.store, head: head)
         walked = DispatchTime.now().uptimeNanoseconds
         func isOnHead(_ row: Int) -> Bool {
             switch log.entry(at: row) {
-            case .commit(let index): index >= headIndex && index <= lowest && reached(index)
+            case .commit(let index): index >= headIndex && index <= lowest && reach.contains(index)
             case .synthetic(let synthetic, _): synthetic.kind == .wip
             case nil: false
             }
         }
         guard isOnHead(shiftPress.row), shiftPress.selection.allSatisfy(isOnHead) else { return proposed }
-        if let reach {
-            // The rows come from the reached commits of the range's commit span only.
-            var topmost = headIndex
-            for row in proposed {
-                if case .commit(let index) = log.entry(at: row) {
-                    topmost = min(max(index, headIndex), lowest)
-                    break
-                }
+        // The rows come from the reached commits of the range's commit span only.
+        var topmost = headIndex
+        for row in proposed {
+            if case .commit(let index) = log.entry(at: row) {
+                topmost = min(max(index, headIndex), lowest)
+                break
             }
-            result = headRows(reach, from: topmost, to: lowest).intersection(proposed)
-        } else {
-            result = proposed.filteredIndexSet(includeInteger: isOnHead)
         }
+        result = headRows(reach, from: topmost, to: lowest).intersection(proposed)
         return result
     }
 

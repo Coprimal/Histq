@@ -164,6 +164,34 @@ public sealed class HostKeyTrustTests
         Assert.Equal(changed, File.ReadAllBytes(knownHosts));
     }
 
+    // A scan built by hand, with a line that is no key of its host or another type beside it, is refused before any file
+    // or folder is made.
+    [Fact]
+    public void TrustRefusesAWrongScanAndCreatesNothing()
+    {
+        using var folder = new TempFolder();
+        var knownHosts = Path.Combine(folder.Path, "new-ssh", "known_hosts");
+        var key = ExampleScan.Keys[0];
+
+        foreach (var wrong in new[]
+                 {
+                     key with { Line = "evil.example ssh-ed25519 " + Ed25519 },
+                     key with { Line = key.Line + "\nevil.example ssh-ed25519 " + Ed25519 },
+                     key with { Line = "" },
+                     key with { Type = "ssh-rsa" },
+                 })
+        {
+            Assert.Throws<ArgumentException>(
+                () => HostKeyTrust.Trust(new HostKeyTrust.Scan(Example, [key, wrong]), knownHosts));
+        }
+
+        Assert.Equal(
+            HostKeyTrustError.NoKeys("[example.com]:2222"),
+            Assert.Throws<HostKeyTrustError>(
+                () => HostKeyTrust.Trust(new HostKeyTrust.Scan(Example, []), knownHosts)));
+        Assert.False(Directory.Exists(Path.GetDirectoryName(knownHosts)));
+    }
+
     // A missing known_hosts (and its folder) is created owner-only with exactly the scanned lines.
     [Fact]
     public void TrustCreatesAMissingFileOwnerOnly()

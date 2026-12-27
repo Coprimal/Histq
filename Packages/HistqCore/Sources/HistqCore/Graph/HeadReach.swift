@@ -1,5 +1,6 @@
 // The commits of the log HEAD reaches, one bit each, so a Shift click on the checked-out branch keeps its commits
-// without walking the log. One pass over the log from HEAD down, O(n).
+// without walking the log. The pass over the log is in the Rust core (core/histq-core/src/graph/reach.rs); the bits
+// stay here, where the graph reads them row by row: a call for each would cost far more than the read.
 import Foundation
 
 public struct HeadReach: Sendable {
@@ -16,31 +17,27 @@ public struct HeadReach: Sendable {
 
     /// The commits reachable from `head` (through every parent) in `commits`, which is in log order (children first,
     /// in either `LogReader.Order`); `index` is each hash's position in `commits`. A head outside the log reaches
-    /// nothing. A cancelled task gets a partial result early.
+    /// nothing. A cancelled task gets a partial result early (no bits).
     public init(commits: [Commit], index: [String: Int], head: String?) {
         count = commits.count
         words = [UInt64](repeating: 0, count: (commits.count + 63) >> 6)
-        guard let head, let start = index[head], start >= 0, start < count else { return }
-        words[start >> 6] |= 1 << UInt64(start & 63)
-        var position = start
-        var steps = 0
-        while position < count {
-            // Only a reached commit reaches its parents, which come after it: a word with no bit left from here has
-            // none to come.
-            let rest = words[position >> 6] >> UInt64(position & 63)
-            guard rest != 0 else {
-                position = (position | 63) + 1
-                continue
-            }
-            position += rest.trailingZeroBitCount
-            steps += 1
-            if steps & 0xFFFF == 0, Task.isCancelled { return }
-            for parent in commits[position].parents {
-                guard let at = index[parent], at > position, at < count else { continue }
-                words[at >> 6] |= 1 << UInt64(at & 63)
-            }
-            position += 1
+        guard let head, let start = index[head], commits.indices.contains(start),
+              var history = try? PackedHistory(commits, index: index, from: start, check: Task.checkCancellation)
+        else { return }
+        history.add(start)
+        words = history.ask("graph.head_reach") { $0.numbers() }
+    }
+
+    /// The same in a log the core holds.
+    public init(log: LogStore, head: String?) {
+        struct Request: Encodable {
+            let handle: UInt64
+            let tips: [String]
         }
+        count = log.count
+        words = [UInt64](repeating: 0, count: (log.count + 63) >> 6)
+        guard let head = LogStore.hash(head), !Task.isCancelled else { return }
+        words = log.ask("graph.head_reach", { Request(handle: $0, tips: [head]) }) { $0.numbers() } ?? words
     }
 
     /// Whether HEAD reaches `commits[index]`; false outside the log.

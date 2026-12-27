@@ -499,8 +499,13 @@ internal sealed partial class RepoTabSession : IDisposable
             _cancel.Cancel();
             watcher = _watcher;
             _watcher = null;
+            // The log is freed even when something still holds the session; a running pump drops its own as it ends.
+            if (!_pumping)
+                _complete = null;
         }
 
+        ShownSnapshot = null;
+        _reach = null;
         StopAutoFetch();
         StopHosting();
         watcher?.Dispose();
@@ -557,6 +562,8 @@ internal sealed partial class RepoTabSession : IDisposable
                 if (ct.IsCancellationRequested || !(load || worktrees || check || status))
                 {
                     _pumping = false;
+                    if (ct.IsCancellationRequested)
+                        _complete = null;
                     return;
                 }
 
@@ -1184,7 +1191,7 @@ internal sealed partial class RepoTabSession : IDisposable
         string? head = snapshot.Status?.Branch.Commit ?? _worktrees.FirstOrDefault(info => info.IsCurrent)?.Worktree.Head;
         int headBit = tips.Count;
         tips.Add(head);
-        ulong[] masks = WorktreeReach.Masks(snapshot.Commits, snapshot.CommitIndex, tips, ct);
+        ulong[] masks = WorktreeReach.Masks(snapshot, tips, ct);
         return new WorktreeFade(masks, 1UL << headBit);
     }
 
@@ -1392,7 +1399,7 @@ internal sealed partial class RepoTabSession : IDisposable
             dispatcher = _dispatcher;
         _ = Task.Run(() =>
         {
-            var computed = new HeadReach(snapshot.Commits, snapshot.CommitIndex, head, ct);
+            var computed = HeadReach.Of(snapshot, head, ct);
             // Cancelled, it is partial: never used.
             if (ct.IsCancellationRequested)
                 return;

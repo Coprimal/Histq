@@ -191,6 +191,68 @@ struct GraphLayoutTests {
         #expect(results[0].0.count == pages.joined().count + 1)
     }
 
+    @Test("copies go on by themselves, whichever is fed first, also with rows still to be hung")
+    func copiesAreIndependent() {
+        let commits = [
+            commit("m2", ["m", "t2"]), commit("t2", ["m"]), commit("m", ["a", "s"]), commit("s", ["f"]),
+            commit("a", ["f"]), commit("f", ["r"]), commit("r", []),
+        ]
+        let stash = GraphSyntheticRow(kind: .stash, id: "stash", base: "a")
+        var whole = GraphLayout()
+        whole.hang([stash])
+        let rows = whole.append(commits)
+        #expect(whole.hung.map(\.above) == [4])
+
+        var layout = GraphLayout()
+        layout.hang([stash])
+        #expect(layout.append(Array(commits[..<3])) == Array(rows[..<3]))
+        var copy = layout
+        let other = copy.append([commit("x", ["y"]), commit("a", [])])
+        #expect(other.map(\.lane) != rows[3...4].map(\.lane))
+        #expect(copy.waiting.isEmpty && copy.hung.map(\.above) == [4])
+        #expect(layout.waiting == [stash] && layout.hung.isEmpty, "the copy's rows are not the original's")
+        let untouched = layout
+        #expect(layout.append(Array(commits[3...])) == Array(rows[3...]))
+        #expect(layout.hung == whole.hung && layout.waiting.isEmpty)
+        var last = untouched
+        #expect(last.append(Array(commits[3...])) == Array(rows[3...]), "a copy kept from before starts there")
+    }
+
+    @Test("a long log in one call lays out as in pages, and neighbouring halves share one buffer, also between pages")
+    func longAppendSharesHalves() {
+        let count = 10_000
+        // Every 100th commit merges a side commit, so some halves change and others go on.
+        let commits = (0..<count).map { at in
+            commit("c\(at)", (at % 100 == 0 ? [at + 2, at + 1] : [at % 100 == 1 ? at + 2 : at + 1]).map { "c\($0)" })
+        }
+        let stashes = [4095, 4096, 9000].map { GraphSyntheticRow(kind: .stash, id: "s\($0)", base: "c\($0)") }
+        var layout = GraphLayout()
+        layout.hang(stashes)
+        let rows = layout.append(commits)
+        var paged = GraphLayout()
+        paged.hang(stashes)
+        var pagedRows: [GraphRow] = []
+        for start in stride(from: 0, to: count, by: 3000) {
+            pagedRows += paged.append(Array(commits[start..<min(start + 3000, count)]))
+        }
+        #expect(pagedRows == rows)
+        #expect(paged.hung == layout.hung && layout.hung.map(\.above) == [4095, 4096, 9000])
+        expectConnected(rows.enumerated().flatMap { at, row in
+            layout.hung.filter { $0.above == at }.map(\.row) + [row]
+        })
+
+        for rows in [rows, pagedRows] {
+            // A line bends where a side commit leaves or joins, so the halves above and below that edge differ.
+            let equal = (1..<count).filter { rows[$0 - 1].bottom == rows[$0].top }
+            #expect(equal.count > 9_700)
+            let copied = equal.filter { at in
+                rows[at - 1].bottom.withUnsafeBufferPointer(\.baseAddress)
+                    != rows[at].top.withUnsafeBufferPointer(\.baseAddress)
+            }
+            #expect(copied == [])
+        }
+    }
+
     // MARK: - Helpers
 
     private func commit(_ hash: String, _ parents: [String]) -> Commit {

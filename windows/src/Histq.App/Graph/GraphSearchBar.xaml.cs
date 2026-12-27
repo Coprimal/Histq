@@ -1,4 +1,5 @@
 using System.Globalization;
+using Histq.App.Shell;
 using Histq.App.Theme;
 using Histq.Core;
 using Microsoft.UI.Dispatching;
@@ -177,9 +178,6 @@ internal sealed class GraphSearch : IFindModel
     private string _query = string.Empty;
     private bool _isOpen;
 
-    /// <summary>The matches' rows in the searched snapshot, top first.</summary>
-    private long[] _matchRows = [];
-
     /// <summary>The snapshot the matches were found in, and the one the index is (being) built for.</summary>
     private SnapshotKey? _searched;
     private SnapshotKey? _indexKey;
@@ -208,8 +206,9 @@ internal sealed class GraphSearch : IFindModel
     /// <summary>The matches, the current one or the summary changed.</summary>
     public event Action? Changed;
 
-    /// <summary>The matching commits and stashes, top row first.</summary>
-    public IReadOnlyList<GraphItem> Matches { get; private set; } = [];
+    /// <summary>The rows of the matching commits and stashes in the searched snapshot, top first. There can be a million,
+    /// so only a match the search goes to becomes an item, with its hash.</summary>
+    public List<long> Matches { get; private set; } = [];
 
     /// <summary><see cref="Matches"/>' index of the current match; null until the search goes to one.</summary>
     public int? Current { get; private set; }
@@ -288,11 +287,11 @@ internal sealed class GraphSearch : IFindModel
     /// <summary>The index of <paramref name="snapshot"/>'s commits, then its stashes (as commits with the stash's
     /// message): the one being built for this snapshot's rows, else a new build off the UI thread, which cancels the
     /// build for an older snapshot (only the latest is ever searched; a status-only update keeps the rows and the
-    /// index).</summary>
+    /// index). A build that failed is done again.</summary>
     private Task<CommitSearch.Index> Index(RepoSnapshot snapshot)
     {
         var key = new SnapshotKey(snapshot);
-        if (key == _indexKey && _index is { } built)
+        if (key == _indexKey && _index is { IsFaulted: false } built)
             return built;
         StopIndex();
         var cancel = new CancellationTokenSource();
@@ -301,22 +300,31 @@ internal sealed class GraphSearch : IFindModel
         _indexKey = key;
         _index = Task.Run(() =>
         {
-            var commits = new List<Commit>(snapshot.Commits.Count + snapshot.Stashes.Count);
-            commits.AddRange(snapshot.Commits);
-            commits.AddRange(snapshot.Stashes.Select(stash =>
-                new Commit(stash.Hash, [], "", "", stash.Date, stash.Date, stash.Message, "")));
+            Commit[] stashes = [.. snapshot.Stashes.Select(stash =>
+                new Commit(stash.Hash, [], "", "", stash.Date, stash.Date, stash.Message, ""))];
             // Cancelled, it gives an empty index: a search on it is for an older snapshot, whose result is dropped.
-            return new CommitSearch.Index(commits, ct);
+            return CommitSearch.Index.CreateAsync(snapshot, stashes, ct);
         }, CancellationToken.None);
         return _index;
     }
 
-    /// <summary>Cancels the index build in flight and forgets the index.</summary>
+    /// <summary>Cancels the index build in flight and drops the index: off the UI thread, once it is built, its memory in
+    /// the core is freed. A search still running on it ends first, one that starts later throws
+    /// (<see cref="Search"/>).</summary>
     private void StopIndex()
     {
         _indexCancel?.Cancel();
         _indexCancel?.Dispose();
         _indexCancel = null;
+        _ = _index?.ContinueWith(
+            static index =>
+            {
+                if (index.IsCompletedSuccessfully)
+                    index.Result.Dispose();
+                else
+                    _ = index.Exception; // Seen: the search that waited for a failed build logged it.
+            },
+            CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
         _index = null;
         _indexKey = null;
     }
@@ -336,7 +344,6 @@ internal sealed class GraphSearch : IFindModel
         if (blank || _graph.Data is not { } data)
         {
             Matches = [];
-            _matchRows = [];
             Current = null;
             _currentItem = null;
             _searched = null;
@@ -349,6 +356,7 @@ internal sealed class GraphSearch : IFindModel
         IsFresh = false;
         int generation = _generation;
         RepoSnapshot snapshot = data.Snapshot;
+        var key = new SnapshotKey(snapshot);
         Task<CommitSearch.Index> index = Index(snapshot);
         var cancel = new CancellationTokenSource();
         _cancel = cancel;
@@ -361,69 +369,77 @@ internal sealed class GraphSearch : IFindModel
                 ct.ThrowIfCancellationRequested();
                 Found found = Placed(CommitSearch.Matches(built, query, ct), snapshot);
                 ct.ThrowIfCancellationRequested();
-                _dispatcher.TryEnqueue(() => Adopt(found, new SnapshotKey(snapshot), generation, jump));
+                _dispatcher.TryEnqueue(() => Adopt(found, key, generation, jump));
             }
-            catch (OperationCanceledException)
+            catch (Exception) when (ct.IsCancellationRequested)
             {
+                // A later search or the closed bar took over: its index may be disposed by now.
             }
             catch (Exception error)
             {
-                System.Diagnostics.Debug.WriteLine($"GraphSearch: search failed: {error.Message}");
+                CrashLog.Recovered("GraphSearch (no results shown)", error);
+                _dispatcher.TryEnqueue(() =>
+                {
+                    if (generation != _generation)
+                        return;
+                    // The next search builds the index again.
+                    StopIndex();
+                    Adopt(new Found([], [], []), key, generation, jump);
+                });
             }
         }, CancellationToken.None);
         Changed?.Invoke();
     }
 
     /// <summary>A search's matches as the graph shows them.</summary>
-    private sealed record Found(GraphItem[] Items, long[] Rows, bool[] Matched, HashSet<string> Stashes);
+    private sealed record Found(List<long> Rows, bool[] Matched, HashSet<string> Stashes);
 
-    /// <summary>The index's matches (the commits, then the stashes) top row first, with their rows; a stash without a
-    /// row yet (its base not read yet) is left out.</summary>
+    /// <summary>The rows of the index's matches (the commits, then the stashes), top first; a stash without a row yet (its
+    /// base not read yet) is left out.</summary>
     private static Found Placed(int[] found, RepoSnapshot snapshot)
     {
-        var placed = new List<(long Row, GraphItem Item)>(found.Length);
+        var rows = new List<long>(found.Length);
         var matched = new bool[snapshot.Commits.Count];
         var stashes = new HashSet<string>(StringComparer.Ordinal);
         foreach (int item in found)
         {
-            if (item < snapshot.Commits.Count)
+            if (item < matched.Length)
             {
                 matched[item] = true;
-                placed.Add((snapshot.RowOfCommit(item), new GraphItem(GraphItemKind.Commit, snapshot.Commits[item].Hash)));
+                rows.Add(snapshot.RowOfCommit(item));
             }
-            else if (item - snapshot.Commits.Count < snapshot.Stashes.Count)
+            else if (item - matched.Length < snapshot.Stashes.Count)
             {
-                string hash = snapshot.Stashes[item - snapshot.Commits.Count].Hash;
+                string hash = snapshot.Stashes[item - matched.Length].Hash;
                 long row = snapshot.RowOfSynthetic(GraphSyntheticRowKind.Stash, hash);
                 if (row < 0)
                     continue;
                 stashes.Add(hash);
-                placed.Add((row, new GraphItem(GraphItemKind.Stash, hash)));
+                rows.Add(row);
             }
         }
 
         // Commits come in row order; a stash's row is among them.
         if (stashes.Count > 0)
-            placed.Sort((a, b) => a.Row.CompareTo(b.Row));
-        return new Found([.. placed.Select(p => p.Item)], [.. placed.Select(p => p.Row)], matched, stashes);
+            rows.Sort();
+        return new Found(rows, matched, stashes);
     }
 
     private void Adopt(Found found, SnapshotKey key, int generation, bool jump)
     {
         if (generation != _generation || !_isOpen || _graph.Data is not { } data || new SnapshotKey(data.Snapshot) != key)
             return;
-        Matches = found.Items;
-        _matchRows = found.Rows;
+        Matches = found.Rows;
         _searched = key;
         IsFresh = true;
-        _graph.SetDimming(found.Items.Length == 0
+        _graph.SetDimming(found.Rows.Count == 0
             ? null
             : new GraphDimming(key.Generation, key.Rows, found.Matched, found.Stashes));
         if (jump)
         {
             Current = null;
             _currentItem = null;
-            if (found.Items.Length == 0)
+            if (found.Rows.Count == 0)
             {
                 // The whole log has no match: a later snapshot (a refresh) does not move the selection on its own.
                 if (data.Snapshot.IsComplete)
@@ -437,7 +453,7 @@ internal sealed class GraphSearch : IFindModel
         }
         else
         {
-            int index = _currentItem is { } item ? Array.IndexOf(found.Items, item) : -1;
+            int index = _currentItem is { } item ? found.Rows.BinarySearch(_graph.RowOf(item)) : -1;
             Current = index >= 0 ? index : null;
             if (Current is null)
                 _currentItem = null;
@@ -452,7 +468,7 @@ internal sealed class GraphSearch : IFindModel
         long anchor = _graph.SelectedItem is { Kind: GraphItemKind.Commit or GraphItemKind.Stash } selected
             ? Math.Max(0, _graph.RowOf(selected))
             : 0;
-        int first = Array.FindIndex(_matchRows, row => row >= anchor);
+        int first = Matches.FindIndex(row => row >= anchor);
         return first >= 0 ? first : 0;
     }
 
@@ -460,12 +476,11 @@ internal sealed class GraphSearch : IFindModel
     private void Go(int position)
     {
         if (position < 0 || position >= Matches.Count || _graph.Data is not { } data
-            || new SnapshotKey(data.Snapshot) != _searched)
+            || new SnapshotKey(data.Snapshot) != _searched || _graph.ItemAt(Matches[position]) is not { } item)
         {
             return;
         }
 
-        GraphItem item = Matches[position];
         Current = position;
         _currentItem = item;
         _pendingJump = false;

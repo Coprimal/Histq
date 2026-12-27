@@ -1,8 +1,10 @@
 // The order rules of a window's tabs: worktree tabs of one repo sit side by side in a box, manual groups hold whole
 // boxes and plain tabs, pinned tabs come first and are never grouped, and the archive's tabs (the popped-out archived
-// tab, then every tab of its repo, one box) stay last.
-// Works on plain values, so the app maps its tabs in and reads the order, groups and pins back out.
-// Ported from TabArrangement.swift at 888c259.
+// tab, then every tab of its repo, one box) stay last. The rules are the Rust core's (core/histq-core/src/tabs.rs).
+// Works on plain values, so the app maps its tabs in and reads the order, groups and pins back out. The Swift side is
+// HistqCore's Tabs/TabArrangement.swift.
+using System.Runtime.InteropServices;
+
 namespace Histq.Core;
 
 public static class TabArrangement
@@ -73,98 +75,41 @@ public static class TabArrangement
     /// always stay together; a new one, added before it, comes last). Each repo's tabs gather right after its first
     /// tab, the others keeping their order; a box with a pinned tab is pinned whole, else it takes the group of its
     /// first grouped tab. Each group's boxes and tabs gather right after its first one. Pinned tabs lose their group
-    /// and come first, each side keeping its order. Ported from TabArrangement.swift at 888c259.
+    /// and come first, each side keeping its order.
     /// </summary>
     public static Arrangement Normalized(IReadOnlyList<Entry> tabs)
     {
-        var archive = ArchiveIds(tabs);
-        var at = 0;
-        while (at < tabs.Count && !tabs[at].Archived)
-        {
-            at += 1;
-        }
-
-        var others = tabs.Skip(at).Where(entry => archive.Contains(entry.Id) && !entry.Archived)
-            .Concat(tabs.Take(at).Where(entry => archive.Contains(entry.Id)));
-        var archived = tabs.Where(entry => entry.Archived).Concat(others)
-            .Select(entry => entry with { Group = null, Pinned = false });
-        var rest = tabs.Where(entry => !archive.Contains(entry.Id)).ToList();
-
-        // Boxes: a repo's tabs at its first tab; a tab with no repo is a unit of its own.
-        var units = new List<List<Entry>>();
-        var placed = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var entry in rest)
-        {
-            if (entry.Repo is not { } repo)
-            {
-                units.Add([entry]);
-                continue;
-            }
-
-            if (!placed.Add(repo))
-            {
-                continue;
-            }
-
-            units.Add(rest.Where(other => SameRepo(other.Repo, repo)).ToList());
-        }
-
-        // A box is pinned whole, or takes the group of its first grouped tab.
-        units = units.Select(unit =>
-        {
-            var pinned = unit.Any(entry => entry.Pinned);
-            var group = pinned ? null : unit.FirstOrDefault(entry => entry.Group is not null).Group;
-            return unit.Select(entry => entry with { Pinned = pinned, Group = group }).ToList();
-        }).ToList();
-
-        // Groups: a group's units at its first unit.
-        var unpinned = units.Where(unit => !unit[0].Pinned).ToList();
-        var gathered = new List<List<Entry>>();
-        var seen = new HashSet<Guid>();
-        foreach (var unit in unpinned)
-        {
-            if (unit[0].Group is not { } group)
-            {
-                gathered.Add(unit);
-                continue;
-            }
-
-            if (!seen.Add(group))
-            {
-                continue;
-            }
-
-            gathered.AddRange(unpinned.Where(other => other[0].Group == group));
-        }
-
-        var ordered = units.Where(unit => unit[0].Pinned).SelectMany(unit => unit)
-            .Concat(gathered.SelectMany(unit => unit))
-            .Concat(archived)
-            .ToList();
-        var groups = ordered.Where(entry => entry.Group is not null).Select(entry => entry.Group!.Value).ToHashSet();
-        return new Arrangement(ordered, groups);
+        var request = new Request();
+        request.Add(tabs);
+        return request.Arrange("""{"tabs.normalized":{}}"""u8, tabs);
     }
 
     /// <summary>
     /// The row's parts in order, read from neighbors only (pass tabs in <see cref="Normalized"/> order): a run of two
     /// or more tabs of one repo is a box (the archive's tabs too, the archived tab first), a run of one group's boxes
-    /// and tabs is a group. Pinned and archived tabs are in no group. Ported from TabArrangement.swift at 888c259.
+    /// and tabs is a group. Pinned and archived tabs are in no group.
     /// </summary>
     public static IReadOnlyList<Segment> Segments(IReadOnlyList<Entry> tabs)
     {
+        var request = new Request();
+        request.Add(tabs);
+        // For each box or plain tab: its group and its number of tabs.
+        var reply = request.Send("""{"tabs.segments":{}}"""u8);
         var segments = new List<Segment>();
+        var parts = new List<Segment>();
         var start = 0;
-        while (start < tabs.Count)
+        for (var at = 0; at < reply.Length; at += 2)
         {
-            var group = GroupOf(tabs[start]);
-            var end = start;
-            while (end + 1 < tabs.Count && GroupOf(tabs[end + 1]) == group)
+            var count = (int)reply[at + 1];
+            var run = tabs.Skip(start).Take(count).Select(entry => entry.Id);
+            parts.Add(count > 1 ? new Segment.Box(tabs[start].Repo!, run.ToList()) : new Segment.Tab(tabs[start].Id));
+            start += count;
+            if (at + 2 < reply.Length && reply[at + 2] == reply[at])
             {
-                end += 1;
+                continue; // The next part is of the same group.
             }
 
-            var parts = Boxes(tabs, start, end + 1);
-            if (group is { } id)
+            if (request.Group(reply[at]) is { } id)
             {
                 segments.Add(new Segment.Group(id, parts));
             }
@@ -173,7 +118,7 @@ public static class TabArrangement
                 segments.AddRange(parts);
             }
 
-            start = end + 1;
+            parts = [];
         }
 
         return segments;
@@ -188,70 +133,13 @@ public static class TabArrangement
     /// own unit only reorders inside its box. <paramref name="targetGroup"/> is ignored for a pinned unit, a box tab's
     /// own unit and a <see cref="Unit.Group"/> unit (always among top-level places), and when the move leaves the
     /// target group with no other tab (the unit then keeps it, at any top-level place). Empty for the archive's tabs.
-    /// Ported from TabArrangement.swift at 888c259.
     /// </summary>
     public static int[] Destinations(Unit unit, Guid? targetGroup, IReadOnlyList<Entry> tabs)
     {
-        var moved = Members(unit, tabs);
-        var archive = ArchiveIds(tabs);
-        if (moved.Count == 0 || moved.Any(entry => archive.Contains(entry.Id)))
-        {
-            return [];
-        }
-
-        var ids = moved.Select(entry => entry.Id).ToHashSet();
-        var rest = tabs.Where(entry => !ids.Contains(entry.Id)).ToList();
-
-        if (unit is Unit.Tab && BoxStart(moved[0], rest) is { } boxStart)
-        {
-            var boxEnd = boxStart;
-            while (boxEnd < rest.Count && SameRepo(rest[boxEnd].Repo, moved[0].Repo) && !rest[boxEnd].Archived)
-            {
-                boxEnd += 1;
-            }
-
-            return Enumerable.Range(boxStart, boxEnd - boxStart + 1).ToArray();
-        }
-
-        var pinnedCount = rest.TakeWhile(entry => entry.Pinned).Count();
-        var normalEnd = rest.FindIndex(entry => entry.Archived);
-        if (normalEnd < 0)
-        {
-            normalEnd = rest.Count;
-        }
-
-        var pinned = moved[0].Pinned;
-        var target = pinned || unit is Unit.Group ? null : targetGroup;
-        (int First, int Last)? span = null;
-        if (target is { } targetId)
-        {
-            var first = rest.FindIndex(entry => GroupOf(entry) == targetId);
-            var last = rest.FindLastIndex(entry => GroupOf(entry) == targetId);
-            if (first >= 0)
-            {
-                span = (first, last + 1);
-            }
-        }
-
-        var (areaStart, areaEnd) = pinned ? (0, pinnedCount) : (pinnedCount, normalEnd);
-        var places = new List<int>();
-        for (var index = areaStart; index <= areaEnd; index++)
-        {
-            if (SplitsBox(index, rest))
-            {
-                continue;
-            }
-
-            var allowed = span is { } range
-                ? index >= range.First && index <= range.Last
-                : InsideGroup(index, rest) is null;
-            if (allowed)
-            {
-                places.Add(index);
-            }
-        }
-
-        return places.ToArray();
+        var request = new Request();
+        request.Add(unit, targetGroup);
+        request.Add(tabs);
+        return Array.ConvertAll(request.Send("""{"tabs.destinations":{}}"""u8), place => (int)place);
     }
 
     /// <summary>
@@ -263,74 +151,14 @@ public static class TabArrangement
     /// </summary>
     public static Arrangement Move(Unit unit, int index, Guid? group, IReadOnlyList<Entry> tabs)
     {
-        if (!Destinations(unit, group, tabs).Contains(index))
-        {
-            return Normalized(tabs);
-        }
-
-        var moved = Members(unit, tabs);
-        var ids = moved.Select(entry => entry.Id).ToHashSet();
-        var rest = tabs.Where(entry => !ids.Contains(entry.Id)).ToList();
-        var keepsGroup = unit is Unit.Group || (unit is Unit.Tab && BoxStart(moved[0], rest) is not null);
-        if (!keepsGroup)
-        {
-            moved = moved.Select(entry => entry with { Group = entry.Pinned ? null : group }).ToList();
-        }
-
-        rest.InsertRange(index, moved);
-        return Normalized(rest);
+        var request = new Request();
+        request.Add(unit, group);
+        request.Add(index);
+        request.Add(tabs);
+        return request.Arrange("""{"tabs.move":{}}"""u8, tabs);
     }
 
-    /// <summary>The tabs <paramref name="unit"/> stands for, in order.</summary>
-    private static List<Entry> Members(Unit unit, IReadOnlyList<Entry> tabs) => unit switch
-    {
-        Unit.Tab tab => tabs.Where(entry => entry.Id == tab.Id).ToList(),
-        Unit.Box box => tabs.Where(entry => SameRepo(entry.Repo, box.Repo)).ToList(),
-        Unit.Group group => tabs.Where(entry => GroupOf(entry) == group.Id).ToList(),
-        _ => [],
-    };
-
-    /// <summary>
-    /// Where the rest of <paramref name="entry"/>'s box starts in <paramref name="rest"/> (the tabs without it), or
-    /// null when no other tab shares its box.
-    /// </summary>
-    private static int? BoxStart(Entry entry, List<Entry> rest)
-    {
-        if (entry.Repo is not { } repo || entry.Archived)
-        {
-            return null;
-        }
-
-        var index = rest.FindIndex(other => SameRepo(other.Repo, repo) && !other.Archived);
-        return index >= 0 ? index : null;
-    }
-
-    /// <summary>A place between two tabs of one box.</summary>
-    private static bool SplitsBox(int index, List<Entry> tabs)
-    {
-        if (index <= 0 || index >= tabs.Count || tabs[index].Repo is not { } repo)
-        {
-            return false;
-        }
-
-        return SameRepo(tabs[index - 1].Repo, repo) && !tabs[index].Archived && !tabs[index - 1].Archived;
-    }
-
-    /// <summary>The group a place sits strictly inside, between two of its tabs.</summary>
-    private static Guid? InsideGroup(int index, List<Entry> tabs)
-    {
-        if (index <= 0 || index >= tabs.Count || GroupOf(tabs[index]) is not { } group)
-        {
-            return null;
-        }
-
-        return GroupOf(tabs[index - 1]) == group ? group : null;
-    }
-
-    /// <summary>
-    /// The ids of the archive's tabs: the archived tab and every other tab of its repo. Ported from
-    /// TabArrangement.swift at 888c259.
-    /// </summary>
+    /// <summary>The ids of the archive's tabs: the archived tab and every other tab of its repo.</summary>
     public static IReadOnlySet<Guid> ArchiveIds(IReadOnlyList<Entry> tabs)
     {
         if (!tabs.Any(entry => entry.Archived))
@@ -338,56 +166,90 @@ public static class TabArrangement
             return new HashSet<Guid>();
         }
 
-        var archived = tabs.First(entry => entry.Archived);
-        if (archived.Repo is not { } repo)
-        {
-            return new HashSet<Guid> { archived.Id };
-        }
-
-        return tabs.Where(entry => entry.Archived || SameRepo(entry.Repo, repo)).Select(entry => entry.Id).ToHashSet();
+        var request = new Request();
+        request.Add(tabs);
+        return request.Send("""{"tabs.archive":{}}"""u8).Select(place => tabs[(int)place].Id).ToHashSet();
     }
 
-    /// <summary>The group a tab is drawn in: none for a pinned or archived tab.</summary>
-    private static Guid? GroupOf(Entry entry) => entry.Pinned || entry.Archived ? null : entry.Group;
-
-    private static bool SameRepo(string? a, string? b) => string.Equals(a, b, StringComparison.Ordinal);
-
-    /// <summary>
-    /// The boxes (runs of two or more tabs of one repo, the archive's tabs included) and plain tabs of
-    /// <paramref name="tabs"/> from <paramref name="from"/> up to (not including) <paramref name="to"/>.
-    /// </summary>
-    private static List<Segment> Boxes(IReadOnlyList<Entry> tabs, int from, int to)
+    /// <summary>The bytes of a call, with a number for each id, repo and group.</summary>
+    private sealed class Request
     {
-        var parts = new List<Segment>();
-        var start = from;
-        while (start < to)
+        /// <summary>Instead of the number of null.</summary>
+        private const uint None = uint.MaxValue;
+
+        private readonly Numbers<Guid> ids = new(null);
+        private readonly Numbers<string> repos = new(StringComparer.Ordinal);
+        private readonly Numbers<Guid> groups = new(null);
+        private readonly List<uint> words = [];
+
+        public void Add(IReadOnlyList<Entry> tabs)
         {
-            var end = start;
-            if (tabs[start].Repo is { } repo)
+            words.EnsureCapacity(words.Count + (4 * tabs.Count));
+            foreach (var tab in tabs)
             {
-                while (end + 1 < to && SameRepo(tabs[end + 1].Repo, repo))
-                {
-                    end += 1;
-                }
-
-                if (end > start)
-                {
-                    var ids = new List<Guid>(end - start + 1);
-                    for (var index = start; index <= end; index++)
-                    {
-                        ids.Add(tabs[index].Id);
-                    }
-
-                    parts.Add(new Segment.Box(repo, ids));
-                    start = end + 1;
-                    continue;
-                }
+                words.Add(ids.Number(tab.Id));
+                words.Add(tab.Repo is { } repo ? repos.Number(repo) : None);
+                words.Add(GroupNumber(tab.Group));
+                words.Add((tab.Pinned ? 1u : 0) | (tab.Archived ? 2u : 0));
             }
-
-            parts.Add(new Segment.Tab(tabs[start].Id));
-            start = end + 1;
         }
 
-        return parts;
+        /// <summary>A drag and the group it goes into.</summary>
+        public void Add(Unit unit, Guid? group)
+        {
+            var (kind, number) = unit switch
+            {
+                Unit.Tab tab => (0u, ids.Number(tab.Id)),
+                Unit.Box box => (1u, repos.Number(box.Repo)),
+                Unit.Group moved => (2u, groups.Number(moved.Id)),
+                _ => throw new ArgumentOutOfRangeException(nameof(unit)),
+            };
+            words.AddRange([kind, number, GroupNumber(group)]);
+        }
+
+        /// <summary>A place, 8 bytes in the message.</summary>
+        public void Add(int index) => words.AddRange([(uint)index, (uint)((long)index >> 32)]);
+
+        public Guid? Group(uint number) => number == None ? null : groups[number];
+
+        /// <summary>The numbers of the reply. The JSON of a call never changes.</summary>
+        public uint[] Send(ReadOnlySpan<byte> json) =>
+            NativeCore.Call(
+                json, MemoryMarshal.AsBytes(CollectionsMarshal.AsSpan(words)),
+                reply => reply.Array<uint>(0, reply.Bytes.Length / sizeof(uint)));
+
+        /// <summary>Sends a call that gives <paramref name="tabs"/> in a new order.</summary>
+        public Arrangement Arrange(ReadOnlySpan<byte> json, IReadOnlyList<Entry> tabs)
+        {
+            // For each tab: its place in the request, its group and its pin.
+            var ordered = Send(json).Chunk(3)
+                .Select(tab => tabs[(int)tab[0]] with { Group = Group(tab[1]), Pinned = tab[2] != 0 })
+                .ToList();
+            return new Arrangement(ordered, ordered.Select(entry => entry.Group).OfType<Guid>().ToHashSet());
+        }
+
+        private uint GroupNumber(Guid? group) => group is { } id ? groups.Number(id) : None;
+    }
+
+    /// <summary>Numbers values from 0, equal ones alike: the core only asks whether two are equal.</summary>
+    private sealed class Numbers<T>(IEqualityComparer<T>? equality)
+        where T : notnull
+    {
+        private readonly Dictionary<T, uint> numbers = new(equality);
+        private readonly List<T> values = [];
+
+        public T this[uint number] => values[(int)number];
+
+        public uint Number(T value)
+        {
+            if (!numbers.TryGetValue(value, out var number))
+            {
+                number = (uint)values.Count;
+                numbers.Add(value, number);
+                values.Add(value);
+            }
+
+            return number;
+        }
     }
 }

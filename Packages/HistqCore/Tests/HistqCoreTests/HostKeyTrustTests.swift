@@ -2,7 +2,7 @@
 // by the real `ssh-keygen` for a throwaway key, plus a comment and junk) and a temp known_hosts, never the
 // network or the user's ~/.ssh: option-looking and whitespace hosts are rejected before anything runs;
 // `trust` appends exactly the scanned lines and leaves existing bytes identical; nothing is written before
-// `trust` is called.
+// `trust` is called, nor when known_hosts has another key for the host.
 import Foundation
 import HistqCore
 import Testing
@@ -97,6 +97,22 @@ struct HostKeyTrustTests {
         let after = try Data(contentsOf: knownHosts)
         #expect(after == existing + Data(("\n" + fx.lines.joined(separator: "\n") + "\n").utf8))
         #expect(after.prefix(existing.count) == existing)
+    }
+
+    @Test("trust refuses a host with another key of the same type and leaves known_hosts byte-identical")
+    func trustRefusesChangedKey() async throws {
+        let fx = try await Fake()
+        defer { fx.remove() }
+        let knownHosts = fx.folder.appending(path: "known_hosts")
+        // No final newline, which an append would add.
+        let existing = Data("# keep me\n[example.com]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOther".utf8)
+        try existing.write(to: knownHosts)
+
+        let scan = try await fx.trust.scan(HostKeyTrust.Host(name: "example.com", port: 2222))
+        #expect(throws: HostKeyTrust.TrustError.keyChanged(host: "[example.com]:2222")) {
+            try fx.trust.trust(scan, knownHosts: knownHosts)
+        }
+        #expect(try Data(contentsOf: knownHosts) == existing)
     }
 
     @Test("nothing is written before trust; trust creates a missing known_hosts with mode 600")

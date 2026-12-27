@@ -85,80 +85,54 @@ public sealed class RepoLoader(
             mark?.Invoke("stashes");
             string? commonDir = null;
             var isShallow = false;
-            // The stashes' bases are read too, which no branch may hold any more (not in solo mode).
-            var pages = LogReader.PagesAsync(
-                runner, cwd, env, alsoFrom: filter.Solo.Count == 0 ? stashes.Select(stash => stash.Base).ToList() : [],
-                hidden: Sorted(filter.Hidden), solo: filter.Solo, order: order, ct: ct);
-            var index = new Dictionary<string, int>(StringComparer.Ordinal);
-            IReadOnlyList<GraphSyntheticRow> synthetic = [];
             WorkingStatus? read = null;
-            GraphLayout? layout = null;
-            GraphLayout? top = null;
-            List<GraphRow> syntheticRows = [];
-            var commits = new List<Commit>();
-            var rows = new List<GraphRow>();
-            var lanes = 0;
-
-            // Once git has started on the history (or ended without a commit): the common dir and the status, then the
-            // top rows.
-            async Task<GraphLayout> BeginAsync()
+            IReadOnlyList<GraphSyntheticRow> synthetic = [];
+            // While git reads the history: the common dir and the status, then what the rows are laid out from.
+            async Task<LogStore.Layout> LayoutAsync(CancellationToken stop)
             {
-                commonDir = (await info.ConfigureAwait(false)).CommonDir;
+                commonDir = (await info.WaitAsync(stop).ConfigureAwait(false)).CommonDir;
                 isShallow = IsShallow(commonDir);
-                read = await status.ConfigureAwait(false);
+                read = await status.WaitAsync(stop).ConfigureAwait(false);
                 mark?.Invoke("status");
                 synthetic = SyntheticRows(read, stashes, worktrees);
-                (layout, top, syntheticRows) = BeginLayout(synthetic, filter, coloring, isComplete: false, index);
-                lanes = LanesOf(syntheticRows);
-                return layout;
+                return LayoutOf(synthetic, filter, coloring);
             }
 
-            mark?.Invoke("logSpawn");
-            await foreach (var page in pages.ConfigureAwait(false))
+            RepoSnapshot Snapshot(LogStore log, bool isComplete) => new()
             {
-                var isFirst = layout is null;
-                if (isFirst)
-                {
-                    mark?.Invoke("firstPageParsed");
-                }
+                Store = log, Synthetic = synthetic, Stashes = stashes, Worktrees = worktrees, IsComplete = isComplete,
+                IsShallow = isShallow, Generation = generation, Filter = filter, Order = order, Coloring = coloring,
+                Status = read,
+            };
 
-                var pageLayout = layout ?? await BeginAsync().ConfigureAwait(false);
-                for (var offset = 0; offset < page.Count; offset++)
+            var isPosted = false;
+            async Task PostAsync(LogStore log)
+            {
+                isPosted = true;
+                mark?.Invoke("firstPageParsed");
+                if (firstPage is not null)
                 {
-                    index[page[offset].Hash] = commits.Count + offset;
-                }
-
-                commits.AddRange(page);
-                var pageRows = pageLayout.Append(page, ct);
-                rows.AddRange(pageRows);
-                lanes = Math.Max(lanes, Math.Max(LanesOf(pageRows), LanesOf(pageLayout.Hung.Select(hung => hung.Row))));
-                if (isFirst && firstPage is not null)
-                {
-                    // Its own copies: the lists keep growing here while the first page is shown.
-                    await firstPage(new RepoSnapshot
-                    {
-                        Commits = commits.ToArray(), Rows = rows.ToArray(), SyntheticRows = syntheticRows.ToArray(),
-                        Hung = pageLayout.Hung.ToArray(), Synthetic = synthetic, Stashes = stashes,
-                        CommitIndex = new Dictionary<string, int>(index, StringComparer.Ordinal), Lanes = lanes,
-                        Worktrees = worktrees, IsShallow = isShallow, Generation = generation, Filter = filter,
-                        Order = order, Coloring = coloring, Status = read,
-                    }).ConfigureAwait(false);
+                    await firstPage(Snapshot(log, isComplete: false)).ConfigureAwait(false);
                     mark?.Invoke("firstPagePosted");
                 }
             }
 
-            ct.ThrowIfCancellationRequested();
-            var finalLayout = layout ?? await BeginAsync().ConfigureAwait(false);
-            syntheticRows.AddRange(top!.Append(Unbased(finalLayout.Waiting)));
-            return new RepoSnapshot
+            mark?.Invoke("logSpawn");
+            // The stashes' bases are read too, which no branch may hold any more (not in solo mode).
+            var query = LogReader.Query(
+                Sorted(filter.Hidden), filter.Solo,
+                filter.Solo.Count == 0 ? stashes.Select(stash => stash.Base).ToList() : [], order);
+            var log = await LogStore.ReadAsync(runner, cwd, env, query, LayoutAsync, PostAsync, ct).ConfigureAwait(false);
+            if (!isPosted && log.Count > 0)
             {
-                Commits = commits, Rows = rows, SyntheticRows = syntheticRows, Hung = finalLayout.Hung.ToArray(),
-                Synthetic = synthetic, Stashes = stashes, CommitIndex = index, Tips = LogReader.Tips(commits, index),
-                Lanes = Math.Max(lanes, LanesOf(syntheticRows)), Worktrees = worktrees, IsComplete = true,
-                // Made shallow while git read the history: the next reload must not trust it.
-                IsShallow = isShallow || IsShallow(commonDir), Generation = generation, Filter = filter,
-                Order = order, Coloring = coloring, Status = read,
-            };
+                // All of it came at once.
+                await PostAsync(log).ConfigureAwait(false);
+            }
+
+            ct.ThrowIfCancellationRequested();
+            // Made shallow while git read the history: the next reload must not trust it.
+            isShallow = isShallow || IsShallow(commonDir);
+            return Snapshot(log, isComplete: true);
         }
         finally
         {
@@ -219,7 +193,7 @@ public sealed class RepoLoader(
         RepoSnapshot previous, int generation, LogFilter filter, IReadOnlyList<Worktree> worktrees,
         CancellationToken ct)
     {
-        if (!previous.IsComplete || previous.IsShallow)
+        if (previous.Store is not { } store || !previous.IsComplete || previous.IsShallow)
         {
             return null;
         }
@@ -231,7 +205,7 @@ public sealed class RepoLoader(
         var status = StartStatus(env, info, statusCancel.Token);
         try
         {
-            return await ReloadIncrementallyAsync(previous, generation, filter, worktrees, env, info, status, ct)
+            return await ReloadIncrementallyAsync(store, previous, generation, filter, worktrees, env, info, status, ct)
                 .ConfigureAwait(false);
         }
         finally
@@ -242,9 +216,9 @@ public sealed class RepoLoader(
     }
 
     /// <summary><see cref="ReloadIncrementallyAsync(RepoSnapshot, int, LogFilter, IReadOnlyList{Worktree}, CancellationToken)"/>
-    /// with the read environment and the status read in flight.</summary>
+    /// with its log, the read environment and the status read in flight.</summary>
     private async Task<RepoSnapshot?> ReloadIncrementallyAsync(
-        RepoSnapshot previous, int generation, LogFilter filter, IReadOnlyList<Worktree> worktrees,
+        LogStore store, RepoSnapshot previous, int generation, LogFilter filter, IReadOnlyList<Worktree> worktrees,
         IReadOnlyDictionary<string, string> env, Task<RepoInfo> info, Task<WorkingStatus> status, CancellationToken ct)
     {
         var (stashes, commonDir) = await StashesAndCommonDirAsync(env, info, ct).ConfigureAwait(false);
@@ -253,54 +227,28 @@ public sealed class RepoLoader(
             return null;
         }
 
-        var order = previous.Order;
-        var delta = await LogReader.NewCommitsAsync(
-            runner, cwd, env, previous.Tips, stashes.Select(stash => stash.Base).ToList(), Sorted(filter.Hidden),
-            order, ct).ConfigureAwait(false);
-        if (delta is null || delta.Any(commit => previous.CommitIndex.ContainsKey(commit.Hash)))
-        {
-            return null;
-        }
-
-        ct.ThrowIfCancellationRequested();
-        IReadOnlyList<Commit> commits;
-        IReadOnlyDictionary<string, int> index;
-        if (delta.Count == 0)
-        {
-            commits = previous.Commits;
-            index = previous.CommitIndex;
-        }
-        else
-        {
-            commits = order == LogReader.Order.Date
-                ? LogReader.MergedByDate(delta, previous.Commits, previous.CommitIndex)
-                : [.. delta, .. previous.Commits];
-            var newIndex = new Dictionary<string, int>(commits.Count, StringComparer.Ordinal);
-            for (var position = 0; position < commits.Count; position++)
-            {
-                newIndex[commits[position].Hash] = position;
-            }
-
-            index = newIndex;
-        }
-
-        ct.ThrowIfCancellationRequested();
         // Laid out as complete: a WIP base or a hung row's base missing from the log goes on top without a line.
-        var read = await status.ConfigureAwait(false);
-        var synthetic = SyntheticRows(read, stashes, worktrees);
-        var (layout, top, syntheticRows) = BeginLayout(synthetic, filter, previous.Coloring, isComplete: true, index);
-        var rows = layout.Append(commits, ct);
-        syntheticRows.AddRange(top.Append(Unbased(layout.Waiting)));
-        var hung = layout.Hung.ToArray();
-        ct.ThrowIfCancellationRequested();
-        return new RepoSnapshot
-        {
-            Commits = commits, Rows = rows, SyntheticRows = syntheticRows, Hung = hung, Synthetic = synthetic,
-            Stashes = stashes, CommitIndex = index, Tips = LogReader.TipsAdding(delta, previous.Tips),
-            Lanes = Math.Max(LanesOf(syntheticRows), Math.Max(LanesOf(rows), LanesOf(hung.Select(row => row.Row)))),
-            Worktrees = worktrees, IsComplete = true, Generation = generation, Filter = filter, Order = order,
-            Coloring = previous.Coloring, Status = read,
-        };
+        WorkingStatus? read = null;
+        IReadOnlyList<GraphSyntheticRow> synthetic = [];
+        var query = LogReader.Query(
+            Sorted(filter.Hidden), solo: null, stashes.Select(stash => stash.Base).ToList(), previous.Order);
+        var log = await store.ReloadAsync(
+            runner, cwd, env, query,
+            async stop =>
+            {
+                read = await status.WaitAsync(stop).ConfigureAwait(false);
+                synthetic = SyntheticRows(read, stashes, worktrees);
+                return LayoutOf(synthetic, filter, previous.Coloring);
+            },
+            ct).ConfigureAwait(false);
+        return log is null
+            ? null
+            : new RepoSnapshot
+            {
+                Store = log, Synthetic = synthetic, Stashes = stashes, Worktrees = worktrees, IsComplete = true,
+                Generation = generation, Filter = filter, Order = previous.Order, Coloring = previous.Coloring,
+                Status = read,
+            };
     }
 
     /// <summary>
@@ -447,32 +395,16 @@ public sealed class RepoLoader(
     private sealed record RepoInfo(string? CommonDir, bool IsBare);
 
     /// <summary>
-    /// Lays out the WIP row at the top and hangs the other worktrees' rows and the stashes above their bases (another
-    /// worktree's changes sit on its HEAD, not above every commit). Returns the layout to feed the commits, the top rows'
-    /// layout (the hung rows whose base never came are laid out with it once the log is complete, at the top without a
-    /// line, so they open no lane and the commit rows stay as they are) and the top rows so far. The pinned branches
-    /// take the leftmost lanes.
+    /// The WIP row at the top, and the other worktrees' rows and the stashes above their bases (another worktree's changes
+    /// sit on its HEAD, not above every commit). Those whose base is not in the complete log go to the top without a line,
+    /// so they open no lane. The pinned branches take the leftmost lanes.
     /// </summary>
-    private static (GraphLayout Layout, GraphLayout Top, List<GraphRow> SyntheticRows) BeginLayout(
-        IReadOnlyList<GraphSyntheticRow> synthetic, LogFilter filter, GraphLayout.Coloring coloring, bool isComplete,
-        IReadOnlyDictionary<string, int> index)
+    private static LogStore.Layout LayoutOf(
+        IReadOnlyList<GraphSyntheticRow> synthetic, LogFilter filter, GraphLayout.Coloring coloring)
     {
-        var layout = new GraphLayout(filter.Pinned, coloring);
-        var wip = synthetic.Where(row => row.Kind == GraphSyntheticRowKind.Wip)
-            .Select(row => isComplete && row.Base is { } baseHash && !index.ContainsKey(baseHash) ? row with { Base = null } : row)
-            .ToList();
-        var syntheticRows = new List<GraphRow>(layout.Append(wip));
-        var top = layout.Copy();
-        layout.Hang(synthetic.Where(row => row.Kind != GraphSyntheticRowKind.Wip).ToList());
-        return (layout, top, syntheticRows);
+        var isWip = synthetic.ToLookup(row => row.Kind == GraphSyntheticRowKind.Wip);
+        return new LogStore.Layout(coloring, filter.Pinned, [.. isWip[true]], [.. isWip[false]]);
     }
-
-    /// <summary>The rows without their base, to go at the top without a line.</summary>
-    private static List<GraphSyntheticRow> Unbased(IReadOnlyList<GraphSyntheticRow> rows) =>
-        rows.Select(row => new GraphSyntheticRow(row.Kind, row.Id, null)).ToList();
-
-    /// <summary>The most lanes one of <paramref name="rows"/> draws in (<see cref="RepoSnapshot.Lanes"/>).</summary>
-    private static int LanesOf(IEnumerable<GraphRow> rows) => rows.Select(row => row.Width).DefaultIfEmpty(0).Max();
 
     /// <summary>The hidden refs in a fixed order, so the same set always gives the same git command.</summary>
     private static List<string> Sorted(IReadOnlySet<string> hidden) => hidden.Order(StringComparer.Ordinal).ToList();

@@ -66,8 +66,12 @@ the [privacy page](https://histq.coprimal.dev/privacy.html).
 
 ## Development
 
+The app links a Rust core that is not in git as a built library. Building it needs rustup and a `.cargo/config.toml`:
+see [Setup](CONTRIBUTING.md#setup).
+
 ```sh
 brew install xcodegen
+scripts/build-core.sh --apple
 xcodegen generate
 xcodebuild -project Histq.xcodeproj -scheme Histq -configuration Debug -skipPackagePluginValidation build
 ```

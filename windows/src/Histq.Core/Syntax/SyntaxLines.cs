@@ -1,13 +1,16 @@
-// A whole text's syntax colour runs, scanned line by line with SyntaxScanner, and the scanner's state at the end of each
-// line, so an edit rescans from its own line and stops at the first line after it that ends in the state the last scan
-// had there (the editor's colours: only what an edit changed is scanned and coloured again). Ported from
-// SyntaxLines.swift at 52c12c9.
+// A whole text's syntax colour runs, scanned line by line in the Rust core (core/histq-core/src/syntax/lines.rs), and the
+// scanner's state at the end of each line, so an edit rescans from its own line and stops at the first line after it that
+// ends in the state the last scan had there (the editor's colours: only what an edit changed is scanned and coloured
+// again). The Swift side is HistqCore's Syntax/SyntaxLines.swift.
+using System.Runtime.InteropServices;
+
 namespace Histq.Core;
 
 /// <summary>
 /// A colour run: UTF-16 range of the text and its token kind. The runs of a scan cover what it scanned in order, plain
-/// gaps (and the line breaks) included, neighbours of one kind merged.
+/// gaps (and the line breaks) included, neighbours of one kind merged. Laid out as the <c>run</c> of histq_core.h.
 /// </summary>
+[StructLayout(LayoutKind.Sequential, Pack = 4, Size = 12)]
 public readonly record struct SyntaxRun(int Location, int Length, TokenKind Kind)
 {
     public int End => Location + Length;
@@ -19,29 +22,29 @@ public readonly record struct SyntaxRun(int Location, int Length, TokenKind Kind
 /// </summary>
 public sealed class SyntaxLines
 {
-    internal SyntaxLines(List<int> starts, List<ScanState> states, int length)
+    internal SyntaxLines(int[] starts, ScanState[] states, int length)
     {
-        StartList = starts;
-        StateList = states;
+        StartArray = starts;
+        StateArray = states;
         Length = length;
     }
 
-    public IReadOnlyList<int> Starts => StartList;
+    public IReadOnlyList<int> Starts => StartArray;
 
-    public IReadOnlyList<ScanState> States => StateList;
+    public IReadOnlyList<ScanState> States => StateArray;
 
     /// <summary>The text's length in UTF-16 units.</summary>
     public int Length { get; }
 
-    internal List<int> StartList { get; }
+    internal int[] StartArray { get; }
 
-    internal List<ScanState> StateList { get; }
+    internal ScanState[] StateArray { get; }
 
     /// <summary>The index of the line holding <paramref name="offset"/> (the last line for the text's end).</summary>
     internal int LineAt(int offset)
     {
-        var starts = StartList;
-        int low = 0, high = starts.Count;
+        var starts = StartArray;
+        int low = 0, high = starts.Length;
         while (high - low > 1)
         {
             var middle = (low + high) / 2;
@@ -56,13 +59,6 @@ public sealed class SyntaxLines
         }
 
         return low;
-    }
-
-    /// <summary>The index of the line starting exactly at <paramref name="offset"/>, if one does.</summary>
-    internal int? LineStartingAt(int offset)
-    {
-        var index = LineAt(offset);
-        return StartList[index] == offset ? index : null;
     }
 }
 
@@ -106,7 +102,8 @@ public static class SyntaxLineScan
 {
     /// <summary>The whole <paramref name="text"/>, from its first line; null when cancelled.</summary>
     public static SyntaxRescan? Scan(string text, Language language, CancellationToken ct = default) =>
-        Run(text, language, 0, null, null, int.MaxValue, ct);
+        // Everything changed since an empty text.
+        Rescan(text, language, new SyntaxChange(0, 0), new SyntaxLines([0], [new ScanState()], 0), ct: ct);
 
     /// <summary>
     /// The <paramref name="text"/> after <paramref name="change"/> to the text <paramref name="old"/> was scanned from:
@@ -119,132 +116,109 @@ public static class SyntaxLineScan
         CancellationToken ct = default)
     {
         var prefix = Math.Min(Math.Min(change.Prefix, old.Length), text.Length);
-        return Run(text, language, old.LineAt(prefix), old, change, maxRuns, ct);
-    }
-
-    private static SyntaxRescan? Run(
-        string text, Language language, int startLine, SyntaxLines? old, SyntaxChange? change, int maxRuns,
-        CancellationToken ct)
-    {
-        var length = text.Length;
-        List<int> starts;
-        List<ScanState> states;
-        ScanState state;
-        if (old is not null)
+        // The units at the end of both texts that are the same.
+        var suffix = Math.Min(Math.Min(change.Suffix, old.Length - prefix), text.Length - prefix);
+        var startLine = old.LineAt(prefix);
+        // Only a line start in the unchanged end can stop the scan, and a negative maxRuns never lets it.
+        var canStop = suffix > 0 && maxRuns >= 0;
+        // The core cannot be cancelled within a call, but its longest takes a few milliseconds.
+        if (ct.IsCancellationRequested)
         {
-            starts = old.StartList.GetRange(0, startLine + 1);
-            states = old.StateList.GetRange(0, startLine);
-            state = startLine == 0 ? new ScanState() : old.StateList[startLine - 1];
-        }
-        else
-        {
-            starts = [0];
-            states = [];
-            state = new ScanState();
+            return null;
         }
 
-        var from = starts[startLine];
-        // The first unit of the unchanged end, and the change of length (for the old lines kept after the rescan).
-        int keptEnd = int.MaxValue, delta = 0;
-        if (old is not null && change is { } edit)
+        // The old line to cut the text at, some way into the unchanged end: most scans stop before it, and so the rest
+        // need not be copied for the core. Not at the last line.
+        var cut = old.LineAt(old.Length - suffix + 32_768);
+        if (canStop && old.StartArray[cut] > old.Length - suffix && cut < old.StartArray.Length - 1)
         {
-            var prefix = Math.Min(Math.Min(edit.Prefix, old.Length), length);
-            keptEnd = length - Math.Min(Math.Min(edit.Suffix, old.Length - prefix), length - prefix);
-            delta = length - old.Length;
-        }
-
-        var runs = new List<SyntaxRun>();
-        void Add(int location, int count, TokenKind kind)
-        {
-            if (count <= 0)
-            {
-                return;
-            }
-
-            if (runs.Count > 0 && runs[^1] is var last && last.Kind == kind && last.End == location)
-            {
-                runs[^1] = last with { Length = last.Length + count };
-            }
-            else
-            {
-                runs.Add(new SyntaxRun(location, count, kind));
-            }
-        }
-
-        var lineStart = from;
-        var scanned = 0;
-        while (true)
-        {
-            var lineEnd = text.IndexOf('\n', lineStart);
-            if (lineEnd < 0)
-            {
-                lineEnd = length;
-            }
-
-            // A CRLF's CR is left out of the scan, kept in the runs.
-            var textEnd = lineEnd;
-            if (textEnd > lineStart && text[textEnd - 1] == '\r')
-            {
-                textEnd--;
-            }
-
-            var tokens = SyntaxScanner.Scan(text.Substring(lineStart, textEnd - lineStart), ref state, language);
-            var position = lineStart;
-            for (var i = 0; i < tokens.Count; i++)
-            {
-                var token = tokens[i];
-                if (token.Kind == TokenKind.Plain)
-                {
-                    continue;
-                }
-
-                var start = lineStart + token.Start;
-                if (start < position || start + token.Length > textEnd)
-                {
-                    continue;
-                }
-
-                Add(position, start - position, TokenKind.Plain);
-                Add(start, token.Length, token.Kind);
-                position = start + token.Length;
-            }
-
-            // The rest of the line and its line break.
-            var next = Math.Min(lineEnd + 1, length);
-            Add(position, next - position, TokenKind.Plain);
-            states.Add(state);
-            if (lineEnd >= length)
-            {
-                return new SyntaxRescan(from, length, runs, new SyntaxLines(starts, states, length));
-            }
-
-            starts.Add(next);
-            // The line break just scanned is in the unchanged end, so the next line starts one of the old text's
-            // lines: from there on the text is the old one, and the colours too when the state is the same.
-            if (old is not null && lineEnd >= keptEnd && runs.Count <= maxRuns
-                && old.LineStartingAt(next - delta) is { } oldLine && oldLine > 0
-                && old.StateList[oldLine - 1] == state)
-            {
-                var oldStarts = old.StartList;
-                for (var i = oldLine + 1; i < oldStarts.Count; i++)
-                {
-                    starts.Add(oldStarts[i] + delta);
-                }
-
-                var oldStates = old.StateList;
-                for (var i = oldLine; i < oldStates.Count; i++)
-                {
-                    states.Add(oldStates[i]);
-                }
-                return new SyntaxRescan(from, next, runs, new SyntaxLines(starts, states, length));
-            }
-
-            lineStart = next;
-            scanned++;
-            if (scanned % 4096 == 0 && ct.IsCancellationRequested)
+            var rescan = Run(text, language, old, startLine, suffix, maxRuns, cut);
+            if (ct.IsCancellationRequested)
             {
                 return null;
             }
+
+            if (rescan is not null)
+            {
+                return rescan;
+            }
         }
+
+        var whole = Run(text, language, old, startLine, canStop ? suffix : 0, maxRuns, null);
+        return ct.IsCancellationRequested ? null : whole;
     }
+
+    /// <summary>
+    /// Scans from old line <paramref name="startLine"/> to the start of old line <paramref name="cut"/>, or to the text's
+    /// end without one; <paramref name="suffix"/> 0: without a stop at an old line. Up to a cut the core sees the same
+    /// lines, states and number of runs as in the whole text, so where it stops is right for both. Null when it did not
+    /// stop: only the whole text can tell what comes behind the cut.
+    /// </summary>
+    private static SyntaxRescan? Run(
+        string text, Language language, SyntaxLines old, int startLine, int suffix, int maxRuns, int? cut)
+    {
+        var delta = text.Length - old.Length;
+        var from = old.StartArray[startLine];
+        var end = cut is { } cutLine ? old.StartArray[cutLine] + delta : text.Length;
+        var left = text.Length - end;
+        // The old lines sent: from the one before the changed line to the cut.
+        var first = Math.Max(startLine - 1, 0);
+        var sent = suffix > 0 ? (cut + 1 ?? old.StartArray.Length) - first : 0;
+        var request = CoreMessage.Request("syntax.text", new
+        {
+            language = language.Id,
+            rules = NativeCore.TextRules,
+            start = from,
+            state = startLine == 0 ? 0 : old.StateArray[startLine - 1].Packed,
+            old = sent > 0 ? new { lines = sent, length = old.Length - left, unchanged = suffix - left, maxRuns } : null,
+        });
+
+        // u64 state[sent] | u32 start[sent] | the text, which alone needs no copy
+        var bytes = MemoryMarshal.AsBytes(text.AsSpan(from, end - from));
+        if (sent > 0)
+        {
+            byte[] copy =
+            [
+                .. MemoryMarshal.AsBytes(old.StateArray.AsSpan(first, sent)),
+                .. MemoryMarshal.AsBytes(old.StartArray.AsSpan(first, sent)),
+                .. bytes,
+            ];
+            bytes = copy;
+        }
+
+        return NativeCore.Call(request.Json, bytes, view =>
+        {
+            var reply = view.Decode<Reply>();
+            if (cut is not null && reply.Kept is null)
+            {
+                return null;
+            }
+
+            // The old lines before the changed one, the scanned ones, and the old ones kept behind them.
+            var kept = reply.Kept is { } place ? first + place : old.StartArray.Length;
+            int[] starts =
+            [
+                .. old.StartArray.AsSpan(0, startLine),
+                .. view.Array<int>(reply.Lines * 8, reply.Lines),
+                .. old.StartArray.AsSpan(kept),
+            ];
+            foreach (ref var start in starts.AsSpan(startLine + reply.Lines))
+            {
+                start += delta;
+            }
+
+            ScanState[] states =
+            [
+                .. old.StateArray.AsSpan(0, startLine),
+                .. view.Array<ScanState>(0, reply.Lines),
+                .. old.StateArray.AsSpan(kept),
+            ];
+            return new SyntaxRescan(
+                from, reply.End, view.Array<SyntaxRun>(reply.Lines * 12, reply.Runs),
+                new SyntaxLines(starts, states, text.Length));
+        });
+    }
+
+    /// <summary>The JSON of the reply to <c>syntax.text</c>.</summary>
+    private sealed record Reply(int Lines, int Runs, int End, int? Kept);
 }

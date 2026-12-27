@@ -1,0 +1,4 @@
+module HistqCoreFFI {
+    header "histq_core.h"
+    export *
+}

@@ -217,9 +217,7 @@ internal sealed partial class MultipleSelectionPanel : Grid
         _patchCommits = commits;
         _patch.IsEnabled = reason is null && commits.Count > 0;
         Histq.App.Shell.CommandBar.SetTip(_patch, _patchTip, reason ?? "Copy or save the selected commits as one patch");
-        _catchUpCommits = [.. items
-            .Where(item => item.Kind == GraphItemKind.Commit && snapshot.CommitIndex.ContainsKey(item.Id))
-            .Select(item => item.Id)];
+        _catchUpCommits = GraphMenus.Found(commits, snapshot);
         string found = _catchUpCommits.Count.ToString(System.Globalization.CultureInfo.CurrentCulture);
         _catchUp.Help = $"Catch up on the {found} selected commits with AI";
         _catchUp.Shown = _catchUpCommits.Count >= 2;
@@ -250,12 +248,17 @@ internal sealed partial class MultipleSelectionPanel : Grid
     /// panel shows it (false otherwise). UI thread.</summary>
     internal bool ShowOpenFileMenu() => _files.ShowSelectedMenu();
 
-    /// <summary>Nothing is shown any more: the read in flight is cancelled. UI thread.</summary>
-    internal void Cancel() => _files.Cancel();
+    /// <summary>Nothing is shown any more: the read in flight is cancelled and the log let go. UI thread.</summary>
+    internal void Cancel()
+    {
+        _data = null;
+        _files.Cancel();
+    }
 
     /// <summary>The view is gone: no read is shown any more and the timers stop.</summary>
     internal void Release()
     {
+        _data = null;
         _manager.GraphLookChanged -= OnGraphLookChanged;
         _catchUp.Release();
         _files.Release();

@@ -1,0 +1,20 @@
+[workspace]
+resolver = "3"
+members = ["core/histq-core", "core/histq-ffi"]
+
+[workspace.package]
+# Never bumped: the apps carry the version, so a release edits neither this file nor Cargo.lock.
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+# keep identical to ~/.cargo/config.toml
+[profile.dev]
+opt-level = 1
+split-debuginfo = "off"
+incremental = false
+
+[profile.dev.package."*"]
+debug = "line-tables-only"
+incremental = false

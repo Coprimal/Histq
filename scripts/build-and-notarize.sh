@@ -25,6 +25,7 @@
 #       generate_keys --account Histq
 #   - one build of the project, so DerivedData holds Sparkle's generate_keys (key match check)
 #   - Xcode 27+ selected (the project is generated for Xcode 27) and xcodegen (brew install xcodegen)
+#   - rustup and .cargo/config.toml for the Rust core (CONTRIBUTING.md, "Cargo build cache")
 #
 # Every xcodebuild call that resolves packages passes -skipPackagePluginValidation: the SwiftTerm
 # package has a build-tool plugin, and without the flag xcodebuild refuses to run an untrusted plugin.
@@ -35,7 +36,8 @@
 #   scripts/build-and-notarize.sh
 #   NOTARY_PROFILE=my-profile scripts/build-and-notarize.sh
 #   TEAM_ID=ABCDE12345 scripts/build-and-notarize.sh
-#   ARCHS="arm64 x86_64" scripts/build-and-notarize.sh   # universal (default: arm64 only)
+#
+# The app is arm64 only, because the Rust core is.
 #
 set -euo pipefail
 
@@ -52,6 +54,7 @@ MIN_MACOS="15.0"   # Histq's minimum macOS (project.yml deploymentTarget) - guar
 TEAM_ID="${TEAM_ID:-86H6CNLN4C}"
 NOTARY_PROFILE="${NOTARY_PROFILE:-apple-notary}"
 ARCHS="${ARCHS:-arm64}"
+CORE_INFO="Packages/HistqCore/Binaries/build-info.txt"   # written by scripts/build-core.sh
 SIGN_ID="Developer ID Application"
 
 # Submit to Apple and FAIL the script on anything other than "Accepted". notarytool exits 0
@@ -82,8 +85,8 @@ sorted_words() { tr ' ' '\n' <<<"$1" | grep . | sort | tr '\n' ' ' | sed 's/ $//
        exit 1; }
 [[ "$TEAM_ID" =~ ^[A-Z0-9]{10}$ ]] \
   || { echo "error: TEAM_ID '$TEAM_ID' is not a 10-character Apple team id" >&2; exit 1; }
-[[ "$ARCHS" =~ ^(arm64|x86_64)( (arm64|x86_64))*$ ]] \
-  || { echo "error: ARCHS '$ARCHS' must be arm64, x86_64 or \"arm64 x86_64\"" >&2; exit 1; }
+[[ "$ARCHS" == arm64 ]] \
+  || { echo "error: ARCHS is '$ARCHS', but only arm64 can link: scripts/build-core.sh builds the Rust core for arm64 only" >&2; exit 1; }
 command -v xcodebuild >/dev/null || { echo "error: xcodebuild not found" >&2; exit 1; }
 command -v xcodegen >/dev/null \
   || { echo "error: xcodegen not found - brew install xcodegen" >&2; exit 1; }
@@ -159,6 +162,14 @@ xcrun notarytool history --keychain-profile "$NOTARY_PROFILE" >/dev/null 2>&1 \
        echo "       Create it: xcrun notarytool store-credentials apple-notary --apple-id <Apple ID> --team-id $TEAM_ID" >&2
        echo "       or reuse a profile of the same team: NOTARY_PROFILE=<profile-name> scripts/build-and-notarize.sh" >&2
        exit 1; }
+
+# The Rust core, built from committed sources only. The archive's pre-action builds it again, so the
+# sanity gate below looks for this hash in the app: a source changed in between cannot ship.
+scripts/build-core.sh --apple
+scripts/build-core.sh --check --apple
+grep -qx "clean=true" "$CORE_INFO" \
+  || { echo "error: the Rust core has uncommitted changes (core/, Cargo.toml, Cargo.lock or rust-toolchain.toml) - commit them first" >&2; exit 1; }
+CORE_HASH="$(sed -n 's/^hash=//p' "$CORE_INFO")"
 
 # --- 1. Generate the project and guard its Release settings ----------------
 # Histq.xcodeproj is generated from project.yml (gitignored), so regenerate it first.
@@ -281,7 +292,9 @@ BUILT_MINOS="$(vtool -show-build "$BIN" 2>/dev/null | awk '/minos/ {print $2}' |
 BUILT_ED_KEY="$(/usr/libexec/PlistBuddy -c "Print :SUPublicEDKey" "$APP/Contents/Info.plist" 2>/dev/null | tr -d '[:space:]' || true)"
 [[ -n "$BUILT_ED_KEY" ]] \
   || { echo "error: built app has an empty SUPublicEDKey - the Info.plist merge dropped it" >&2; exit 1; }
-echo "==> Exported Developer-ID-signed $ARCHS app (minos $MIN_MACOS)"
+LC_ALL=C grep -aqF "$CORE_HASH" "$BIN" \
+  || { echo "error: app binary does not contain the Rust core $CORE_HASH - its source changed during the build, or the core was not linked" >&2; exit 1; }
+echo "==> Exported Developer-ID-signed $ARCHS app (minos $MIN_MACOS, Rust core $CORE_HASH)"
 
 # --- 4. Notarize + staple the app, then ship-zip it ------------------------
 # The first zip is a THROWAWAY upload for notarytool; the file we ship is the re-zip AFTER

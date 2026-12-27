@@ -982,7 +982,7 @@ internal sealed partial class RepoTabSession
         ArgumentNullException.ThrowIfNull(root);
         if (ShownSnapshot is not { } snapshot || !snapshot.CommitIndex.TryGetValue(above, out int index))
             return;
-        OpenCatchUp(root, snapshot, [.. Enumerable.Range(0, Math.Min(index, snapshot.Commits.Count))]);
+        OpenCatchUp(root, snapshot, CatchUp.Candidates.First(index));
     }
 
     /// <summary>Catch Up on these commits (openCatchUp(commits:), the selection): the ones found in the log shown now,
@@ -993,22 +993,16 @@ internal sealed partial class RepoTabSession
         ArgumentNullException.ThrowIfNull(commits);
         if (ShownSnapshot is not { } snapshot)
             return;
-        List<int> candidates = [];
-        foreach (string hash in commits)
-        {
-            if (snapshot.CommitIndex.TryGetValue(hash, out int index))
-                candidates.Add(index);
-        }
-
-        candidates.Sort();
-        OpenCatchUp(root, snapshot, candidates);
+        List<int> found = [.. snapshot.IndicesOf(commits).Where(index => index >= 0)];
+        found.Sort();
+        OpenCatchUp(root, snapshot, CatchUp.Candidates.At(found));
     }
 
     /// <summary>Catch Up's click: the sheet opens in this call on <paramref name="snapshot"/> (the log shown now) and
-    /// the refs shown now, a sheet already open closing first; <paramref name="candidates"/> are indices into its
-    /// commits. Nothing happens without candidates, once the tab closed, or while another dialog holds the window's
+    /// the refs shown now, a sheet already open closing first; <paramref name="candidates"/> are commits of
+    /// it. Nothing happens without candidates, once the tab closed, or while another dialog holds the window's
     /// <see cref="DialogGate"/> (the sheet holds it while it shows).</summary>
-    private void OpenCatchUp(XamlRoot root, RepoSnapshot snapshot, IReadOnlyList<int> candidates)
+    private void OpenCatchUp(XamlRoot root, RepoSnapshot snapshot, CatchUp.Candidates candidates)
     {
         if (_disposed || candidates.Count == 0)
             return;

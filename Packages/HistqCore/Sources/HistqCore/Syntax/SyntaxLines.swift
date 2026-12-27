@@ -1,6 +1,7 @@
-// A whole text's syntax colour runs, scanned line by line with `SyntaxScanner`, and the scanner's state at the end of
-// each line, so an edit rescans from its own line and stops at the first line after it that ends in the state the last
-// scan had there (the editor's colours: only what an edit changed is scanned and coloured again).
+// A whole text's syntax colour runs, scanned line by line in the Rust core (core/histq-core/src/syntax/lines.rs), and
+// the scanner's state at the end of each line, so an edit rescans from its own line and stops at the first line after
+// it that ends in the state the last scan had there (the editor's colours: only what an edit changed is scanned and
+// coloured again).
 import Foundation
 
 /// A colour run: UTF-16 range of the text and its token kind. The runs of a scan cover what it scanned in order, plain
@@ -41,12 +42,6 @@ public struct SyntaxLines: Sendable, Equatable {
             if starts[middle] <= offset { low = middle } else { high = middle }
         }
         return low
-    }
-
-    /// The index of the line starting exactly at `offset`, if one does.
-    func line(startingAt offset: Int) -> Int? {
-        let index = line(at: offset)
-        return starts[index] == offset ? index : nil
     }
 }
 
@@ -91,7 +86,9 @@ public enum SyntaxLineScan {
     public static func scan(
         _ units: [UInt16], language: Language, isCancelled: () -> Bool = { false }
     ) -> SyntaxRescan? {
-        run(units, language: language, startLine: 0, old: nil, change: nil, maxRuns: .max, isCancelled: isCancelled)
+        // Everything changed since an empty text.
+        rescan(units, language: language, after: SyntaxChange(prefix: 0, suffix: 0),
+               of: SyntaxLines(starts: [0], states: [ScanState()], length: 0), isCancelled: isCancelled)
     }
 
     /// The text of `units` after `change` to the text `old` was scanned from: from the line holding the change's start
@@ -103,83 +100,105 @@ public enum SyntaxLineScan {
         maxRuns: Int = .max, isCancelled: () -> Bool = { false }
     ) -> SyntaxRescan? {
         let prefix = min(change.prefix, old.length, units.count)
-        return run(units, language: language, startLine: old.line(at: prefix), old: old, change: change,
-                   maxRuns: maxRuns, isCancelled: isCancelled)
+        let suffix = min(change.suffix, old.length - prefix, units.count - prefix)
+        let scan = Scan(units: units, language: language, old: old, startLine: old.line(at: prefix), suffix: suffix,
+                        maxRuns: maxRuns)
+        if isCancelled() { return nil }
+        if let cut = scan.cut {
+            if let rescan = scan.run(cut: cut) { return isCancelled() ? nil : rescan }
+            if isCancelled() { return nil }
+        }
+        let rescan = scan.run(cut: nil)
+        return isCancelled() ? nil : rescan
     }
 
-    private static func run(
-        _ units: [UInt16], language: Language, startLine: Int, old: SyntaxLines?, change: SyntaxChange?,
-        maxRuns: Int, isCancelled: () -> Bool
-    ) -> SyntaxRescan? {
-        let length = units.count
-        var starts: [Int]
-        var states: [ScanState]
-        var state: ScanState
-        if let old {
-            starts = Array(old.starts[...startLine])
-            states = Array(old.states[..<startLine])
-            state = startLine == 0 ? ScanState() : old.states[startLine - 1]
-        } else {
-            starts = [0]
-            states = []
-            state = ScanState()
+    /// The core cannot be cancelled within a call, but its longest takes a few milliseconds.
+    private struct Scan {
+        let units: [UInt16]
+        let language: Language
+        let old: SyntaxLines
+        let startLine: Int
+        /// The units at the end of both texts that are the same.
+        let suffix: Int
+        let maxRuns: Int
+
+        /// Only a line start in the unchanged end can stop the scan, and a negative `maxRuns` never lets it.
+        private var canStop: Bool { suffix > 0 && maxRuns >= 0 }
+
+        /// The old line to cut the text at, some way into the unchanged end: most scans stop before it, and so the rest
+        /// need not be copied for the core. Nil when that is the last line.
+        var cut: Int? {
+            let line = old.line(at: old.length - suffix + 32_768)
+            let isInSuffix = old.starts[line] > old.length - suffix
+            return canStop && isInSuffix && line < old.starts.count - 1 ? line : nil
         }
-        let from = starts[startLine]
-        // The first unit of the unchanged end, and the change of length (for the old lines kept after the rescan).
-        var keptEnd = Int.max, delta = 0
-        if let old, let change {
-            let prefix = min(change.prefix, old.length, length)
-            keptEnd = length - min(change.suffix, old.length - prefix, length - prefix)
-            delta = length - old.length
-        }
-        var runs: [SyntaxRun] = []
-        func add(_ location: Int, _ count: Int, _ kind: TokenKind) {
-            guard count > 0 else { return }
-            if let last = runs.last, last.kind == kind, last.end == location {
-                runs[runs.count - 1].length += count
-            } else {
-                runs.append(SyntaxRun(location: location, length: count, kind: kind))
+
+        /// Scans to the start of old line `cut`, or to the text's end without one. Up to a cut the core sees the same
+        /// lines, states and number of runs as in the whole text, so where it stops is right for both. Nil when it did
+        /// not stop: only the whole text can tell what comes behind the cut.
+        func run(cut: Int?) -> SyntaxRescan? {
+            let delta = units.count - old.length
+            let text = units[old.starts[startLine] ..< (cut.map { old.starts[$0] + delta } ?? units.count)]
+            let first = max(startLine - 1, 0)
+            let sent = first ..< (canStop ? cut.map { $0 + 1 } ?? old.starts.count : first)
+            let left = units.count - text.endIndex
+            let request = Request(
+                language: language.id, start: text.startIndex,
+                state: startLine == 0 ? 0 : old.states[startLine - 1].packed,
+                old: canStop ? Request.Old(lines: sent.count, length: old.length - left, unchanged: suffix - left,
+                                           max_runs: maxRuns) : nil)
+
+            func call(_ bytes: UnsafeRawBufferPointer) throws -> SyntaxRescan? {
+                try RustCore.call(CoreMessage("syntax.text", request).json, bytes) { view in
+                    let reply = try view.decode(Reply.self)
+                    if cut != nil, reply.kept == nil { return nil }
+                    var starts = Array(old.starts[..<startLine])
+                    var states = Array(old.states[..<startLine])
+                    starts += (0 ..< reply.lines).map { view.u32(at: reply.lines * 8 + $0 * 4) }
+                    states += (0 ..< reply.lines).map { ScanState(packed: view.u64(at: $0 * 8)) }
+                    if let kept = reply.kept {
+                        starts += old.starts[(first + kept)...].lazy.map { $0 + delta }
+                        states += old.states[(first + kept)...]
+                    }
+                    let runs = view.spans(at: reply.lines * 12, count: reply.runs) {
+                        SyntaxRun(location: $0, length: $1, kind: $2)
+                    }
+                    return SyntaxRescan(from: text.startIndex, to: reply.end, runs: runs,
+                                        lines: SyntaxLines(starts: starts, states: states, length: units.count))
+                }
+            }
+            return RustCore.must {
+                guard canStop else { return try text.withUnsafeBytes(call) }
+                var bytes: [UInt8] = []
+                bytes.reserveCapacity(sent.count * 12 + text.count * 2)
+                old.states[sent].withUnsafeBytes { bytes.append(contentsOf: $0) }
+                old.starts[sent].map { UInt32($0) }.withUnsafeBytes { bytes.append(contentsOf: $0) }
+                text.withUnsafeBytes { bytes.append(contentsOf: $0) }
+                return try bytes.withUnsafeBytes(call)
             }
         }
-        var lineStart = from
-        var scanned = 0
-        while true {
-            var lineEnd = lineStart
-            while lineEnd < length, units[lineEnd] != 0x0A { lineEnd += 1 }
-            // A CRLF's CR is left out of the scan, kept in the runs.
-            var textEnd = lineEnd
-            if textEnd > lineStart, units[textEnd - 1] == 0x0D { textEnd -= 1 }
-            let line = String(decoding: units[lineStart ..< textEnd], as: UTF16.self)
-            var position = lineStart
-            for token in SyntaxScanner.scan(line: line, state: &state, language: language) where token.kind != .plain {
-                let start = lineStart + token.range.location
-                guard start >= position, start + token.range.length <= textEnd else { continue }
-                add(position, start - position, .plain)
-                add(start, token.range.length, token.kind)
-                position = start + token.range.length
-            }
-            // The rest of the line and its line break.
-            let next = min(lineEnd + 1, length)
-            add(position, next - position, .plain)
-            states.append(state)
-            if lineEnd >= length {
-                return SyntaxRescan(from: from, to: length, runs: runs,
-                                    lines: SyntaxLines(starts: starts, states: states, length: length))
-            }
-            starts.append(next)
-            // The line break just scanned is in the unchanged end, so the next line starts one of the old text's
-            // lines: from there on the text is the old one, and the colours too when the state is the same.
-            if let old, lineEnd >= keptEnd, runs.count <= maxRuns,
-               let oldLine = old.line(startingAt: next - delta), oldLine > 0, old.states[oldLine - 1] == state
-            {
-                starts.append(contentsOf: old.starts[(oldLine + 1)...].lazy.map { $0 + delta })
-                states.append(contentsOf: old.states[oldLine...])
-                return SyntaxRescan(from: from, to: next, runs: runs,
-                                    lines: SyntaxLines(starts: starts, states: states, length: length))
-            }
-            lineStart = next
-            scanned += 1
-            if scanned % 4096 == 0, isCancelled() { return nil }
+    }
+
+    /// The JSON of "syntax.text" in histq_core.h, and of its reply.
+    private struct Request: Encodable {
+        struct Old: Encodable {
+            let lines: Int
+            let length: Int
+            let unchanged: Int
+            let max_runs: Int
         }
+
+        let language: String
+        let rules = RustCore.textRules
+        let start: Int
+        let state: UInt64
+        let old: Old?
+    }
+
+    private struct Reply: Decodable {
+        let lines: Int
+        let runs: Int
+        let end: Int
+        let kept: Int?
     }
 }

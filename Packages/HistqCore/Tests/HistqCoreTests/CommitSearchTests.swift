@@ -85,4 +85,19 @@ struct CommitSearchTests {
         #expect(CommitSearch.matches(commits, query: "780D") == [1])
         #expect(CommitSearch.matches(commits, query: "ee12") == [2])
     }
+
+    @Test("A log of several calls to the core is indexed whole and in order; a cancelled build gives an empty index")
+    func longLogIsIndexedWholeUnlessCancelled() async {
+        let commits = (0..<5000).map { Self.commit(String(format: "%040x", $0), "Step \($0).") }
+        let index = CommitSearch.Index(commits)
+        #expect(index.count == 5000)
+        #expect(["4095.", "4096.", "4999."].map { CommitSearch.matches(in: index, query: $0) } == [[4095], [4096], [4999]])
+
+        let cancelled = await Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return CommitSearch.Index(commits)
+        }.value
+        #expect(cancelled.count == 0)
+        #expect(CommitSearch.matches(in: cancelled, query: "step").isEmpty)
+    }
 }
