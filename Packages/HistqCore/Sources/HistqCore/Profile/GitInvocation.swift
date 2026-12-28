@@ -889,9 +889,11 @@ public enum GitInvocation {
         }
     }
 
-    /// POSIX single quoting: `'` becomes `'\''`.
+    /// POSIX single quoting: `'` becomes `'\''`. By Unicode scalars: as Characters, a `'` with a combining mark is none,
+    /// but it ends the quotes for the shell, which would then run the rest.
     static func shellQuoted(_ text: String) -> String {
-        "'" + text.replacing("'", with: "'\\''") + "'"
+        let parts = text.unicodeScalars.split(separator: "'", omittingEmptySubsequences: false)
+        return "'" + parts.map { String($0) }.joined(separator: "'\\''") + "'"
     }
 
     /// `author.*` and `committer.*` too: a repo's own `author.name` would otherwise beat `user.name`. An empty (or

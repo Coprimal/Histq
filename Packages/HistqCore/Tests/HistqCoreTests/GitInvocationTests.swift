@@ -90,13 +90,16 @@ struct GitInvocationTests {
         }
     }
 
-    @Test("an SSH key path with a space and a single quote reaches ssh as one -i argument")
-    func sshKeyPathIsOneArgument() async throws {
+    // In the second one each `'` is one Character with the mark behind it, but the shell sees the `'`.
+    @Test(
+        "an SSH key path with a space and a single quote reaches ssh as one -i argument",
+        arguments: ["my key's dir", "a'\u{301}; printf injected; '\u{301}"])
+    func sshKeyPathIsOneArgument(folder: String) async throws {
         let sandbox = try await Sandbox()
         defer { sandbox.remove() }
         let fakeBin = sandbox.root.appending(path: "fakebin")
         try Fixtures.writeScript(#"printf '%s\0' "$@""#, to: fakeBin.appending(path: "ssh"))
-        let keyPath = sandbox.root.appending(path: "my key's dir/id_ed25519").path
+        let keyPath = sandbox.root.path + "/\(folder)/id_ed25519"
         var profile = Self.profile
         profile.ssh = .keyFile(path: keyPath)
         let env = GitInvocation.environment(profile: profile, base: sandbox.base)
