@@ -32,9 +32,11 @@
 //! `build` names the variables, and the host fills them. Nothing here checks URLs either: pass only the credentials
 //! that the gate let through.
 
+pub mod cache;
 pub mod gate;
 pub mod hooks;
 pub mod listings;
+pub mod signature;
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;

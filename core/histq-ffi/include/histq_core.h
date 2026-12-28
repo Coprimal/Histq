@@ -14,6 +14,7 @@
  *   {"search.add_log": ...}         also for hc_call, see THE COMMIT SEARCH
  *   {"lane.wait": {"ticket": 9}}    final: {}, see THE WRITE LANE
  *   {"hostkey.scan": SCAN}          final: {"keys":[HOST_KEY]}, see HOST KEYS
+ *   {"ssh_key.generate": KEYGEN}    final: {"exit_code":0,"stderr_tail":""}, see NEW SSH KEYS
  *   {"git.find": FIND}              final: {"path":"/usr/bin/git","version":[2,39,5]}, see FINDING GIT
  *   {"login_shell.path": {"env": {...}}}    final: {"path":"/usr/bin:/bin"}, see THE LOGIN SHELL
  *
@@ -70,7 +71,8 @@
  * ERRORS. {"kind":"...","fields":{...}}. The kinds: "cancelled", "timeout", "launch_failed" {message},
  * "host_failed" {cause}, "git_failed" {class, exit_code, signal, stderr_tail}, "stdout_too_large" {limit, exit_code},
  * "invalid_message" {line, column} or {field}, "too_large", "no_handle", "no_host", "panic" {at}, those of
- * WORKSPACE FILES, THE GIT ENVIRONMENT, THE LOG, HOST KEYS and FINDING GIT, and any kind the host itself answers with.
+ * WORKSPACE FILES, THE GIT ENVIRONMENT, THE LOG, HOST KEYS, NEW SSH KEYS and FINDING GIT, and any kind the host itself
+ * answers with.
  * The answer to "process_started" is different: "no_host" or the host's own kind is then the cause of a "host_failed".
  *
  *   CLASS = "host_key" | "index_lock" | "non_fast_forward" | "conflict" | "auth" | "other"
@@ -88,7 +90,7 @@
  *
  * MEMORY. What the host passes in is read only during the call. What a callback gets is valid only until it returns:
  * copy it. The host frees only what hc_call wrote (hc_free) and the handles it was given (hc_release): versions of a
- * log, graphs, first-parent lines, commit searches, lanes and tickets.
+ * log, graphs, first-parent lines, commit searches, driver caches, lanes and tickets.
  */
 #ifndef HISTQ_CORE_H
 #define HISTQ_CORE_H
@@ -370,15 +372,21 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *   {"git_env.is_lfs_stub": {}}     bytes: a pre-push hook
  *       reply: {"valid":true} for the one that "git lfs install" writes, never for over 4096 bytes.
  *       Look at the size of the file before reading it.
+ *   {"read_env.cache": {}}
+ *       reply: {"cache":7}, a handle for "read_env.drivers". It keeps the drivers of 32 folders. One is enough for all
+ *       repositories, and many ops may use it at once.
  *
  * For hc_start. The git arguments are the core's own, and all these gits only read config: without a "timeout_ms" each
- * gets 10 s, and "allowed_exit_codes" does nothing. In the first two "env" is a read environment without drivers; for
+ * gets 10 s, and "allowed_exit_codes" does nothing. In the first three "env" is a read environment without drivers; for
  * the two about remotes that of a write will do as well.
  *
  *   {"git_env.read": {"git": GIT}}
  *       final: {"filter_drivers":["lfs"],"diff_drivers":[]}, for the ACCESS of a read in "cwd". A name can be empty,
  *       and can come more than once.
  *       Errors: "filter_driver_not_utf8", "diff_driver_not_utf8". Then nothing can turn that driver off: do not read.
+ *   {"read_env.drivers": {"git": GIT, "cache": 7}}
+ *       The same, but no git runs when nothing changed that the answer for this "cwd", "program" and "env" depends on.
+ *       In doubt it did. GIT has no "args".
  *   {"git_env.credential_helpers": {"git": GIT}}
  *       final: {"credential_helpers":[["credential.helper","osxkeychain"],["hook.lint.enabled","false"]]}, for the
  *       ACCESS of a background fetch: the helpers of the user's own config, then an entry for each hook in any config,
@@ -826,6 +834,32 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  * The errors, none with fields: "invalid_host", "invalid_port", "no_keys", and "key_changed" when known_hosts has
  * another key of the same type for the host. A line that is no key of the host is an "invalid_message" with the field
  * "lines".
+ */
+
+/*
+ * NEW SSH KEYS.
+ *
+ *   KEYGEN = {"program": "/usr/bin/ssh-keygen",    an absolute path; null, or left out, when the host has none
+ *             "env": {...}, "stop_mode": "kill_tree",        as in GIT
+ *             "path": "/Users/me/.ssh/id_work",    of the private key, absolute. The public one is next to it, with
+ *                                                  ".pub" at the end.
+ *             "path_rules": "posix" | "macos" | "windows",   with "windows" no path on a share or a device
+ *             "comment": "me@example.com",         can be empty
+ *             "refuse_link_folder": true}          the folder of the key must not be a link
+ *
+ *   {"ssh_key.generate": KEYGEN}        for hc_start
+ *       Makes an ed25519 key without a passphrase, and its folder, for the user alone, when there is none. Takes at
+ *       most 30 s. Nothing that is there is replaced or written through.
+ *       final: {"exit_code":0,"stderr_tail":""}. There is a key only with 0; it may also be 1 and 255. The host then
+ *       makes the private key readable for the user alone, where ssh-keygen does not, before it reads the public one.
+ *
+ *   The errors, in the order of the checks, beside those of a program that runs:
+ *     "invalid_comment"          starts with "-" or has a control character
+ *     "invalid_path"             also when the name starts with "-" or is empty, or something has a control character
+ *     "key_exists" {path}        of the private or the public key: something is there, be it a link to nothing
+ *     "program_missing"
+ *     "link_folder"
+ *     "disk_failed" {message}    the system does not say what is there, or cannot make the folder
  */
 
 /*

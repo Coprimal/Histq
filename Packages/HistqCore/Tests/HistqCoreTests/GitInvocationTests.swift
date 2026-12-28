@@ -436,7 +436,9 @@ struct GitInvocationTests {
         let processes = try counted.count()
         #expect(processes > 0)
         #expect(try await read() == filled, "a hit returns the same environment")
-        #expect(try counted.count() == processes, "a hit runs no git process")
+        // The branch can hang on files that nothing watches, so its condition is listed every time.
+        let isHit = try counted.count() == processes
+        #expect(isHit == (origin != .onBranchInclude), "a hit runs no git process")
 
         switch origin {
         case .repoConfig:

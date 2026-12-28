@@ -14,6 +14,7 @@ pub mod login_shell;
 pub mod process;
 pub mod read;
 pub mod shortcuts;
+pub mod ssh_key;
 pub mod state;
 pub mod syntax;
 pub mod tabs;

@@ -53,12 +53,19 @@ impl Gits<'_> {
     }
 
     pub fn run_allowing(&mut self, args: &[&str], codes: &[i32]) -> Result<Vec<u8>, ListingError> {
+        let mut git = self.command(args);
+        git.allowed_exit_codes = codes.to_vec();
+        Ok(git.run(self.cancel)?.stdout)
+    }
+
+    /// The git for `args`, to run elsewhere.
+    pub fn command(&mut self, args: &[&str]) -> GitCommand {
         let mut git = (self.new)();
         git.args.extend(args.iter().map(OsString::from));
         // Never the caller's: a failure that counts as a success would look like an empty list.
-        git.allowed_exit_codes = codes.to_vec();
+        git.allowed_exit_codes = vec![0];
         git.timeout.get_or_insert(TIMEOUT);
-        Ok(git.run(self.cancel)?.stdout)
+        git
     }
 
     /// Runs `work` with gits in `folder`.

@@ -515,6 +515,10 @@ enum StartRequest<'a> {
     GitEnvNetworkToken(git_env::NetworkToken<'a>),
     #[serde(rename = "git_env.pre_push")]
     GitEnvPrePush(git_env::PrePush),
+    #[serde(rename = "read_env.drivers")]
+    ReadEnvDrivers(git_env::CachedDrivers),
+    #[serde(rename = "ssh_key.generate")]
+    SshKeyGenerate(git_env::GenerateKey),
     #[serde(rename = "lane.wait")]
     LaneWait(process::WaitInLane),
     #[serde(rename = "hostkey.scan")]
@@ -560,6 +564,8 @@ pub fn run_op(op: &Op, request: Message) -> Result<Message, Error> {
         StartRequest::GitEnvRemoteGroups(list) => list.remote_groups(op, &request),
         StartRequest::GitEnvNetworkToken(gate) => gate.run(op, &request),
         StartRequest::GitEnvPrePush(hook) => hook.run(op, &request),
+        StartRequest::ReadEnvDrivers(list) => list.run(op, &request),
+        StartRequest::SshKeyGenerate(key) => key.run(op),
     }
 }
 
@@ -706,6 +712,8 @@ enum CallRequest<'a> {
     WorkspaceBuild(state::Build),
     #[serde(rename = "workspace.rebase")]
     WorkspaceRebase(state::Rebase),
+    #[serde(rename = "read_env.cache")]
+    ReadEnvCache {},
     #[serde(rename = "git_env.base")]
     GitEnvBase(histq_core::git_env::Base),
     #[serde(rename = "git_env.build", borrow)]
@@ -801,6 +809,7 @@ fn run_call_on(json: &[u8], bytes: &[u8]) -> Result<Message, Error> {
         CallRequest::WorkspaceResolve(request) => Ok(request.run()),
         CallRequest::WorkspaceBuild(request) => Ok(request.run()),
         CallRequest::WorkspaceRebase(request) => Ok(request.run()),
+        CallRequest::ReadEnvCache {} => Ok(git_env::new_driver_cache()),
         CallRequest::GitEnvBase(request) => Ok(git_env::base(request)),
         CallRequest::GitEnvBuild(request) => request.run(),
         CallRequest::GitEnvTerminal(request) => Ok(request.run()),

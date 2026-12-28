@@ -144,6 +144,17 @@ pub mod paths {
         Windows,
     }
 
+    impl PathRules {
+        /// Those of the system this runs on.
+        pub const HOST: Self = if cfg!(windows) {
+            Self::Windows
+        } else if cfg!(target_os = "macos") {
+            Self::MacOs
+        } else {
+            Self::Posix
+        };
+    }
+
     /// Names of devices on Windows, with any extension.
     const RESERVED: [&str; 30] = [
         "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "COM1", "COM2", "COM3", "COM4", "COM5",
@@ -175,7 +186,7 @@ pub mod paths {
         visible.map(|c| c.to_ascii_lowercase()).eq(".git".chars())
     }
 
-    fn is_windows_name(part: &str) -> bool {
+    pub(crate) fn is_windows_name(part: &str) -> bool {
         let is_forbidden =
             |c: char| c < ' ' || matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*');
         let stem = part.split('.').next().unwrap_or(part).trim_end_matches(' ');
@@ -288,7 +299,7 @@ pub mod paths {
         }
     }
 
-    fn is_separator(character: char, rules: PathRules) -> bool {
+    pub(crate) fn is_separator(character: char, rules: PathRules) -> bool {
         character == '/' || (character == '\\' && rules == PathRules::Windows)
     }
 
@@ -373,7 +384,7 @@ pub mod paths {
         format!("{root}{}", names.join(separator))
     }
 
-    fn root(path: &str, rules: PathRules) -> (String, &str) {
+    pub(crate) fn root(path: &str, rules: PathRules) -> (String, &str) {
         if rules != PathRules::Windows {
             let root = if path.starts_with('/') { "/" } else { "" };
             return (root.into(), path);

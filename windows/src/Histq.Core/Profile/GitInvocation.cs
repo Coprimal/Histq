@@ -301,6 +301,16 @@ public static partial class GitInvocation
         return (reply.FilterDrivers, reply.DiffDrivers);
     }
 
+    /// <summary><see cref="DriversAsync"/>, but no git runs while nothing changed since the <paramref name="cache"/> of
+    /// the core got them.</summary>
+    internal static async Task<(IReadOnlyList<string> Filters, IReadOnlyList<string> Diffs)> CachedDriversAsync(
+        ulong cache, GitRunner runner, string cwd, IReadOnlyDictionary<string, string> env, CancellationToken ct)
+    {
+        var reply = await RunAsync<DriversReply>(
+            "read_env.drivers", new() { ["cache"] = cache }, runner, cwd, env, ct).ConfigureAwait(false);
+        return (reply.FilterDrivers, reply.DiffDrivers);
+    }
+
     private sealed record DriversReply(IReadOnlyList<string> FilterDrivers, IReadOnlyList<string> DiffDrivers);
 
     /// <summary>
@@ -427,7 +437,7 @@ public static partial class GitInvocation
 
     private sealed record ValidReply(bool Valid);
 
-    // Helpers, also for ReadEnvironmentCache and others.
+    // Helpers, also for others.
 
     private static readonly UTF8Encoding StrictUTF8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
 

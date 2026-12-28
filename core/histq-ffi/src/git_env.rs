@@ -3,22 +3,25 @@
 //! A credential comes in with a request and never goes out: not in a reply, and not in an error, whose text holds
 //! nothing of a request.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
 use std::path::Path;
 
 use histq_core::base::hosts;
+use histq_core::base::paths::PathRules;
+use histq_core::git_env::cache::DriverCache;
 use histq_core::git_env::gate::{self, Target};
 use histq_core::git_env::listings::{self, Gits, ListingError};
 use histq_core::git_env::{
     self, Access, AskPassMissing, BaseRules, Credential, Platform, Variables, hooks, nullable,
 };
+use histq_core::ssh_key::{self, KeyError, NewKey};
 use histq_core::state::profile::Profile;
 use serde::{Deserialize, Serialize};
 
-use crate::process::Git;
+use crate::process::{Git, StopModeName, command_without_folder, no_handle};
 use crate::text::Text;
-use crate::{Error, Message, Op};
+use crate::{Error, Message, Op, from_handle, new_handle};
 
 // MARK: - Environments
 
@@ -229,6 +232,37 @@ impl List {
     }
 }
 
+// MARK: - The drivers that are remembered
+
+#[derive(Serialize)]
+struct NewCache {
+    cache: u64,
+}
+
+pub(crate) fn new_driver_cache() -> Message {
+    let cache = new_handle(DriverCache::new());
+    Message::new(&NewCache { cache }, Vec::new())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CachedDrivers {
+    git: Git,
+    cache: u64,
+}
+
+impl CachedDrivers {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        // An option could be config, and the cache would not know.
+        if !self.git.args.is_empty() {
+            return Err(Error::invalid_field("args"));
+        }
+        let cache = from_handle::<DriverCache>(self.cache).ok_or_else(no_handle)?;
+        let drivers = list(self.git, op, request, |gits| cache.drivers(gits))?;
+        Ok(Message::new(&drivers, Vec::new()))
+    }
+}
+
 // MARK: - The gate
 
 #[derive(Deserialize)]
@@ -304,5 +338,61 @@ impl PrePush {
                 .map_err(|error| Error::new("write_failed").with("message", error.to_string()))?;
         }
         Ok(Message::new(&Script { script }, Vec::new()))
+    }
+}
+
+// MARK: - A new SSH key
+
+impl From<KeyError> for Error {
+    fn from(error: KeyError) -> Self {
+        match error {
+            KeyError::InvalidComment => Self::new("invalid_comment"),
+            KeyError::InvalidPath => Self::new("invalid_path"),
+            KeyError::KeyExists { path } => Self::new("key_exists").with("path", path),
+            KeyError::NoProgram => Self::new("program_missing"),
+            KeyError::LinkFolder => Self::new("link_folder"),
+            KeyError::Disk(message) => Self::new("disk_failed").with("message", message),
+            KeyError::Keygen(error) => error.into(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct GenerateKey {
+    /// `None` when the host has none.
+    program: Option<String>,
+    env: BTreeMap<String, String>,
+    stop_mode: StopModeName,
+    path: String,
+    path_rules: PathRules,
+    comment: String,
+    refuse_link_folder: bool,
+}
+
+#[derive(Serialize)]
+struct Generated {
+    exit_code: i32,
+    stderr_tail: String,
+}
+
+impl GenerateKey {
+    pub fn run(self, op: &Op) -> Result<Message, Error> {
+        let keygen = match self.program {
+            Some(program) => Some(command_without_folder(program, self.env, &self.stop_mode)?),
+            None => None,
+        };
+        let key = NewKey {
+            path: &self.path,
+            rules: self.path_rules,
+            comment: &self.comment,
+            refuse_link_folder: self.refuse_link_folder,
+        };
+        let output = ssh_key::generate(&key, keygen, op.cancel())?;
+        let generated = Generated {
+            exit_code: output.exit_code,
+            stderr_tail: output.stderr_tail,
+        };
+        Ok(Message::new(&generated, Vec::new()))
     }
 }

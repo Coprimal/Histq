@@ -1077,7 +1077,9 @@ public sealed class ReadEnvironmentCacheTests
         var processes = count();
         Assert.True(processes > 0);
         GitInvocationTests.AssertSameEnvironment(filled, await Read(), "a hit returns the same environment");
-        Assert.True(count() == processes, "a hit runs no git process");
+        // The branch can hang on files that nothing watches, so its condition is listed every time.
+        var isHit = count() == processes;
+        Assert.True(isHit == (origin != DriverOrigin.OnBranchInclude), "a hit runs no git process");
 
         switch (origin)
         {

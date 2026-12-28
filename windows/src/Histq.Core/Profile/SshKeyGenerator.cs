@@ -7,12 +7,14 @@
 // It never replaces a key: an existing private or public key file (even a dangling link, which ssh-keygen would write
 // through) or a folder that is a link (a symlink or junction) stops it before anything runs. The comment and path are
 // checked first too, so neither can pass for an option nor split the one-line public key, and a UNC or device path is
-// refused before anything touches it (ssh would open the server's share). The private key is made owner-only: on
-// Windows its inherited access is removed and only the current user keeps full control; elsewhere mode 600. The tool
+// refused before anything touches it (ssh would open the server's share). The core does all that (histq_core.h, "NEW
+// SSH KEYS"); the checks of the comment and the path are also here, for the dialog. The private key is made owner-only:
+// on Windows its inherited access is removed and only the current user keeps full control; elsewhere mode 600. The tool
 // path comes from SshTools (tests pass their own). Ported from SSHKeyGenerator.swift at 24127bc.
 using System.Runtime.Versioning;
 using System.Security.AccessControl;
 using System.Security.Principal;
+using System.Text;
 
 namespace Histq.Core;
 
@@ -99,45 +101,48 @@ public sealed class SshKeyGenerator(IReadOnlyDictionary<string, string> environm
     {
         ValidateComment(comment);
         ValidatePath(privateKey);
-        var publicKey = privateKey + ".pub";
-        foreach (var existing in new[] { privateKey, publicKey })
-        {
-            if (EntryExists(existing))
-            {
-                throw SshKeyGeneratorError.KeyExists(existing);
-            }
-        }
-
-        var keygen = _tools.Keygen ?? throw SshKeyGeneratorError.ToolNotFound(SshTools.FileName(SshTool.Keygen));
-        var folder = Path.GetDirectoryName(privateKey)!;
-        if (EntryExists(folder))
-        {
-            if (File.GetAttributes(folder).HasFlag(FileAttributes.ReparsePoint))
-            {
-                throw SshKeyGeneratorError.ReparsePoint(folder);
-            }
-        }
-        else if (OperatingSystem.IsWindows())
-        {
-            Directory.CreateDirectory(folder);
-        }
-        else
-        {
-            Directory.CreateDirectory(folder, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-        }
-
-        // The child's stdin is closed at once, so if a private key appears between the check and this run,
-        // ssh-keygen's "Overwrite (y/n)?" reads EOF and exits 1 without writing.
-        GitResult result;
+        var wasThere = EntryExists(privateKey);
         try
         {
-            result = await new GitRunner(keygen).RunAsync(
-                ["-t", "ed25519", "-C", comment, "-f", privateKey, "-N", ""], folder, environment,
-                timeout: TimeSpan.FromSeconds(30), allowedExitCodes: [0, 1, 255], ct: ct).ConfigureAwait(false);
+            return await GeneratePairAsync(privateKey, comment, ct).ConfigureAwait(false);
+        }
+        catch when (!wasThere)
+        {
+            // ssh-keygen may have written the key before the cancel or the error.
+            RestrictLeftover(privateKey);
+            throw;
+        }
+    }
+
+    private async Task<string> GeneratePairAsync(string privateKey, string comment, CancellationToken ct)
+    {
+        KeygenReply result;
+        try
+        {
+            if (_tools.Keygen is { } keygen)
+            {
+                GitRunner.RequireLaunchable(keygen, environment);
+            }
+
+            var reply = await NativeCore.RunAsync(CoreMessage.Request("ssh_key.generate", new
+            {
+                program = _tools.Keygen,
+                env = environment,
+                stopMode = "kill_tree",
+                path = privateKey,
+                pathRules = OperatingSystem.IsWindows() ? "windows" : "posix",
+                comment,
+                refuseLinkFolder = true,
+            }), ct).ConfigureAwait(false);
+            result = reply.Decode<KeygenReply>();
         }
         catch (GitError error)
         {
-            throw SshKeyGeneratorError.Failed(error.StderrTail.Length > 0 ? error.StderrTail : error.Message);
+            throw Failed(error);
+        }
+        catch (CoreException error)
+        {
+            throw From(error, privateKey, comment);
         }
 
         if (result.ExitCode != 0)
@@ -147,7 +152,9 @@ public sealed class SshKeyGenerator(IReadOnlyDictionary<string, string> environm
                 : result.StderrTail);
         }
 
+        // Before anything else: ssh-keygen on Windows leaves the access that the folder gives.
         OwnerOnlyFile.Restrict(privateKey);
+        var publicKey = privateKey + ".pub";
         string text;
         try
         {
@@ -160,6 +167,46 @@ public sealed class SshKeyGenerator(IReadOnlyDictionary<string, string> environm
 
         return text.Trim();
     }
+
+    /// <summary>Never throws: the error that ended the run counts. A link is not ssh-keygen's.</summary>
+    private static void RestrictLeftover(string privateKey)
+    {
+        try
+        {
+            if (new FileInfo(privateKey) is { Exists: true, LinkTarget: null })
+            {
+                OwnerOnlyFile.Restrict(privateKey);
+            }
+        }
+        catch (Exception)
+        {
+        }
+    }
+
+    private sealed record KeygenReply(int ExitCode, string StderrTail);
+
+    private sealed record ErrorReply(ErrorFields Fields);
+
+    private sealed record ErrorFields(string? Path, string? Message);
+
+    private static Exception From(CoreException error, string privateKey, string comment)
+    {
+        // Not for every kind: an op that did not start has no message.
+        ErrorFields Fields() => CoreMessage.Decode<ErrorReply>(Encoding.UTF8.GetBytes(error.Json)).Fields;
+        return error.Kind switch
+        {
+            "invalid_comment" => SshKeyGeneratorError.InvalidComment(comment),
+            "invalid_path" => SshKeyGeneratorError.InvalidPath(privateKey),
+            "key_exists" => SshKeyGeneratorError.KeyExists(Fields().Path ?? privateKey),
+            "link_folder" => SshKeyGeneratorError.ReparsePoint(Path.GetDirectoryName(privateKey)!),
+            "program_missing" => SshKeyGeneratorError.ToolNotFound(SshTools.FileName(SshTool.Keygen)),
+            "disk_failed" => new IOException(Fields().Message),
+            _ => Failed(GitError.From(error)),
+        };
+    }
+
+    private static SshKeyGeneratorError Failed(GitError error) =>
+        SshKeyGeneratorError.Failed(error.StderrTail.Length > 0 ? error.StderrTail : error.Message);
 
     // Validation.
 

@@ -391,12 +391,22 @@ public enum GitInvocation {
     public static func drivers(runner: GitRunner, cwd: URL, env: [String: String]) async throws
         -> (filters: [String], diffs: [String])
     {
-        struct Reply: Decodable {
-            let filter_drivers: [String]
-            let diff_drivers: [String]
-        }
-        let reply = try await run("git_env.read", runner: runner, cwd: cwd, env: env, Reply.self)
+        let reply = try await run("git_env.read", runner: runner, cwd: cwd, env: env, DriversReply.self)
         return (reply.filter_drivers, reply.diff_drivers)
+    }
+
+    /// `drivers(runner:cwd:env:)`, but no git runs while nothing changed since `cache` got them.
+    static func drivers(cache: CoreHandle, runner: GitRunner, cwd: URL, env: [String: String]) async throws
+        -> (filters: [String], diffs: [String])
+    {
+        let reply = try await run(
+            "read_env.drivers", ["cache": cache.id], runner: runner, cwd: cwd, env: env, DriversReply.self)
+        return (reply.filter_drivers, reply.diff_drivers)
+    }
+
+    private struct DriversReply: Decodable {
+        let filter_drivers: [String]
+        let diff_drivers: [String]
     }
 
     public enum ReadSafetyError: Error, Equatable, Sendable {

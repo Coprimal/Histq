@@ -25,7 +25,7 @@ use crate::{Error, Message, Op, Span, from_handle, lock, new_handle};
 #[serde(deny_unknown_fields)]
 pub(crate) struct Git {
     program: String,
-    args: Vec<String>,
+    pub args: Vec<String>,
     cwd: String,
     pub env: BTreeMap<String, String>,
     stop_mode: StopModeName,
@@ -46,7 +46,7 @@ pub(crate) struct Git {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum StopModeName {
+pub(crate) enum StopModeName {
     Interrupt,
     KillTree,
 }
@@ -133,14 +133,25 @@ fn new_command(
     env: BTreeMap<String, String>,
     stop_mode: &StopModeName,
 ) -> Result<GitCommand, Error> {
+    let mut command = command_without_folder(program, env, stop_mode)?;
+    if !Path::new(&cwd).is_absolute() {
+        return Err(Error::invalid_field("cwd"));
+    }
+    command.cwd = cwd.into();
+    Ok(command)
+}
+
+pub(crate) fn command_without_folder(
+    program: String,
+    env: BTreeMap<String, String>,
+    stop_mode: &StopModeName,
+) -> Result<GitCommand, Error> {
     let stop_mode = stop_mode.mode()?;
     // A relative one could find a program that the opened repository brings along.
-    for (field, path) in [("program", &program), ("cwd", &cwd)] {
-        if !Path::new(path).is_absolute() {
-            return Err(Error::invalid_field(field));
-        }
+    if !Path::new(&program).is_absolute() {
+        return Err(Error::invalid_field("program"));
     }
-    let mut command = GitCommand::new(program, cwd, stop_mode);
+    let mut command = GitCommand::new(program, "", stop_mode);
     command.env = env
         .into_iter()
         .map(|(name, value)| (name.into(), value.into()))

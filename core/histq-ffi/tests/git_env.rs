@@ -609,6 +609,10 @@ fn run_op(request: &Value) -> Result<Value, Value> {
     if kind == 1 { Ok(reply) } else { Err(reply) }
 }
 
+fn field_error(field: &str) -> Value {
+    json!({"kind": "invalid_message", "fields": {"field": field}})
+}
+
 /// The rules of the system the test runs on.
 fn native() -> Value {
     if cfg!(windows) { windows() } else { posix() }
@@ -836,6 +840,18 @@ fn the_listings_of_a_repository() {
         drivers,
         json!({"filter_drivers": ["", "a.b"], "diff_drivers": ["x"]})
     );
+    let cache = call(&json!({"read_env.cache": {}}))["cache"].clone();
+    let cached = |git: &Value, cache: &Value| {
+        run_op(&json!({"read_env.drivers": {"git": git, "cache": cache}}))
+    };
+    for _ in 0..2 {
+        assert_eq!(cached(&ready, &cache).as_ref(), Ok(&drivers));
+    }
+    let mut with_option = ready.clone();
+    with_option["args"] = json!(["-c", "filter.c.clean=cat"]);
+    assert_eq!(cached(&with_option, &cache), Err(field_error("args")));
+    let no_handle = json!({"kind": "no_handle", "fields": {}});
+    assert_eq!(cached(&ready, &json!(0)), Err(no_handle));
     let remotes = json!({"remotes": ["all", "origin"]});
     assert_eq!(list("git_env.remotes", &ready), Ok(remotes));
     let groups = json!({"groups": ["all"]});
@@ -872,12 +888,11 @@ fn the_listings_of_a_repository() {
     assert_eq!(list("git_env.credential_helpers", &ready), Err(error));
 }
 
-/// Whether this git runs the hooks that a config names, as it does from 2.54 on.
-fn runs_config_hooks(repo: &Path) -> bool {
-    let version = git(repo, &["version"]);
-    let numbers = version.trim_start_matches("git version ").split('.');
+fn is_git_since(repo: &Path, version: [u32; 2]) -> bool {
+    let output = git(repo, &["version"]);
+    let numbers = output.trim_start_matches("git version ").split('.');
     let numbers: Vec<u32> = numbers.map_while(|part| part.parse().ok()).collect();
-    numbers >= vec![2, 54]
+    numbers >= version.to_vec()
 }
 
 #[test]
@@ -922,10 +937,12 @@ fn a_background_fetch_runs_no_hook_of_the_config() {
             .take()
     };
     request["args"] = json!(["fetch", "--end-of-options", "origin"]);
-    let runs_hooks = runs_config_hooks(&repo);
+    // What a config can do depends on the git: name a hook, and a bundle.
+    let runs_hooks = is_git_since(&repo, [2, 54]);
+    let knows_bundles = is_git_since(&repo, [2, 40]);
     // The first two are the controls.
     for (mut env, hooks, uses_bundle) in [
-        (base.clone(), runs_hooks, true),
+        (base.clone(), runs_hooks, knows_bundles),
         (
             background(json!({"credential_helpers": []})),
             runs_hooks,
