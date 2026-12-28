@@ -39,7 +39,10 @@ public enum RustCore {
         do {
             return try body()
         } catch {
-            fatalError("the Rust core refused a request: \(error)", file: file, line: line)
+            // Those of a coder can hold what was coded, and this text goes into the crash report.
+            let isCoding = error is EncodingError || error is DecodingError
+            let text = isCoding ? "\(type(of: error))" : "\(error)"
+            fatalError("the Rust core refused a request: \(text)", file: file, line: line)
         }
     }
 

@@ -286,12 +286,14 @@ do_setup() {
   vm_root check_rootfs
 }
 
-# The tracked and unignored files of the Rust workspaces that exist, without dotenv files.
+# The tracked and unignored files of the Rust workspaces that exist, without dotenv files. The tests of core/ read the
+# fixtures of both apps.
 do_sync() {
   local tar="$OUT/incoming/src-$ARCH.tar" list path
   list="$(mktemp)"
   git -C "$TOP" ls-files -z --cached --others --exclude-standard -- core linux Cargo.toml Cargo.lock \
-    rust-toolchain.toml scripts/make-fixtures.sh ':(exclude,glob)**/*.env' ':(exclude,glob)**/.env.*' |
+    rust-toolchain.toml scripts/make-fixtures.sh windows/tests/Histq.Core.Tests/Fixtures \
+    ':(exclude,glob)**/*.env' ':(exclude,glob)**/.env.*' |
     while IFS= read -r -d '' path; do
       [[ ! -e $TOP/$path && ! -L $TOP/$path ]] || printf '%s\0' "$path"
     done >"$list"

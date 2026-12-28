@@ -140,7 +140,7 @@ fn windows_git_install(git: &str) -> Option<String> {
 /// `/x`, or `C:\x` on Windows. So never a UNC or device path there: even a look at one reaches the server it names.
 fn is_plain_absolute(path: &str, rules: PathRules) -> bool {
     match (rules, path.as_bytes()) {
-        (PathRules::Posix, [b'/', ..]) => true,
+        (PathRules::Posix | PathRules::MacOs, [b'/', ..]) => true,
         (PathRules::Windows, [drive, b':', b'\\' | b'/', ..]) => drive.is_ascii_alphabetic(),
         _ => false,
     }
@@ -152,7 +152,7 @@ pub fn usable_folders(folders: &[String], rules: PathRules) -> impl Iterator<Ite
     let folders = folders.iter().map(String::as_str);
     folders.filter(move |folder| {
         let key = match rules {
-            PathRules::Posix => (*folder).to_owned(),
+            PathRules::Posix | PathRules::MacOs => (*folder).to_owned(),
             PathRules::Windows => folder.to_lowercase(),
         };
         is_plain_absolute(folder, rules) && seen.insert(key)

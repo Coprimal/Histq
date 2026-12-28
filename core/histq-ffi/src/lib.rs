@@ -12,6 +12,7 @@ mod model;
 mod process;
 mod read;
 mod search;
+mod state;
 mod text;
 
 use std::any::Any;
@@ -678,6 +679,14 @@ enum CallRequest<'a> {
     IconsSniff {},
     #[serde(rename = "icons.message")]
     IconsMessage(model::IconProblem),
+    #[serde(rename = "workspace.read")]
+    WorkspaceRead {},
+    #[serde(rename = "workspace.resolve")]
+    WorkspaceResolve(state::Resolve),
+    #[serde(rename = "workspace.build")]
+    WorkspaceBuild(state::Build),
+    #[serde(rename = "workspace.rebase")]
+    WorkspaceRebase(state::Rebase),
 }
 
 /// The calls of `hc_call`.
@@ -755,6 +764,10 @@ fn run_call_on(json: &[u8], bytes: &[u8]) -> Result<Message, Error> {
         CallRequest::IconsFileName {} => Ok(model::icon_file_name(bytes)),
         CallRequest::IconsSniff {} => Ok(model::sniff_icon(bytes)),
         CallRequest::IconsMessage(problem) => Ok(problem.message()),
+        CallRequest::WorkspaceRead {} => state::read_workspace(bytes),
+        CallRequest::WorkspaceResolve(request) => Ok(request.run()),
+        CallRequest::WorkspaceBuild(request) => Ok(request.run()),
+        CallRequest::WorkspaceRebase(request) => Ok(request.run()),
     }
 }
 

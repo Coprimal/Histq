@@ -60,16 +60,17 @@
  *                           reply: {"class":"auth"}, a CLASS, for a git that did not run here
  *
  *   The calls on text (syntax colours, fuzzy ranking, folding) stand further down, at TEXT CALLS, those on tabs,
- *   shortcuts and tab icons at MODEL CALLS, those on the log and its graph at THE LOG and THE GRAPH, those on other
- *   output of git at THE READERS, and those that find commits at THE COMMIT SEARCH.
+ *   shortcuts and tab icons at MODEL CALLS, those on workspace files at WORKSPACE FILES, those on the log and its graph
+ *   at THE LOG and THE GRAPH, those on other output of git at THE READERS, and those that find commits at THE COMMIT
+ *   SEARCH.
  *
  * An unknown key is an error, so a misspelled option cannot go unnoticed.
  *
  * ERRORS. {"kind":"...","fields":{...}}. The kinds: "cancelled", "timeout", "launch_failed" {message},
  * "host_failed" {cause}, "git_failed" {class, exit_code, signal, stderr_tail}, "stdout_too_large" {limit, exit_code},
- * "invalid_message" {line, column} or {field}, "too_large", "no_handle", "no_host", "panic" {at}, those of THE LOG,
- * HOST KEYS and FINDING GIT, and any kind the host itself answers with. The answer to "process_started" is different:
- * "no_host" or the host's own kind is then the cause of a "host_failed".
+ * "invalid_message" {line, column} or {field}, "too_large", "no_handle", "no_host", "panic" {at}, those of
+ * WORKSPACE FILES, THE LOG, HOST KEYS and FINDING GIT, and any kind the host itself answers with. The answer to
+ * "process_started" is different: "no_host" or the host's own kind is then the cause of a "host_failed".
  *
  *   CLASS = "host_key" | "index_lock" | "non_fast_forward" | "conflict" | "auth" | "other"
  *           What git ran into, read from the last 8 KB of both streams. The end of stdout stays in the core.
@@ -267,6 +268,59 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *
  *   PROBLEM = "unsupported_type" | "unreadable" | {"too_large":{"bytes":600000}}
  *             | {"size_out_of_range":{"width":8,"height":513}}
+ */
+
+/*
+ * WORKSPACE FILES (*.histqws), all for hc_call. The core maps the paths in a file to those of this machine and back;
+ * the host reads and writes the file. A file may come from someone else, so nothing in it is trusted.
+ *
+ *   FILE = {"version":1,"windows":[WINDOW],"repos":[REPO],"profiles":[PROFILE]}, the JSON of the file itself, whose
+ *          names are in camel case
+ *   WINDOW = {"id":UUID,"tabGroups":[{"id":UUID,"name":"Docs","color":2}],"tabs":[TAB],
+ *             "closedTabGroups":[{"id":UUID,"name":"Old","color":0,"tabs":[TAB]}]}
+ *   TAB = {"path":"../app","home":"~/git/app","profile":UUID | "none","alias":"App","emoji":"...","icon":"...",
+ *          "pinned":true,"iconColor":2,"archived":true,"group":UUID}, {} for a Welcome tab
+ *   REPO = {"path":"../app","home":"~/git/app","view":VIEW}
+ *   LIVE_WINDOW = a WINDOW whose tabs are {"path":"/git/app",...,"tabGroup":UUID}: one absolute path, and as in
+ *                 session.json the other name for the group
+ *   VIEW and PROFILE are those of the app's own files. In all of them a key without a value is left out, never null.
+ *
+ *   {"workspace.read": {}}     bytes: the whole file
+ *       reply: {"file":FILE,"lossless":true}. "lossless" is false when the file has something that FILE lacks, as a newer
+ *       build may write: never save it then. An id that comes twice is no longer there.
+ *       The errors, which hold nothing else of the file: "undecodable", and "unsupported_version" {version}.
+ *
+ * The other three ask the host about the disk, and never look themselves (but for "macos", see PLACE):
+ *
+ *   {"workspace.resolve": {"file": FILE, "place": PLACE, "answers": ANSWERS}}
+ *       done: {"windows":[LIVE_WINDOW],"views":{"/git/app":VIEW},"missing":["/git/gone"],"carried":{"/git/lost":REPO},
+ *              "originals":{"/git/app":{"path":"../app","home":"~/git/app"}},"repo_order":["/git/app"],
+ *              "profile_order":[UUID]}
+ *       A tab or repo is at its "path" when that is a repository, else at its "home". "missing" are tabs that are at
+ *       neither, "carried" such repos, "originals" the texts of all of them.
+ *   {"workspace.build": {"live": LIVE, "place": PLACE, "answers": ANSWERS}}
+ *       LIVE is what "workspace.resolve" gave, as it is now, without "missing" and with "profiles": [PROFILE].
+ *       done: FILE, where every path with an original keeps its texts
+ *   {"workspace.rebase": {"originals": {...}, "carried": {...}, "missing": [...], "place": PLACE, "answers": ANSWERS}}
+ *       For a file that is saved at a new place, before "workspace.build".
+ *       done: {"originals":{...},"carried":{...}}
+ *
+ *   PLACE = {"file": "/ws/team.histqws", "home": "/Users/me", "rules": "posix" | "macos" | "windows"}, both absolute.
+ *           With "macos" paths compare as Swift's String does, and /private goes where Foundation drops it, which looks
+ *           whether the rest of such a path exists. With "windows" case is ignored, and nothing is ever asked about a UNC
+ *           or device path.
+ *
+ *   The reply is {"done":...} or {"needs":{"is_repository":["/git/app"],"real_path":[...],"link_target":[...]}}, paths
+ *   to look up. Then call again with the same request and ALL answers so far:
+ *   ANSWERS = {"is_repository": {"/git/app": true},
+ *              "real_path": {"/git/app": "/data/app"},              all links followed, null when there is no such file
+ *              "link_target": {"/ws/team.histqws": "../x.histqws"},  as the link holds it, null when it is none
+ *              "is_last": true}
+ *       At first {}, or only the link_target of "file" as PLACE has it, which saves a round when that is its standard
+ *       form (never look one up for a UNC or device path). An answered question never comes again. With "is_last" the
+ *       reply is always "done": what has no answer is then no repository, no file and no link.
+ *       With that link_target a file behind no link takes no round of answers, or one or two when paths have to be looked
+ *       up; each link of the file, up to 16, one more.
  */
 
 /*

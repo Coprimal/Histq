@@ -142,7 +142,13 @@ struct FileHistoryBlameTests {
         #expect(porcelain.map { $0.lines.count } == [2, 2, 2, 1])
         #expect(batches >= 4)
         #expect(map.blamed == 7 && map.commits.count == 3)
-        #expect(map.groups == porcelain)
+        // git dates the not-committed lines "now" on each run: the two runs can be a second apart.
+        func undated(_ group: BlameGroup) -> BlameGroup {
+            group.isCommitted ? group : BlameGroup(
+                hash: group.hash, authorName: group.authorName, authorDate: .distantPast, summary: group.summary,
+                lines: group.lines)
+        }
+        #expect(map.groups.map(undated) == porcelain.map(undated))
     }
 
     @Test("a path that starts with a combining mark is blamed: the mark does not hide the space git writes before it")

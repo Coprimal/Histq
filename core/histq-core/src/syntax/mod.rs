@@ -347,7 +347,7 @@ impl Scanner<'_> {
         if let Some(kind) = language.word_kind(&text[start..end], self.rules) {
             return Some(kind);
         }
-        let unit_is = |at: usize, byte: u8| text[at] == byte.into();
+        let unit_is = |at: usize, byte: u8| text[at] == u16::from(byte);
         let is_key = || {
             end < text.len()
                 && unit_is(end, b':')

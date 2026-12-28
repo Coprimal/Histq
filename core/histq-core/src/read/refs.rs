@@ -411,7 +411,7 @@ fn worktree<'a>(attributes: &[&'a [u8]], is_main: bool) -> Option<Worktree<'a>> 
 /// An absolute path; on Windows one with a drive, which leaves out `\\server\share`, `\\?\` and `\??\`.
 fn is_local(path: &[u8], rules: PathRules) -> bool {
     match rules {
-        PathRules::Posix => path.starts_with(b"/"),
+        PathRules::Posix | PathRules::MacOs => path.starts_with(b"/"),
         PathRules::Windows => {
             matches!(path, [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
         }
