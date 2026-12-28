@@ -127,11 +127,32 @@ pub mod ids {
 }
 
 pub mod paths {
-    /// Which system's rules a path follows. The caller chooses, so both are tested on every system.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    use std::fs;
+    use std::iter;
+
+    use serde::Deserialize;
+    use unicode_normalization::UnicodeNormalization;
+
+    /// Which system's rules a path follows. The caller chooses, so all are tested on every system.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+    #[serde(rename_all = "lowercase")]
     pub enum PathRules {
         Posix,
+        /// As `Posix`, but keys compare as Swift's `String` does, and `/private` goes as in Foundation
+        /// (`without_private`).
+        MacOs,
         Windows,
+    }
+
+    impl PathRules {
+        /// Those of the system this runs on.
+        pub const HOST: Self = if cfg!(windows) {
+            Self::Windows
+        } else if cfg!(target_os = "macos") {
+            Self::MacOs
+        } else {
+            Self::Posix
+        };
     }
 
     /// Names of devices on Windows, with any extension.
@@ -165,7 +186,7 @@ pub mod paths {
         visible.map(|c| c.to_ascii_lowercase()).eq(".git".chars())
     }
 
-    fn is_windows_name(part: &str) -> bool {
+    pub(crate) fn is_windows_name(part: &str) -> bool {
         let is_forbidden =
             |c: char| c < ' ' || matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*');
         let stem = part.split('.').next().unwrap_or(part).trim_end_matches(' ');
@@ -180,6 +201,217 @@ pub mod paths {
             && !part.ends_with(['.', ' '])
             && !RESERVED.iter().any(|name| stem.eq_ignore_ascii_case(name))
             && !is_short_git
+    }
+
+    // Paths as text, for the workspace files: only `without_private` looks at the disk. An absolute Windows path has a
+    // drive (`C:\`) or two leading separators, `/` or `\`; `\x` and `C:x` are relative.
+
+    /// A path that Windows may open on a server or a device: two leading separators, or `\??\`. Even a look at one can
+    /// send the user's credentials to the server it names.
+    pub fn is_unc_or_device(path: &str, rules: PathRules) -> bool {
+        let separators = path.chars().take_while(|c| is_separator(*c, rules));
+        rules == PathRules::Windows && (separators.count() >= 2 || path.starts_with(r"\??\"))
+    }
+
+    pub fn is_absolute(path: &str, rules: PathRules) -> bool {
+        !root(path, rules).0.is_empty()
+    }
+
+    /// The one form of an absolute path: no empty, `.` or `..` component (a `..` drops the one before it as written, and
+    /// nothing at the root), no separator at the end, and on Windows `\` and an uppercase drive.
+    pub fn standardized(path: &str, rules: PathRules) -> String {
+        without_private(lexical(path, rules), rules)
+    }
+
+    /// `path` as an absolute path: under `folder` when it is relative.
+    pub fn resolve(folder: &str, path: &str, rules: PathRules) -> String {
+        if is_absolute(path, rules) {
+            standardized(path, rules)
+        } else {
+            without_private(under(folder, path, rules), rules)
+        }
+    }
+
+    /// The folder that holds `path`; the root for the root itself.
+    pub fn parent(path: &str, rules: PathRules) -> String {
+        let path = lexical(path, rules);
+        let (root, mut names) = split(&path, rules);
+        names.pop();
+        joined(&root, &names, rules)
+    }
+
+    /// `target` relative to `folder`, always with `/` (`.` for the folder itself), and how many leading components they
+    /// share, the root among them. `None` when they share none, as on two drives.
+    pub fn relative(folder: &str, target: &str, rules: PathRules) -> Option<(String, usize)> {
+        let (from, to) = (components(folder, rules), components(target, rules));
+        let pairs = from.iter().zip(&to);
+        let common = pairs
+            .take_while(|(one, other)| key(one, rules) == key(other, rules))
+            .count();
+        if common == 0 {
+            return None;
+        }
+        let up = iter::repeat_n("..", from.len() - common);
+        let names: Vec<_> = up.chain(to[common..].iter().map(String::as_str)).collect();
+        Some((joined("", &names, PathRules::Posix), common))
+    }
+
+    /// `~` or `~/x` under `home`; `None` for any other text. What follows is always relative, so it never names another
+    /// root.
+    pub fn expand_home(home: &str, stored: &str, rules: PathRules) -> Option<String> {
+        let rest = stored.strip_prefix('~')?;
+        if rest.is_empty() {
+            return Some(standardized(home, rules));
+        }
+        let rest = rest.strip_prefix(|c| is_separator(c, rules))?;
+        Some(without_private(under(home, rest, rules), rules))
+    }
+
+    /// `absolute` as `~` or `~/x` when it is in `home`, which is no root; else as it is.
+    pub fn tilde(home: &str, absolute: &str, rules: PathRules) -> String {
+        let depth = components(home, rules).len();
+        match relative(home, absolute, rules) {
+            Some((path, common)) if depth > 1 && common == depth => match path.as_str() {
+                "." => "~".into(),
+                path => format!("~/{path}"),
+            },
+            _ => absolute.into(),
+        }
+    }
+
+    /// The same for all paths that are one key: canonically equal ones on the Mac, and those that differ only in case on
+    /// Windows. As .NET's `OrdinalIgnoreCase`, each character has one uppercase character at most. Rust knows it for all
+    /// characters but the 27 Greek ones with a small iota below ("ᾳ"), which keep their case here.
+    pub fn key(path: &str, rules: PathRules) -> String {
+        match rules {
+            PathRules::Posix => path.into(),
+            PathRules::MacOs => path.nfc().collect(),
+            PathRules::Windows => path.chars().map(uppercase).collect(),
+        }
+    }
+
+    fn uppercase(character: char) -> char {
+        let mut uppercase = character.to_uppercase();
+        match (uppercase.next(), uppercase.next()) {
+            // To .NET these are not "I" and "S".
+            (Some(one), None) if !matches!(character, 'ı' | 'ſ') => one,
+            _ => character,
+        }
+    }
+
+    pub(crate) fn is_separator(character: char, rules: PathRules) -> bool {
+        character == '/' || (character == '\\' && rules == PathRules::Windows)
+    }
+
+    fn lexical(path: &str, rules: PathRules) -> String {
+        let (root, names) = split(path, rules);
+        joined(&root, &names, rules)
+    }
+
+    /// `relative` under `folder`, also when it looks absolute.
+    fn under(folder: &str, relative: &str, rules: PathRules) -> String {
+        let (root, mut names) = split(folder, rules);
+        add(&mut names, relative, !root.is_empty(), rules);
+        joined(&root, &names, rules)
+    }
+
+    /// Foundation drops `/private` when the rest exists, but not before these names. So `/private/tmp/x` is `/tmp/x`, and
+    /// stays as it is while there is no such file.
+    fn without_private(path: String, rules: PathRules) -> String {
+        const KEPT: [&str; 12] = [
+            "Applications",
+            "Library",
+            "System",
+            "Users",
+            "Volumes",
+            "bin",
+            "cores",
+            "dev",
+            "opt",
+            "private",
+            "sbin",
+            "usr",
+        ];
+        let rest = path.strip_prefix("/private").filter(|rest| {
+            let mut names = rest.split('/');
+            names.next() == Some("") && names.next().is_some_and(|name| !KEPT.contains(&name))
+        });
+        match rest {
+            Some(rest) if rules == PathRules::MacOs && fs::metadata(rest).is_ok() => rest.into(),
+            _ => path,
+        }
+    }
+
+    /// The root of an absolute path in its standard form (`/`, `C:\`, `\\server\share\`, `\\?\C:\`), empty for a relative
+    /// one, and the names after it.
+    fn split(path: &str, rules: PathRules) -> (String, Vec<&str>) {
+        let (root, rest) = root(path, rules);
+        let mut names = Vec::new();
+        add(&mut names, rest, !root.is_empty(), rules);
+        (root, names)
+    }
+
+    fn components(path: &str, rules: PathRules) -> Vec<String> {
+        let (root, names) = split(path, rules);
+        let root = Some(root).filter(|root| !root.is_empty());
+        root.into_iter()
+            .chain(names.into_iter().map(Into::into))
+            .collect()
+    }
+
+    /// Adds the components of `path`. A `..` stays only at the start of a relative path.
+    fn add<'a>(names: &mut Vec<&'a str>, path: &'a str, is_rooted: bool, rules: PathRules) {
+        for name in path.split(|c| is_separator(c, rules)) {
+            match name {
+                "" | "." => {}
+                ".." if names.last().is_some_and(|last| *last != "..") => {
+                    names.pop();
+                }
+                ".." if is_rooted => {}
+                name => names.push(name),
+            }
+        }
+    }
+
+    fn joined(root: &str, names: &[&str], rules: PathRules) -> String {
+        if root.is_empty() && names.is_empty() {
+            return ".".into();
+        }
+        let separator = match rules {
+            PathRules::Windows => r"\",
+            PathRules::Posix | PathRules::MacOs => "/",
+        };
+        format!("{root}{}", names.join(separator))
+    }
+
+    pub(crate) fn root(path: &str, rules: PathRules) -> (String, &str) {
+        if rules != PathRules::Windows {
+            let root = if path.starts_with('/') { "/" } else { "" };
+            return (root.into(), path);
+        }
+        let is_separator = |c| is_separator(c, rules);
+        if let [drive, b':', b'/' | b'\\', ..] = path.as_bytes()
+            && drive.is_ascii_alphabetic()
+        {
+            let drive = char::from(drive.to_ascii_uppercase());
+            return (format!(r"{drive}:\"), &path[3..]);
+        }
+        let share = path.strip_prefix(is_separator);
+        let Some(mut rest) = share.and_then(|share| share.strip_prefix(is_separator)) else {
+            return (String::new(), path);
+        };
+        // The server and the share, or `?` and the drive.
+        let mut root = r"\\".to_owned();
+        for _ in 0..2 {
+            rest = rest.trim_start_matches(is_separator);
+            let (name, after) = rest.split_at(rest.find(is_separator).unwrap_or(rest.len()));
+            if !name.is_empty() {
+                root += name;
+                root.push('\\');
+            }
+            rest = after;
+        }
+        (root, rest)
     }
 }
 

@@ -28,37 +28,17 @@ public struct ReflogEntry: Sendable, Hashable, Identifiable {
 }
 
 public enum ReflogReader {
-    /// One NUL-ended record per entry: the hash, the selector and the reflog subject, `\x1f`-separated. With
-    /// `--date=unix` the selector holds the entry's time instead of its index (`HEAD@{1767301200}`).
-    public static let arguments = [
-        "log", "-g", "-z", "--no-show-signature", "--date=unix", "--format=%H%x1f%gd%x1f%gs",
-        "--end-of-options", "HEAD", "--",
-    ]
-
     /// HEAD's reflog, newest first. `env` must be the read environment built by `GitInvocation.readEnvironment` for
     /// this `cwd`. Throws `GitError`.
     public static func read(runner: GitRunner, cwd: URL, env: [String: String]) async throws -> [ReflogEntry] {
-        parse(try await runner.run(arguments, cwd: cwd, env: env).stdout)
-    }
-
-    /// A record without a hash or a time is skipped; the subject is the last field, so a stray `\x1f` in it stays.
-    static func parse(_ output: Data) -> [ReflogEntry] {
-        var entries: [ReflogEntry] = []
-        for (index, record) in output.split(separator: 0).enumerated() {
-            let fields = String(decoding: record, as: UTF8.self)
-                .split(separator: "\u{1F}", maxSplits: 2, omittingEmptySubsequences: false)
-            guard fields.count == 3, LogParser.isHash(fields[0]), fields[1].last == "}",
-                  let open = fields[1].lastIndex(of: "{"),
-                  let time = TimeInterval(fields[1][fields[1].index(after: open)...].dropLast())
-            else { continue }
-            let subject = fields[2]
-            let colon = subject.range(of: ": ")
-            entries.append(ReflogEntry(
-                index: index, hash: String(fields[0]),
-                action: colon.map { String(subject[..<$0.lowerBound]) } ?? "",
-                message: colon.map { String(subject[$0.upperBound...]) } ?? String(subject),
-                date: Date(timeIntervalSince1970: time)))
+        try await runner.runReader("reflog.read", cwd: cwd, env: env) { reply in
+            (0..<reply.u32(at: 0)).map { place in
+                let at = 8 + place * 40
+                return ReflogEntry(
+                    index: reply.integer(at: at + 8), hash: reply.text(rangeAt: at + 16),
+                    action: reply.text(rangeAt: at + 24), message: reply.text(rangeAt: at + 32),
+                    date: reply.date(at: at))
+            }
         }
-        return entries
     }
 }

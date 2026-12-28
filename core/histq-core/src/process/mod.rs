@@ -16,11 +16,14 @@ pub(crate) use until::read_until;
 
 use std::ffi::OsString;
 use std::io;
+use std::mem;
+use std::panic;
 use std::path::{Path, PathBuf};
+use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::thread::{self, JoinHandle};
+use std::thread::{self, JoinHandle, Scope, ScopedJoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::base::redact;
@@ -434,8 +437,8 @@ fn append_tail(tail: &mut Vec<u8>, bytes: &[u8]) {
     }
 }
 
-/// Cancels what runs with it, one thing at a time: a command or the wait for a `Turn`, the one that runs now and every
-/// later one. Clones are the same token. `cancel` works from any thread, any number of times, before, during and after a
+/// Cancels what runs with it, commands and waits for a `Turn`: all that run now, one or several at once, and every later
+/// one. Clones are the same token. `cancel` works from any thread, any number of times, before, during and after a
 /// command.
 #[derive(Clone, Default)]
 pub struct CancelToken(Arc<Mutex<TokenState>>);
@@ -443,7 +446,7 @@ pub struct CancelToken(Arc<Mutex<TokenState>>);
 #[derive(Default)]
 struct TokenState {
     cancelled: bool,
-    running: Option<Arc<dyn Cancel>>,
+    running: Vec<Arc<dyn Cancel>>,
 }
 
 /// What a token can reach while it runs. The token calls it without its lock.
@@ -457,7 +460,7 @@ impl CancelToken {
         Self::default()
     }
 
-    /// Returns at once, so it is fine on a UI thread; the running command ends with `GitError::Cancelled` when git is
+    /// Returns at once, so it is fine on a UI thread; a running command ends with `GitError::Cancelled` when its git is
     /// gone.
     pub fn cancel(&self) {
         let running = {
@@ -465,7 +468,7 @@ impl CancelToken {
             state.cancelled = true;
             state.running.clone()
         };
-        if let Some(running) = running {
+        for running in running {
             running.cancel();
         }
     }
@@ -476,10 +479,10 @@ impl CancelToken {
 
     /// Runs `run` with a token that this one cancels too. Cancelling that one leaves this one as it is.
     pub(crate) fn with_child<T>(&self, run: impl FnOnce(&Self) -> T) -> T {
-        let child = Self::new();
-        self.attach(Arc::new(child.clone()));
+        let child = Arc::new(Self::new());
+        self.attach(child.clone());
         let result = run(&child);
-        self.detach();
+        self.detach(&child);
         result
     }
 
@@ -487,7 +490,7 @@ impl CancelToken {
     fn attach(&self, running: Arc<dyn Cancel>) {
         let cancelled = {
             let mut state = lock(&self.0);
-            state.running = Some(running.clone());
+            state.running.push(running.clone());
             state.cancelled
         };
         if cancelled {
@@ -495,14 +498,78 @@ impl CancelToken {
         }
     }
 
-    fn detach(&self) {
-        lock(&self.0).running = None;
+    /// Takes back one `attach` of `ended`; what else runs stays.
+    fn detach<T: Cancel>(&self, ended: &Arc<T>) {
+        let running = &mut lock(&self.0).running;
+        let is_ended =
+            |child: &Arc<dyn Cancel>| ptr::addr_eq(Arc::as_ptr(child), Arc::as_ptr(ended));
+        // Only one: two threads may wait for the same `Turn`. The caller's reference keeps this from being the last one,
+        // so nothing is dropped under the lock.
+        if let Some(at) = running.iter().position(is_ended) {
+            running.swap_remove(at);
+        }
     }
 }
 
 impl Cancel for CancelToken {
     fn cancel(self: Arc<Self>) {
         Self::cancel(&self);
+    }
+}
+
+/// Runs three reads at once, each with a token that `cancel` cancels too, and gives their results once all have ended.
+/// Each must run its commands with the token it gets.
+///
+/// Their results are taken in order, so the error is that of the first read in this order that failed, not of the one that
+/// failed first: a read that fails stops those after it, once those before it have ended by themselves. A panic stops all
+/// of them and goes on in the caller.
+pub fn run_together<A: Send, B: Send, C: Send>(
+    cancel: &CancelToken,
+    first: impl FnOnce(&CancelToken) -> Result<A, GitError>,
+    second: impl FnOnce(&CancelToken) -> Result<B, GitError> + Send,
+    third: impl FnOnce(&CancelToken) -> Result<C, GitError> + Send,
+) -> Result<(A, B, C), GitError> {
+    // What stops the others here is no cancel of the caller's.
+    cancel.with_child(|token| {
+        thread::scope(|scope| {
+            // However this ends; the scope then waits for the threads.
+            let _stop = CancelOnDrop(token);
+            let second = spawn_read(scope, token, second)?;
+            let third = spawn_read(scope, token, third)?;
+            Ok((first(token)?, join_read(second)?, join_read(third)?))
+        })
+    })
+}
+
+fn spawn_read<'scope, T: Send + 'scope>(
+    scope: &'scope Scope<'scope, '_>,
+    token: &'scope CancelToken,
+    read: impl FnOnce(&CancelToken) -> Result<T, GitError> + Send + 'scope,
+) -> Result<ScopedJoinHandle<'scope, Result<T, GitError>>, GitError> {
+    let body = move || {
+        // Only for a panic: the caller may still be busy with a read before this one.
+        let stop = CancelOnDrop(token);
+        let result = read(token);
+        mem::forget(stop);
+        result
+    };
+    thread::Builder::new()
+        .name("histq-git-together".into())
+        .spawn_scoped(scope, body)
+        .map_err(|error| GitError::LaunchFailed(error.to_string()))
+}
+
+/// A panic of a thread that is not joined here comes out of the scope.
+fn join_read<T>(thread: ScopedJoinHandle<'_, Result<T, GitError>>) -> Result<T, GitError> {
+    let result = thread.join();
+    result.unwrap_or_else(|panic| panic::resume_unwind(panic))
+}
+
+pub(crate) struct CancelOnDrop<'a>(pub(crate) &'a CancelToken);
+
+impl Drop for CancelOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.cancel();
     }
 }
 
@@ -707,7 +774,7 @@ impl<'a> Run<'a> {
         let status = self.child.process.release();
         state.released = true;
         drop(state);
-        self.cancel.detach();
+        self.cancel.detach(&self.child);
         status
     }
 

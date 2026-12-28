@@ -5,8 +5,8 @@
 //
 // It never replaces a key: an existing private or public key file (even a dangling symlink, which ssh-keygen
 // would write through) stops it before anything runs. The comment and path are checked first too, so neither can
-// pass for an option nor split the one-line public key. `ssh-keygen` is found on the PATH of the environment it
-// is given, as in `HostKeyTrust`.
+// pass for an option nor split the one-line public key. The core does all that (histq_core.h, "NEW SSH KEYS").
+// `ssh-keygen` is found on the PATH of the environment it is given, as in `HostKeyTrust`.
 import Foundation
 
 public struct SSHKeyGenerator: Sendable {
@@ -36,26 +36,52 @@ public struct SSHKeyGenerator: Sendable {
         try Self.validate(comment: comment)
         let path = privateKey.path(percentEncoded: false)
         try Self.validate(path: path)
+        struct Request: Encodable {
+            let program: String?
+            let env: [String: String]
+            let stop_mode = "interrupt"
+            let path: String
+            let path_rules = "macos"
+            let comment: String
+            let refuse_link_folder = false
+        }
+        struct Reply: Decodable {
+            let exit_code: Int32
+            let stderr_tail: String
+        }
+        let request = Request(program: tool("ssh-keygen")?.path, env: environment, path: path, comment: comment)
+        let result: Reply
+        do {
+            result = try await RustCore.run(CoreMessage("ssh_key.generate", request)).decode()
+        } catch let failure as CoreFailure {
+            throw Self.error(from: failure, comment: comment, path: path)
+        }
+        guard result.exit_code == 0 else { throw GenerateError.failed(result.stderr_tail) }
         let publicPath = path + ".pub"
-        for existing in [path, publicPath] where Self.entryExists(existing) {
-            throw GenerateError.keyExists(path: existing)
-        }
-        let keygen = try tool("ssh-keygen")
-        let folder = privateKey.deletingLastPathComponent()
-        if !FileManager.default.fileExists(atPath: folder.path) {
-            try FileManager.default.createDirectory(
-                at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        }
-        // Without stdin the child reads /dev/null, so if a private key appears between the check and this run,
-        // ssh-keygen's "Overwrite (y/n)?" reads EOF and exits 1 without writing.
-        let result = try await GitRunner(executable: keygen).run(
-            ["-t", "ed25519", "-C", comment, "-f", path, "-N", ""], cwd: folder, env: environment,
-            timeout: .seconds(30), allowedExitCodes: [0, 1, 255])
-        guard result.exitCode == 0 else { throw GenerateError.failed(result.stderrTail) }
         guard let data = FileManager.default.contents(atPath: publicPath),
               let text = String(data: data, encoding: .utf8)
         else { throw GenerateError.failed("no public key at \(publicPath)") }
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func error(from failure: CoreFailure, comment: String, path: String) -> any Error {
+        struct Reply: Decodable {
+            struct Fields: Decodable {
+                let path: String?
+                let message: String?
+            }
+            let fields: Fields
+        }
+        let fields = (try? JSONDecoder().decode(Reply.self, from: failure.json))?.fields
+        return switch failure.kind {
+        case "invalid_comment": GenerateError.invalidComment(comment)
+        case "invalid_path": GenerateError.invalidPath(path)
+        case "key_exists": GenerateError.keyExists(path: fields?.path ?? path)
+        case "program_missing": GenerateError.toolNotFound("ssh-keygen")
+        case "disk_failed":
+            CocoaError(.fileWriteUnknown, userInfo: [NSLocalizedDescriptionKey: fields?.message ?? failure.kind])
+        default: GitError.from(failure)
+        }
     }
 
     // MARK: - Validation
@@ -82,18 +108,12 @@ public struct SSHKeyGenerator: Sendable {
 
     // MARK: - Helpers
 
-    /// True when anything is at `path`, a dangling symlink included (`lstat`, unlike `fileExists`).
-    private static func entryExists(_ path: String) -> Bool {
-        var info = stat()
-        return lstat(path, &info) == 0
-    }
-
     /// The first executable `name` on the environment's PATH.
-    private func tool(_ name: String) throws -> URL {
+    private func tool(_ name: String) -> URL? {
         for folder in (environment["PATH"] ?? "").split(separator: ":") where folder.hasPrefix("/") {
             let url = URL(filePath: String(folder), directoryHint: .isDirectory).appending(path: name)
             if FileManager.default.isExecutableFile(atPath: url.path) { return url }
         }
-        throw GenerateError.toolNotFound(name)
+        return nil
     }
 }

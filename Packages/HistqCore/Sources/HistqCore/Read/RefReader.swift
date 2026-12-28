@@ -108,7 +108,8 @@ public struct Refs: Sendable, Hashable {
 public enum RefReader {
     /// Fields separated by `\x1f` (`%1f`); ref names cannot contain control characters or newlines.
     /// `%(*objectname)`/`%(*objecttype)` are the peeled object of an annotated tag (empty otherwise).
-    /// `%(committerdate:unix)` comes last and is empty for an annotated tag.
+    /// `%(committerdate:unix)` comes last and is empty for an annotated tag. The core has its own copy, this is for the
+    /// tests.
     public static let arguments = [
         "for-each-ref",
         "--format=%(refname)%1f%(objectname)%1f%(objecttype)%1f%(*objectname)%1f%(*objecttype)%1f"
@@ -119,78 +120,45 @@ public enum RefReader {
     /// Reads the refs and HEAD of the repository (worktree) at `cwd`. `env` must be the read environment
     /// built by `GitInvocation.readEnvironment` for this `cwd`. Throws `GitError`.
     public static func read(runner: GitRunner, cwd: URL, env: [String: String]) async throws -> Refs {
-        // The three run at once; awaited in this order, so a failure throws the same error as one after another.
-        async let refs = runner.run(arguments, cwd: cwd, env: env)
-        async let symbolic = runner.run(
-            ["symbolic-ref", "-q", "HEAD"], cwd: cwd, env: env, allowedExitCodes: [0, 1])
-        async let verified = runner.run(
-            ["rev-parse", "-q", "--verify", "HEAD"], cwd: cwd, env: env, allowedExitCodes: [0, 1])
-        let output = try await refs.text
-        let headRef = try await symbolic.text.trimmingCharacters(in: .newlines)
-        let headCommit = try await verified.text.trimmingCharacters(in: .newlines)
-        return parse(output, headRef: headRef, headCommit: headCommit)
+        try await runner.runReader("refs.read", cwd: cwd, env: env) { reply in
+            let locals = 32
+            let remotes = locals + reply.u32(at: 0) * 64
+            let tags = remotes + reply.u32(at: 4) * 48
+            return Refs(
+                head: head(reply), localBranches: (0..<reply.u32(at: 0)).map { local(reply, at: locals + $0 * 64) },
+                remoteBranches: (0..<reply.u32(at: 4)).map { remote(reply, at: remotes + $0 * 48) },
+                tags: (0..<reply.u32(at: 8)).map { tag(reply, at: tags + $0 * 36) })
+        }
     }
 
-    /// `headRef` is the output of `symbolic-ref -q HEAD` (empty when detached), `headCommit` that of
-    /// `rev-parse -q --verify HEAD` (empty when unborn).
-    static func parse(_ output: String, headRef: String, headCommit: String) -> Refs {
-        var locals: [LocalBranch] = []
-        var remotes: [RemoteBranch] = []
-        var tags: [TagRef] = []
-        for line in output.split(separator: "\n") {
-            let f = line.split(separator: "\u{1F}", omittingEmptySubsequences: false).map(String.init)
-            guard f.count >= 8 else { continue }
-            let (refName, object, type, peeled, peeledType, upstream, track, symref) =
-                (f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7])
-            let tipDate = f.count > 8 ? TimeInterval(f[8]).map(Date.init(timeIntervalSince1970:)) : nil
-            if let name = refName.dropPrefix("refs/heads/") {
-                let counts = parseTrack(track)
-                locals.append(LocalBranch(
-                    name: name, refName: refName, commit: object, upstream: upstream.isEmpty ? nil : upstream,
-                    ahead: counts.ahead, behind: counts.behind, upstreamGone: counts.gone,
-                    isHead: refName == headRef, tipDate: tipDate))
-            } else if let name = refName.dropPrefix("refs/remotes/") {
-                guard symref.isEmpty else { continue }
-                let remote = name.utf8.split(separator: UInt8(ascii: "/"), maxSplits: 1).first
-                    .map { String(decoding: $0, as: UTF8.self) } ?? name
-                remotes.append(RemoteBranch(
-                    name: name, refName: refName, remote: remote, commit: object, tipDate: tipDate))
-            } else if let name = refName.dropPrefix("refs/tags/") {
-                let annotated = type == "tag"
-                let commit: String? =
-                    annotated ? (peeledType == "commit" ? peeled : nil) : (type == "commit" ? object : nil)
-                tags.append(TagRef(
-                    name: name, refName: refName, target: object, isAnnotated: annotated, commit: commit))
-            }
+    private static func head(_ reply: CoreView) -> Head {
+        switch reply.u32(at: 12) {
+        case 0: .branch(reply.text(rangeAt: 16), commit: reply.text(rangeAt: 24))
+        case 1: .detached(commit: reply.text(rangeAt: 24))
+        default: .unborn(reply.text(rangeAt: 16))
         }
-        let head: Head
-        if let branch = headRef.dropPrefix("refs/heads/") {
-            head = headCommit.isEmpty ? .unborn(branch) : .branch(branch, commit: headCommit)
-        } else {
-            head = .detached(commit: headCommit)
-        }
-        return Refs(head: head, localBranches: locals, remoteBranches: remotes, tags: tags)
     }
 
-    /// `ahead N`, `behind N`, `ahead N, behind M`, `gone` or empty (in sync or no upstream).
-    static func parseTrack(_ track: String) -> (ahead: Int, behind: Int, gone: Bool) {
-        if track == "gone" { return (0, 0, true) }
-        var ahead = 0
-        var behind = 0
-        for part in track.split(separator: ",") {
-            let words = part.split(separator: " ")
-            guard words.count == 2, let count = Int(words[1]) else { continue }
-            if words[0] == "ahead" { ahead = count } else if words[0] == "behind" { behind = count }
-        }
-        return (ahead, behind, false)
+    private static func local(_ reply: CoreView, at offset: Int) -> LocalBranch {
+        let flags = reply.u32(at: offset + 56)
+        return LocalBranch(
+            name: reply.text(rangeAt: offset + 32), refName: reply.text(rangeAt: offset + 24),
+            commit: reply.text(rangeAt: offset + 40), upstream: reply.textIfAny(rangeAt: offset + 48),
+            ahead: reply.integer(at: offset), behind: reply.integer(at: offset + 8), upstreamGone: flags & 2 != 0,
+            isHead: flags & 4 != 0, tipDate: flags & 1 == 0 ? nil : reply.date(at: offset + 16))
     }
-}
 
-extension String {
-    /// The rest of the string after `prefix`, or nil when it does not start with it. Compared as bytes:
-    /// `hasPrefix` works on characters, so a name starting with a combining mark would not match.
-    fileprivate func dropPrefix(_ prefix: String) -> String? {
-        guard utf8.starts(with: prefix.utf8) else { return nil }
-        return String(decoding: utf8.dropFirst(prefix.utf8.count), as: UTF8.self)
+    private static func remote(_ reply: CoreView, at offset: Int) -> RemoteBranch {
+        RemoteBranch(
+            name: reply.text(rangeAt: offset + 16), refName: reply.text(rangeAt: offset + 8),
+            remote: reply.text(rangeAt: offset + 24), commit: reply.text(rangeAt: offset + 32),
+            tipDate: reply.u32(at: offset + 40) & 1 == 0 ? nil : reply.date(at: offset))
+    }
+
+    private static func tag(_ reply: CoreView, at offset: Int) -> TagRef {
+        TagRef(
+            name: reply.text(rangeAt: offset + 8), refName: reply.text(rangeAt: offset),
+            target: reply.text(rangeAt: offset + 16), isAnnotated: reply.u32(at: offset + 32) != 0,
+            commit: reply.textIfAny(rangeAt: offset + 24))
     }
 }

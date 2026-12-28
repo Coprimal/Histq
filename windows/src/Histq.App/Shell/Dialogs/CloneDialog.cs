@@ -545,7 +545,7 @@ internal static class CloneRepos
     /// <c>https://&lt;org&gt;.visualstudio.com/...</c>: exactly one label of ASCII letters, digits and <c>-</c> (not
     /// first nor last, at most 63) before <c>visualstudio.com</c>, not <c>vs-ssh</c>, no port, and
     /// <see cref="GitInvocation.IsTokenUrl"/> takes it for that host with a bare username: the rule git's token gate
-    /// gives the account's token by (GitInvocation.VisualStudioCredential, internal to Core).</summary>
+    /// gives the account's token by.</summary>
     private static bool IsVisualStudioUrl(string url, HostingAccount account)
     {
         const string scheme = "https://";

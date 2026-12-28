@@ -35,7 +35,7 @@ pub(crate) fn read_until(
     let wake = Arc::new(Wake(sender.clone()));
     let body = move || read_all(pipe, Source::Stdout, &sender);
     let thread = spawn_thread("histq-shell-read", body)?;
-    cancel.attach(wake);
+    cancel.attach(wake.clone());
 
     let mut output = Vec::new();
     while !cancel.is_cancelled() && output.len() <= MAX_BYTES {
@@ -55,7 +55,7 @@ pub(crate) fn read_until(
             break;
         }
     }
-    cancel.detach();
+    cancel.detach(&wake);
     // Closing the channel first lets a reader that waits for room in it end.
     drop(events);
     sys::end_pipe_threads(&mut pipes, iter::once(thread));

@@ -4,7 +4,8 @@
 #   buildvm.sh <arm64|amd64> setup      packages, the Ubuntu 24.04 rootfs and Rust (idempotent); last line
 #                                        "rootfs OK 24.04 <arch>"
 #   buildvm.sh <arm64|amd64> sync       copy this checkout's Rust sources into /build/Histq/src
-#   buildvm.sh <arm64|amd64> core-test  sync, then the root workspace's tests, on the image itself (no GTK)
+#   buildvm.sh <arm64|amd64> core-test  sync, then the root workspace's tests, on the image itself (no GTK), with
+#                                        an old and a new git
 #   buildvm.sh <arm64|amd64> gate       sync, then clippy, tests, release build and library check of linux/;
 #                                        copies the programs to $OUT/out/<arch>; last line "gate OK <arch>"
 #   buildvm.sh <arm64|amd64> clean      delete the build output (target/), keep the rootfs, Rust and crates
@@ -32,8 +33,14 @@ ROOT=/build/Histq
 ROOTFS=$ROOT/rootfs
 BUILD_USER=builder
 BASE_VERSION=24.04.5
-# git, perl and ssh-keygen (openssh-client): the tests of core/.
-IMAGE_PACKAGES=(build-essential ca-certificates clang curl git openssh-client perl pkg-config rsync)
+# The oldest git that Histq runs with: the image's own (2.34) has no `worktree list -z`.
+GIT_VERSION=2.36.6
+GIT_SHA256=3a54356dd0a6b23d7d0742952d5c86958ad8f797cbe41bd1952bc83ec429ea94
+# A new one, for the tests of what the old one can't do: `git var` names its config files, a config names hooks.
+NEW_GIT_VERSION=2.54.0
+NEW_GIT_SHA256=f689162364c10de79ef89aa8dbf48731eb057e34edbbd20aca510ce0154681a3
+# git, perl and ssh-keygen (openssh-client): the tests of core/. xz-utils and zlib1g-dev: the gits above.
+IMAGE_PACKAGES=(build-essential ca-certificates clang curl git openssh-client perl pkg-config rsync xz-utils zlib1g-dev)
 # libgcc-13-dev: clang links with the rootfs's own libgcc.
 ROOTFS_PACKAGES=(libgtk-4-dev libadwaita-1-dev libwebkitgtk-6.0-dev libvte-2.91-gtk4-dev libgcc-13-dev)
 
@@ -84,7 +91,7 @@ setup_root() {
   local base="$ROOT/incoming/ubuntu-base-$BASE_VERSION-base-$ARCH.tar.gz" node
   ensure_packages image / "${IMAGE_PACKAGES[@]}"
   install -d -o root -g root "$ROOT"
-  install -d -o "$BUILD_USER" -g "$BUILD_USER" "$ROOT"/{src,target,home,cache,cargo,rustup}
+  install -d -o "$BUILD_USER" -g "$BUILD_USER" "$ROOT"/{src,target,home,cache,cargo,rustup,git,git-new}
   install -d -o root -g root "$ROOT/incoming"
   # Left by the trial of 2026-12-27.
   remove_dir "$ROOT/probe"
@@ -127,6 +134,32 @@ setup_rust() {
   cargo clippy --version
 }
 
+setup_gits() {
+  setup_git "$GIT_VERSION" "$GIT_SHA256" "$ROOT/git"
+  setup_git "$NEW_GIT_VERSION" "$NEW_GIT_SHA256" "$ROOT/git-new"
+}
+
+# setup_git <version> <sha256> <prefix>: without https, which the tests don't use.
+setup_git() {
+  local version="$1" sha256="$2" prefix="$3"
+  local tar="$ROOT/cache/git-$version.tar.xz" src="$ROOT/cache/git-$version"
+  if [[ "$("$prefix/bin/git" --version 2>/dev/null)" == "git version $version" ]]; then
+    echo "git $version: already installed"
+    return
+  fi
+  echo "git $version: building"
+  curl --proto '=https' -fsSL -o "$tar" "https://mirrors.edge.kernel.org/pub/software/scm/git/${tar##*/}"
+  echo "$sha256  $tar" | sha256sum --check --quiet || { rm -f -- "$tar"; fail "wrong sha256: ${tar##*/}"; }
+  remove_dir "$src"
+  tar -xJf "$tar" -C "$ROOT/cache"
+  make -s -C "$src" -j"$(nproc)" prefix="$prefix" \
+    NO_CURL=1 NO_EXPAT=1 NO_GETTEXT=1 NO_OPENSSL=1 NO_PYTHON=1 NO_TCLTK=1 install >"$ROOT/cache/git-build.log" 2>&1 ||
+    { tail -20 "$ROOT/cache/git-build.log"; fail "git $version: the build failed"; }
+  remove_dir "$src"
+  rm -f -- "$tar"
+  "$prefix/bin/git" --version
+}
+
 check_rootfs() {
   local version arch audit
   # shellcheck disable=SC2016  # expanded in the rootfs
@@ -158,10 +191,16 @@ build_env() {
   export CARGO_BUILD_JOBS
 }
 
+# All tests with the oldest git, then those whose answers depend on its version with the new one, also when the first
+# failed.
 test_core() {
+  local cargo_args=(--workspace --locked --no-fail-fast --target-dir "$ROOT/target/core") status=0
   build_env
   cd "$ROOT/src"
-  cargo test --workspace --locked --no-fail-fast --target-dir "$ROOT/target/core"
+  HISTQ_TEST_GIT="$ROOT/git/bin/git" cargo test "${cargo_args[@]}" || status=$?
+  echo "again with git $NEW_GIT_VERSION"
+  HISTQ_TEST_GIT="$ROOT/git-new/bin/git" cargo test "${cargo_args[@]}" --test git_env_cache --test git_env || status=$?
+  return "$status"
 }
 
 # The rootfs is the sysroot. The image can't start the result, so the test programs are only built here.
@@ -240,9 +279,9 @@ clean_target() {
 vm_script() {
   echo 'set -euo pipefail'
   declare -p ARCH MACHINE RUST_TARGET RUST_CHANNEL ROOT ROOTFS BUILD_USER BASE_VERSION BASE_SHA256 \
-    IMAGE_PACKAGES ROOTFS_PACKAGES
-  declare -f fail remove_dir ensure_packages setup_root setup_rust check_rootfs sync_src build_env test_core \
-    build_app in_rootfs test_app release_programs check_libraries clean_target
+    GIT_VERSION GIT_SHA256 NEW_GIT_VERSION NEW_GIT_SHA256 IMAGE_PACKAGES ROOTFS_PACKAGES
+  declare -f fail remove_dir ensure_packages setup_root setup_rust setup_gits setup_git check_rootfs sync_src \
+    build_env test_core build_app in_rootfs test_app release_programs check_libraries clean_target
   echo "$1"
 }
 
@@ -258,15 +297,18 @@ vm_build() {
 do_setup() {
   vm_root setup_root
   vm_build setup_rust
+  vm_build setup_gits
   vm_root check_rootfs
 }
 
-# The tracked and unignored files of the Rust workspaces that exist, without dotenv files.
+# The tracked and unignored files of the Rust workspaces that exist, without dotenv files. The tests of core/ read the
+# fixtures of both apps.
 do_sync() {
   local tar="$OUT/incoming/src-$ARCH.tar" list path
   list="$(mktemp)"
   git -C "$TOP" ls-files -z --cached --others --exclude-standard -- core linux Cargo.toml Cargo.lock \
-    rust-toolchain.toml scripts/make-fixtures.sh ':(exclude,glob)**/*.env' ':(exclude,glob)**/.env.*' |
+    rust-toolchain.toml scripts/make-fixtures.sh windows/tests/Histq.Core.Tests/Fixtures \
+    ':(exclude,glob)**/*.env' ':(exclude,glob)**/.env.*' |
     while IFS= read -r -d '' path; do
       [[ ! -e $TOP/$path && ! -L $TOP/$path ]] || printf '%s\0' "$path"
     done >"$list"

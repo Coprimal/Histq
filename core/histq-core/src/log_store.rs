@@ -19,7 +19,7 @@ use crate::graph::{
     GraphRow, GraphSegment, LaneColoring, Layout, LayoutError, LayoutOptions, RowChunk,
     SyntheticRow,
 };
-use crate::process::{CancelToken, GitCommand, GitError};
+use crate::process::{CancelOnDrop, CancelToken, GitCommand, GitError};
 use crate::read::log::{
     Commit, CommitChunk, LogOrder, LogQuery, chunks_of, merge_by_date, new_commits, parse_log,
     tips, tips_adding,
@@ -791,14 +791,6 @@ impl GraphLayout {
 }
 
 // MARK: - Reading
-
-struct CancelOnDrop<'a>(&'a CancelToken);
-
-impl Drop for CancelOnDrop<'_> {
-    fn drop(&mut self) {
-        self.0.cancel();
-    }
-}
 
 enum Event<E> {
     Chunk(CommitChunk),

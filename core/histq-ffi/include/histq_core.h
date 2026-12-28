@@ -10,9 +10,12 @@
  *                                  5 ms for more to join it
  *                           final: {"exit_code":0,"stderr_tail":""}
  *   {"log.read": ...} and four more read a log or lay it out, and three ask about many commits, see THE LOG
+ *   {"status.read": ...} and eight more read refs, worktrees, file histories, blames and so on, see THE READERS
+ *   {"submodules.list": ...} and three more read submodules, see SUBMODULES in THE READERS
  *   {"search.add_log": ...}         also for hc_call, see THE COMMIT SEARCH
  *   {"lane.wait": {"ticket": 9}}    final: {}, see THE WRITE LANE
  *   {"hostkey.scan": SCAN}          final: {"keys":[HOST_KEY]}, see HOST KEYS
+ *   {"ssh_key.generate": KEYGEN}    final: {"exit_code":0,"stderr_tail":""}, see NEW SSH KEYS
  *   {"git.find": FIND}              final: {"path":"/usr/bin/git","version":[2,39,5]}, see FINDING GIT
  *   {"login_shell.path": {"env": {...}}}    final: {"path":"/usr/bin:/bin"}, see THE LOGIN SHELL
  *
@@ -32,10 +35,11 @@
  *                                              4 GB when left out
  *          "program" and "cwd" must be absolute paths.
  *          "env" is also what keeps a downloaded repository from running its own programs. For a read, send the whole
- *          read environment (GitInvocation builds it: core.fsmonitor=false, core.hooksPath=/dev/null, no external diff,
+ *          read environment ("git_env.build": core.fsmonitor=false, core.hooksPath=/dev/null, no external diff,
  *          no filter or diff driver, no transport): "git.run" and "git.stream" add nothing to it.
- *          For the ops of THE LOG the args come before the verb, for -c options, "stdin" is refused like the options of
- *          "git.run" and "git.stream", and the rest counts for each git that the op runs.
+ *          For the ops of THE LOG, THE READERS and THE GIT ENVIRONMENT the args come before the verb, for -c options,
+ *          "stdin" is refused like the options of "git.run" and "git.stream", and the rest counts for each git that the
+ *          op runs.
  *          Without "stdin" git reads an empty one.
  *
  *   LINES = { u32 length | u8 source: 0 stdout, 1 stderr | u8 1 when cut, else 0 | u16 0 | the line }[...], as many as
@@ -49,26 +53,28 @@
  *           URL with a password. Redact it before it is shown or logged.
  *
  *   FINISHED = {"finished":{"verb":"status","ms":12.3,"folder":"repo","exit_code":0,"signal":null}}
- *           Once for every git that ran, in their order, right before the final event: also after a failure, a cancel
- *           or a timeout, but not with "launch_failed" or for a cancel before the start. "verb" is the first argument
- *           behind git's own options and the only one that is told; "ms" the time from the start to the end; "folder"
- *           the last part of "cwd", "-" for a root; "exit_code" 128 + "signal" when a signal ended git, else "signal"
- *           is null.
+ *           Once for every git that ran, in the order they ended, right before the final event: also after a failure, a
+ *           cancel or a timeout, but not with "launch_failed" or for a cancel before the start. "verb" is the first
+ *           argument behind git's own options and the only one that is told; "ms" the time from the start to the end;
+ *           "folder" the last part of "cwd", "-" for a root; "exit_code" 128 + "signal" when a signal ended git, else
+ *           "signal" is null.
  *
  *   {"git.classify": {"stderr_tail": "...", "stdout_tail": "..."}}            only for hc_call
  *                           reply: {"class":"auth"}, a CLASS, for a git that did not run here
  *
  *   The calls on text (syntax colours, fuzzy ranking, folding) stand further down, at TEXT CALLS, those on tabs,
- *   shortcuts and tab icons at MODEL CALLS, those on the log and its graph at THE LOG and THE GRAPH, and those that find
- *   commits at THE COMMIT SEARCH.
+ *   shortcuts, tab icons and co-authors at MODEL CALLS, those on workspace files at WORKSPACE FILES, those that build
+ *   an "env" at THE GIT ENVIRONMENT, those on the log and its graph at THE LOG and THE GRAPH, those on other output of
+ *   git at THE READERS, and those that find commits at THE COMMIT SEARCH.
  *
  * An unknown key is an error, so a misspelled option cannot go unnoticed.
  *
  * ERRORS. {"kind":"...","fields":{...}}. The kinds: "cancelled", "timeout", "launch_failed" {message},
  * "host_failed" {cause}, "git_failed" {class, exit_code, signal, stderr_tail}, "stdout_too_large" {limit, exit_code},
- * "invalid_message" {line, column} or {field}, "too_large", "no_handle", "no_host", "panic" {at}, those of THE LOG,
- * HOST KEYS and FINDING GIT, and any kind the host itself answers with. The answer to "process_started" is different:
- * "no_host" or the host's own kind is then the cause of a "host_failed".
+ * "invalid_message" {line, column} or {field}, "too_large", "no_handle", "no_host", "panic" {at}, those of
+ * WORKSPACE FILES, THE GIT ENVIRONMENT, THE LOG, HOST KEYS, NEW SSH KEYS and FINDING GIT, and any kind the host itself
+ * answers with.
+ * The answer to "process_started" is different: "no_host" or the host's own kind is then the cause of a "host_failed".
  *
  *   CLASS = "host_key" | "index_lock" | "non_fast_forward" | "conflict" | "auth" | "other"
  *           What git ran into, read from the last 8 KB of both streams. The end of stdout stays in the core.
@@ -85,7 +91,7 @@
  *
  * MEMORY. What the host passes in is read only during the call. What a callback gets is valid only until it returns:
  * copy it. The host frees only what hc_call wrote (hc_free) and the handles it was given (hc_release): versions of a
- * log, graphs, first-parent lines, commit searches, lanes and tickets.
+ * log, graphs, first-parent lines, commit searches, driver caches, lanes and tickets.
  */
 #ifndef HISTQ_CORE_H
 #define HISTQ_CORE_H
@@ -266,6 +272,206 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *
  *   PROBLEM = "unsupported_type" | "unreadable" | {"too_large":{"bytes":600000}}
  *             | {"size_out_of_range":{"width":8,"height":513}}
+ *
+ * AUTHORS.
+ *
+ *   {"authors.agents": {}}
+ *       The emails of AI coding agents. Nothing here ever changes, so ask once.
+ *       reply: {"addresses":{"noreply@anthropic.com":"claude"},
+ *               "github_suffix":"@users.noreply.github.com","github_logins":{"copilot":"copilot"}}
+ *       An address before the suffix is a login, or an account number, "+" and a login. All are in lowercase.
+ *   {"authors.co_authors": {"author_email": "a@b.c", "rules": "canonical" | "ordinal", "max_lines": 100,
+ *                           "max_line_length": 1000}}
+ *       bytes: the message of a commit without its subject, UTF-8
+ *       Those that the "Co-authored-by: Name <email>" lines in its last paragraph name, in their order, each email once
+ *       whatever its case, and never that of the author. "name" is the email for a line without one. "rules": how
+ *       emails compare, as for TEXT CALLS. "max_lines", null for no limit: only the first ones of the paragraph are
+ *       read. "max_line_length", in UTF-16 units, or null: a longer line is skipped.
+ *       reply: {"co_authors":[{"name":"Ada","email":"ada@b.c"}]}
+ */
+
+/*
+ * WORKSPACE FILES (*.histqws), all for hc_call. The core maps the paths in a file to those of this machine and back;
+ * the host reads and writes the file. A file may come from someone else, so nothing in it is trusted.
+ *
+ *   FILE = {"version":1,"windows":[WINDOW],"repos":[REPO],"profiles":[PROFILE]}, the JSON of the file itself, whose
+ *          names are in camel case
+ *   WINDOW = {"id":UUID,"tabGroups":[{"id":UUID,"name":"Docs","color":2}],"tabs":[TAB],
+ *             "closedTabGroups":[{"id":UUID,"name":"Old","color":0,"tabs":[TAB]}]}
+ *   TAB = {"path":"../app","home":"~/git/app","profile":UUID | "none","alias":"App","emoji":"...","icon":"...",
+ *          "pinned":true,"iconColor":2,"archived":true,"group":UUID}, {} for a Welcome tab
+ *   REPO = {"path":"../app","home":"~/git/app","view":VIEW}
+ *   LIVE_WINDOW = a WINDOW whose tabs are {"path":"/git/app",...,"tabGroup":UUID}: one absolute path, and as in
+ *                 session.json the other name for the group
+ *   VIEW and PROFILE are those of the app's own files. In all of them a key without a value is left out, never null.
+ *
+ *   {"workspace.read": {}}     bytes: the whole file
+ *       reply: {"file":FILE,"lossless":true}. "lossless" is false when the file has something that FILE lacks, as a newer
+ *       build may write: never save it then. An id that comes twice is no longer there.
+ *       The errors, which hold nothing else of the file: "undecodable", and "unsupported_version" {version}.
+ *
+ * The other three ask the host about the disk, and never look themselves (but for "macos", see PLACE):
+ *
+ *   {"workspace.resolve": {"file": FILE, "place": PLACE, "answers": ANSWERS}}
+ *       done: {"windows":[LIVE_WINDOW],"views":{"/git/app":VIEW},"missing":["/git/gone"],"carried":{"/git/lost":REPO},
+ *              "originals":{"/git/app":{"path":"../app","home":"~/git/app"}},"repo_order":["/git/app"],
+ *              "profile_order":[UUID]}
+ *       A tab or repo is at its "path" when that is a repository, else at its "home". "missing" are tabs that are at
+ *       neither, "carried" such repos, "originals" the texts of all of them.
+ *   {"workspace.build": {"live": LIVE, "place": PLACE, "answers": ANSWERS}}
+ *       LIVE is what "workspace.resolve" gave, as it is now, without "missing" and with "profiles": [PROFILE].
+ *       done: FILE, where every path with an original keeps its texts
+ *   {"workspace.rebase": {"originals": {...}, "carried": {...}, "missing": [...], "place": PLACE, "answers": ANSWERS}}
+ *       For a file that is saved at a new place, before "workspace.build".
+ *       done: {"originals":{...},"carried":{...}}
+ *
+ *   PLACE = {"file": "/ws/team.histqws", "home": "/Users/me", "rules": "posix" | "macos" | "windows"}, both absolute.
+ *           With "macos" paths compare as Swift's String does, and /private goes where Foundation drops it, which looks
+ *           whether the rest of such a path exists. With "windows" case is ignored, and nothing is ever asked about a UNC
+ *           or device path.
+ *
+ *   The reply is {"done":...} or {"needs":{"is_repository":["/git/app"],"real_path":[...],"link_target":[...]}}, paths
+ *   to look up. Then call again with the same request and ALL answers so far:
+ *   ANSWERS = {"is_repository": {"/git/app": true},
+ *              "real_path": {"/git/app": "/data/app"},              all links followed, null when there is no such file
+ *              "link_target": {"/ws/team.histqws": "../x.histqws"},  as the link holds it, null when it is none
+ *              "is_last": true}
+ *       At first {}, or only the link_target of "file" as PLACE has it, which saves a round when that is its standard
+ *       form (never look one up for a UNC or device path). An answered question never comes again. With "is_last" the
+ *       reply is always "done": what has no answer is then no repository, no file and no link.
+ *       With that link_target a file behind no link takes no round of answers, or one or two when paths have to be looked
+ *       up; each link of the file, up to 16, one more.
+ */
+
+/*
+ * THE GIT ENVIRONMENT: the whole "env" of each git that runs for the user, that of the shell in a terminal, and which
+ * command may carry an account's token.
+ *
+ * SECRETS. A request holds tokens. No reply, error or panic does: a reply names the variables that need one, and the
+ * host puts it there. A host never logs such a request.
+ *
+ * For hc_call. None looks at the disk or runs anything:
+ *
+ *   {"git_env.base": {"inherited": {"PATH": "/usr/bin", ...}, "base_rules": SYSTEM, "path": "/usr/bin:/bin",
+ *                     "home": "/Users/me", "user_folder": "/Users/me", "platform": PLATFORM}}
+ *       What every other environment starts from: PATH, HOME and the few variables that git and its helpers need of
+ *       "inherited", the environment of the app.
+ *       "path": null for the inherited PATH. With "windows" the "git_folder" is added at its end, unless it is there.
+ *       "home": null for USERPROFILE with "windows", and for "user_folder", what the system says, when there is none.
+ *       reply: {"env":{...}}
+ *   {"git_env.build": {"profile": PROFILE, "base": {...}, "access": ACCESS, "credentials": [CREDENTIAL],
+ *                      "platform": PLATFORM}}
+ *       "base" with the profile, or null for the user's own config, and with what "access" needs. The config entries
+ *       come after those of "base". Variables of "base" that carry a credential (HISTQ_GIT_TOKEN*, HISTQ_GIT_USER_*)
+ *       are dropped.
+ *       "credentials" count only for "network" and "background_fetch". Those that could say more in a config key or a
+ *       helper's answer than they are, and a second one for a host, are left out. The URLs are not checked: send only
+ *       what "git_env.network_token" attached, each with the host it gave.
+ *       reply: {"env":{...},"secrets":[{"name":"HISTQ_GIT_TOKEN_0","credential":0,"form":FORM}]}
+ *       The host sets each "name" to what "form" says of the credential at that place in the request. They are not in
+ *       "env": with one left out git gets no token, and fails for a "bearer".
+ *       Error: "ask_pass_missing", without fields, for "network" and "background_fetch" without an "ask_pass".
+ *   {"git_env.terminal": {"profile": PROFILE, "base": {...}, "base_rules": SYSTEM, "language": "en_US.UTF-8",
+ *                         "platform": PLATFORM}}
+ *       For a shell, where git and ssh may prompt. "base" is the whole environment of the app; what belongs to Histq or
+ *       to a git it runs is taken out. "language" is for LANG when it has none, or null to leave it so.
+ *       reply: {"added":{...},"env":{...}}: what the profile adds, nothing without one, and everything together
+ *
+ *   {"git_env.valid_host": {"host": "GHE.example.com:8443"}}
+ *       reply: {"host":"ghe.example.com:8443"}, or null for what is no host name with an optional port
+ *   {"git_env.usable_token": {"token": "..."}}
+ *       reply: {"valid":true}: printable ASCII without spaces and backslashes
+ *   {"git_env.is_token_url": {"url": "https://ghe.example.com/o/r", "host": "ghe.example.com",
+ *                             "allows_username": false}}
+ *       "host" as "git_env.valid_host" gives it. "allows_username" lets https://me@... through, never a password: for
+ *       Bitbucket and Azure DevOps.
+ *       reply: {"valid":true} when git may send the host's token there
+ *   {"git_env.is_lfs_stub": {}}     bytes: a pre-push hook
+ *       reply: {"valid":true} for the one that "git lfs install" writes, never for over 4096 bytes.
+ *       Look at the size of the file before reading it.
+ *   {"read_env.cache": {}}
+ *       reply: {"cache":7}, a handle for "read_env.drivers". It keeps the drivers of 32 folders. One is enough for all
+ *       repositories, and many ops may use it at once.
+ *
+ * For hc_start. The git arguments are the core's own, and all these gits only read config: without a "timeout_ms" each
+ * gets 10 s, and "allowed_exit_codes" does nothing. In the first three "env" is a read environment without drivers; for
+ * the two about remotes that of a write will do as well.
+ *
+ *   {"git_env.read": {"git": GIT}}
+ *       final: {"filter_drivers":["lfs"],"diff_drivers":[]}, for the ACCESS of a read in "cwd". A name can be empty,
+ *       and can come more than once.
+ *       Errors: "filter_driver_not_utf8", "diff_driver_not_utf8". Then nothing can turn that driver off: do not read.
+ *   {"read_env.drivers": {"git": GIT, "cache": 7}}
+ *       The same, but no git runs when nothing changed that the answer for this "cwd", "program" and "env" depends on.
+ *       In doubt it did. GIT has no "args".
+ *   {"git_env.credential_helpers": {"git": GIT}}
+ *       final: {"credential_helpers":[["credential.helper","osxkeychain"],["hook.lint.enabled","false"]]}, for the
+ *       ACCESS of a background fetch: the helpers of the user's own config, then an entry for each hook in any config,
+ *       which turns it off. "core.hooksPath" does not stop those.
+ *       Errors: "credential_helper_not_utf8"; "repo_sets_network_config" {keys}: the repository's own config has these
+ *       http.* or remote.<name>.proxy keys, so do not fetch until the user asks.
+ *   {"git_env.remotes": {"git": GIT}}
+ *       final: {"remotes":["origin"]}
+ *   {"git_env.remote_groups": {"git": GIT}}
+ *       final: {"groups":["all"]}: the names of the remote groups (remotes.<name>) of every config. "git fetch <name>"
+ *       takes the group when a remote has the name too.
+ *   {"git_env.network_token": {"git": GIT, "target": TARGET, "credentials": [CREDENTIAL], "platform": PLATFORM}}
+ *       Whether a command in "cwd" may carry tokens. "env" is the base, from "git_env.base": the op makes the read
+ *       environment itself. For a clone, "cwd" is any folder that is there.
+ *       final: one of
+ *         {"attach":[{"credential":0,"host":"github.com"}]}    send these to "git_env.build", in this order: the
+ *                               credential at that place in the request, with this "host" instead of its own. Only an
+ *                               account of Azure DevOps can have another one, <organization>.visualstudio.com.
+ *         {"no_token":{}}                        no credential is usable
+ *         {"repo_network_config":{"keys":[]}}    the repository's own config has these keys (credential.*, http.*,
+ *                               hook.*, remote.<name>.proxy, url.<base>.insteadof, url.<base>.pushinsteadof), or that
+ *                               of the submodule
+ *         {"remote_group":{"name":"all"}}        a fetch from this remote would fetch a group
+ *         {"other_url":{}}                       a URL is on no credential's host, or there is none
+ *         {"submodule_recursion":{"keys":[]}}    these keys make git go into submodules: never with a token
+ *         {"lookup_failed":{}}                   any doubt, also when a git failed or took too long
+ *       All but "attach" mean no token. A cancelled op ends with "cancelled".
+ *   {"git_env.pre_push": {"git": GIT, "credentials": 1, "platform": PLATFORM, "folder": "/tmp/HistqHooks-1"}}
+ *       The hook of a push with tokens: the only one in its "hooks_path", named "pre-push", and executable. It runs the
+ *       repository's own hook without the tokens, or the commands of git-lfs with them. "env" is the environment of a
+ *       write, which the repository's hook gets back; "credentials" how many "git_env.build" gets for the push.
+ *       "folder": where the op makes a new folder with the script in it, both for the user alone, or null for a host
+ *       that does so itself, as on Windows. The host removes the folder after the push.
+ *       final: {"script":"#!/bin/sh\n..."}
+ *       Error: "write_failed" {message}, also when "folder" is there already.
+ *
+ *   Each may also fail as its gits do, and with "listing_malformed" when git wrote something unexpected.
+ *
+ *   SYSTEM = "mac" | "windows" | "linux", whose variables are kept or taken out
+ *   PROFILE = that of the app's own file, or null
+ *   ACCESS = "write"                                   a user action
+ *            | "clone"                                 one that got no token: a write with "clone_protocols"
+ *            | {"read": {"filter_drivers": ["lfs"], "diff_drivers": []}}     an automatic read, with the drivers that
+ *                                                      the config names there
+ *            | {"network": "fetch"}                    a fetch or a clone with a token
+ *            | {"network": {"push": {"hooks_path": "/tmp/hooks"}}}           a push with a token; no hooks but these
+ *            | {"background_fetch": {"credential_helpers": [["credential.helper","osxkeychain"]]}}     a fetch nobody
+ *                                                      clicked, with what "git_env.credential_helpers" gave
+ *   TARGET = {"fetch": {"remotes": ["origin"]}}        every fetch URL of these remotes
+ *            | {"push": {"remote": "origin"}}          every push URL of this one
+ *            | {"clone": {"url": "https://..."}}       as the user typed it
+ *            | {"submodule": {"path": "libs/a"}}       a fetch or a clone of the submodule with this path in
+ *                                                      .gitmodules, but not of those in it
+ *   CREDENTIAL = {"kind": "github" | "gitlab" | "bitbucketCloud" | "bitbucketDataCenter" | "azureDevOps",
+ *                 "host": "github.com", "username": "me", "token": "..."}
+ *   FORM = "token"
+ *          | "username"    "x-access-token" for github, "x-token-auth" for bitbucketCloud, else its "username"
+ *          | "bearer"      "Authorization: Bearer " and the token
+ *   PLATFORM = {"hooks_off": "/dev/null",        where no hook can be; "NUL" on Windows
+ *               "ssh_program": "ssh",            or a path
+ *               "ask_pass": "/usr/bin/false",    a program that always fails, or null when the host has none
+ *               "unc_rules": RULES,              with "windows" a key on a share or a device is never used
+ *               "path_rules": RULES,             with "windows" a shell gets paths with "/" for "\"
+ *               "ignore_env_case": false,        whether PATH and Path are one variable. The first spelling stays.
+ *               "clone_protocols": null,         a GIT_ALLOW_PROTOCOL, or null
+ *               "root_folder": "/",              an absolute folder that is in no repository
+ *               "git_folder": null}              the folder of the git that runs
+ *       RULES = "posix" | "macos" | "windows". Every key must be there, as must the others here that may be null.
  */
 
 /*
@@ -456,6 +662,164 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  */
 
 /*
+ * THE READERS: what else git tells about a repository. RANGE, COMMITS and PACKED as in THE LOG, GIT as above.
+ *
+ * TEXTS. Every text here is git's own bytes from the repository, which are not always UTF-8: the core changes nothing.
+ * Decode each one by itself and put U+FFFD in place of what is invalid, as String(decoding:as:) and Encoding.UTF8 do.
+ * Only the texts of COMMITS have that done already. Show texts, never trust them. A RANGE that starts at 0 says that
+ * there is no text, which is not the same as an empty one. Ranges can overlap: a short name lies in its full name.
+ *
+ * For hc_start. The git arguments are the core's own. The replies have no JSON, only what is named here:
+ *
+ *   {"status.read": {"git": GIT}}                            final: STATUS, without the changes inside submodules
+ *   {"refs.read": {"git": GIT}}                              final: REFS
+ *       Runs three gits at once. When several fail, the error is always that of the same one. The two that ask for HEAD
+ *       may also end with 1, whatever "allowed_exit_codes" says: that is a detached HEAD, or a branch without a commit.
+ *   {"reflog.read": {"git": GIT}}                            final: REFLOG, that of HEAD, the newest first
+ *   {"stashes.read": {"git": GIT}}                           final: STASHES, the newest first
+ *   {"worktrees.read": {"git": GIT, "refuse": REFUSE}}       final: WORKTREES
+ *   {"commit_stats.read": {"git": GIT, "hashes": ["<hash>"]}}    final: COMMIT_STATS
+ *       What is no hash is left out, as is a commit that the repository does not have. No git runs when none is left.
+ *   {"file_history.pages": {"git": GIT, "path": "src/a.c", "revision": "main", "follow": false, "page": 200,
+ *                           "first_ms": 100}}
+ *       The commits that changed "path", from the root of the worktree and never a pattern, the newest first.
+ *       "revision" is optional, HEAD when left out or null; "follow", false when left out, goes on with the old path
+ *       below a rename.
+ *       items: {"commits":200,"files":[24000,8000]} and COMMITS, without bodies; HISTORY_FILES are at "files", with
+ *       ranges that count from the start of the byte section too
+ *       They come while git still runs: the first one with "page" commits or once "first_ms" have passed, each later
+ *       one when "first_ms" have passed since the one before, and what is left at the end. None is empty, and none has
+ *       more than 8192 commits. A commit goes out when git writes the next one. After a cancel no more come.
+ *       final: {}
+ *   {"blame.lines": {"git": GIT, "path": "src/a.c", "revision": "main"}}
+ *       Where the lines come from, as git finds it, without their text. Without "revision", or with null, the file as it
+ *       is in the worktree.
+ *       items: {"runs":12} and BLAME_RUNS, at most every 100 ms, none of them empty. After a cancel no more come.
+ *       final: {}
+ *   {"blame.read": {"git": GIT, "path": "src/a.c", "revision": "main"}}    final: BLAME, with the text of the lines
+ *       With "revision" these two run a git before that names its commit. One that is no commit is a "git_failed",
+ *       which does not say the revision.
+ *
+ * For hc_call, for output of a git that did not run here, in the bytes. The replies are the same:
+ *
+ *   {"worktrees.parse": {"refuse": REFUSE}}    git worktree list --porcelain -z
+ *   {"commit_stats.parse": {}}                 git log --numstat -z --format=%x1e%H%x1f%P
+ *   {"blame.parse": {}}                        git blame --porcelain, also when it was cut
+ *
+ *   REFUSE = "none" | "posix" | "windows"
+ *            The worktrees that are only counted: by these rules, those whose path is not absolute, or on Windows is a
+ *            network or device path. An entry of a repository can name any path, and to look at a share already tells
+ *            its server who the user is.
+ *
+ * PACKED. Times are Unix seconds. "0 without" says that the number is 0 when there is none.
+ *
+ *   STATUS  = 48 bytes: 0 i64 ahead    8 i64 behind, 0 without
+ *                      16 RANGE commit, none on a branch without one    24 RANGE branch, none for a detached HEAD
+ *                      32 RANGE upstream, such as origin/main
+ *                      40 u32 flags: 1 "ahead" is known, 2 "behind" is known    44 u32 entry count
+ *             { 32 bytes: 0 i64 similarity of a rename or copy in percent, 0 without
+ *                         8 RANGE path    16 RANGE path before a rename or copy
+ *                        24 u8 kind: 0 ordinary, 1 renamed, 2 copied, 3 unmerged, 4 untracked, 5 ignored
+ *                        25 u8 index    26 u8 worktree: git's letter for the change, one of MTADRCU, or "."    27 u8 0
+ *                        28 u32 flags: 1 submodule, 2 "similarity" is known }[entry count]
+ *             the texts. The entries are in git's order.
+ *   REFS    = 32 bytes: 0 u32 local count    4 u32 remote count    8 u32 tag count
+ *                      12 u32 HEAD: 0 on a branch, 1 detached, 2 on a branch without a commit
+ *                      16 RANGE short name of HEAD's branch, none when detached    24 RANGE HEAD's commit, none for 2
+ *             { 64 bytes: 0 i64 ahead    8 i64 behind    16 i64 committer time of its commit, 0 without
+ *                        24 RANGE full name    32 RANGE short name    40 RANGE commit    48 RANGE upstream, short
+ *                        56 u32 flags: 1 the time is known, 2 the upstream is gone, 4 HEAD is on it
+ *                        60 u32 0 }[local count]
+ *             { 48 bytes: 0 i64 committer time, 0 without    8 RANGE full name    16 RANGE short name
+ *                        24 RANGE remote, the short name up to its first "/"    32 RANGE commit
+ *                        40 u32 flags: 1 the time is known    44 u32 0 }[remote count]
+ *             { 36 bytes: 0 RANGE full name    8 RANGE short name    16 RANGE target, the tag object of an annotated tag
+ *                        24 RANGE commit, none for the tag of a tree or a blob    32 u32 1 when annotated }[tag count]
+ *             the texts. Each list is in the order of the full names, and a remote's HEAD is left out.
+ *   REFLOG  = u32 count | u32 0
+ *             { 40 bytes: 0 i64 time    8 i64 n of HEAD@{n}    16 RANGE hash, where HEAD went
+ *                        24 RANGE action, such as "commit (amend)", empty without one    32 RANGE message }[count]
+ *             the texts
+ *   STASHES = u32 count | u32 0
+ *             { 40 bytes: 0 i64 time    8 RANGE hash    16 RANGE base, the commit it was made on    24 RANGE message
+ *                        32 RANGE other parents, count RANGEs of a hash each: the index, the untracked files }[count]
+ *             The place in the list is n of stash@{n}. Behind it the RANGEs of the other parents, then the texts.
+ *   WORKTREES = u32 count | u32 refused count
+ *             { 44 bytes: 0 RANGE path, as git writes it: C:/Users/... on Windows
+ *                         8 RANGE commit, none in a bare repository and on a branch without one
+ *                        16 RANGE full name of the branch, none for a detached HEAD
+ *                        24 RANGE why it is locked, empty without a reason, none when it is not locked
+ *                        32 RANGE why git could prune it, none when it could not
+ *                        40 u32 flags: 1 detached, 2 bare, 4 the main one }[count]
+ *             the texts. Git lists the main one first; when that is refused, no other one takes its place.
+ *   COMMIT_STATS = u32 commit count | u32 file count
+ *             { 20 bytes: 0 RANGE hash    8 RANGE files, count of the records below
+ *                        16 u32 1 for a merge, which has no files }[commit count]
+ *             { 40 bytes: 0 i64 lines added    8 i64 lines deleted, 0 without
+ *                        16 RANGE path    24 RANGE path before a rename
+ *                        32 u32 flags: 1 "added" is not known, 2 "deleted" is not known, both for a binary file
+ *                        36 u32 0 }[file count]
+ *             the texts. Of two commits with one hash the last one counts.
+ *   HISTORY_FILES = { 20 bytes: 0 RANGE path    8 RANGE path before a rename or copy
+ *                              16 u32 git's letter, one of AMDRCT, 0 when git lists no file, as for a merge }[...]
+ *             the texts. One for each of the COMMITS before them, in their order.
+ *   BLAME_COMMIT = 32 bytes: 0 i64 author time    8 RANGE hash, all zeros for lines that are in no commit yet
+ *                           16 RANGE author name    24 RANGE summary
+ *   BLAME_RUNS = u32 commit count | u32 run count | BLAME_COMMIT[commit count]
+ *             { 16 bytes: 0 u32 line in the file    4 u32 line in the commit    8 u32 line count
+ *                        12 u32 commit: its place among those of all items so far, from 0 on }[run count]
+ *             the texts. A run is neighbouring lines from one commit, and lines count from 1. The runs are in no order,
+ *             and a commit comes only in the item with its first run. The lines may be more than the host's own file
+ *             has: it can change meanwhile.
+ *   BLAME   = u32 commit count | u32 line count | BLAME_COMMIT[commit count]
+ *             { 20 bytes: 0 u32 line in the file    4 u32 line in the commit    8 u32 commit, its place here
+ *                        12 RANGE text without its line feed }[line count]
+ *             the texts. No line number of a blame, up to the end of a run, is over 2^31 - 1.
+ *
+ * SUBMODULES, for hc_start. Unlike the others these reply with JSON, where U+FFFD stands for what is not UTF-8. The
+ * "env" of the GIT is the base, from "git_env.base": the ops make the read environment of each checkout themselves.
+ * "platform" is a PLATFORM of THE GIT ENVIRONMENT, and by its "path_rules" no path from the repository leads out of the
+ * worktree or into a .git. "links" says what happens to links between the worktree and a checkout: "inside" follows
+ * them when the checkout is still in the worktree, "refuse" reads no checkout below one, also a junction, nor one that
+ * is a link or whose .git is one. A checkout without a .git of its own is none, nor is one whose repository has another
+ * work tree or none (core.worktree, core.bare). By the "path_rules" "windows" the folders that its .git, "commondir"
+ * and core.worktree name must be on a drive of this computer, or on the drive or share of the checkout itself: a
+ * checkout that leads elsewhere is none, and that place is not touched. There a checkout whose .git is a link is none,
+ * also with "inside".
+ *
+ *   {"submodules.list": {"git": GIT, "platform": PLATFORM, "links": "inside" | "refuse"}}
+ *       Those that both .gitmodules and the index of the worktree "cwd" have, each before those in it, in the order of
+ *       the index. Without a .gitmodules no git runs. One whose commit is in conflict is left out.
+ *       final: {"submodules":[{"name":"a","path":"libs/a","url":"https://...","branch":null,"recorded":"<hash>",
+ *               "state":"checked_out","head":"<hash>","head_branch":"main","changes":0}]}
+ *       "path" is from the root of "cwd" also for a nested one, "url" and "branch" are those of .gitmodules or null,
+ *       and "recorded" is what the index has. "state" is "checked_out", "not_checked_out", or "not_initialized" when
+ *       the config has no URL for it. "head", "head_branch" (null also when detached) and "changes", the entries of its
+ *       status, are those of the checkout. One that git cannot read is not checked out, nor is one whose status is over
+ *       512 MB. A "timeout" ends the op, as do the errors of "git_env.read" about a driver. At most 10000 come, and
+ *       nothing below 16 levels.
+ *   {"submodules.recorded": {"git": GIT, "platform": PLATFORM, "revision": "HEAD~1"}}
+ *       final: {"recorded":{"libs/a":"<hash>"}}, the commit that "revision" has for each path of .gitmodules
+ *   {"submodules.change": {"git": GIT, "platform": PLATFORM, "links": ..., "from": "<hash>", "to": "<hash>",
+ *                          "limit": 50}}
+ *       The commits between two pointers of the checkout "cwd". "from" is null for a new submodule.
+ *       final: {"change":{"ahead":1,"behind":0,"commits":[SUBMODULE_COMMIT]}}, at most "limit" of them, the newest
+ *       first; or {"change":null} when one is no full hash, or "cwd" is no checkout or lacks one of them
+ *   {"submodules.commits": {"git": GIT, "platform": PLATFORM, "links": ..., "hashes": ["<hash>"]}}
+ *       final: {"commits":[SUBMODULE_COMMIT]}, in the order of "hashes" and without refs. A commit that the checkout
+ *       lacks is left out. Empty when one is no full hash, or "cwd" is no checkout.
+ *
+ *   SUBMODULE_COMMIT = {"hash":"<hash>","subject":"...","author":"Ada","time":1700000000,
+ *                       "refs":["HEAD -> main","tag: v1"],"is_new":true}
+ *           "is_new" is false for a commit that the pointer went back past.
+ *
+ *   For hc_call: {"submodules.is_checkout": {"folder": "/repo/libs/a", "parent": "/repo", "links": ...,
+ *                                            "path_rules": RULES}}    reply: {"is_checkout":true}
+ *       Whether the ops would let git read "folder" as the checkout of a submodule of "parent". It looks at the disk
+ *       and runs no git, so it does not tell a .git that is no repository, nor one with another work tree.
+ */
+
+/*
  * THE COMMIT SEARCH finds the commits of a log by message or hash. All for hc_call, "search.add_log" also for hc_start.
  * It keeps its own copy of the messages, so the log can be released.
  *
@@ -529,6 +893,32 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  * The errors, none with fields: "invalid_host", "invalid_port", "no_keys", and "key_changed" when known_hosts has
  * another key of the same type for the host. A line that is no key of the host is an "invalid_message" with the field
  * "lines".
+ */
+
+/*
+ * NEW SSH KEYS.
+ *
+ *   KEYGEN = {"program": "/usr/bin/ssh-keygen",    an absolute path; null, or left out, when the host has none
+ *             "env": {...}, "stop_mode": "kill_tree",        as in GIT
+ *             "path": "/Users/me/.ssh/id_work",    of the private key, absolute. The public one is next to it, with
+ *                                                  ".pub" at the end.
+ *             "path_rules": "posix" | "macos" | "windows",   with "windows" no path on a share or a device
+ *             "comment": "me@example.com",         can be empty
+ *             "refuse_link_folder": true}          the folder of the key must not be a link
+ *
+ *   {"ssh_key.generate": KEYGEN}        for hc_start
+ *       Makes an ed25519 key without a passphrase, and its folder, for the user alone, when there is none. Takes at
+ *       most 30 s. Nothing that is there is replaced or written through.
+ *       final: {"exit_code":0,"stderr_tail":""}. There is a key only with 0; it may also be 1 and 255. The host then
+ *       makes the private key readable for the user alone, where ssh-keygen does not, before it reads the public one.
+ *
+ *   The errors, in the order of the checks, beside those of a program that runs:
+ *     "invalid_comment"          starts with "-" or has a control character
+ *     "invalid_path"             also when the name starts with "-" or is empty, or something has a control character
+ *     "key_exists" {path}        of the private or the public key: something is there, be it a link to nothing
+ *     "program_missing"
+ *     "link_folder"
+ *     "disk_failed" {message}    the system does not say what is there, or cannot make the folder
  */
 
 /*
@@ -619,12 +1009,14 @@ void hc_cancel(uint64_t op);
  *   {"log_layout":{}}                  What the graph shows besides the commits. Answer with a LAYOUT. After a failure
  *                                      the op stops its git and fails with that error.
  *
- * An op can ask both at the same time, on two threads.
+ * An op can ask several at the same time, each on a thread of its own: a log read both, and "refs.read" up to three
+ * "process_started", one for each git.
  *
  * Answer every request with hc_host_reply, from this callback or later from any thread. When the op is cancelled it no
  * longer waits. Its final event then says that the host can drop what it still does for the op. Nothing else ends the
  * wait: "timeout_ms" cannot fire during "process_started", though the time counts, so a late answer can end in
- * "timeout"; and when git fails during "log_layout", the op's error comes only after the answer. */
+ * "timeout"; and when a git fails during "log_layout" or the "process_started" of another one, the op's error comes only
+ * after the answer. */
 typedef void (*hc_host_callback)(void *HC_NULLABLE context, uint64_t request, uint64_t op,
                                  void *HC_NULLABLE op_context, const hc_message *message);
 

@@ -89,7 +89,7 @@ impl Turn {
             .unwrap_or_else(PoisonError::into_inner);
         let position = self.0.position(&queue);
         drop(queue);
-        cancel.detach();
+        cancel.detach(&self.0);
         if cancel.is_cancelled() {
             return Err(NoTurn::Cancelled);
         }

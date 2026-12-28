@@ -411,14 +411,20 @@ pub(crate) struct Packer {
 impl Packer {
     /// `size` is that of everything.
     pub fn new(texts_at: usize, size: usize) -> Result<Self, Error> {
-        // So every place fits.
-        u32::try_from(size).map_err(|_| too_large())?;
-        let mut bytes = Vec::with_capacity(size);
-        bytes.resize(texts_at, 0);
-        Ok(Self { bytes, at: 0 })
+        Self::behind(Vec::new(), texts_at, size - texts_at)
     }
 
-    fn put(&mut self, record: &[u8]) {
+    /// Goes on behind `bytes`, with as many bytes of records and of texts.
+    pub fn behind(mut bytes: Vec<u8>, records: usize, texts: usize) -> Result<Self, Error> {
+        let at = bytes.len();
+        // So every place fits.
+        u32::try_from(at + records + texts).map_err(|_| too_large())?;
+        bytes.reserve_exact(records + texts);
+        bytes.resize(at + records, 0);
+        Ok(Self { bytes, at })
+    }
+
+    pub fn put(&mut self, record: &[u8]) {
         self.bytes[self.at..][..record.len()].copy_from_slice(record);
         self.at += record.len();
     }
@@ -430,16 +436,17 @@ impl Packer {
     }
 
     /// The range of a text of `count` elements that is added next.
-    fn range(&mut self, count: usize) {
+    pub fn range(&mut self, count: usize) {
         self.numbers([self.bytes.len() as u32, count as u32]);
     }
 
-    pub fn text(&mut self, text: &str) {
+    pub fn text(&mut self, text: impl AsRef<[u8]>) {
+        let text = text.as_ref();
         self.range(text.len());
-        self.bytes.extend_from_slice(text.as_bytes());
+        self.bytes.extend_from_slice(text);
     }
 
-    fn hex(&mut self, hash: &Oid) {
+    pub fn hex(&mut self, hash: &Oid) {
         let digit = |half: u8| b"0123456789abcdef"[usize::from(half)];
         let bytes = hash.as_bytes().iter();
         self.bytes
@@ -457,7 +464,7 @@ fn commits_of(chunk: &CommitChunk, rows: Rows<usize>) -> impl Iterator<Item = Co
 
 /// `COMMITS` with these rows of each chunk. The hashes go as hex, because the hosts' commits hold strings of it, and a
 /// name goes once for all commits of a chunk.
-fn pack_commits(parts: &[(&CommitChunk, Rows<usize>)]) -> Result<Vec<u8>, Error> {
+pub(crate) fn pack_commits(parts: &[(&CommitChunk, Rows<usize>)]) -> Result<Vec<u8>, Error> {
     const UNUSED: u32 = u32::MAX;
     let mut names = Vec::new();
     // For each part, where the names of its chunk are in `names`.

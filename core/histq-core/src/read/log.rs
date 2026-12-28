@@ -8,14 +8,15 @@ use unicode_segmentation::GraphemeCursor;
 use crate::base::ids::Oid;
 use crate::graph::reach::History;
 use crate::process::{CancelToken, GitCommand, GitError, Source};
+use crate::read::parse;
 
 /// The most commits in a chunk. Also keeps its name ids (at most four per commit) within a `u16`.
 pub const CHUNK_ROWS: usize = 8192;
 /// A chunk with this much text ends early, so its `u32` offsets cannot overflow with a record of `MAX_RECORD` on top
 /// (which grows to three times its size when every byte is invalid UTF-8).
-const CHUNK_TEXT_BYTES: usize = 64 << 20;
+pub(super) const CHUNK_TEXT_BYTES: usize = 64 << 20;
 /// A longer record is no commit to show; it is dropped.
-const MAX_RECORD: usize = 1 << 30;
+pub(super) const MAX_RECORD: usize = 1 << 30;
 
 /// The order of the log's commits; both list every commit above its parents.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -273,7 +274,7 @@ impl CommitChunk {
 
     /// Adds the commit of a record; a record without a hash, parents and both dates is none. The body takes everything
     /// after the ninth separator, so a stray one in a name, email or subject only misplaces text.
-    fn push(&mut self, record: &[u8], names: &mut NameIds) {
+    pub(super) fn push(&mut self, record: &[u8], names: &mut NameIds) {
         if record.len() > MAX_RECORD {
             return;
         }
@@ -287,8 +288,8 @@ impl CommitChunk {
         };
         let (Some(hash), Some(author_time), Some(committer_time)) = (
             Oid::from_hex(hash.as_bytes()),
-            parse_time(author_time),
-            parse_time(committer_time),
+            parse::time(author_time.as_bytes()),
+            parse::time(committer_time.as_bytes()),
         ) else {
             return;
         };
@@ -364,7 +365,7 @@ impl CommitChunk {
         id
     }
 
-    fn is_full(&self, rows: usize, text_bytes: usize) -> bool {
+    pub(super) fn is_full(&self, rows: usize, text_bytes: usize) -> bool {
         self.len() >= rows || self.text_bytes() > text_bytes
     }
 
@@ -386,19 +387,7 @@ impl CommitChunk {
 }
 
 /// The ids of a chunk's names while it is filled.
-type NameIds = HashMap<Box<str>, u16>;
-
-/// A Unix time as git prints it. One that does not fit is cut to the range, never an error.
-fn parse_time(text: &str) -> Option<i64> {
-    let (sign, digits) = match text.strip_prefix('-') {
-        Some(digits) => (-1, digits),
-        None => (1, text),
-    };
-    if digits.is_empty() || !digits.bytes().all(|digit| digit.is_ascii_digit()) {
-        return None;
-    }
-    Some(sign * digits.parse().unwrap_or(i64::MAX))
-}
+pub(super) type NameIds = HashMap<Box<str>, u16>;
 
 /// Without the final newlines, up to a CRLF: Swift, whose rule this is, reads that as one character.
 fn trim_body(mut body: &str) -> &str {

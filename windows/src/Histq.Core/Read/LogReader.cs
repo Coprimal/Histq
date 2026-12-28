@@ -4,7 +4,7 @@
 // this makes `Commit`s of the result.
 //
 // Also holds `ReadParsing`, the Swift-compatible splitting and number parsing every reader shares (Swift's `split`
-// omits empty pieces unless told not to, and its empty pieces do not count toward `maxSplits`).
+// omits empty pieces unless told not to).
 using System.Buffers;
 using System.Globalization;
 using System.Runtime.CompilerServices;
@@ -559,27 +559,15 @@ internal static class ReadParsing
     private static readonly long MaxTicks = (DateTimeOffset.MaxValue - DateTimeOffset.UnixEpoch).Ticks;
 
     /// <summary>
-    /// Swift's <c>split(separator:maxSplits:omittingEmptySubsequences:)</c>: the ranges of the pieces of
+    /// Swift's <c>split(separator:omittingEmptySubsequences:)</c>: the ranges of the pieces of
     /// <paramref name="source"/> between <paramref name="separator"/>s. With <paramref name="omitEmpty"/> (Swift's
-    /// default) empty pieces are dropped and do not count toward <paramref name="maxSplits"/>; after
-    /// <paramref name="maxSplits"/> splits the rest is the last piece, as it is (separators at its start included).
+    /// default) empty pieces are dropped.
     /// </summary>
-    internal static List<Range> Split<T>(
-        ReadOnlySpan<T> source, T separator, int maxSplits = int.MaxValue, bool omitEmpty = true)
+    internal static List<Range> Split<T>(ReadOnlySpan<T> source, T separator, bool omitEmpty = true)
         where T : IEquatable<T>
     {
         var result = new List<Range>();
         var start = 0;
-        if (maxSplits == 0 || source.IsEmpty)
-        {
-            if (!(omitEmpty && source.IsEmpty))
-            {
-                result.Add(0..source.Length);
-            }
-
-            return result;
-        }
-
         for (var end = 0; end < source.Length; end++)
         {
             if (!source[end].Equals(separator))
@@ -587,17 +575,12 @@ internal static class ReadParsing
                 continue;
             }
 
-            var appended = !(omitEmpty && start == end);
-            if (appended)
+            if (!(omitEmpty && start == end))
             {
                 result.Add(start..end);
             }
 
             start = end + 1;
-            if (appended && result.Count == maxSplits)
-            {
-                break;
-            }
         }
 
         if (start != source.Length || !omitEmpty)
@@ -630,10 +613,6 @@ internal static class ReadParsing
         return count;
     }
 
-    /// <summary>Swift's <c>Split</c> on a string, the pieces as strings.</summary>
-    internal static List<string> SplitText(string source, char separator, int maxSplits = int.MaxValue, bool omitEmpty = true) =>
-        Split(source.AsSpan(), separator, maxSplits, omitEmpty).Select(range => source[range]).ToList();
-
     /// <summary>
     /// A number of seconds as git prints it (Swift's <c>TimeInterval(_:)</c> for decimal input: an optional sign, digits,
     /// a decimal point and an exponent, no spaces); null when it is no finite number.
@@ -657,8 +636,4 @@ internal static class ReadParsing
 
         return ticks >= MaxTicks ? DateTimeOffset.MaxValue : DateTimeOffset.UnixEpoch.AddTicks((long)ticks);
     }
-
-    /// <summary>Swift's <c>Int(_:)</c>: an optional sign and decimal digits, nothing else; null otherwise.</summary>
-    internal static int? Integer(ReadOnlySpan<char> text) =>
-        int.TryParse(text, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var value) ? value : null;
 }

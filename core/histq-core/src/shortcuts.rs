@@ -203,7 +203,7 @@ fn is_same_text(one: &str, other: &str, rules: TextRules) -> bool {
     one == other || normalized(one, rules) == normalized(other, rules)
 }
 
-fn lowercase(text: &str, rules: TextRules) -> String {
+pub(crate) fn lowercase(text: &str, rules: TextRules) -> String {
     let mut lowercase = String::with_capacity(text.len());
     text.chars()
         .for_each(|one| add_lowercase(one, &mut lowercase, rules));

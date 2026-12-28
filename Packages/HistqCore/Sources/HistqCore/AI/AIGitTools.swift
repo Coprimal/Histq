@@ -426,7 +426,7 @@ public enum AIGitTools {
         _ commit: String, path: String, range: ClosedRange<Int>, git: Git
     ) async throws -> (String, String) {
         let lines = "-L\(range.lowerBound)," + (range.upperBound == maxLineNumber ? "" : "\(range.upperBound)")
-        // No `--end-of-options`: blame then reads `--` as a path (see `BlameReader.blameArguments`); `commit` is an id.
+        // No `--end-of-options`: blame then reads `--` as a path (see the core's `blame_arguments`); `commit` is an id.
         let args = ["--literal-pathspecs", "blame", "--porcelain", "--no-textconv", "--no-color-lines",
                     "--no-color-by-age", lines, commit, "--", path]
         var raw = Data()

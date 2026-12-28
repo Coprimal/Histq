@@ -1,5 +1,5 @@
-//! The calls on tabs, shortcuts and icons, byte for byte as `histq_core.h` describes them: Swift and C# write and read
-//! these by hand.
+//! The calls on tabs, shortcuts, icons and authors, byte for byte as `histq_core.h` describes them: Swift and C# write
+//! and read these by hand.
 
 use std::slice;
 
@@ -210,6 +210,29 @@ fn the_shortcut_and_icon_messages_keep_their_shape() {
         let answer = call(r#"{"icons.sniff":{}}"#, &file);
         assert_eq!(answer, (0, reply.into(), Vec::new()));
     }
+}
+
+#[test]
+fn the_author_messages_keep_their_shape() {
+    let (status, agents, _) = call(r#"{"authors.agents":{}}"#, b"");
+    assert_eq!(status, 0);
+    for part in [
+        r#"{"addresses":{"aider@aider.chat":"aider""#,
+        r#""github_suffix":"@users.noreply.github.com""#,
+        r#""github_logins":{"chatgpt-codex-connector[bot]":"codex""#,
+    ] {
+        assert!(agents.contains(part), "{agents}");
+    }
+
+    let request = r#"{"authors.co_authors":{"author_email":"me@x","rules":"ordinal",
+        "max_lines":null,"max_line_length":null}}"#;
+    let body = "Co-authored-by: A \"B\" <a@x>\nCo-authored-by: <b@x>\nCo-authored-by: <me@x>";
+    let reply = r#"{"co_authors":[{"name":"A \"B\"","email":"a@x"},{"name":"b@x","email":"b@x"}]}"#;
+    assert_eq!(
+        call(request, body.as_bytes()),
+        (0, reply.into(), Vec::new())
+    );
+    assert_eq!(call(request, b"\xff").0, 1);
 }
 
 #[test]

@@ -366,8 +366,8 @@ enum FailureHints {
         if let withheld = failure.error as? NetworkTokenWithheld {
             switch withheld.reason {
             case .repoNetworkConfig(let keys):
-                return Hint(text: "This repository sets its own network settings (\(keys.joined(separator: ", "))), "
-                    + "so Histq did not send your account token. Remove them from its config, or sign in with a "
+                return Hint(text: "This repository's config has settings that could expose your account token "
+                    + "(\(keys.joined(separator: ", "))), so Histq did not send it. Remove them, or sign in with a "
                     + "credential helper of your own.")
             case .submoduleRecursion(let keys):
                 return Hint(text: "Submodule recursion is on (\(keys.joined(separator: ", "))), so Histq did not send "

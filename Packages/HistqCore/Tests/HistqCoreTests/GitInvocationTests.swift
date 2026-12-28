@@ -90,13 +90,16 @@ struct GitInvocationTests {
         }
     }
 
-    @Test("an SSH key path with a space and a single quote reaches ssh as one -i argument")
-    func sshKeyPathIsOneArgument() async throws {
+    // In the second one each `'` is one Character with the mark behind it, but the shell sees the `'`.
+    @Test(
+        "an SSH key path with a space and a single quote reaches ssh as one -i argument",
+        arguments: ["my key's dir", "a'\u{301}; printf injected; '\u{301}"])
+    func sshKeyPathIsOneArgument(folder: String) async throws {
         let sandbox = try await Sandbox()
         defer { sandbox.remove() }
         let fakeBin = sandbox.root.appending(path: "fakebin")
         try Fixtures.writeScript(#"printf '%s\0' "$@""#, to: fakeBin.appending(path: "ssh"))
-        let keyPath = sandbox.root.appending(path: "my key's dir/id_ed25519").path
+        let keyPath = sandbox.root.path + "/\(folder)/id_ed25519"
         var profile = Self.profile
         profile.ssh = .keyFile(path: keyPath)
         let env = GitInvocation.environment(profile: profile, base: sandbox.base)
@@ -155,6 +158,37 @@ struct GitInvocationTests {
             try Data("* filter=\(driver)\n".utf8).write(to: repo.appending(path: ".git/info/attributes"))
             try Sandbox.makeStatDirty(repo.appending(path: "tracked.txt"))
             return Built(repo: repo)
+        }
+    }
+
+    @Test("a filter driver without a name, which `* filter=` uses, does not run during a read")
+    func namelessFilterDriverDoesNotRun() async throws {
+        let build: @Sendable (Sandbox) async throws -> Built = { sandbox in
+            let repo = try await sandbox.makeRepo("repo")
+            try await sandbox.git(["config", "filter..clean", sandbox.evil.path], in: repo)
+            try await sandbox.git(["config", "filter..smudge", sandbox.evil.path], in: repo)
+            try Data("* filter=\n".utf8).write(to: repo.appending(path: ".git/info/attributes"))
+            try Sandbox.makeStatDirty(repo.appending(path: "tracked.txt"))
+            return Built(repo: repo)
+        }
+        try await expectReadsRunNothing(
+            controls: [{ _ in ["status"] }, { _ in ["diff"] }],
+            reads: [{ _ in Self.statusRead }, { _ in Self.wipDiffRead }], build: build)
+
+        let sandbox = try await Sandbox()
+        defer { sandbox.remove() }
+        let repo = try await build(sandbox).repo
+        for cache in [nil, ReadEnvironmentCache()] {
+            let env = try await GitInvocation.readEnvironment(
+                profile: Self.profile, base: sandbox.base, runner: sandbox.runner, cwd: repo, cache: cache)
+            // Once for each of the two keys.
+            #expect(Set(Self.configEntries(env).filter { $0.hasPrefix("filter.") }) == [
+                "filter..clean=", "filter..smudge=", "filter..process=", "filter..required=false",
+            ])
+            for read in [["status"], ["diff", "--no-ext-diff"]] {
+                _ = try await sandbox.runner.run(read, cwd: repo, env: env, timeout: .seconds(30))
+                #expect(!sandbox.markerExists, "`git \(read[0])` ran the marker")
+            }
         }
     }
 
@@ -402,7 +436,9 @@ struct GitInvocationTests {
         let processes = try counted.count()
         #expect(processes > 0)
         #expect(try await read() == filled, "a hit returns the same environment")
-        #expect(try counted.count() == processes, "a hit runs no git process")
+        // The branch can hang on files that nothing watches, so its condition is listed every time.
+        let isHit = try counted.count() == processes
+        #expect(isHit == (origin != .onBranchInclude), "a hit runs no git process")
 
         switch origin {
         case .repoConfig:
@@ -581,6 +617,12 @@ struct GitInvocationTests {
         env.keys.contains { $0.hasPrefix("HISTQ_GIT_TOKEN") || $0.hasPrefix("HISTQ_GIT_USER_") }
     }
 
+    /// The credential helper that git gets for the credential number `n`.
+    static func tokenHelper(_ n: Int) -> String {
+        #"!f() { test "$1" = get && printf 'username=%s\npassword=%s\n' "#
+            + "\"$HISTQ_GIT_USER_\(n)\" \"$HISTQ_GIT_TOKEN_\(n)\"; }; f"
+    }
+
     /// The command-scope config entries of `env`, in order, as `key=value`.
     static func configEntries(_ env: [String: String]) -> [String] {
         (0..<(Int(env["GIT_CONFIG_COUNT"] ?? "") ?? 0)).map {
@@ -636,8 +678,9 @@ struct GitInvocationTests {
         #expect(username == "x-access-token")
         #expect(!staleKept)
         #expect(!staleWrite)
+        #expect(networkEntries.contains("fetch.bundleURI="))
         #expect(networkEntries.suffix(2) == [
-            "\(Self.tokenHelperKey)=", "\(Self.tokenHelperKey)=\(GitInvocation.tokenHelper(0))",
+            "\(Self.tokenHelperKey)=", "\(Self.tokenHelperKey)=\(Self.tokenHelper(0))",
         ])
         let networkKeys = try await sandbox.runner.run(
             ["config", "--name-only", "--get-regexp", "^credential\\."], cwd: repo, env: network).text
@@ -847,8 +890,9 @@ struct GitInvocationTests {
         let reset = try #require(entries.lastIndex(of: "credential.helper="))
         let replayed = try #require(entries.lastIndex(of: "credential.helper=\(userHelper)"))
         #expect(reset < replayed)
+        #expect(entries.contains("fetch.bundleURI="))
         #expect(entries.suffix(2) == [
-            "\(Self.tokenHelperKey)=", "\(Self.tokenHelperKey)=\(GitInvocation.tokenHelper(0))",
+            "\(Self.tokenHelperKey)=", "\(Self.tokenHelperKey)=\(Self.tokenHelper(0))",
         ])
         let carries = env["HISTQ_GIT_TOKEN_0"] == Self.token
         #expect(carries, "the background fetch does not carry the token")
@@ -925,6 +969,15 @@ struct GitInvocationTests {
             #expect(!sandbox.markerExists, "`git \(args.joined(separator: " "))` ran the marker")
             #expect(try Sandbox.modificationDate(index) == indexDate, "`git \(args.joined(separator: " "))` wrote the index")
         }
+        // The app's own reads: the core builds their arguments, `reads` only has copies.
+        do {
+            _ = try await StatusReader.read(runner: sandbox.runner, cwd: built.repo, env: env)
+        } catch where readsMayFail {}
+        do {
+            _ = try await RefReader.read(runner: sandbox.runner, cwd: built.repo, env: env)
+        } catch where readsMayFail {}
+        #expect(!sandbox.markerExists, "a reader ran the marker")
+        #expect(try Sandbox.modificationDate(index) == indexDate, "a reader wrote the index")
     }
 }
 

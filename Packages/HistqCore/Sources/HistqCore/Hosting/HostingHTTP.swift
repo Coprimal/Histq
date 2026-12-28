@@ -212,23 +212,19 @@ public enum HostingHTTP {
     /// with an optional `:port`; nil otherwise. The strict set keeps it safe in a URL and in a git config key
     /// (`credential.https://<host>.helper`), where `*` would be a wildcard and `/` or `@` would change the URL.
     public static func validatedHost(_ host: String) -> String? {
-        let parts = host.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
-        let name = parts[0]
-        let nameOK = !name.isEmpty && name.utf8.count <= 253 && !name.hasPrefix(".") && !name.hasPrefix("-")
-            && name.unicodeScalars.allSatisfy { $0.isASCII && (CharacterSet.alphanumerics.contains($0) || "._-".unicodeScalars.contains($0)) }
-        guard nameOK else { return nil }
-        if parts.count == 2 {
-            guard parts[1].allSatisfy({ $0.isASCII && $0.isNumber }), let port = Int(parts[1]), (1...65535).contains(port) else {
-                return nil
-            }
+        struct Reply: Decodable { let host: String? }
+        return RustCore.must {
+            try RustCore.call(CoreMessage("git_env.valid_host", ["host": host])) { try $0.decode(Reply.self).host }
         }
-        return host.lowercased()
     }
 
     /// Printable ASCII without spaces or backslashes: a newline would end the HTTP header (or a credential helper's
     /// line), and an `echo` that expands backslashes could print `\n` as one. GitHub tokens have neither.
     public static func isUsableToken(_ token: String) -> Bool {
-        !token.isEmpty && token.unicodeScalars.allSatisfy { (0x21...0x7E).contains($0.value) && $0 != "\\" }
+        struct Reply: Decodable { let valid: Bool }
+        return RustCore.must {
+            try RustCore.call(CoreMessage("git_env.usable_token", ["token": token])) { try $0.decode(Reply.self).valid }
+        }
     }
 
     static func isSameOrigin(_ a: URL, _ b: URL) -> Bool {

@@ -3,7 +3,9 @@
 // the file opens on another Mac or after a move. The app works with absolute paths: `resolved` maps the file to them,
 // `init(windows:…)` maps them back, reusing the stored strings of every path the file already had, so an unchanged
 // workspace encodes to the same model on every launch and every Mac. Files can come from a download or a cloned
-// repo: nothing read here is trusted, and a path only counts when the caller's `isRepository` holds.
+// repo: nothing read here is trusted, and a path only counts when the caller's `isRepository` holds. The Rust core
+// (core/histq-core/src/state/workspace.rs) reads the JSON and maps the paths. What it must know of the disk it asks,
+// and `ask` answers. The write and the identity key are done here.
 import Foundation
 
 public struct WorkspaceFile: Codable, Sendable, Equatable {
@@ -183,56 +185,23 @@ public struct WorkspaceFile: Codable, Sendable, Equatable {
     }
 
     /// Reads the file at `url`. Throws `FileError.unsupportedVersion` for another version and `.undecodable` for
-    /// anything else that is not a workspace; duplicate ids in the file are normalized (see `normalized()`).
+    /// anything else that is not a workspace. Duplicate ids in the file are gone: the first profile of an id stays, a
+    /// window whose id an earlier window has gets another one, and in a window the first tab group and the first closed
+    /// group of an id stay.
     public static func read(_ url: URL) throws -> Read {
         let data = try Data(contentsOf: url)
-        struct Probe: Decodable { var version: Int }
-        guard let probe = try? JSONDecoder().decode(Probe.self, from: data) else { throw FileError.undecodable }
-        guard probe.version == currentVersion else { throw FileError.unsupportedVersion(probe.version) }
-        guard let file = try? JSONDecoder().decode(WorkspaceFile.self, from: data),
-              let original = try? JSONSerialization.jsonObject(with: data),
-              let encoded = try? JSONSerialization.jsonObject(with: JSONEncoder().encode(file))
-        else { throw FileError.undecodable }
-        return Read(file: file.normalized(), isLossless: keeps(original, in: encoded))
-    }
-
-    /// Whether every key of `original` (a `null` value counts as absent) is in `encoded`, through objects and arrays.
-    private static func keeps(_ original: Any, in encoded: Any) -> Bool {
-        if let object = original as? [String: Any] {
-            guard let other = encoded as? [String: Any] else { return false }
-            return object.allSatisfy { key, value in
-                if value is NSNull { return true }
-                guard let kept = other[key] else { return false }
-                return keeps(value, in: kept)
-            }
+        struct Reply: Decodable {
+            let file: WorkspaceFile
+            let lossless: Bool
         }
-        if let array = original as? [Any] {
-            guard let other = encoded as? [Any], other.count == array.count else { return false }
-            return zip(array, other).allSatisfy { keeps($0, in: $1) }
-        }
-        return true
-    }
-
-    /// The file with untrusted duplicates removed: the first profile of an id, a fresh id for a window whose id an
-    /// earlier window has, the first tab group and the first closed group of an id within a window.
-    private func normalized() -> WorkspaceFile {
-        var copy = self
-        var profileIDs = Set<UUID>()
-        copy.profiles = profiles.filter { profileIDs.insert($0.id).inserted }
-        var windowIDs = Set<UUID>()
-        for index in copy.windows.indices {
-            if !windowIDs.insert(copy.windows[index].id).inserted {
-                copy.windows[index].id = UUID()
-                windowIDs.insert(copy.windows[index].id)
+        do {
+            let reply: Reply = try data.withUnsafeBytes { data in
+                try RustCore.call(Data(#"{"workspace.read":{}}"#.utf8), data) { try $0.decode() }
             }
-            var groupIDs = Set<UUID>()
-            copy.windows[index].tabGroups = copy.windows[index].tabGroups?.filter { groupIDs.insert($0.id).inserted }
-            var closedIDs = Set<UUID>()
-            copy.windows[index].closedTabGroups = copy.windows[index].closedTabGroups?.filter {
-                closedIDs.insert($0.id).inserted
-            }
+            return Read(file: reply.file, isLossless: reply.lossless)
+        } catch {
+            throw FileError(error)
         }
-        return copy
     }
 
     // MARK: - Resolving
@@ -271,51 +240,20 @@ public struct WorkspaceFile: Codable, Sendable, Equatable {
     /// (`~` meaning `homeURL`); a candidate counts only when `isRepository` holds. A tab or repo where neither holds is
     /// missing, keyed by its expanded `home` when it has one, else by its `path` against the file's folder.
     public func resolved(fileURL: URL, homeURL: URL, isRepository: (String) -> Bool) -> Resolved {
-        let base = Base(fileURL: fileURL, homeURL: homeURL)
-        let file = normalized()
-        var originals: [String: Original] = [:]
-        var missing = Set<String>()
-
-        /// The absolute path of a stored pair and whether it resolved; nil when it names no path at all.
-        func resolve(path: String?, home: String?) -> (key: String, found: Bool)? {
-            let candidates = [path.map(base.fromPath), home.flatMap(base.fromHome)].compactMap { $0 }
-            let key = candidates.first(where: isRepository).map { ($0, true) }
-                ?? base.missingKey(path: path, home: home).map { ($0, false) }
-            if let key, originals[key.0] == nil { originals[key.0] = Original(path: path, home: home) }
-            return key
+        struct Found: Decodable {
+            let windows: [CodedWindow]
+            let views: [String: RepoViewState]
+            let missing: Set<String>
+            let carried: [String: Repo]
+            let originals: [String: CodedOriginal]
+            let repo_order: [String]
+            let profile_order: [UUID]
         }
-
-        func live(_ tab: Tab) -> SavedTab {
-            let key = resolve(path: tab.path, home: tab.home)
-            if let key, !key.found { missing.insert(key.key) }
-            return SavedTab(path: key?.key, profile: tab.profile, alias: tab.alias, emoji: tab.emoji, icon: tab.icon,
-                            pinned: tab.pinned, iconColor: tab.iconColor, archived: tab.archived, tabGroup: tab.group)
-        }
-
-        let windows = file.windows.map { window in
-            LiveWindow(id: window.id, tabGroups: window.tabGroups, tabs: window.tabs.map(live),
-                       closedTabGroups: window.closedTabGroups?.map { group in
-                           SavedClosedTabGroup(id: group.id, name: group.name, color: group.color,
-                                               tabs: group.tabs.map(live))
-                       })
-        }
-
-        var views: [String: RepoViewState] = [:]
-        var carried: [String: Repo] = [:]
-        var repoOrder: [String] = []
-        for repo in file.repos {
-            guard let key = resolve(path: repo.path, home: repo.home),
-                  views[key.key] == nil, carried[key.key] == nil else { continue }
-            repoOrder.append(key.key)
-            if key.found {
-                views[key.key] = repo.view ?? .empty
-            } else {
-                carried[key.key] = repo
-            }
-        }
-
-        return Resolved(windows: windows, views: views, missing: missing, carried: carried, originals: originals,
-                        repoOrder: repoOrder, profileOrder: file.profiles.map(\.id))
+        let found: Found = Self.ask("resolve", ["file": self], fileURL: fileURL, homeURL: homeURL,
+                                    isRepository: isRepository)
+        return Resolved(windows: found.windows.map(\.live), views: found.views, missing: found.missing,
+                        carried: found.carried, originals: found.originals.mapValues(\.original),
+                        repoOrder: found.repo_order, profileOrder: found.profile_order)
     }
 
     // MARK: - Building
@@ -323,55 +261,23 @@ public struct WorkspaceFile: Codable, Sendable, Equatable {
     /// Builds the file saved at `fileURL` from absolute paths. A path in `originals` keeps its stored strings; any
     /// other gets fresh ones: `path` relative to the file's folder, `home` as `~/…` under `homeURL`, else absolute.
     /// `repos` holds one entry per key of `views` and `carried` (a live view wins), in `repoOrder`, new ones appended
-    /// sorted by `path`; `profiles` follow `profileOrder`, new ones appended sorted by id.
+    /// sorted by `path` (by Unicode scalars); `profiles` follow `profileOrder`, new ones appended sorted by id.
     public init(windows: [LiveWindow], views: [String: RepoViewState], profiles: [Profile],
                 carried: [String: Repo], originals: [String: Original], repoOrder: [String], profileOrder: [UUID],
                 fileURL: URL, homeURL: URL) {
-        let base = Base(fileURL: fileURL, homeURL: homeURL)
-
-        func stored(_ absolute: String) -> Original {
-            originals[Self.standardized(absolute)] ?? base.fresh(Self.standardized(absolute))
+        struct Live: Encodable {
+            let windows: [CodedWindow]
+            let views: [String: RepoViewState]
+            let profiles: [Profile]
+            let carried: [String: Repo]
+            let originals: [String: CodedOriginal]
+            let repo_order: [String]
+            let profile_order: [UUID]
         }
-
-        func fileTab(_ tab: SavedTab) -> Tab {
-            let strings = tab.path.map(stored)
-            return Tab(path: strings?.path, home: strings?.home, profile: tab.profile, alias: tab.alias,
-                       emoji: tab.emoji, icon: tab.icon, pinned: tab.pinned, iconColor: tab.iconColor,
-                       archived: tab.archived, group: tab.tabGroup)
-        }
-
-        let windows = windows.map { window in
-            Window(id: window.id, tabGroups: window.tabGroups?.isEmpty == false ? window.tabGroups : nil,
-                   tabs: window.tabs.map(fileTab),
-                   closedTabGroups: window.closedTabGroups?.isEmpty == false
-                       ? window.closedTabGroups?.map { group in
-                           ClosedTabGroup(id: group.id, name: group.name, color: group.color,
-                                          tabs: group.tabs.map(fileTab))
-                       }
-                       : nil)
-        }
-
-        var repos: [String: Repo] = [:]
-        for (key, repo) in carried { repos[Self.standardized(key)] = repo }
-        for (key, view) in views {
-            let strings = stored(key)
-            repos[Self.standardized(key)] = Repo(path: strings.path, home: strings.home, view: view)
-        }
-        var ordered: [Repo] = []
-        for key in repoOrder {
-            if let repo = repos.removeValue(forKey: Self.standardized(key)) { ordered.append(repo) }
-        }
-        ordered += repos.values.sorted { ($0.path ?? "", $0.home ?? "") < ($1.path ?? "", $1.home ?? "") }
-
-        var byID: [UUID: Profile] = [:]
-        for profile in profiles where byID[profile.id] == nil { byID[profile.id] = profile }
-        var orderedProfiles: [Profile] = []
-        for id in profileOrder {
-            if let profile = byID.removeValue(forKey: id) { orderedProfiles.append(profile) }
-        }
-        orderedProfiles += byID.values.sorted { $0.id.uuidString < $1.id.uuidString }
-
-        self.init(windows: windows, repos: ordered, profiles: orderedProfiles)
+        let live = Live(windows: windows.map(CodedWindow.init), views: views, profiles: profiles, carried: carried,
+                        originals: originals.mapValues(CodedOriginal.init), repo_order: repoOrder,
+                        profile_order: profileOrder)
+        self = Self.ask("build", ["live": live], fileURL: fileURL, homeURL: homeURL)
     }
 
     /// The stored strings for a workspace saved again at `fileURL` (Save As): the entries of resolved paths are dropped
@@ -379,16 +285,18 @@ public struct WorkspaceFile: Codable, Sendable, Equatable {
     /// absolute path relative to the new folder. Only the keys in `missing` stay in `originals`.
     public static func rebased(originals: [String: Original], missing: Set<String>, carried: [String: Repo],
                                fileURL: URL, homeURL: URL) -> (originals: [String: Original], carried: [String: Repo]) {
-        let base = Base(fileURL: fileURL, homeURL: homeURL)
-        var newOriginals: [String: Original] = [:]
-        for (key, original) in originals where missing.contains(key) {
-            newOriginals[key] = Original(path: base.relative(key), home: original.home)
+        struct Fields: Encodable {
+            let originals: [String: CodedOriginal]
+            let missing: Set<String>
+            let carried: [String: Repo]
         }
-        var newCarried: [String: Repo] = [:]
-        for (key, repo) in carried {
-            newCarried[key] = Repo(path: base.relative(key), home: repo.home, view: repo.view)
+        struct Rebased: Decodable {
+            let originals: [String: CodedOriginal]
+            let carried: [String: Repo]
         }
-        return (newOriginals, newCarried)
+        let fields = Fields(originals: originals.mapValues(CodedOriginal.init), missing: missing, carried: carried)
+        let rebased: Rebased = ask("rebase", fields, fileURL: fileURL, homeURL: homeURL)
+        return (rebased.originals.mapValues(\.original), rebased.carried)
     }
 
     // MARK: - Writing
@@ -425,93 +333,128 @@ public struct WorkspaceFile: Codable, Sendable, Equatable {
     public static func standardized(_ path: String) -> String {
         URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL.path
     }
+}
 
-    /// The file's folder and the home folder, for mapping stored strings to absolute paths and back. The folder is the
-    /// lexical (standardized, not `realpath(3)`) parent of the file after following only the file's own symlinks, so a
-    /// symlinked file uses its target's folder and resolved keys stay in the app's path space when an ancestor folder
-    /// is a symlink.
-    private struct Base {
-        let folder: String
+// MARK: - The calls "workspace.*" of histq_core.h
+
+extension WorkspaceFile {
+    /// A `LiveWindow` as the calls write it.
+    private struct CodedWindow: Codable {
+        let id: UUID
+        let tabGroups: [TabGroup]?
+        let tabs: [SavedTab]
+        let closedTabGroups: [SavedClosedTabGroup]?
+
+        init(_ window: LiveWindow) {
+            (id, tabGroups, tabs) = (window.id, window.tabGroups, window.tabs)
+            closedTabGroups = window.closedTabGroups
+        }
+
+        var live: LiveWindow {
+            LiveWindow(id: id, tabGroups: tabGroups, tabs: tabs, closedTabGroups: closedTabGroups)
+        }
+    }
+
+    /// An `Original` as the calls write it.
+    private struct CodedOriginal: Codable {
+        let path: String?
+        let home: String?
+
+        init(_ original: Original) {
+            (path, home) = (original.path, original.home)
+        }
+
+        var original: Original { Original(path: path, home: home) }
+    }
+
+    private struct Place: Encodable {
+        let file: String
         let home: String
+        let rules = "macos"
+    }
 
-        init(fileURL: URL, homeURL: URL) {
-            var path = WorkspaceFile.standardized(fileURL.path(percentEncoded: false))
-            for _ in 0..<16 {
-                guard let target = try? FileManager.default.destinationOfSymbolicLink(atPath: path) else { break }
-                let linkFolder = (path as NSString).deletingLastPathComponent
-                path = target.hasPrefix("/") ? WorkspaceFile.standardized(target) : Self.joined(linkFolder, target)
+    private struct Answers: Encodable {
+        var is_repository: [String: Bool] = [:]
+        var real_path: [String: String?] = [:]
+        var link_target: [String: String?] = [:]
+        var is_last = false
+    }
+
+    /// `fields`, "place" and "answers" in one object.
+    private struct Request<Fields: Encodable>: Encodable {
+        private enum CodingKeys: CodingKey { case place, answers }
+
+        let fields: Fields
+        let place: Place
+        let answers: Answers
+
+        func encode(to encoder: any Encoder) throws {
+            try fields.encode(to: encoder)
+            var container = encoder.container(keyedBy: CodingKeys.self)
+            try container.encode(place, forKey: .place)
+            try container.encode(answers, forKey: .answers)
+        }
+    }
+
+    private struct Reply<Done: Decodable>: Decodable {
+        struct Needs: Decodable {
+            let is_repository: [String]
+            let real_path: [String]
+            let link_target: [String]
+        }
+
+        let done: Done?
+        let needs: Needs?
+    }
+
+    /// The core needs a round for each link the file is behind, 16 at most, and up to three for the paths.
+    private static let maxRounds = 24
+
+    /// Sends a call again with every answer so far until it is done. In the last round the core asks nothing more, so
+    /// a result always comes.
+    private static func ask<Done: Decodable>(
+        _ call: String, _ fields: some Encodable, fileURL: URL, homeURL: URL,
+        isRepository: (String) -> Bool = { _ in false }
+    ) -> Done {
+        let place = Place(file: fileURL.path(percentEncoded: false), home: homeURL.path(percentEncoded: false))
+        var answers = Answers()
+        // The core always asks for this one. Known up front, it saves the first round, which would send all `fields`.
+        answers.link_target.updateValue(linkTarget(place.file), forKey: place.file)
+        for round in 1...maxRounds {
+            answers.is_last = round == maxRounds
+            let reply: Reply<Done> = RustCore.must {
+                let request = Request(fields: fields, place: place, answers: answers)
+                return try RustCore.call(CoreMessage("workspace." + call, request)) { try $0.decode() }
             }
-            folder = WorkspaceFile.standardized((path as NSString).deletingLastPathComponent)
-            home = WorkspaceFile.standardized(homeURL.path(percentEncoded: false))
-        }
-
-        /// A stored `path`: `~` is the home folder, an absolute path stays, anything else is under the file's folder.
-        func fromPath(_ path: String) -> String {
-            if path == "~" || path.hasPrefix("~/") { return fromHome(path) ?? folder }
-            return path.hasPrefix("/") ? WorkspaceFile.standardized(path) : Self.joined(folder, path)
-        }
-
-        /// `relative` under `folder` by path components, a `..` dropping the last one as written: `standardized(_:)`
-        /// alone would follow the folder's symlinks before a `..`.
-        private static func joined(_ folder: String, _ relative: String) -> String {
-            var parts = URL(fileURLWithPath: folder, isDirectory: true).pathComponents
-            for part in relative.split(separator: "/") {
-                switch part {
-                case ".": continue
-                case "..": if parts.count > 1 { parts.removeLast() }
-                default: parts.append(String(part))
-                }
+            if let done = reply.done { return done }
+            for path in reply.needs?.is_repository ?? [] { answers.is_repository[path] = isRepository(path) }
+            // `updateValue` also stores a nil, which is an answer.
+            for path in reply.needs?.real_path ?? [] { answers.real_path.updateValue(realPath(path), forKey: path) }
+            for path in reply.needs?.link_target ?? [] {
+                answers.link_target.updateValue(linkTarget(path), forKey: path)
             }
-            return WorkspaceFile.standardized(NSString.path(withComponents: parts))
         }
+        fatalError("the Rust core gave no result in the last round of workspace.\(call)")
+    }
 
-        /// A stored `home`: only `~`, `~/…` or an absolute path; nil for anything else.
-        func fromHome(_ home: String) -> String? {
-            if home == "~" { return self.home }
-            if home.hasPrefix("~/") { return WorkspaceFile.standardized(self.home + home.dropFirst(1)) }
-            if home.hasPrefix("/") { return WorkspaceFile.standardized(home) }
-            return nil
+    private static func linkTarget(_ path: String) -> String? {
+        try? FileManager.default.destinationOfSymbolicLink(atPath: path)
+    }
+}
+
+extension WorkspaceFile.FileError {
+    /// The error of "workspace.read", or of the decoder that read its reply.
+    fileprivate init(_ error: any Error) {
+        struct Failure: Decodable {
+            struct Fields: Decodable { let version: Int }
+
+            let fields: Fields
         }
-
-        func missingKey(path: String?, home: String?) -> String? {
-            home.flatMap(fromHome) ?? path.map(fromPath)
-        }
-
-        /// Fresh strings for an absolute path.
-        func fresh(_ absolute: String) -> Original {
-            Original(path: relative(absolute), home: tilde(absolute))
-        }
-
-        /// `absolute` relative to the file's folder, by path components; `.` for the folder itself. The standardized
-        /// forms are compared, so a symlink inside the shared tree is kept as written. Only when they share nothing
-        /// but `/` (two path spaces, as a symlinked prefix on one side) are their `realpath(3)`s compared instead,
-        /// when both exist and share more than `/`.
-        func relative(_ absolute: String) -> String {
-            let target = WorkspaceFile.standardized(absolute)
-            let lexical = Self.relative(from: folder, to: target)
-            guard lexical.common <= 1, let realFolder = WorkspaceFile.realPath(folder),
-                  let realTarget = WorkspaceFile.realPath(target) else { return lexical.path }
-            let real = Self.relative(from: realFolder, to: realTarget)
-            return real.common > 1 ? real.path : lexical.path
-        }
-
-        /// The relative path and the number of leading components (`/` included) both sides share.
-        private static func relative(from folder: String, to target: String) -> (path: String, common: Int) {
-            let from = URL(fileURLWithPath: folder, isDirectory: true).pathComponents
-            let to = URL(fileURLWithPath: target, isDirectory: true).pathComponents
-            var common = 0
-            while common < from.count, common < to.count, from[common] == to[common] { common += 1 }
-            let parts = Array(repeating: "..", count: from.count - common) + to[common...]
-            return (parts.isEmpty ? "." : parts.joined(separator: "/"), common)
-        }
-
-        /// `absolute` as `~/…` when it is in the home folder, else as it is.
-        func tilde(_ absolute: String) -> String {
-            let from = URL(fileURLWithPath: home, isDirectory: true).pathComponents
-            let to = URL(fileURLWithPath: absolute, isDirectory: true).pathComponents
-            guard home != "/", to.count >= from.count, Array(to[..<from.count]) == from else { return absolute }
-            let rest = to[from.count...]
-            return rest.isEmpty ? "~" : "~/" + rest.joined(separator: "/")
+        if let failure = error as? CoreFailure, failure.kind == "unsupported_version",
+           let failure = try? JSONDecoder().decode(Failure.self, from: failure.json) {
+            self = .unsupportedVersion(failure.fields.version)
+        } else {
+            self = .undecodable
         }
     }
 }

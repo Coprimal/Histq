@@ -1,7 +1,11 @@
-// Reads the working tree status (`git status --porcelain=v2 -z`): the branch header and one entry per changed, renamed,
-// conflicted or untracked path. Paths are taken byte for byte (NUL-separated, never quoted), so names such as `-rf` or
-// names with spaces come through unchanged. Paths stay as git prints them (forward slashes, relative to the root).
-using System.Text;
+// Reads the working tree status: the branch header and one entry per changed, renamed, conflicted or untracked path. The
+// Rust core (core/histq-core/src/read/status.rs) runs git and parses its output; this makes the entries of the result.
+// Paths are git's own (never quoted, forward slashes, relative to the root), so names such as `-rf` or names with spaces
+// come through unchanged.
+//
+// Also holds `CoreReads`, what the readers share whose git the core runs.
+using System.Threading.Channels;
+using PackedRange = Histq.Core.LogReader.PackedRange;
 
 namespace Histq.Core;
 
@@ -87,8 +91,8 @@ public sealed record StatusEntry(
 public static class StatusReader
 {
     /// <summary>
-    /// <c>--ignore-submodules=dirty</c>: git never recurses into a submodule's working tree (whose config could name
-    /// other filters); submodule commit changes still show.
+    /// The arguments of the core's read. <c>--ignore-submodules=dirty</c>: git never recurses into a submodule's working
+    /// tree (whose config could name other filters); submodule commit changes still show.
     /// </summary>
     public static IReadOnlyList<string> Arguments { get; } =
     [
@@ -100,150 +104,118 @@ public static class StatusReader
     /// built by <see cref="GitInvocation.ReadEnvironmentAsync"/> for this <paramref name="cwd"/>. Throws
     /// <see cref="GitError"/>.
     /// </summary>
-    public static async Task<WorkingStatus> ReadAsync(
+    public static Task<WorkingStatus> ReadAsync(
         GitRunner runner, string cwd, IReadOnlyDictionary<string, string> env, CancellationToken ct = default) =>
-        Parse((await runner.RunAsync(Arguments, cwd, env, ct: ct).ConfigureAwait(false)).Stdout);
+        CoreReads.RunAsync("status.read", git => new { git }, Unpack, runner, cwd, env, ct);
 
-    internal static WorkingStatus Parse(ReadOnlySpan<byte> output)
+    private static WorkingStatus Unpack(CoreView reply)
     {
-        string? commit = null;
-        string? name = null;
-        string? upstream = null;
-        int? ahead = null;
-        int? behind = null;
-        var entries = new List<StatusEntry>();
-        var fields = ReadParsing.Split(output, (byte)0, omitEmpty: false);
-        for (var next = 0; next < fields.Count;)
+        const int headerSize = 48;
+        const int entrySize = 32;
+        var header = reply.Read<PackedStatus>(0);
+        var entries = new StatusEntry[header.Count];
+        for (var i = 0; i < entries.Length; i++)
         {
-            var field = output[fields[next++]];
-            if (field.IsEmpty)
-            {
-                continue;
-            }
-
-            switch (field[0])
-            {
-                case (byte)'#':
-                {
-                    var parts = ReadParsing.SplitText(Text(field), ' ', maxSplits: 2);
-                    if (parts.Count != 3)
-                    {
-                        continue;
-                    }
-
-                    switch (parts[1])
-                    {
-                        case "branch.oid":
-                            commit = parts[2] == "(initial)" ? null : parts[2];
-                            break;
-                        case "branch.head":
-                            name = parts[2] == "(detached)" ? null : parts[2];
-                            break;
-                        case "branch.upstream":
-                            upstream = parts[2];
-                            break;
-                        case "branch.ab":
-                            var counts = ReadParsing.SplitText(parts[2], ' ');
-                            if (counts.Count == 2)
-                            {
-                                ahead = ReadParsing.Integer(DropFirst(counts[0]));
-                                behind = ReadParsing.Integer(DropFirst(counts[1]));
-                            }
-
-                            break;
-                    }
-
-                    break;
-                }
-
-                case (byte)'1':
-                {
-                    // 1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>
-                    var parts = Split(field, 9);
-                    if (parts.Count != 9)
-                    {
-                        continue;
-                    }
-
-                    entries.Add(Entry(StatusEntryKind.Ordinary, field[parts[1]], field[parts[2]], field[parts[8]]));
-                    break;
-                }
-
-                case (byte)'2':
-                {
-                    // 2 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <X><score> <path>, then <origPath> as the next field
-                    var parts = Split(field, 10);
-                    var original = next < fields.Count ? Text(output[fields[next++]]) : null;
-                    if (parts.Count != 10)
-                    {
-                        continue;
-                    }
-
-                    var score = field[parts[8]];
-                    var kind = !score.IsEmpty && score[0] == (byte)'C' ? StatusEntryKind.Copied : StatusEntryKind.Renamed;
-                    entries.Add(Entry(
-                        kind, field[parts[1]], field[parts[2]], field[parts[9]], original,
-                        ReadParsing.Integer(Text(score.IsEmpty ? score : score[1..]))));
-                    break;
-                }
-
-                case (byte)'u':
-                {
-                    // u <XY> <sub> <m1> <m2> <m3> <mW> <h1> <h2> <h3> <path>
-                    var parts = Split(field, 11);
-                    if (parts.Count != 11)
-                    {
-                        continue;
-                    }
-
-                    entries.Add(Entry(StatusEntryKind.Unmerged, field[parts[1]], field[parts[2]], field[parts[10]]));
-                    break;
-                }
-
-                case (byte)'?' or (byte)'!':
-                    if (field.Length <= 2)
-                    {
-                        continue;
-                    }
-
-                    entries.Add(new StatusEntry(
-                        field[0] == (byte)'?' ? StatusEntryKind.Untracked : StatusEntryKind.Ignored, Text(field[2..])));
-                    break;
-            }
+            var entry = reply.Read<PackedEntry>(headerSize + (i * entrySize));
+            // The kinds have the order of StatusEntryKind, and the letters are those of StatusEntryChange.
+            entries[i] = new StatusEntry(
+                (StatusEntryKind)entry.Kind, reply.Text(entry.Path), reply.TextOrNull(entry.OriginalPath),
+                (StatusEntryChange)entry.Index, (StatusEntryChange)entry.Worktree, IsSubmodule: (entry.Flags & 1) != 0,
+                (entry.Flags & 2) != 0 ? CoreReads.Int32(entry.Similarity) : null);
         }
 
-        return new WorkingStatus(new WorkingStatusBranch(commit, name, upstream, ahead, behind), entries);
+        return new WorkingStatus(
+            new WorkingStatusBranch(
+                reply.TextOrNull(header.Commit), reply.TextOrNull(header.Branch), reply.TextOrNull(header.Upstream),
+                (header.Flags & 1) != 0 ? CoreReads.Int32(header.Ahead) : null,
+                (header.Flags & 2) != 0 ? CoreReads.Int32(header.Behind) : null),
+            entries);
     }
 
-    private static StatusEntry Entry(
-        StatusEntryKind kind, ReadOnlySpan<byte> xy, ReadOnlySpan<byte> sub, ReadOnlySpan<byte> path,
-        string? originalPath = null, int? similarity = null) =>
-        new(kind, Text(path), originalPath,
-            xy.Length == 2 ? Change(xy[0]) : StatusEntryChange.Unmodified,
-            xy.Length == 2 ? Change(xy[1]) : StatusEntryChange.Unmodified,
-            !sub.IsEmpty && sub[0] == (byte)'S', similarity);
+    /// <summary>The start of <c>STATUS</c> of histq_core.h.</summary>
+    private readonly record struct PackedStatus(
+        long Ahead, long Behind, PackedRange Commit, PackedRange Branch, PackedRange Upstream, uint Flags, int Count);
 
-    /// <summary>The change git's letter <paramref name="code"/> stands for; unmodified for any other byte.</summary>
-    private static StatusEntryChange Change(byte code) => code switch
+    private readonly record struct PackedEntry(
+        long Similarity, PackedRange Path, PackedRange OriginalPath, byte Kind, byte Index, byte Worktree, byte Zero,
+        uint Flags);
+}
+
+/// <summary>What the readers share whose git the Rust core runs (THE READERS of histq_core.h).</summary>
+internal static class CoreReads
+{
+    /// <summary>
+    /// Runs the op <paramref name="name"/> to its end and makes its value with <paramref name="unpack"/>.
+    /// <paramref name="request"/> makes the request of its <c>GIT</c>, and <paramref name="onItem"/> gets the items with
+    /// data, on a thread of the core. Throws <see cref="GitError"/>, and <see cref="OperationCanceledException"/> when
+    /// <paramref name="ct"/> is cancelled, once git is gone.
+    /// </summary>
+    public static async Task<T> RunAsync<T>(
+        string name, Func<GitRunner.GitRequest, object> request, Func<CoreView, T> unpack, GitRunner runner, string cwd,
+        IReadOnlyDictionary<string, string> env, CancellationToken ct, Action<CoreView>? onItem = null)
     {
-        (byte)'M' => StatusEntryChange.Modified,
-        (byte)'T' => StatusEntryChange.TypeChanged,
-        (byte)'A' => StatusEntryChange.Added,
-        (byte)'D' => StatusEntryChange.Deleted,
-        (byte)'R' => StatusEntryChange.Renamed,
-        (byte)'C' => StatusEntryChange.Copied,
-        (byte)'U' => StatusEntryChange.Unmerged,
-        _ => StatusEntryChange.Unmodified,
-    };
+        ct.ThrowIfCancellationRequested();
+        var observer = GitRunner.ProcessObserver;
+        var git = runner.LogRequest(cwd, env, isObserved: observer is not null);
+        try
+        {
+            return await NativeCore.RunAsync(
+                CoreMessage.Request(name, request(git)), reply => unpack(reply.View), ct,
+                item => Take(item, observer, onItem), runner.Started).ConfigureAwait(false);
+        }
+        catch (CoreException error)
+        {
+            throw GitError.From(error);
+        }
+    }
 
-    /// <summary>Splits a record on spaces into at most <paramref name="count"/> parts; the last part (the path) keeps its
-    /// spaces.</summary>
-    private static List<Range> Split(ReadOnlySpan<byte> field, int count) =>
-        ReadParsing.Split(field, (byte)' ', maxSplits: count - 1, omitEmpty: false);
+    /// <summary>The items with data of the op <paramref name="name"/>, as <see cref="NativeCore.StreamAsync"/> gives
+    /// them: <paramref name="onItem"/> makes the elements. Call it from an async iterator, which starts nothing before it
+    /// is enumerated. <paramref name="mapError"/> may change the <see cref="GitError"/> it throws.</summary>
+    public static IAsyncEnumerable<T> StreamAsync<T>(
+        string name, Func<GitRunner.GitRequest, object> request, Action<CoreView, ChannelWriter<T>> onItem,
+        GitRunner runner, string cwd, IReadOnlyDictionary<string, string> env, CancellationToken ct,
+        Func<GitError, GitError>? mapError = null)
+    {
+        ct.ThrowIfCancellationRequested();
+        var observer = GitRunner.ProcessObserver;
+        var git = runner.LogRequest(cwd, env, isObserved: observer is not null);
+        return NativeCore.StreamAsync<T>(
+            CoreMessage.Request(name, request(git)),
+            (item, elements) => Take(item, observer, data => onItem(data, elements)), ct, runner.Started,
+            error =>
+            {
+                if (error is not CoreException core)
+                {
+                    return error;
+                }
 
-    /// <summary>The text without its first character (Swift's <c>dropFirst()</c>).</summary>
-    private static string DropFirst(string text) => text.Length == 0 ? text : text[1..];
+                var failure = GitError.From(core);
+                return mapError is null ? failure : mapError(failure);
+            });
+    }
 
-    /// <summary><paramref name="bytes"/> decoded as UTF-8, invalid bytes replaced.</summary>
-    private static string Text(ReadOnlySpan<byte> bytes) => Encoding.UTF8.GetString(bytes);
+    /// <summary>Only the report of a git that ended has no bytes.</summary>
+    private static void Take(
+        CoreView item, Action<string, double, string, int, int?>? observer, Action<CoreView>? onItem)
+    {
+        if (!item.Bytes.IsEmpty)
+        {
+            onItem?.Invoke(item);
+        }
+        else if (observer is not null)
+        {
+            GitRunner.Report(item, observer);
+        }
+    }
+
+    /// <summary>The text at <paramref name="range"/>, invalid UTF-8 replaced.</summary>
+    public static string Text(this CoreView reply, PackedRange range) => reply.Text(range.Start, range.Count);
+
+    /// <summary>The same for a text that may be missing, which is not the same as an empty one.</summary>
+    public static string? TextOrNull(this CoreView reply, PackedRange range) =>
+        range.Start == 0 ? null : reply.Text(range);
+
+    /// <summary>A count of the core, which has 64 bits; null for one that does not fit here.</summary>
+    public static int? Int32(long count) => count is >= int.MinValue and <= int.MaxValue ? (int)count : null;
 }

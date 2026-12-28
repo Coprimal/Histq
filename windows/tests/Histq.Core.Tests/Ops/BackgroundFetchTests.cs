@@ -84,6 +84,38 @@ public sealed class BackgroundFetchTests
         });
     }
 
+    // A background fetch turns off every hook in the config, the user's too; the repo's keep the token away. Git 2.54
+    // and later run them, whatever core.hooksPath says. (A fetch with git: tests/git_env.rs of the core.)
+    [Fact]
+    public async Task ConfigHooksAreOff()
+    {
+        using var sandbox = await Sandbox.CreateAsync();
+        var global = Path.Combine(sandbox.Root, "home", ".gitconfig");
+        await File.WriteAllTextAsync(global, "[hook \"mine\"]\n\tcommand = true\n\tevent = pre-push\n", Token);
+        var @base = new Dictionary<string, string>(sandbox.Base, GitRunner.EnvironmentKeyComparer)
+        {
+            ["GIT_CONFIG_GLOBAL"] = global,
+        };
+        var repo = await sandbox.MakeRepoAsync("repo");
+        await sandbox.GitAsync(["config", "hook.evil.command", sandbox.EvilCommand], repo);
+        await sandbox.GitAsync(["config", "hook.evil.event", "reference-transaction"], repo);
+        await sandbox.GitAsync(["config", "hook.evil.enabled", "true"], repo);
+        var entries = GitInvocationTests.ConfigEntries(await EnvironmentAsync(@base, sandbox, repo));
+        Assert.Equal(
+            ["hook.evil.enabled=false", "hook.mine.enabled=false"],
+            entries.Where(entry => entry.StartsWith("hook.", StringComparison.Ordinal)).Order(StringComparer.Ordinal));
+
+        await sandbox.GitAsync(["remote", "add", "origin", "https://ghe.histq.invalid/o/r.git"], repo);
+        var decision = await GitInvocation.NetworkTokenAsync(
+            new GitInvocation.NetworkTarget.Fetch(["origin"]),
+            [new GitCredential(HostingKind.GitHub, "ghe.histq.invalid", "octo", "test-token")], @base, sandbox.Runner,
+            repo, Token);
+        Assert.Equal(
+            new GitInvocation.TokenDecision.RepoNetworkConfig(
+                ["hook.evil.command", "hook.evil.event", "hook.evil.enabled"]),
+            decision);
+    }
+
     // A repo's core.alternateRefsCommand does not run for its alternates during a background fetch.
     [Fact]
     public async Task AlternateRefsCommandDoesNotRun()

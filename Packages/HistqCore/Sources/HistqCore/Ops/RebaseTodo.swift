@@ -181,7 +181,7 @@ public struct RebaseTodo: Sendable, Equatable {
         guard !text.unicodeScalars.contains(where: { $0 == "\n" || $0 == "\r" || $0 == "\0" }) else {
             throw RebaseTodoError.unsafePath(text)
         }
-        return "'" + text.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        return GitInvocation.shellQuoted(text)
     }
 
     /// Writes the message files and the todo into `folder` and returns the todo file. `git` is the executable the

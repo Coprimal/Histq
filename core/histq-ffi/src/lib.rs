@@ -6,11 +6,14 @@
 //! that hands `start` (or `call`) a closure. The closure gets the same `Op` and the same guarantees as the ops here, and
 //! can pass a request it does not know on to `run_op` (or `run_call`).
 
+mod git_env;
 mod log;
 mod log_queries;
 mod model;
 mod process;
+mod read;
 mod search;
+mod state;
 mod text;
 
 use std::any::Any;
@@ -229,12 +232,12 @@ fn guard<T>(body: impl FnOnce() -> T) -> Result<T, Error> {
                     .map(|at| *at = place.unwrap_or_default())
                     .is_some()
             });
-            // The threads of a log read, which a guarded call waits for.
-            let is_log_read = matches!(
+            // The threads of a log read and of several gits at once, which a guarded call waits for.
+            let is_waited_for = matches!(
                 thread::current().name(),
-                Some("histq-log-git" | "histq-log-input")
+                Some("histq-log-git" | "histq-log-input" | "histq-git-together")
             );
-            if !is_guarded && !is_log_read {
+            if !is_guarded && !is_waited_for {
                 default(info);
             }
         }));
@@ -459,7 +462,7 @@ unsafe fn answer(reply: *mut HcMessage, run: impl FnOnce() -> Result<Message, Er
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-enum StartRequest {
+enum StartRequest<'a> {
     #[serde(rename = "git.run")]
     GitRun(process::Git),
     #[serde(rename = "git.stream")]
@@ -480,8 +483,50 @@ enum StartRequest {
     LogRowsBy(log_queries::RowsBy),
     #[serde(rename = "log.catch_up")]
     LogCatchUp(log_queries::CatchUp),
+    #[serde(rename = "status.read")]
+    StatusRead(read::ReadAll),
+    #[serde(rename = "refs.read")]
+    RefsRead(read::ReadAll),
+    #[serde(rename = "reflog.read")]
+    ReflogRead(read::ReadAll),
+    #[serde(rename = "stashes.read")]
+    StashesRead(read::ReadAll),
+    #[serde(rename = "worktrees.read")]
+    WorktreesRead(read::ReadWorktrees),
+    #[serde(rename = "commit_stats.read")]
+    CommitStatsRead(read::ReadCommitStats),
+    #[serde(rename = "file_history.pages")]
+    FileHistoryPages(read::ReadHistory),
+    #[serde(rename = "blame.lines")]
+    BlameLines(read::BlameFile),
+    #[serde(rename = "blame.read")]
+    BlameRead(read::BlameFile),
+    #[serde(rename = "submodules.list")]
+    SubmodulesList(read::ListSubmodules),
+    #[serde(rename = "submodules.recorded")]
+    SubmodulesRecorded(read::RecordedSubmodules),
+    #[serde(rename = "submodules.change")]
+    SubmodulesChange(read::SubmoduleChange),
+    #[serde(rename = "submodules.commits")]
+    SubmodulesCommits(read::SubmoduleCommits),
     #[serde(rename = "search.add_log")]
     SearchAddLog(search::AddLog),
+    #[serde(rename = "git_env.read")]
+    GitEnvRead(git_env::List),
+    #[serde(rename = "git_env.credential_helpers")]
+    GitEnvCredentialHelpers(git_env::List),
+    #[serde(rename = "git_env.remotes")]
+    GitEnvRemotes(git_env::List),
+    #[serde(rename = "git_env.remote_groups")]
+    GitEnvRemoteGroups(git_env::List),
+    #[serde(rename = "git_env.network_token", borrow)]
+    GitEnvNetworkToken(git_env::NetworkToken<'a>),
+    #[serde(rename = "git_env.pre_push")]
+    GitEnvPrePush(git_env::PrePush),
+    #[serde(rename = "read_env.drivers")]
+    ReadEnvDrivers(git_env::CachedDrivers),
+    #[serde(rename = "ssh_key.generate")]
+    SshKeyGenerate(git_env::GenerateKey),
     #[serde(rename = "lane.wait")]
     LaneWait(process::WaitInLane),
     #[serde(rename = "hostkey.scan")]
@@ -511,7 +556,28 @@ pub fn run_op(op: &Op, request: Message) -> Result<Message, Error> {
         StartRequest::LogAuthors(authors) => authors.run(op, &request),
         StartRequest::LogRowsBy(rows) => rows.run(op, &request),
         StartRequest::LogCatchUp(catch_up) => catch_up.run(op, &request),
+        StartRequest::StatusRead(read) => read.status(op, &request),
+        StartRequest::RefsRead(read) => read.refs(op, &request),
+        StartRequest::ReflogRead(read) => read.reflog(op, &request),
+        StartRequest::StashesRead(read) => read.stashes(op, &request),
+        StartRequest::WorktreesRead(read) => read.run(op, &request),
+        StartRequest::CommitStatsRead(read) => read.run(op, &request),
+        StartRequest::FileHistoryPages(read) => read.run(op, &request),
+        StartRequest::BlameLines(file) => file.lines(op, &request),
+        StartRequest::BlameRead(file) => file.read(op, &request),
+        StartRequest::SubmodulesList(list) => list.run(op, &request),
+        StartRequest::SubmodulesRecorded(recorded) => recorded.run(op, &request),
+        StartRequest::SubmodulesChange(change) => change.run(op, &request),
+        StartRequest::SubmodulesCommits(commits) => commits.run(op, &request),
         StartRequest::SearchAddLog(add) => add.run(op.cancel()),
+        StartRequest::GitEnvRead(list) => list.drivers(op, &request),
+        StartRequest::GitEnvCredentialHelpers(list) => list.credential_helpers(op, &request),
+        StartRequest::GitEnvRemotes(list) => list.remotes(op, &request),
+        StartRequest::GitEnvRemoteGroups(list) => list.remote_groups(op, &request),
+        StartRequest::GitEnvNetworkToken(gate) => gate.run(op, &request),
+        StartRequest::GitEnvPrePush(hook) => hook.run(op, &request),
+        StartRequest::ReadEnvDrivers(list) => list.run(op, &request),
+        StartRequest::SshKeyGenerate(key) => key.run(op),
     }
 }
 
@@ -562,6 +628,14 @@ enum CallRequest<'a> {
     GraphFirstParents(log::FirstParents),
     #[serde(rename = "graph.places")]
     GraphPlaces(log::Places),
+    #[serde(rename = "worktrees.parse")]
+    WorktreesParse(read::ParseWorktrees),
+    #[serde(rename = "commit_stats.parse")]
+    CommitStatsParse {},
+    #[serde(rename = "blame.parse")]
+    BlameParse {},
+    #[serde(rename = "submodules.is_checkout", borrow)]
+    SubmodulesIsCheckout(read::IsCheckout<'a>),
     #[serde(rename = "search.new")]
     SearchNew(search::NewSearch),
     #[serde(rename = "search.add")]
@@ -644,6 +718,34 @@ enum CallRequest<'a> {
     IconsSniff {},
     #[serde(rename = "icons.message")]
     IconsMessage(model::IconProblem),
+    #[serde(rename = "authors.agents")]
+    AuthorsAgents {},
+    #[serde(rename = "authors.co_authors", borrow)]
+    AuthorsCoAuthors(model::CoAuthors<'a>),
+    #[serde(rename = "workspace.read")]
+    WorkspaceRead {},
+    #[serde(rename = "workspace.resolve")]
+    WorkspaceResolve(state::Resolve),
+    #[serde(rename = "workspace.build")]
+    WorkspaceBuild(state::Build),
+    #[serde(rename = "workspace.rebase")]
+    WorkspaceRebase(state::Rebase),
+    #[serde(rename = "read_env.cache")]
+    ReadEnvCache {},
+    #[serde(rename = "git_env.base")]
+    GitEnvBase(histq_core::git_env::Base),
+    #[serde(rename = "git_env.build", borrow)]
+    GitEnvBuild(git_env::Build<'a>),
+    #[serde(rename = "git_env.terminal")]
+    GitEnvTerminal(git_env::Terminal),
+    #[serde(rename = "git_env.valid_host", borrow)]
+    GitEnvValidHost(git_env::ValidHost<'a>),
+    #[serde(rename = "git_env.usable_token", borrow)]
+    GitEnvUsableToken(git_env::UsableToken<'a>),
+    #[serde(rename = "git_env.is_token_url", borrow)]
+    GitEnvIsTokenUrl(git_env::IsTokenUrl<'a>),
+    #[serde(rename = "git_env.is_lfs_stub")]
+    GitEnvIsLfsStub {},
 }
 
 /// The calls of `hc_call`.
@@ -676,6 +778,10 @@ fn run_call_on(json: &[u8], bytes: &[u8]) -> Result<Message, Error> {
         CallRequest::GraphLaneLine(request) => request.run(bytes),
         CallRequest::GraphFirstParents(request) => request.run(),
         CallRequest::GraphPlaces(request) => request.run(bytes),
+        CallRequest::WorktreesParse(request) => request.run(bytes),
+        CallRequest::CommitStatsParse {} => read::pack_commit_stats(bytes),
+        CallRequest::BlameParse {} => read::pack_blame(bytes),
+        CallRequest::SubmodulesIsCheckout(request) => Ok(request.run()),
         CallRequest::SearchNew(request) => Ok(request.run()),
         CallRequest::SearchAdd { handle } => search::add(handle, bytes),
         CallRequest::SearchAddLog(request) => request.run(&CancelToken::new()),
@@ -718,6 +824,20 @@ fn run_call_on(json: &[u8], bytes: &[u8]) -> Result<Message, Error> {
         CallRequest::IconsFileName {} => Ok(model::icon_file_name(bytes)),
         CallRequest::IconsSniff {} => Ok(model::sniff_icon(bytes)),
         CallRequest::IconsMessage(problem) => Ok(problem.message()),
+        CallRequest::AuthorsAgents {} => Ok(model::agents()),
+        CallRequest::AuthorsCoAuthors(request) => request.run(bytes),
+        CallRequest::WorkspaceRead {} => state::read_workspace(bytes),
+        CallRequest::WorkspaceResolve(request) => Ok(request.run()),
+        CallRequest::WorkspaceBuild(request) => Ok(request.run()),
+        CallRequest::WorkspaceRebase(request) => Ok(request.run()),
+        CallRequest::ReadEnvCache {} => Ok(git_env::new_driver_cache()),
+        CallRequest::GitEnvBase(request) => Ok(git_env::base(request)),
+        CallRequest::GitEnvBuild(request) => request.run(),
+        CallRequest::GitEnvTerminal(request) => Ok(request.run()),
+        CallRequest::GitEnvValidHost(request) => Ok(request.run()),
+        CallRequest::GitEnvUsableToken(request) => Ok(request.run()),
+        CallRequest::GitEnvIsTokenUrl(request) => Ok(request.run()),
+        CallRequest::GitEnvIsLfsStub {} => Ok(git_env::is_lfs_stub(bytes)),
     }
 }
 

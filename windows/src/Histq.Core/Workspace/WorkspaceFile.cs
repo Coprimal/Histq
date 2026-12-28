@@ -3,11 +3,14 @@
 // the file opens on another machine or after a move. The app works with absolute paths: `Resolve` maps the file to
 // them, `Build` maps them back, reusing the stored strings of every path the file already had, so an unchanged
 // workspace encodes to the same model on every launch and every machine. Files can come from a download or a cloned
-// repo: nothing read here is trusted, and a path only counts when the caller's `isRepository` holds. On Windows a
-// stored `path` or `home` that is a UNC or device path counts as missing without any file-system call (no SMB access,
-// so no automatic NTLM authentication to a share a received file names); the user can still open such a folder
-// explicitly. Path rules come from an explicit PathFlavor; the file-system calls besides `isRepository` (a file's
-// own symlinks, real paths) go through a WorkspaceDisk. Ported from WorkspaceFile.swift at 6fa6d40.
+// repo: nothing read here is trusted, and a path only counts when the caller's `isRepository` holds. The Rust core
+// (core/histq-core/src/state/workspace.rs) reads the JSON and maps the paths. What it must know of the disk it asks, and
+// `Ask` answers. On Windows a stored `path` or `home` that is a UNC or device path counts as missing without any
+// file-system call (no SMB access, so no automatic NTLM authentication to a share a received file names); the user can
+// still open such a folder explicitly. Path rules come from an explicit PathFlavor; the file-system calls besides
+// `isRepository` (a file's own symlinks, real paths) go through a WorkspaceDisk. The write and the identity key are done
+// here. The Swift side is HistqCore's Workspace/WorkspaceFile.swift.
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -117,8 +120,10 @@ public sealed record WorkspaceFile
     /// <param name="Tabs">The tabs with absolute repo paths (<see cref="SavedTab.TabGroup"/> is the tab's group).</param>
     /// <param name="ClosedTabGroups">The closed groups, their tabs with absolute repo paths.</param>
     public sealed record LiveWindow(
-        Guid Id, IReadOnlyList<SavedTab> Tabs, IReadOnlyList<TabGroup>? TabGroups = null,
-        IReadOnlyList<SavedClosedTabGroup>? ClosedTabGroups = null)
+        [property: JsonPropertyName("id")] Guid Id,
+        [property: JsonPropertyName("tabs")] IReadOnlyList<SavedTab> Tabs,
+        [property: JsonPropertyName("tabGroups")] IReadOnlyList<TabGroup>? TabGroups = null,
+        [property: JsonPropertyName("closedTabGroups")] IReadOnlyList<SavedClosedTabGroup>? ClosedTabGroups = null)
     {
         public bool Equals(LiveWindow? other) =>
             other is not null && Id == other.Id && Tabs.SequenceEqual(other.Tabs)
@@ -129,7 +134,8 @@ public sealed record WorkspaceFile
     }
 
     /// <summary>The <c>path</c> / <c>home</c> strings a tab or repo was stored with.</summary>
-    public sealed record Original(string? Path, string? Home);
+    public sealed record Original(
+        [property: JsonPropertyName("path")] string? Path = null, [property: JsonPropertyName("home")] string? Home = null);
 
     // Identity.
 
@@ -173,126 +179,29 @@ public sealed record WorkspaceFile
     /// <summary>
     /// Decodes a workspace. Throws <see cref="WorkspaceFileError"/> of kind
     /// <see cref="WorkspaceFileErrorKind.UnsupportedVersion"/> for another version and
-    /// <see cref="WorkspaceFileErrorKind.Undecodable"/> for anything else that is not a workspace; duplicate ids in the
-    /// file are normalized.
+    /// <see cref="WorkspaceFileErrorKind.Undecodable"/> for anything else that is not a workspace. Duplicate ids in the
+    /// file are gone: the first profile of an id stays, a window whose id an earlier window has gets another one, and in a
+    /// window the first tab group and the first closed group of an id stay.
     /// </summary>
     public static ReadResult Decode(ReadOnlySpan<byte> data)
     {
-        JsonDocument original;
         try
         {
-            original = JsonDocument.Parse(data.ToArray());
+            return NativeCore.Call("""{"workspace.read":{}}"""u8, data, reply =>
+            {
+                var read = FromCore<Decoded>(reply);
+                return new ReadResult(read.File, read.Lossless);
+            });
         }
-        catch (JsonException)
+        catch (CoreException error) when (error.Kind == "unsupported_version")
+        {
+            var failure = CoreMessage.Decode<OtherVersion>(Encoding.UTF8.GetBytes(error.Json));
+            throw WorkspaceFileError.UnsupportedVersion(failure.Fields.Version);
+        }
+        catch (Exception error) when (error is CoreException or JsonException)
         {
             throw WorkspaceFileError.Undecodable();
         }
-
-        using (original)
-        {
-            if (original.RootElement.ValueKind != JsonValueKind.Object
-                || !original.RootElement.TryGetProperty("version", out var version)
-                || version.ValueKind != JsonValueKind.Number || !version.TryGetInt32(out var number))
-            {
-                throw WorkspaceFileError.Undecodable();
-            }
-
-            if (number != CurrentVersion)
-            {
-                throw WorkspaceFileError.UnsupportedVersion(number);
-            }
-
-            WorkspaceFile file;
-            JsonElement encoded;
-            try
-            {
-                file = original.RootElement.Deserialize<WorkspaceFile>(SwiftJson.Options)
-                    ?? throw WorkspaceFileError.Undecodable();
-                if (file.HasNullElement())
-                {
-                    throw WorkspaceFileError.Undecodable();
-                }
-
-                encoded = JsonSerializer.SerializeToElement(file, SwiftJson.Options);
-            }
-            catch (Exception error) when (error is JsonException or NotSupportedException or InvalidOperationException)
-            {
-                throw WorkspaceFileError.Undecodable();
-            }
-
-            return new ReadResult(file.Normalized(), Keeps(original.RootElement, encoded));
-        }
-    }
-
-    /// <summary>Whether every key of <paramref name="original"/> (a null value counts as absent) is in
-    /// <paramref name="encoded"/>, through objects and arrays.</summary>
-    private static bool Keeps(JsonElement original, JsonElement encoded)
-    {
-        switch (original.ValueKind)
-        {
-            case JsonValueKind.Object:
-                if (encoded.ValueKind != JsonValueKind.Object)
-                {
-                    return false;
-                }
-
-                foreach (var property in original.EnumerateObject())
-                {
-                    if (property.Value.ValueKind == JsonValueKind.Null)
-                    {
-                        continue;
-                    }
-
-                    if (!encoded.TryGetProperty(property.Name, out var kept) || !Keeps(property.Value, kept))
-                    {
-                        return false;
-                    }
-                }
-
-                return true;
-            case JsonValueKind.Array:
-                return encoded.ValueKind == JsonValueKind.Array
-                    && original.GetArrayLength() == encoded.GetArrayLength()
-                    && original.EnumerateArray().Zip(encoded.EnumerateArray()).All(pair => Keeps(pair.First, pair.Second));
-            default:
-                return true;
-        }
-    }
-
-    /// <summary>Whether a list of the file holds a null element, which SwiftJson does not reject for these types but
-    /// Swift's decoder does (Profile's converter rejects its own).</summary>
-    private bool HasNullElement() =>
-        Repos.Any(repo => repo is null)
-        || Windows.Any(window => window is null
-            || window.Tabs.Any(tab => tab is null)
-            || (window.TabGroups?.Any(group => group is null) ?? false)
-            || (window.ClosedTabGroups?.Any(group => group is null || group.Tabs.Any(tab => tab is null)) ?? false));
-
-    /// <summary>The file with untrusted duplicates removed: the first profile of an id, a fresh id for a window whose
-    /// id an earlier window has, the first tab group and the first closed group of an id within a window.</summary>
-    private WorkspaceFile Normalized()
-    {
-        var profileIDs = new HashSet<Guid>();
-        var windowIDs = new HashSet<Guid>();
-        var windows = Windows.Select(window =>
-        {
-            var id = window.Id;
-            if (!windowIDs.Add(id))
-            {
-                id = Guid.NewGuid();
-                windowIDs.Add(id);
-            }
-
-            var groupIDs = new HashSet<Guid>();
-            var closedIDs = new HashSet<Guid>();
-            return window with
-            {
-                Id = id,
-                TabGroups = window.TabGroups?.Where(group => groupIDs.Add(group.Id)).ToList(),
-                ClosedTabGroups = window.ClosedTabGroups?.Where(group => closedIDs.Add(group.Id)).ToList(),
-            };
-        }).ToList();
-        return this with { Windows = windows, Profiles = Profiles.Where(profile => profileIDs.Add(profile.Id)).ToList() };
     }
 
     // Resolving.
@@ -335,81 +244,31 @@ public sealed record WorkspaceFile
     public Resolved Resolve(
         string filePath, string homePath, Func<string, bool> isRepository, PathFlavor? flavor = null, WorkspaceDisk? disk = null)
     {
-        var paths = new Base(filePath, homePath, flavor, disk);
-        var file = Normalized();
-        var originals = new Dictionary<string, Original>(paths.Comparer);
-        var missing = new HashSet<string>(paths.Comparer);
-
-        // The absolute path of a stored pair and whether it resolved; null when it names no path at all.
-        (string Key, bool Found)? ResolvePair(string? path, string? home)
-        {
-            var candidates = new[]
-            {
-                path is null || paths.IsRefused(path) ? null : paths.FromPath(path),
-                home is null || paths.IsRefused(home) ? null : paths.FromHome(home),
-            };
-            (string Key, bool Found)? key = candidates.FirstOrDefault(candidate => candidate is not null && isRepository(candidate)) is { } found
-                ? (found, true)
-                : paths.MissingKey(path, home) is { } absent ? (absent, false) : null;
-            if (key is { } entry)
-            {
-                originals.TryAdd(entry.Key, new Original(path, home));
-            }
-
-            return key;
-        }
-
-        SavedTab Live(Tab tab)
-        {
-            var key = ResolvePair(tab.Path, tab.Home);
-            if (key is { Found: false } absent)
-            {
-                missing.Add(absent.Key);
-            }
-
-            return new SavedTab(
-                key?.Key, tab.Profile, tab.Alias, tab.Emoji, tab.Icon, tab.Pinned, tab.IconColor, tab.Archived, tab.Group);
-        }
-
-        var windows = file.Windows.Select(window => new LiveWindow(
-            window.Id,
-            window.Tabs.Select(Live).ToList(),
-            window.TabGroups,
-            window.ClosedTabGroups?.Select(group =>
-                new SavedClosedTabGroup(group.Id, group.Color, group.Tabs.Select(Live).ToList(), group.Name)).ToList()))
-            .ToList();
-
-        var views = new Dictionary<string, RepoViewState>(paths.Comparer);
-        var carried = new Dictionary<string, Repo>(paths.Comparer);
-        var repoOrder = new List<string>();
-        foreach (var repo in file.Repos)
-        {
-            if (ResolvePair(repo.Path, repo.Home) is not { } key || views.ContainsKey(key.Key) || carried.ContainsKey(key.Key))
-            {
-                continue;
-            }
-
-            repoOrder.Add(key.Key);
-            if (key.Found)
-            {
-                views[key.Key] = repo.View ?? RepoViewState.Empty;
-            }
-            else
-            {
-                carried[key.Key] = repo;
-            }
-        }
-
+        var found = Ask<Found>("resolve", new() { File = this }, filePath, homePath, flavor, disk, isRepository);
+        var comparer = (flavor ?? PathFlavor.Host).KeyComparer;
         return new Resolved
         {
-            Windows = windows,
-            Views = views,
-            Missing = missing,
-            Carried = carried,
-            Originals = originals,
-            RepoOrder = repoOrder,
-            ProfileOrder = file.Profiles.Select(profile => profile.Id).ToList(),
+            Windows = found.Windows,
+            Views = ByPath(found.Views, comparer),
+            Missing = new HashSet<string>(found.Missing, comparer),
+            Carried = ByPath(found.Carried, comparer),
+            Originals = ByPath(found.Originals, comparer),
+            RepoOrder = found.RepoOrder,
+            ProfileOrder = found.ProfileOrder,
         };
+    }
+
+    /// <summary>The core gives each key once, but the comparer takes a few Greek letters for one that the core tells
+    /// apart: then the first counts.</summary>
+    private static Dictionary<string, T> ByPath<T>(Dictionary<string, T> found, StringComparer comparer)
+    {
+        var entries = new Dictionary<string, T>(comparer);
+        foreach (var (path, value) in found)
+        {
+            entries.TryAdd(path, value);
+        }
+
+        return entries;
     }
 
     // Building.
@@ -429,80 +288,8 @@ public sealed record WorkspaceFile
         IReadOnlyList<string> repoOrder, IReadOnlyList<Guid> profileOrder, string filePath, string homePath,
         PathFlavor? flavor = null, WorkspaceDisk? disk = null)
     {
-        var paths = new Base(filePath, homePath, flavor, disk);
-        var known = new Dictionary<string, Original>(paths.Comparer);
-        foreach (var (key, original) in originals)
-        {
-            known.TryAdd(key, original);
-        }
-
-        Original Stored(string absolute)
-        {
-            var key = paths.Flavor.Standardized(absolute);
-            return known.TryGetValue(key, out var original) ? original : paths.Fresh(key);
-        }
-
-        Tab FileTab(SavedTab tab)
-        {
-            var strings = tab.Path is null ? null : Stored(tab.Path);
-            return new Tab(
-                strings?.Path, strings?.Home, tab.Profile, tab.Alias, tab.Emoji, tab.Icon, tab.Pinned, tab.IconColor,
-                tab.Archived, tab.TabGroup);
-        }
-
-        var fileWindows = windows.Select(window => new Window(
-            window.Id,
-            window.Tabs.Select(FileTab).ToList(),
-            window.TabGroups is { Count: > 0 } ? window.TabGroups : null,
-            window.ClosedTabGroups is { Count: > 0 }
-                ? window.ClosedTabGroups.Select(group =>
-                    new ClosedTabGroup(group.Id, group.Color, group.Tabs.Select(FileTab).ToList(), group.Name)).ToList()
-                : null))
-            .ToList();
-
-        var repos = new Dictionary<string, Repo>(paths.Comparer);
-        foreach (var (key, repo) in carried)
-        {
-            repos[paths.Flavor.Standardized(key)] = repo;
-        }
-
-        foreach (var (key, view) in views)
-        {
-            var strings = Stored(key);
-            repos[paths.Flavor.Standardized(key)] = new Repo(strings.Path, strings.Home, view);
-        }
-
-        var ordered = new List<Repo>();
-        foreach (var key in repoOrder)
-        {
-            if (repos.Remove(paths.Flavor.Standardized(key), out var repo))
-            {
-                ordered.Add(repo);
-            }
-        }
-
-        ordered.AddRange(repos.Values
-            .OrderBy(repo => repo.Path ?? "", Comparer<string>.Create(SwiftJson.CompareScalars))
-            .ThenBy(repo => repo.Home ?? "", Comparer<string>.Create(SwiftJson.CompareScalars)));
-
-        var byID = new Dictionary<Guid, Profile>();
-        foreach (var profile in profiles)
-        {
-            byID.TryAdd(profile.Id, profile);
-        }
-
-        var orderedProfiles = new List<Profile>();
-        foreach (var id in profileOrder)
-        {
-            if (byID.Remove(id, out var profile))
-            {
-                orderedProfiles.Add(profile);
-            }
-        }
-
-        orderedProfiles.AddRange(byID.Values.OrderBy(profile => profile.Id.ToString("D").ToUpperInvariant(), StringComparer.Ordinal));
-
-        return new WorkspaceFile(fileWindows, ordered, orderedProfiles);
+        var live = new Live(windows, views, profiles, carried, originals, repoOrder, profileOrder);
+        return Ask<WorkspaceFile>("build", new() { Live = live }, filePath, homePath, flavor, disk);
     }
 
     /// <summary>
@@ -515,24 +302,10 @@ public sealed record WorkspaceFile
         IReadOnlyDictionary<string, Original> originals, IReadOnlySet<string> missing, IReadOnlyDictionary<string, Repo> carried,
         string filePath, string homePath, PathFlavor? flavor = null, WorkspaceDisk? disk = null)
     {
-        var paths = new Base(filePath, homePath, flavor, disk);
-        var missingKeys = new HashSet<string>(missing, paths.Comparer);
-        var newOriginals = new Dictionary<string, Original>(paths.Comparer);
-        foreach (var (key, original) in originals)
-        {
-            if (missingKeys.Contains(key))
-            {
-                newOriginals[key] = new Original(paths.Relative(key), original.Home);
-            }
-        }
-
-        var newCarried = new Dictionary<string, Repo>(paths.Comparer);
-        foreach (var (key, repo) in carried)
-        {
-            newCarried[key] = repo with { Path = paths.Relative(key) };
-        }
-
-        return (newOriginals, newCarried);
+        var fields = new Request { Originals = originals, Missing = [.. missing], Carried = carried };
+        var rebased = Ask<Rebasing>("rebase", fields, filePath, homePath, flavor, disk);
+        var comparer = (flavor ?? PathFlavor.Host).KeyComparer;
+        return (ByPath(rebased.Originals, comparer), ByPath(rebased.Carried, comparer));
     }
 
     // Writing.
@@ -584,81 +357,119 @@ public sealed record WorkspaceFile
         }
     }
 
-    /// <summary>
-    /// The file's folder and the home folder, for mapping stored strings to absolute paths and back. The folder is the
-    /// lexical (standardized, not real) parent of the file after following only the file's own symlinks, so a symlinked
-    /// file uses its target's folder and resolved keys stay in the app's path space when an ancestor folder is a
-    /// symlink.
-    /// </summary>
-    private sealed class Base
+    // The calls "workspace.*" of histq_core.h.
+
+    /// <summary>The files' own coding, and snake case for the names of the messages around them.</summary>
+    private static readonly JsonSerializerOptions CoreOptions =
+        new(SwiftJson.Options) { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower };
+
+    /// <summary>The core needs a round for each link the file is behind, 16 at most, and up to three for the
+    /// paths.</summary>
+    private const int MaxRounds = 24;
+
+    private static T FromCore<T>(CoreView reply) =>
+        JsonSerializer.Deserialize<T>(reply.Json, CoreOptions) ?? throw new JsonException("null instead of a reply");
+
+    /// <summary>Sends a call again with every answer so far until it is done. In the last round the core asks nothing
+    /// more, so a result always comes.</summary>
+    private static T Ask<T>(
+        string call, Request request, string filePath, string homePath, PathFlavor? flavor, WorkspaceDisk? disk,
+        Func<string, bool>? isRepository = null)
+        where T : class
     {
-        private readonly GuardedDisk _disk;
-        private readonly string _folder;
-        private readonly string _home;
-
-        public Base(string filePath, string homePath, PathFlavor? flavor, WorkspaceDisk? disk)
+        var rules = flavor ?? PathFlavor.Host;
+        var guarded = new GuardedDisk(rules, disk ?? (rules == PathFlavor.Host ? WorkspaceDisk.Host : WorkspaceDisk.None));
+        var answers = new Answers();
+        // The core always asks for this one. Known up front, it saves the first round, which would send all of `request`.
+        answers.LinkTarget[filePath] = guarded.LinkTarget(filePath);
+        request = request with
         {
-            Flavor = flavor ?? PathFlavor.Host;
-            _disk = new GuardedDisk(Flavor, disk ?? (Flavor == PathFlavor.Host ? WorkspaceDisk.Host : WorkspaceDisk.None));
-            var path = Flavor.Standardized(filePath);
-            for (var hop = 0; hop < 16; hop++)
+            Place = new(filePath, homePath, rules == PathFlavor.Windows ? "windows" : "posix"), Answers = answers,
+        };
+        for (var round = 1; round <= MaxRounds; round++)
+        {
+            answers.IsLast = round == MaxRounds;
+            var message = JsonSerializer.SerializeToUtf8Bytes(
+                new Dictionary<string, Request> { ["workspace." + call] = request }, CoreOptions);
+            var reply = NativeCore.Call(message, [], FromCore<Reply<T>>);
+            if (reply.Done is { } done)
             {
-                if (_disk.LinkTarget(path) is not { } target)
-                {
-                    break;
-                }
-
-                path = Flavor.Resolve(Flavor.Parent(path), target);
+                return done;
             }
 
-            _folder = Flavor.Parent(path);
-            _home = Flavor.Standardized(homePath);
-        }
-
-        public PathFlavor Flavor { get; }
-
-        public StringComparer Comparer => Flavor.KeyComparer;
-
-        /// <summary>A stored string that never becomes a candidate: a UNC or device path on Windows.</summary>
-        public bool IsRefused(string stored) => Flavor.IsUncOrDevice(stored);
-
-        /// <summary>A stored <c>path</c>: <c>~</c> is the home folder, an absolute path stays, anything else is under
-        /// the file's folder.</summary>
-        public string FromPath(string path) => Flavor.ExpandHome(_home, path) ?? Flavor.Resolve(_folder, path);
-
-        /// <summary>A stored <c>home</c>: only <c>~</c>, <c>~/...</c> or an absolute path; null for anything else.</summary>
-        public string? FromHome(string home) =>
-            Flavor.ExpandHome(_home, home) ?? (Flavor.IsAbsolute(home) ? Flavor.Standardized(home) : null);
-
-        /// <summary>The key of a pair that did not resolve; string work only, never the file system.</summary>
-        public string? MissingKey(string? path, string? home) =>
-            (home is null ? null : FromHome(home)) ?? (path is null ? null : FromPath(path));
-
-        /// <summary>Fresh strings for an absolute path.</summary>
-        public Original Fresh(string absolute) => new(Relative(absolute), Flavor.Tilde(_home, absolute));
-
-        /// <summary>
-        /// <paramref name="absolute"/> relative to the file's folder, by components; <c>.</c> for the folder itself.
-        /// The standardized forms are compared, so a symlink inside the shared tree is kept as written. Only when they
-        /// share no more than the root are their real paths compared instead, when both exist and share more. With no
-        /// relative form at all (another drive or share), the absolute path.
-        /// </summary>
-        public string Relative(string absolute)
-        {
-            var target = Flavor.Standardized(absolute);
-            var lexical = Flavor.RelativeWithCommon(_folder, target);
-            if (lexical.Common <= 1 && _disk.RealPath(_folder) is { } realFolder && _disk.RealPath(target) is { } realTarget)
+            foreach (var path in reply.Needs?.IsRepository ?? [])
             {
-                var real = Flavor.RelativeWithCommon(realFolder, realTarget);
-                if (real.Common > 1)
-                {
-                    return real.Path!;
-                }
+                answers.IsRepository[path] = !rules.IsUncOrDevice(path) && isRepository?.Invoke(path) == true;
             }
 
-            return lexical.Path ?? target;
+            foreach (var path in reply.Needs?.RealPath ?? [])
+            {
+                answers.RealPath[path] = guarded.RealPath(path);
+            }
+
+            foreach (var path in reply.Needs?.LinkTarget ?? [])
+            {
+                answers.LinkTarget[path] = guarded.LinkTarget(path);
+            }
         }
+
+        throw new InvalidOperationException($"The Rust core gave no result in the last round of workspace.{call}.");
     }
+
+    /// <summary>What a call sends: "place", "answers", and of the others only its own.</summary>
+    private sealed record Request
+    {
+        public WorkspaceFile? File { get; init; }
+
+        public Live? Live { get; init; }
+
+        public IReadOnlyDictionary<string, Original>? Originals { get; init; }
+
+        public IReadOnlyList<string>? Missing { get; init; }
+
+        public IReadOnlyDictionary<string, Repo>? Carried { get; init; }
+
+        public Place? Place { get; init; }
+
+        public Answers? Answers { get; init; }
+    }
+
+    private sealed record Live(
+        IReadOnlyList<LiveWindow> Windows, IReadOnlyDictionary<string, RepoViewState> Views, IReadOnlyList<Profile> Profiles,
+        IReadOnlyDictionary<string, Repo> Carried, IReadOnlyDictionary<string, Original> Originals,
+        IReadOnlyList<string> RepoOrder, IReadOnlyList<Guid> ProfileOrder);
+
+    private sealed record Place(string File, string Home, string Rules);
+
+    /// <summary>A null in one of the maps is an answer, and is sent.</summary>
+    private sealed class Answers
+    {
+        public Dictionary<string, bool> IsRepository { get; } = [];
+
+        public Dictionary<string, string?> RealPath { get; } = [];
+
+        public Dictionary<string, string?> LinkTarget { get; } = [];
+
+        public bool IsLast { get; set; }
+    }
+
+    private sealed record Reply<T>(T? Done = null, Needs? Needs = null)
+        where T : class;
+
+    private sealed record Needs(string[] IsRepository, string[] RealPath, string[] LinkTarget);
+
+    private sealed record Found(
+        IReadOnlyList<LiveWindow> Windows, Dictionary<string, RepoViewState> Views, string[] Missing,
+        Dictionary<string, Repo> Carried, Dictionary<string, Original> Originals, IReadOnlyList<string> RepoOrder,
+        IReadOnlyList<Guid> ProfileOrder);
+
+    private sealed record Rebasing(Dictionary<string, Original> Originals, Dictionary<string, Repo> Carried);
+
+    private sealed record Decoded(WorkspaceFile File, bool Lossless);
+
+    private sealed record OtherVersion(VersionField Fields);
+
+    private sealed record VersionField(long Version);
 
     /// <summary>A <see cref="WorkspaceDisk"/> that never sees a UNC or device path on Windows.</summary>
     private sealed class GuardedDisk(PathFlavor flavor, WorkspaceDisk disk)
@@ -886,7 +697,7 @@ public enum WorkspaceFileErrorKind
 /// <summary>A workspace file that cannot be read or written. Equal when the kind and version are equal.</summary>
 public sealed class WorkspaceFileError : Exception, IEquatable<WorkspaceFileError>
 {
-    private WorkspaceFileError(WorkspaceFileErrorKind kind, int? version, string message)
+    private WorkspaceFileError(WorkspaceFileErrorKind kind, long? version, string message)
         : base(message)
     {
         Kind = kind;
@@ -896,12 +707,12 @@ public sealed class WorkspaceFileError : Exception, IEquatable<WorkspaceFileErro
     public WorkspaceFileErrorKind Kind { get; }
 
     /// <summary>The file's version for <see cref="WorkspaceFileErrorKind.UnsupportedVersion"/>, else null.</summary>
-    public int? Version { get; }
+    public long? Version { get; }
 
     public static WorkspaceFileError Undecodable() =>
         new(WorkspaceFileErrorKind.Undecodable, null, "The file is not a workspace.");
 
-    public static WorkspaceFileError UnsupportedVersion(int version) =>
+    public static WorkspaceFileError UnsupportedVersion(long version) =>
         new(WorkspaceFileErrorKind.UnsupportedVersion, version, $"The workspace has version {version}; this build reads version {WorkspaceFile.CurrentVersion}.");
 
     public static WorkspaceFileError Empty() =>

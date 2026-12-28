@@ -48,50 +48,6 @@ public sealed class FileHistoryBlameTests
         public void Dispose() => Copy.Dispose();
     }
 
-    // Arguments.
-
-    // History keeps a dash, star or glob-magic path literal after --, the rev after --end-of-options, --follow only
-    // when asked.
-    [Fact]
-    public void HistoryArguments()
-    {
-        foreach (var path in new[] { "-rf", "docs/*.md", ":(glob)*" })
-        {
-            var args = FileHistoryReader.Arguments(path, "--all", follow: false);
-            Assert.Equal("--literal-pathspecs", args[0]);
-            Assert.Equal(["--", path], args.TakeLast(2));
-            var end = args.ToList().IndexOf("--end-of-options");
-            Assert.True(end >= 0);
-            Assert.Equal("--all", args[end + 1]);
-            Assert.Contains("--no-ext-diff", args);
-            Assert.Contains("--no-textconv", args);
-            Assert.DoesNotContain("--follow", args);
-        }
-
-        Assert.Equal(
-            ["--end-of-options", "HEAD", "--", "a"], FileHistoryReader.Arguments("a", null, follow: false).TakeLast(4));
-        var follow = FileHistoryReader.Arguments("a", null, follow: true).ToList();
-        Assert.Single(follow, argument => argument == "--follow");
-        Assert.True(follow.IndexOf("--follow") < follow.IndexOf("--end-of-options"));
-    }
-
-    // Blame resolves the rev after --end-of-options and passes the path after -- without --end-of-options.
-    [Fact]
-    public void BlameArguments()
-    {
-        Assert.Equal(
-            ["rev-parse", "--verify", "--end-of-options", "--output=x^{commit}"],
-            BlameReader.ResolveArguments("--output=x"));
-        Assert.Equal(["blame", "--porcelain", "--no-textconv", "--", "-rf"], BlameReader.BlameArguments("-rf", null));
-        var oid = new string('a', 40);
-        Assert.Equal(
-            ["blame", "--porcelain", "--no-textconv", oid, "--", "docs/*.md"],
-            BlameReader.BlameArguments("docs/*.md", oid));
-        Assert.Equal(
-            ["blame", "--incremental", "--no-textconv", "--", ":(glob)*"],
-            BlameReader.IncrementalArguments(":(glob)*", null));
-    }
-
     // Real reads.
 
     // Blame at a commit oid groups the guide's lines by the two commits that wrote them.

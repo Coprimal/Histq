@@ -1,27 +1,14 @@
-// Builds the complete environment of a git child process (GitRunner inherits nothing): the profile is injected as
-// command-scope config (`GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n`, which beats `.git/config`) and
-// `GIT_SSH_COMMAND`, and git never prompts.
+// The complete environment of a git child process (GitRunner inherits nothing) and that of a terminal's shell. All
+// rules are in the Rust core (core/histq-core/src/git_env, described there and at THE GIT ENVIRONMENT of histq_core.h).
+// This file sends it what this system's rules are (Platform) and puts the tokens in: a request holds them, but no reply
+// does, only the names of the variables that need one (Environment). So no request goes into a log or an exception.
 //
-// Reads (status, log, diff, show, for-each-ref, watcher refreshes) also get a safety block, because a downloaded
-// repo's `.git/config`, `.git/info/attributes` and hooks could otherwise make an automatic read run a command: no
-// fsmonitor hook, no signature check (`gpg.program`), no inline submodule diff (a child `git diff` without
-// `--no-ext-diff`), no index refresh write, no hooks, no external diff (`diff.external`), every filter driver and
-// every diff driver (`textconv`, `command`) configured where the read runs disabled (an empty command: git fails to
-// run it, so a read that does not pass `--no-ext-diff --no-textconv` fails instead of running it), no transport at
-// all (`GIT_ALLOW_PROTOCOL` empty, which beats the repo's `protocol.<name>.allow`, and `GIT_NO_LAZY_FETCH` on
-// git >= 2.44), so a partial clone's promisor remote never fetches through its `uploadpack` or `core.sshCommand`, and
-// UTF-8 log output (a repo's `i18n.logOutputEncoding` such as UTF-16 would put NUL bytes in the NUL-terminated log
-// records). Writes (user actions) keep the normal behavior, so git-lfs and hooks work.
+// In short: a profile is command-scope config and GIT_SSH_COMMAND, .git/config is never edited, and git never prompts.
+// A read runs nothing that a downloaded repo's config, attributes or hooks name, and has no transport. A write is a
+// user action and behaves as the git CLI.
 //
-// Reads and writes are here; the network accesses (token-carrying commands, background fetch), their credentials, the
-// token gate and the pre-push wrapper are in GitInvocation.Network.cs. A credential variable in the base is dropped,
-// so no read or write ever carries one. Neither read nor write sets GIT_ASKPASS or SSH_ASKPASS (as on the Mac):
-// GIT_TERMINAL_PROMPT=0 and ssh's BatchMode keep them from prompting.
-//
-// Windows forms (roadmap "POSIX git strings"): the base environment keeps the system variables a Windows process needs
-// and HOME is %USERPROFILE%; `core.hooksPath` is NUL (see NoHooksPath); the ssh command is still run by git's sh, so
-// the resolved ssh.exe (SshTools) and a key path are single-quoted in C:/ form.
-using System.Globalization;
+// The network accesses (token-carrying commands, background fetch), the token gate and the folder of the pre-push hook
+// are in GitInvocation.Network.cs.
 using System.Text;
 
 namespace Histq.Core;
@@ -55,14 +42,11 @@ public static partial class GitInvocation
         public static Access Network(NetworkKind kind) => new NetworkAccess(kind);
 
         /// <summary>
-        /// A fetch nobody clicked, with the user's own <paramref name="credentialHelpers"/> (see
-        /// <see cref="CredentialHelpersAsync"/>).
+        /// A fetch nobody clicked, with what <see cref="CredentialHelpersAsync"/> gave: the user's own
+        /// <paramref name="credentialHelpers"/>, and what turns the hooks in the config off.
         /// </summary>
         public static Access BackgroundFetch(IReadOnlyList<ConfigEntry> credentialHelpers) =>
             new BackgroundFetchAccess(credentialHelpers);
-
-        /// <summary>The accesses that talk to a remote and so may carry the token.</summary>
-        internal bool IsNetwork => this is NetworkAccess or BackgroundFetchAccess;
 
         public sealed record WriteAccess : Access;
 
@@ -100,8 +84,8 @@ public static partial class GitInvocation
         CredentialHelperNotUTF8,
 
         /// <summary>
-        /// <c>git config --show-origin --list</c> printed something that is not <c>&lt;origin&gt;\0&lt;key&gt;[\n&lt;value&gt;]\0</c>
-        /// records, so its driver names cannot be trusted.
+        /// <c>git config</c> printed something that is not whole records, or the name of a hook that is not valid
+        /// UTF-8, so its listing cannot be trusted.
         /// </summary>
         ConfigListingMalformed,
     }
@@ -148,19 +132,6 @@ public static partial class GitInvocation
 
     private const string PlainSsh = "ssh";
 
-    /// <summary>The variables the Mac base environment inherits: the user and the ssh and gpg agents.</summary>
-    internal static readonly string[] PosixInheritedKeys = ["USER", "LOGNAME", "TMPDIR", "SSH_AUTH_SOCK", "GNUPGHOME"];
-
-    /// <summary>
-    /// The variables the Windows base environment inherits: what a process needs to start and find its folders
-    /// (git.exe, its sh and ssh), and the ssh and gpg agents.
-    /// </summary>
-    internal static readonly string[] WindowsInheritedKeys =
-    [
-        "SystemRoot", "windir", "ComSpec", "PATHEXT", "TEMP", "TMP", "USERPROFILE", "APPDATA", "LOCALAPPDATA",
-        "HOMEDRIVE", "HOMEPATH", "ProgramData", "SSH_AUTH_SOCK", "GNUPGHOME",
-    ];
-
     /// <summary>
     /// The variables only a <c>git mergetool</c> run adds to the write environment (<see cref="MergeToolVariables"/>):
     /// git's <c>mergetool--lib</c> looks for a Windows merge tool below them. No other environment has them.
@@ -206,52 +177,35 @@ public static partial class GitInvocation
                 home ?? System.Environment.GetFolderPath(System.Environment.SpecialFolder.UserProfile), inherited);
     }
 
-    /// <summary>The Mac base environment: PATH, HOME and <see cref="PosixInheritedKeys"/> when inherited.</summary>
+    /// <summary>The Mac base environment: PATH, HOME, the user and the ssh and gpg agents when inherited.</summary>
     internal static Dictionary<string, string> PosixBaseEnvironment(
-        string path, string home, IReadOnlyDictionary<string, string> inherited)
-    {
-        var env = new Dictionary<string, string>(GitRunner.EnvironmentKeyComparer) { ["PATH"] = path, ["HOME"] = home };
-        foreach (var key in PosixInheritedKeys)
-        {
-            if (inherited.TryGetValue(key, out var value))
-            {
-                env[key] = value;
-            }
-        }
-
-        return env;
-    }
+        string path, string home, IReadOnlyDictionary<string, string> inherited) =>
+        BaseFromCore("mac", path, home, inherited, gitExecutable: null);
 
     /// <summary>
-    /// The Windows base environment (pure string work, so it runs on any OS): <see cref="WindowsInheritedKeys"/> when
-    /// inherited (names matched case-insensitively, as Windows does), HOME as <paramref name="home"/>, else the
-    /// inherited USERPROFILE, else the user's profile folder; PATH as <paramref name="path"/>, else the inherited PATH,
-    /// with the folder of <paramref name="gitExecutable"/> added at the end unless it is already in it.
+    /// The Windows base environment (it works on any OS): the variables a process needs to start and find its folders
+    /// and the ssh and gpg agents, when inherited (names matched case-insensitively, as Windows does); HOME as
+    /// <paramref name="home"/>, else the inherited USERPROFILE, else the user's profile folder; PATH as
+    /// <paramref name="path"/>, else the inherited PATH, with the folder of <paramref name="gitExecutable"/> added at
+    /// the end unless it is already in it.
     /// </summary>
     internal static Dictionary<string, string> WindowsBaseEnvironment(
-        string? path, string? home, IReadOnlyDictionary<string, string> inherited, string? gitExecutable)
+        string? path, string? home, IReadOnlyDictionary<string, string> inherited, string? gitExecutable) =>
+        BaseFromCore("windows", path, home, inherited, gitExecutable);
+
+    private static Dictionary<string, string> BaseFromCore(
+        string rules, string? path, string? home, IReadOnlyDictionary<string, string> inherited, string? gitExecutable)
     {
-        var env = new Dictionary<string, string>(GitRunner.EnvironmentKeyComparer);
-        foreach (var key in WindowsInheritedKeys)
+        var reply = Call<EnvironmentReply>("git_env.base", new()
         {
-            if (LookupIgnoringCase(inherited, key) is { } value)
-            {
-                env[key] = value;
-            }
-        }
-
-        env["HOME"] = home
-                      ?? LookupIgnoringCase(inherited, "USERPROFILE")
-                      ?? System.Environment.GetFolderPath(System.Environment.SpecialFolder.UserProfile);
-        var searchPath = path ?? LookupIgnoringCase(inherited, "PATH") ?? "";
-        var gitFolder = WindowsFolder(gitExecutable);
-        if (!string.IsNullOrEmpty(gitFolder) && !ContainsFolder(searchPath, gitFolder))
-        {
-            searchPath = searchPath.Length == 0 ? gitFolder : searchPath.TrimEnd(';') + ";" + gitFolder;
-        }
-
-        env["PATH"] = searchPath;
-        return env;
+            ["inherited"] = inherited,
+            ["base_rules"] = rules,
+            ["path"] = path,
+            ["home"] = home,
+            ["user_folder"] = System.Environment.GetFolderPath(System.Environment.SpecialFolder.UserProfile),
+            ["platform"] = Platform(IgnoresEnvironmentCase, WindowsFolder(gitExecutable)),
+        });
+        return new(reply.Env, GitRunner.EnvironmentKeyComparer);
     }
 
     /// <summary>
@@ -261,76 +215,62 @@ public static partial class GitInvocation
     /// <paramref name="base"/> is dropped: only the token helpers may set one.
     /// </summary>
     /// <param name="credentials">The tokens git may use. Only <see cref="Access.Network"/> and
-    /// <see cref="Access.BackgroundFetch"/> use them, and only those <see cref="UsableCredentials"/> keeps; every other
-    /// access drops them. They do not check the URLs: pass only the set the gate matched
+    /// <see cref="Access.BackgroundFetch"/> use them, and of those only the ones that are nothing more than a host, a
+    /// name and a token; every other access drops them. They do not check the URLs: pass only the set the gate matched
     /// (<see cref="NetworkTokenAsync"/>, <see cref="TokenDecision.Attach"/>).</param>
     /// <exception cref="AskPassMissingError">A network access on Windows without histq-askpass.exe next to the app.</exception>
     public static Dictionary<string, string> Environment(
         Profile? profile, IReadOnlyDictionary<string, string> @base, Access? access = null,
-        IReadOnlyList<GitCredential>? credentials = null)
+        IReadOnlyList<GitCredential>? credentials = null) =>
+        Build(profile, @base, Sent(access ?? Access.Write), credentials ?? []);
+
+    /// <summary><see cref="Environment"/> for an <c>ACCESS</c> of histq_core.h.</summary>
+    private static Dictionary<string, string> Build(
+        Profile? profile, IReadOnlyDictionary<string, string> @base, object access,
+        IReadOnlyList<GitCredential> credentials)
     {
-        access ??= Access.Write;
-        var env = new Dictionary<string, string>(GitRunner.EnvironmentKeyComparer);
-        foreach (var (key, value) in @base)
+        BuildReply reply;
+        try
         {
-            if (!IsCredentialVariable(key))
+            reply = Call<BuildReply>("git_env.build", new()
             {
-                env[key] = value;
-            }
+                ["profile"] = Sent(profile),
+                ["base"] = @base,
+                ["access"] = access,
+                // Its four members are those of a CREDENTIAL.
+                ["credentials"] = credentials,
+                ["platform"] = Platform(IgnoresEnvironmentCase),
+            });
+        }
+        catch (CoreException error) when (error.Kind == "ask_pass_missing")
+        {
+            throw new AskPassMissingError(AskPassPath);
         }
 
-        env["GIT_TERMINAL_PROMPT"] = "0";
-        env["LC_ALL"] = "C";
-        var config = new List<(string Key, string Value)>();
-        if (profile is not null)
+        var env = new Dictionary<string, string>(reply.Env, GitRunner.EnvironmentKeyComparer);
+        foreach (var secret in reply.Secrets)
         {
-            config.AddRange(IdentityConfig(profile));
-            config.AddRange(SigningConfig(profile));
-        }
-
-        env["GIT_SSH_COMMAND"] = SshCommand(profile?.Ssh ?? new ProfileSshKey.Agent());
-        if (access is Access.ReadAccess read)
-        {
-            env["GIT_OPTIONAL_LOCKS"] = "0";
-            env["GIT_NO_LAZY_FETCH"] = "1";
-            // An empty allow list: no transport (`file`, `ssh`, `ext`, remote helpers...) may run.
-            env["GIT_ALLOW_PROTOCOL"] = "";
-            config.AddRange(ReadSafetyConfig);
-            foreach (var driver in read.FilterDrivers)
+            // Throws when there is no such credential.
+            var credential = credentials[secret.Credential];
+            env[secret.Name] = secret.Form switch
             {
-                var section = "filter." + driver;
-                config.Add((section + ".clean", ""));
-                config.Add((section + ".smudge", ""));
-                config.Add((section + ".process", ""));
-                config.Add((section + ".required", "false"));
-            }
-
-            foreach (var driver in read.DiffDrivers)
-            {
-                config.Add(("diff." + driver + ".textconv", ""));
-                config.Add(("diff." + driver + ".command", ""));
-            }
+                "token" => credential.Token,
+                "username" => credential.GitUsername,
+                "bearer" => "Authorization: Bearer " + credential.Token,
+                _ => throw new InvalidOperationException($"The core wants a secret as \"{secret.Form}\"."),
+            };
         }
 
-        if (access.IsNetwork)
-        {
-            AddNetworkBlock(access, credentials ?? [], env, config);
-        }
-
-        Append(config, env);
         return env;
     }
 
-    /// <summary>
-    /// A variable that carries a credential (<c>HISTQ_GIT_TOKEN</c>, <c>HISTQ_GIT_TOKEN_&lt;n&gt;</c>,
-    /// <c>HISTQ_GIT_USER_&lt;n&gt;</c>), which only the token helpers may set. Case-insensitive on Windows, where
-    /// variable names are.
-    /// </summary>
-    internal static bool IsCredentialVariable(string key)
-    {
-        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-        return key.StartsWith("HISTQ_GIT_TOKEN", comparison) || key.StartsWith("HISTQ_GIT_USER_", comparison);
-    }
+    private sealed record EnvironmentReply(Dictionary<string, string> Env);
+
+    private sealed record BuildReply(Dictionary<string, string> Env, IReadOnlyList<Secret> Secrets);
+
+    /// <summary>The variable <paramref name="Name"/> is still to be set, to what <paramref name="Form"/> says of the
+    /// credential at <paramref name="Credential"/> in the request.</summary>
+    private sealed record Secret(string Name, int Credential, string Form);
 
     /// <summary>
     /// The read environment for a read run in <paramref name="cwd"/>: lists the filter and diff drivers configured
@@ -357,217 +297,147 @@ public static partial class GitInvocation
     public static async Task<(IReadOnlyList<string> Filters, IReadOnlyList<string> Diffs)> DriversAsync(
         GitRunner runner, string cwd, IReadOnlyDictionary<string, string> env, CancellationToken ct = default)
     {
-        var result = await runner.RunAsync(
-            ["config", "-z", "--name-only", "--get-regexp", @"^(filter|diff)\."], cwd, env,
-            timeout: TimeSpan.FromSeconds(10), allowedExitCodes: [0, 1], ct: ct).ConfigureAwait(false);
-        return Drivers(SplitOnNul(result.Stdout));
+        var reply = await RunAsync<DriversReply>("git_env.read", [], runner, cwd, env, ct).ConfigureAwait(false);
+        return (reply.FilterDrivers, reply.DiffDrivers);
     }
 
-    /// <summary>
-    /// The filter and diff driver names among the config <paramref name="keys"/> git listed. The names come from the
-    /// repo, so they are parsed as bytes (no Unicode normalization) and a name that is not valid UTF-8 (which no
-    /// environment string can carry) throws. Two-part keys such as <c>diff.external</c> name no driver and are skipped.
-    /// </summary>
-    internal static (IReadOnlyList<string> Filters, IReadOnlyList<string> Diffs) Drivers(
-        IReadOnlyList<ReadOnlyMemory<byte>> keys) =>
-        (Subsections("filter", keys, ReadSafetyErrorKind.FilterDriverNotUTF8),
-         Subsections("diff", keys, ReadSafetyErrorKind.DiffDriverNotUTF8));
-
-    /// <summary>The subsection names of <paramref name="section"/> (<c>&lt;section&gt;.&lt;name&gt;.&lt;variable&gt;</c> keys).</summary>
-    private static List<string> Subsections(
-        string section, IReadOnlyList<ReadOnlyMemory<byte>> keys, ReadSafetyErrorKind notUTF8)
+    /// <summary><see cref="DriversAsync"/>, but no git runs while nothing changed since the <paramref name="cache"/> of
+    /// the core got them.</summary>
+    internal static async Task<(IReadOnlyList<string> Filters, IReadOnlyList<string> Diffs)> CachedDriversAsync(
+        ulong cache, GitRunner runner, string cwd, IReadOnlyDictionary<string, string> env, CancellationToken ct)
     {
-        var prefix = Encoding.ASCII.GetBytes(section + ".");
-        var names = new List<string>();
-        foreach (var key in keys)
-        {
-            var bytes = key.Span;
-            // `<section>.<name>.<variable>`: the name is everything between the first and the last dot.
-            var lastDot = bytes.LastIndexOf((byte)'.');
-            if (!bytes.StartsWith(prefix) || lastDot < 0 || prefix.Length >= lastDot)
-            {
-                continue;
-            }
-
-            names.Add(DecodeUTF8(bytes[prefix.Length..lastDot]) ?? throw new ReadSafetyError(notUTF8));
-        }
-
-        return names;
+        var reply = await RunAsync<DriversReply>(
+            "read_env.drivers", new() { ["cache"] = cache }, runner, cwd, env, ct).ConfigureAwait(false);
+        return (reply.FilterDrivers, reply.DiffDrivers);
     }
 
-    /// <summary>
-    /// <c>ssh -o BatchMode=yes</c>, plus <c>-i '&lt;path&gt;' -o IdentitiesOnly=yes</c> for a key file. Git runs it
-    /// with its sh (<c>/bin/sh -c</c>, Git for Windows' own sh on Windows), so the resolved program and the key path are
-    /// single-quoted (<c>C:/Program Files/...</c> stays one word), and on Windows written with forward slashes
-    /// (<c>C:/Users/...</c>): a backslash is a legal file name character elsewhere, so only Windows converts it. A key
-    /// path that is a UNC or device path gives a form that cannot authenticate (no key, no agent, no public key auth):
-    /// ssh must never open a file on an SMB server, whatever a crafted profiles.json or workspace says, and the run
-    /// fails as Auth instead of logging in with an agent or default key of another account. Ported from
-    /// GitInvocation.swift at 24127bc (sshCommand).
-    /// </summary>
-    internal static string SshCommand(ProfileSshKey key) => SshCommand(key, " -o BatchMode=yes");
-
-    /// <summary><see cref="SshCommand(ProfileSshKey)"/> with <paramref name="batch"/> after the program (empty in a terminal).</summary>
-    private static string SshCommand(ProfileSshKey key, string batch)
-    {
-        var program = SshProgram;
-        var ssh = (program == PlainSsh ? program : ShellQuoted(ShellPath(program))) + batch;
-        return key switch
-        {
-            ProfileSshKey.KeyFile file when SshKeyGenerator.IsUncOrDevicePath(file.Path) =>
-                $"{ssh} -o IdentitiesOnly=yes -o IdentityAgent=none -o PubkeyAuthentication=no",
-            ProfileSshKey.KeyFile file =>
-                $"{ssh} -i {ShellQuoted(ShellPath(file.Path))} -o IdentitiesOnly=yes",
-            _ => ssh,
-        };
-    }
+    private sealed record DriversReply(IReadOnlyList<string> FilterDrivers, IReadOnlyList<string> DiffDrivers);
 
     /// <summary>
     /// The whole environment of a terminal's shell: <paramref name="baseEnvironment"/> (Histq's own) without what
-    /// belongs to Histq or to a git command it runs (<see cref="IsTerminalStripped"/>), then the terminal's type, then
-    /// the profile's identity and signing as command-scope config (from 0: they replace an inherited list) and, for a
-    /// key file, the ssh command. Unlike <see cref="Environment"/> git and ssh stay interactive (no <c>BatchMode</c>,
-    /// no <c>GIT_TERMINAL_PROMPT=0</c>, no <c>LC_ALL</c>), since the user can answer a prompt there; with the SSH agent
-    /// it sets no ssh command, so the user's own <c>GIT_SSH_COMMAND</c>, <c>core.sshCommand</c> and ssh config apply.
-    /// No token, credential helper or askpass program ever reaches it. Keys are case-insensitive (Windows). Ported from
-    /// GitInvocation.swift at ee39bcc (terminalProcessEnvironment).
+    /// belongs to Histq or to a git command it runs, then the terminal's type, then the profile's identity and signing
+    /// as command-scope config (from 0: they replace an inherited list) and, for a key file, the ssh command. Unlike
+    /// <see cref="Environment"/> git and ssh stay interactive, since the user can answer a prompt there; with the SSH
+    /// agent it sets no ssh command, so the user's own <c>GIT_SSH_COMMAND</c>, <c>core.sshCommand</c> and ssh config
+    /// apply. No token, credential helper or askpass program ever reaches it. Keys are case-insensitive (Windows).
     /// </summary>
     public static Dictionary<string, string> TerminalEnvironment(
         Profile? profile, IReadOnlyDictionary<string, string> baseEnvironment)
     {
-        var env = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var (key, value) in baseEnvironment)
+        var reply = Call<EnvironmentReply>("git_env.terminal", new()
         {
-            if (!IsTerminalStripped(key))
-            {
-                env[key] = value;
-            }
-        }
-
-        env["TERM"] = "xterm-256color";
-        env["COLORTERM"] = "truecolor";
-        if (profile is not null)
-        {
-            if (profile.Ssh is ProfileSshKey.KeyFile file)
-            {
-                env["GIT_SSH_COMMAND"] = SshCommand(file, "");
-            }
-
-            Append([.. IdentityConfig(profile), .. SigningConfig(profile)], env);
-        }
-
-        foreach (var key in env.Keys.Where(key => key.StartsWith("HISTQ_", StringComparison.OrdinalIgnoreCase)).ToList())
-        {
-            env.Remove(key);
-        }
-
-        return env;
-    }
-
-    /// <summary>
-    /// Variables of Histq's process, not the user's: <c>HISTQ_*</c> (its token helper's <c>HISTQ_GIT_TOKEN*</c> and
-    /// <c>HISTQ_GIT_USER_*</c> among them), a git command's config list (the profile's replaces it from 0), the askpass
-    /// programs a network git command gets (which would make every prompt in the shell fail), and the per-drive
-    /// current folders (<c>=C:</c>), whose names ConPTY's host refuses. Case-insensitive, as Windows names are.
-    /// </summary>
-    private static bool IsTerminalStripped(string key)
-    {
-        const StringComparison ignoreCase = StringComparison.OrdinalIgnoreCase;
-        return key.StartsWith('=') || key.StartsWith("HISTQ_", ignoreCase)
-            || key.StartsWith("GIT_CONFIG_KEY_", ignoreCase) || key.StartsWith("GIT_CONFIG_VALUE_", ignoreCase)
-            || key.Equals("GIT_CONFIG_COUNT", ignoreCase) || key.Equals("GIT_CONFIG_PARAMETERS", ignoreCase)
-            || key.Equals("GIT_ASKPASS", ignoreCase) || key.Equals("SSH_ASKPASS", ignoreCase)
-            || key.Equals("SSH_ASKPASS_REQUIRE", ignoreCase);
+            ["profile"] = Sent(profile),
+            ["base"] = baseEnvironment,
+            ["base_rules"] = "windows",
+            ["language"] = null,
+            ["platform"] = Platform(ignoreCase: true),
+        });
+        return new(reply.Env, StringComparer.OrdinalIgnoreCase);
     }
 
     /// <summary><paramref name="path"/> as git's sh takes it: <c>C:/...</c> on Windows, unchanged elsewhere.</summary>
     internal static string ShellPath(string path) => OperatingSystem.IsWindows() ? path.Replace('\\', '/') : path;
 
-    /// <summary>POSIX single quoting: <c>'</c> becomes <c>'\''</c>. Ported from GitInvocation.swift at 24127bc (shellQuoted).</summary>
+    /// <summary>POSIX single quoting: <c>'</c> becomes <c>'\''</c>. For the tests alone: the core quotes what git's sh
+    /// gets here, and <see cref="RebaseTodo.ShellQuoted"/> a todo's lines.</summary>
     internal static string ShellQuoted(string text) =>
         "'" + text.Replace("'", @"'\''", StringComparison.Ordinal) + "'";
 
-    /// <summary>
-    /// <c>author.*</c> and <c>committer.*</c> too: a repo's own <c>author.name</c> would otherwise beat
-    /// <c>user.name</c>. An empty (or blank) name or email is left out, so git uses the user's own config for it:
-    /// never an empty ident.
-    /// </summary>
-    private static List<(string, string)> IdentityConfig(Profile profile)
+    // The core.
+
+    /// <summary>Whether <c>PATH</c> and <c>Path</c> are one variable, as <see cref="GitRunner.EnvironmentKeyComparer"/>
+    /// has it.</summary>
+    internal static bool IgnoresEnvironmentCase => OperatingSystem.IsWindows();
+
+    /// <summary>The <c>PLATFORM</c> of histq_core.h. A dictionary, like every request here: unlike a member, a null in
+    /// one is sent, and the core wants every key.</summary>
+    internal static Dictionary<string, object?> Platform(bool ignoreCase, string? gitFolder = null) => new()
     {
-        var name = profile.Identity.Name;
-        var email = profile.Identity.Email;
-        var hasName = !string.IsNullOrWhiteSpace(name);
-        var hasEmail = !string.IsNullOrWhiteSpace(email);
-        var config = new List<(string, string)>();
-        foreach (var scope in new[] { "user", "author", "committer" })
+        ["hooks_off"] = NoHooksPath,
+        ["ssh_program"] = SshProgram,
+        ["ask_pass"] = AskPassOrNull,
+        // On every OS: a key path of a crafted profiles.json is refused in the tests on a Mac too.
+        ["unc_rules"] = "windows",
+        ["path_rules"] = OperatingSystem.IsWindows() ? "windows" : "posix",
+        ["ignore_env_case"] = ignoreCase,
+        // A clone without a token: the user's own transports (a typed local path included), but no `ext::` or remote
+        // helper.
+        ["clone_protocols"] = "ssh:https:http:git:file",
+        ["root_folder"] = RootFolder,
+        ["git_folder"] = gitFolder,
+    };
+
+    /// <summary>What an environment needs of <paramref name="profile"/>: not its accounts, which say nothing
+    /// here.</summary>
+    private static Profile? Sent(Profile? profile) =>
+        profile is null
+            ? null
+            : new Profile(
+                profile.Name, profile.Color, profile.Identity, profile.Signing, profile.SignByDefault, profile.Ssh,
+                profile.Id);
+
+    /// <summary>The <c>ACCESS</c> of histq_core.h.</summary>
+    private static object Sent(Access access) => access switch
+    {
+        Access.WriteAccess => "write",
+        Access.ReadAccess read => new { Read = new { read.FilterDrivers, read.DiffDrivers } },
+        Access.NetworkAccess { Kind: NetworkKind.Push push } => new { Network = new { Push = new { push.HooksPath } } },
+        Access.NetworkAccess => new { Network = "fetch" },
+        Access.BackgroundFetchAccess fetch => new
         {
-            if (hasName)
+            BackgroundFetch = new
             {
-                config.Add((scope + ".name", name));
-            }
+                CredentialHelpers = fetch.CredentialHelpers.Select(entry => new[] { entry.Key, entry.Value }),
+            },
+        },
+        _ => throw new ArgumentOutOfRangeException(nameof(access)),
+    };
 
-            if (hasEmail)
+    /// <summary>A call that no input can make fail but for <c>ask_pass_missing</c>. The exception of any other failure
+    /// has the kind of the error in its text, never the request.</summary>
+    private static T Call<T>(string name, Dictionary<string, object?> request) =>
+        NativeCore.Call(CoreMessage.Request(name, request), reply => reply.Decode<T>());
+
+    /// <summary>An op whose gits run in <paramref name="cwd"/> with <paramref name="env"/>; <paramref name="request"/>
+    /// is what it needs besides its <c>GIT</c>. Throws <see cref="GitError"/>, <see cref="ReadSafetyError"/>,
+    /// <see cref="BackgroundFetchError"/> and, when <paramref name="ct"/> is cancelled,
+    /// <see cref="OperationCanceledException"/>.</summary>
+    internal static async Task<T> RunAsync<T>(
+        string name, Dictionary<string, object?> request, GitRunner runner, string cwd,
+        IReadOnlyDictionary<string, string> env, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        var observer = GitRunner.ProcessObserver;
+        request["git"] = runner.LogRequest(cwd, env, isObserved: observer is not null);
+        try
+        {
+            // Its items are the reports of the gits that ended.
+            var reply = await NativeCore.RunAsync(
+                CoreMessage.Request(name, request), ct,
+                observer is null ? null : item => GitRunner.Report(item, observer), runner.Started)
+                .ConfigureAwait(false);
+            return reply.Decode<T>();
+        }
+        catch (CoreException error)
+        {
+            throw error.Kind switch
             {
-                config.Add((scope + ".email", email));
-            }
-        }
-
-        return config;
-    }
-
-    /// <summary>
-    /// A signing method without a key (<see cref="ProfileSigning.IsUsable"/> false) signs nothing, as
-    /// <see cref="ProfileSigning.None"/>. An SSH key path that is a UNC or device path (ssh-keygen would open it on an
-    /// SMB server) fails closed instead: <c>gpg.format=ssh</c> with an empty <c>user.signingKey</c> (which beats the
-    /// user's own) makes git refuse to sign ("user.signingKey needs to be set for ssh signing") without running
-    /// ssh-keygen, so a signed commit fails rather than being made unsigned or signed with another key. A key literal
-    /// (<c>key::ssh-ed25519 ...</c>) is kept.
-    /// </summary>
-    private static List<(string, string)> SigningConfig(Profile profile)
-    {
-        var sign = profile.SignByDefault ? "true" : "false";
-        return profile.Signing switch
-        {
-            _ when !profile.Signing.IsUsable => [("commit.gpgSign", "false")],
-            ProfileSigning.Ssh ssh when SshKeyGenerator.IsUncOrDevicePath(ssh.KeyPath) =>
-                [("gpg.format", "ssh"), ("user.signingKey", ""), ("commit.gpgSign", sign)],
-            ProfileSigning.Gpg gpg => [("gpg.format", "openpgp"), ("user.signingKey", gpg.KeyID), ("commit.gpgSign", sign)],
-            ProfileSigning.Ssh ssh => [("gpg.format", "ssh"), ("user.signingKey", ssh.KeyPath), ("commit.gpgSign", sign)],
-            _ => [("commit.gpgSign", "false")],
-        };
-    }
-
-    private static IReadOnlyList<(string, string)> ReadSafetyConfig { get; } =
-    [
-        ("core.fsmonitor", "false"),
-        ("log.showSignature", "false"),
-        ("diff.submodule", "short"),
-        ("diff.autoRefreshIndex", "false"),
-        ("core.hooksPath", NoHooksPath),
-        ("diff.external", ""),
-        ("i18n.logOutputEncoding", "UTF-8"),
-    ];
-
-    private static void Append(List<(string Key, string Value)> config, Dictionary<string, string> env)
-    {
-        var index = env.TryGetValue("GIT_CONFIG_COUNT", out var count)
-                    && int.TryParse(count, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var parsed)
-            ? parsed
-            : 0;
-        foreach (var (key, value) in config)
-        {
-            env[string.Create(CultureInfo.InvariantCulture, $"GIT_CONFIG_KEY_{index}")] = key;
-            env[string.Create(CultureInfo.InvariantCulture, $"GIT_CONFIG_VALUE_{index}")] = value;
-            index++;
-        }
-
-        if (index > 0)
-        {
-            env["GIT_CONFIG_COUNT"] = index.ToString(CultureInfo.InvariantCulture);
+                "filter_driver_not_utf8" => new ReadSafetyError(ReadSafetyErrorKind.FilterDriverNotUTF8),
+                "diff_driver_not_utf8" => new ReadSafetyError(ReadSafetyErrorKind.DiffDriverNotUTF8),
+                "credential_helper_not_utf8" => new ReadSafetyError(ReadSafetyErrorKind.CredentialHelperNotUTF8),
+                "listing_malformed" => new ReadSafetyError(ReadSafetyErrorKind.ConfigListingMalformed),
+                "repo_sets_network_config" => new BackgroundFetchError(
+                    CoreMessage.Decode<ErrorReply>(Encoding.UTF8.GetBytes(error.Json)).Fields.Keys),
+                _ => GitError.From(error),
+            };
         }
     }
 
-    // Helpers shared with ReadEnvironmentCache.
+    private sealed record ErrorReply(KeyList Fields);
+
+    private sealed record ValidReply(bool Valid);
+
+    // Helpers, also for others.
 
     private static readonly UTF8Encoding StrictUTF8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
 
@@ -653,20 +523,5 @@ public static partial class GitInvocation
 
         // `C:\git.exe` is in `C:\`, not in the drive-relative `C:`.
         return file[cut - 1] == ':' ? file[..(cut + 1)] : file[..cut];
-    }
-
-    /// <summary>Whether the <c>;</c>-separated <paramref name="searchPath"/> lists <paramref name="folder"/> (Windows rules).</summary>
-    private static bool ContainsFolder(string searchPath, string folder)
-    {
-        var wanted = folder.TrimEnd('\\', '/');
-        foreach (var entry in searchPath.Split(';'))
-        {
-            if (string.Equals(entry.Trim().Trim('"').TrimEnd('\\', '/'), wanted, StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-        }
-
-        return false;
     }
 }

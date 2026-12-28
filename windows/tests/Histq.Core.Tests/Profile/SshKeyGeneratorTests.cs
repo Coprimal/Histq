@@ -2,8 +2,8 @@
 // or Git's usr\bin on CI) writing histq-qa-* keys into a temp folder with its own HOME, never ~/.ssh: an existing
 // private or public key file (or a dangling link) is never replaced; an option-looking or multi-line comment, an unsafe
 // path and a UNC or device path are refused before anything runs; a key folder that is a link is refused; a new pair
-// matches (`ssh-keygen -y`) and its private key is owner-only. No assertion ever reads private key bytes. Ported from
-// SSHKeyGeneratorTests.swift at 24127bc.
+// matches (`ssh-keygen -y`) and its private key is owner-only, also one that a failed or cancelled run leaves. No
+// assertion ever reads private key bytes. Ported from SSHKeyGeneratorTests.swift at 24127bc.
 using System.Runtime.Versioning;
 using System.Security.AccessControl;
 using System.Security.Principal;
@@ -121,6 +121,47 @@ public sealed class SshKeyGeneratorTests
         {
             Assert.Equal(
                 UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute, File.GetUnixFileMode(sandbox.Keys));
+        }
+    }
+
+    // A run that fails or is cancelled after ssh-keygen wrote the key leaves an owner-only key, and the first error
+    // counts. A key that was there before keeps its access. A shell script stands in for ssh-keygen.
+    [Fact]
+    public async Task LeftoverKeyIsOwnerOnly()
+    {
+        Assert.SkipWhen(OperatingSystem.IsWindows(), "Windows cannot start the fake ssh-keygen, a #!/bin/sh script.");
+        using var sandbox = new Sandbox();
+        var keygen = Path.Combine(sandbox.Folder, "bin", "ssh-keygen");
+        // The sixth argument is the path.
+        Fixtures.WriteScript(
+            "umask 022\necho key > \"$6\"\ncase \"$6\" in *slow) exec sleep 60;; esac\nexit 3", keygen);
+        var generator = new SshKeyGenerator(sandbox.Environment, new SshTools(null, keygen, null));
+
+        var failed = sandbox.Key("histq-qa-failed");
+        var error = await Assert.ThrowsAsync<SshKeyGeneratorError>(
+            () => generator.GenerateAsync(failed, Comment, Token));
+        Assert.Equal(SshKeyGeneratorErrorKind.Failed, error.Kind);
+        OwnerOnly.AssertFile(failed);
+
+        var slow = sandbox.Key("histq-qa-slow");
+        using var cancel = CancellationTokenSource.CreateLinkedTokenSource(Token);
+        var run = generator.GenerateAsync(slow, Comment, cancel.Token);
+        while (!File.Exists(slow))
+        {
+            Assert.False(run.IsCompleted);
+            await Task.Delay(10, Token);
+        }
+
+        await cancel.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run);
+        OwnerOnly.AssertFile(slow);
+
+        if (!OperatingSystem.IsWindows())
+        {
+            var mode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead;
+            File.SetUnixFileMode(slow, mode);
+            await Assert.ThrowsAsync<SshKeyGeneratorError>(() => generator.GenerateAsync(slow, Comment, Token));
+            Assert.Equal(mode, File.GetUnixFileMode(slow));
         }
     }
 

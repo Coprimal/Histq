@@ -3290,10 +3290,11 @@ final class RepoSession: Identifiable {
             throw SubmoduleOperationError.notASubmodule(path)
         }
         let isNested = SubmoduleDetail.isNested(path, in: list)
-        guard case .checkedOut(let head, _) = submodule.state else {
+        let folder = cwd.appending(path: path, directoryHint: .isDirectory)
+        // The list can be from earlier.
+        guard case .checkedOut(let head, _) = submodule.state, SubmoduleReader.isCheckout(folder, inside: cwd) else {
             return SubmoduleDetail(submodule: submodule, isNested: isNested, recorded: nil, checkedOut: nil, change: nil)
         }
-        let folder = cwd.appending(path: path, directoryHint: .isDirectory)
         let recorded = submodule.recordedCommit
         async let commits = SubmoduleReader.commits(
             runner: backend.runner, in: folder, base: backend.base,
@@ -4593,7 +4594,7 @@ final class RepoSession: Identifiable {
             break
         }
         let folder = cwd.appending(path: path, directoryHint: .isDirectory)
-        let isCheckedOut = FileManager.default.fileExists(atPath: folder.appending(path: ".git").path)
+        let isCheckedOut = SubmoduleReader.isCheckout(folder, inside: cwd)
         var pointers: [SubmodulePointer] = []
         for side in sides {
             var change: SubmoduleChange?

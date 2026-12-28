@@ -1,14 +1,16 @@
-//! The calls on the apps' own rules: the tab arrangement, the keyboard shortcuts, the tab icons. The header has their
-//! messages.
+//! The calls on the apps' own rules: the tab arrangement, the keyboard shortcuts, the tab icons, the co-authors and
+//! coding agents. The header has their messages.
 
 use std::collections::BTreeMap;
 
+use histq_core::authors::{self, Limits};
+use histq_core::git_env::nullable;
 use histq_core::icons::{self, Problem};
 use histq_core::shortcuts::{COMMANDS, Command, Group, KeyCombo, Scope, Table};
 use histq_core::tabs::{self, Tab, Unit};
 use serde::{Deserialize, Serialize};
 
-use crate::text::{Reader, Text, bad_bytes};
+use crate::text::{Reader, Rules, Text, bad_bytes};
 use crate::{Error, Message};
 
 pub(crate) fn bytes_only(bytes: Vec<u8>) -> Message {
@@ -517,4 +519,62 @@ pub(crate) fn sniff_icon(bytes: &[u8]) -> Message {
     });
     let problem = problem.map(IconProblem::from);
     Message::new(&Sniffed { bitmap, problem }, Vec::new())
+}
+
+// MARK: - Authors
+
+#[derive(Serialize)]
+struct Agents {
+    addresses: BTreeMap<&'static str, &'static str>,
+    github_suffix: &'static str,
+    github_logins: BTreeMap<&'static str, &'static str>,
+}
+
+pub(crate) fn agents() -> Message {
+    let agents = Agents {
+        addresses: authors::AGENT_ADDRESSES.into(),
+        github_suffix: authors::GITHUB_SUFFIX,
+        github_logins: authors::AGENT_LOGINS.into(),
+    };
+    Message::new(&agents, Vec::new())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CoAuthors<'a> {
+    #[serde(borrow)]
+    author_email: Text<'a>,
+    rules: Rules,
+    #[serde(deserialize_with = "nullable")]
+    max_lines: Option<usize>,
+    #[serde(deserialize_with = "nullable")]
+    max_line_length: Option<usize>,
+}
+
+#[derive(Serialize)]
+struct FoundCoAuthors<'a> {
+    co_authors: Vec<CoAuthor<'a>>,
+}
+
+#[derive(Serialize)]
+struct CoAuthor<'a> {
+    name: &'a str,
+    email: &'a str,
+}
+
+impl CoAuthors<'_> {
+    pub fn run(&self, body: &[u8]) -> Result<Message, Error> {
+        let body = str::from_utf8(body).map_err(|_| bad_bytes())?;
+        let limits = Limits {
+            lines: self.max_lines,
+            line_length: self.max_line_length,
+        };
+        let found = authors::co_authors(body, &self.author_email, self.rules.into(), limits);
+        let co_authors = found.into_iter().map(|co_author| CoAuthor {
+            name: co_author.name,
+            email: co_author.email,
+        });
+        let co_authors = co_authors.collect();
+        Ok(Message::new(&FoundCoAuthors { co_authors }, Vec::new()))
+    }
 }
