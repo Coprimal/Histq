@@ -3,8 +3,8 @@
 use crate::process::{CancelToken, GitCommand, GitError};
 use crate::read::parse::{first_word, integer, words};
 
-/// With `--ignore-submodules=dirty` git does not go into the worktree of a submodule, whose own config could name other
-/// filters; a submodule at another commit still shows.
+/// `--ignore-submodules=dirty` is for safety: without it git reads the files of a submodule with the filters of its own
+/// config, which nothing here turns off. A submodule at another commit still shows.
 const ARGUMENTS: [&str; 6] = [
     "status",
     "--porcelain=v2",

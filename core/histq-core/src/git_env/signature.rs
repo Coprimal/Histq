@@ -127,6 +127,19 @@ pub fn real_path(path: &str) -> Option<String> {
     return resolve(path).and_then(|(path, is_missing)| (!is_missing).then_some(path));
 }
 
+/// What stands at `path` itself, on any volume. `None` for a link, a device and what cannot be read.
+pub(crate) fn kind_at(path: &str) -> Option<Kind> {
+    match system::entry_at(path) {
+        Entry::Missing => Some(Kind::Missing),
+        Entry::Plain => {
+            let found = std::fs::symlink_metadata(path).ok()?;
+            let kind = found.is_dir().then_some(Kind::Folder);
+            kind.or(found.is_file().then_some(Kind::File))
+        }
+        Entry::Link(_) | Entry::InDoubt => None,
+    }
+}
+
 pub fn is_null_device(path: &str, rules: PathRules) -> bool {
     path == "/dev/null" || (rules == PathRules::Windows && path.eq_ignore_ascii_case("nul"))
 }

@@ -1,19 +1,25 @@
 //! The ops and calls on what else git tells about a repository, and the packed layouts they use. The header has all of
 //! them.
 
+use std::collections::BTreeMap;
+use std::mem;
 use std::time::Duration;
 
 use histq_core::base::paths::PathRules;
+use histq_core::git_env::listings::ListingError;
+use histq_core::git_env::{Platform, nullable};
 use histq_core::process::{CancelToken, GitCommand, GitError};
 use histq_core::read::history::{self, BlameBatch, BlameCommit, HistoryPage, HistoryQuery};
 use histq_core::read::refs::{self, Head, RefsOutput};
 use histq_core::read::stats;
 use histq_core::read::status::{self, StatusKind};
+use histq_core::read::submodules::{self, Commit, Links, Reader, State};
 use serde::{Deserialize, Serialize};
 
 use crate::log::{Packer, RANGE_SIZE, pack_commits};
 use crate::model::bytes_only;
 use crate::process::Git;
+use crate::text::Text;
 use crate::{Error, Message, Op, Span};
 
 // MARK: - Packing
@@ -525,4 +531,222 @@ pub(crate) fn pack_blame(output: &[u8]) -> Result<Message, Error> {
         out.text(line.text);
     }
     Ok(bytes_only(out.bytes))
+}
+
+// MARK: - Submodules
+
+/// Runs `read` with a reader whose gits have the options of `git`, and its environment as the base of theirs. It also
+/// gets the folder of `git`.
+fn read_submodules<T>(
+    mut git: Git,
+    platform: &Platform,
+    links: Links,
+    op: &Op,
+    request: &Message,
+    read: impl FnOnce(&mut Reader, &str) -> Result<T, ListingError>,
+) -> Result<T, Error> {
+    git.refuse_all_but_log_options()?;
+    let (folder, base) = (git.cwd.clone(), mem::take(&mut git.env));
+    git.run_with(op, request, |new_git| {
+        let mut reader = Reader {
+            new_git,
+            cancel: op.cancel(),
+            base,
+            platform,
+            links,
+        };
+        Ok(read(&mut reader, &folder)?)
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ListSubmodules {
+    /// Its environment is the base, as for the other three.
+    git: Git,
+    platform: Platform,
+    links: Links,
+}
+
+#[derive(Serialize)]
+struct Submodules {
+    submodules: Vec<Submodule>,
+}
+
+#[derive(Serialize)]
+struct Submodule {
+    name: String,
+    path: String,
+    url: Option<String>,
+    branch: Option<String>,
+    recorded: String,
+    state: &'static str,
+    head: Option<String>,
+    head_branch: Option<String>,
+    changes: usize,
+}
+
+impl From<submodules::Submodule> for Submodule {
+    fn from(submodule: submodules::Submodule) -> Self {
+        let (state, head, head_branch) = match submodule.state {
+            State::NotInitialized => ("not_initialized", None, None),
+            State::NotCheckedOut => ("not_checked_out", None, None),
+            State::CheckedOut { head, branch } => ("checked_out", Some(head), branch),
+        };
+        Self {
+            name: submodule.name,
+            path: submodule.path,
+            url: submodule.url,
+            branch: submodule.branch,
+            recorded: submodule.recorded,
+            state,
+            head,
+            head_branch,
+            changes: submodule.changes,
+        }
+    }
+}
+
+impl ListSubmodules {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        let read = |reader: &mut Reader, folder: &str| reader.list(folder);
+        let list = read_submodules(self.git, &self.platform, self.links, op, request, read)?;
+        let submodules = list.into_iter().map(Into::into).collect();
+        Ok(Message::new(&Submodules { submodules }, Vec::new()))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RecordedSubmodules {
+    git: Git,
+    platform: Platform,
+    revision: String,
+}
+
+#[derive(Serialize)]
+struct Recorded {
+    recorded: BTreeMap<String, String>,
+}
+
+impl RecordedSubmodules {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        let read = |reader: &mut Reader, folder: &str| reader.recorded(folder, &self.revision);
+        // It looks into no checkout.
+        let links = Links::Refuse;
+        let recorded = read_submodules(self.git, &self.platform, links, op, request, read)?;
+        let recorded = recorded.into_iter().collect();
+        Ok(Message::new(&Recorded { recorded }, Vec::new()))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SubmoduleChange {
+    /// Its folder is the checkout.
+    git: Git,
+    platform: Platform,
+    links: Links,
+    #[serde(deserialize_with = "nullable")]
+    from: Option<String>,
+    to: String,
+    limit: usize,
+}
+
+#[derive(Serialize)]
+struct FoundChange {
+    change: Option<Change>,
+}
+
+#[derive(Serialize)]
+struct Change {
+    ahead: i64,
+    behind: i64,
+    commits: Vec<SubmoduleCommit>,
+}
+
+#[derive(Serialize)]
+struct SubmoduleCommit {
+    hash: String,
+    subject: String,
+    author: String,
+    time: i64,
+    refs: Vec<String>,
+    is_new: bool,
+}
+
+fn sent(commits: Vec<Commit>) -> Vec<SubmoduleCommit> {
+    let commits = commits.into_iter().map(|commit| SubmoduleCommit {
+        hash: commit.hash,
+        subject: commit.subject,
+        author: commit.author,
+        time: commit.time,
+        refs: commit.refs,
+        is_new: commit.is_new,
+    });
+    commits.collect()
+}
+
+impl SubmoduleChange {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        let read = |reader: &mut Reader, folder: &str| {
+            reader.change(folder, self.from.as_deref(), &self.to, self.limit)
+        };
+        let change = read_submodules(self.git, &self.platform, self.links, op, request, read)?;
+        let change = change.map(|change| Change {
+            ahead: change.ahead,
+            behind: change.behind,
+            commits: sent(change.commits),
+        });
+        Ok(Message::new(&FoundChange { change }, Vec::new()))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SubmoduleCommits {
+    /// Its folder is the checkout.
+    git: Git,
+    platform: Platform,
+    links: Links,
+    hashes: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct FoundCommits {
+    commits: Vec<SubmoduleCommit>,
+}
+
+impl SubmoduleCommits {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        let hashes: Vec<_> = self.hashes.iter().map(String::as_str).collect();
+        let read = |reader: &mut Reader, folder: &str| reader.commits(folder, &hashes);
+        let commits = read_submodules(self.git, &self.platform, self.links, op, request, read)?;
+        let commits = sent(commits);
+        Ok(Message::new(&FoundCommits { commits }, Vec::new()))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct IsCheckout<'a> {
+    #[serde(borrow)]
+    folder: Text<'a>,
+    #[serde(borrow)]
+    parent: Text<'a>,
+    links: Links,
+    path_rules: PathRules,
+}
+
+#[derive(Serialize)]
+struct Checkout {
+    is_checkout: bool,
+}
+
+impl IsCheckout<'_> {
+    pub fn run(&self) -> Message {
+        let (links, rules) = (self.links, self.path_rules);
+        let is_checkout = submodules::is_checkout(&self.folder, &self.parent, links, rules);
+        Message::new(&Checkout { is_checkout }, Vec::new())
+    }
 }

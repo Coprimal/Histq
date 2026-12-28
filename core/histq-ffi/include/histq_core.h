@@ -11,6 +11,7 @@
  *                           final: {"exit_code":0,"stderr_tail":""}
  *   {"log.read": ...} and four more read a log or lay it out, and three ask about many commits, see THE LOG
  *   {"status.read": ...} and eight more read refs, worktrees, file histories, blames and so on, see THE READERS
+ *   {"submodules.list": ...} and three more read submodules, see SUBMODULES in THE READERS
  *   {"search.add_log": ...}         also for hc_call, see THE COMMIT SEARCH
  *   {"lane.wait": {"ticket": 9}}    final: {}, see THE WRITE LANE
  *   {"hostkey.scan": SCAN}          final: {"keys":[HOST_KEY]}, see HOST KEYS
@@ -62,9 +63,9 @@
  *                           reply: {"class":"auth"}, a CLASS, for a git that did not run here
  *
  *   The calls on text (syntax colours, fuzzy ranking, folding) stand further down, at TEXT CALLS, those on tabs,
- *   shortcuts and tab icons at MODEL CALLS, those on workspace files at WORKSPACE FILES, those that build an "env" at
- *   THE GIT ENVIRONMENT, those on the log and its graph at THE LOG and THE GRAPH, those on other output of git at THE
- *   READERS, and those that find commits at THE COMMIT SEARCH.
+ *   shortcuts, tab icons and co-authors at MODEL CALLS, those on workspace files at WORKSPACE FILES, those that build
+ *   an "env" at THE GIT ENVIRONMENT, those on the log and its graph at THE LOG and THE GRAPH, those on other output of
+ *   git at THE READERS, and those that find commits at THE COMMIT SEARCH.
  *
  * An unknown key is an error, so a misspelled option cannot go unnoticed.
  *
@@ -271,6 +272,22 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *
  *   PROBLEM = "unsupported_type" | "unreadable" | {"too_large":{"bytes":600000}}
  *             | {"size_out_of_range":{"width":8,"height":513}}
+ *
+ * AUTHORS.
+ *
+ *   {"authors.agents": {}}
+ *       The emails of AI coding agents. Nothing here ever changes, so ask once.
+ *       reply: {"addresses":{"noreply@anthropic.com":"claude"},
+ *               "github_suffix":"@users.noreply.github.com","github_logins":{"copilot":"copilot"}}
+ *       An address before the suffix is a login, or an account number, "+" and a login. All are in lowercase.
+ *   {"authors.co_authors": {"author_email": "a@b.c", "rules": "canonical" | "ordinal", "max_lines": 100,
+ *                           "max_line_length": 1000}}
+ *       bytes: the message of a commit without its subject, UTF-8
+ *       Those that the "Co-authored-by: Name <email>" lines in its last paragraph name, in their order, each email once
+ *       whatever its case, and never that of the author. "name" is the email for a line without one. "rules": how
+ *       emails compare, as for TEXT CALLS. "max_lines", null for no limit: only the first ones of the paragraph are
+ *       read. "max_line_length", in UTF-16 units, or null: a longer line is skipped.
+ *       reply: {"co_authors":[{"name":"Ada","email":"ada@b.c"}]}
  */
 
 /*
@@ -758,6 +775,48 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *             { 20 bytes: 0 u32 line in the file    4 u32 line in the commit    8 u32 commit, its place here
  *                        12 RANGE text without its line feed }[line count]
  *             the texts. No line number of a blame, up to the end of a run, is over 2^31 - 1.
+ *
+ * SUBMODULES, for hc_start. Unlike the others these reply with JSON, where U+FFFD stands for what is not UTF-8. The
+ * "env" of the GIT is the base, from "git_env.base": the ops make the read environment of each checkout themselves.
+ * "platform" is a PLATFORM of THE GIT ENVIRONMENT, and by its "path_rules" no path from the repository leads out of the
+ * worktree or into a .git. "links" says what happens to links between the worktree and a checkout: "inside" follows
+ * them when the checkout is still in the worktree, "refuse" reads no checkout below one, also a junction, nor one that
+ * is a link or whose .git is one. A checkout without a .git of its own is none, nor is one whose repository has another
+ * work tree or none (core.worktree, core.bare). By the "path_rules" "windows" the folders that its .git, "commondir"
+ * and core.worktree name must be on a drive of this computer, or on the drive or share of the checkout itself: a
+ * checkout that leads elsewhere is none, and that place is not touched. There a checkout whose .git is a link is none,
+ * also with "inside".
+ *
+ *   {"submodules.list": {"git": GIT, "platform": PLATFORM, "links": "inside" | "refuse"}}
+ *       Those that both .gitmodules and the index of the worktree "cwd" have, each before those in it, in the order of
+ *       the index. Without a .gitmodules no git runs. One whose commit is in conflict is left out.
+ *       final: {"submodules":[{"name":"a","path":"libs/a","url":"https://...","branch":null,"recorded":"<hash>",
+ *               "state":"checked_out","head":"<hash>","head_branch":"main","changes":0}]}
+ *       "path" is from the root of "cwd" also for a nested one, "url" and "branch" are those of .gitmodules or null,
+ *       and "recorded" is what the index has. "state" is "checked_out", "not_checked_out", or "not_initialized" when
+ *       the config has no URL for it. "head", "head_branch" (null also when detached) and "changes", the entries of its
+ *       status, are those of the checkout. One that git cannot read is not checked out, nor is one whose status is over
+ *       512 MB. A "timeout" ends the op, as do the errors of "git_env.read" about a driver. At most 10000 come, and
+ *       nothing below 16 levels.
+ *   {"submodules.recorded": {"git": GIT, "platform": PLATFORM, "revision": "HEAD~1"}}
+ *       final: {"recorded":{"libs/a":"<hash>"}}, the commit that "revision" has for each path of .gitmodules
+ *   {"submodules.change": {"git": GIT, "platform": PLATFORM, "links": ..., "from": "<hash>", "to": "<hash>",
+ *                          "limit": 50}}
+ *       The commits between two pointers of the checkout "cwd". "from" is null for a new submodule.
+ *       final: {"change":{"ahead":1,"behind":0,"commits":[SUBMODULE_COMMIT]}}, at most "limit" of them, the newest
+ *       first; or {"change":null} when one is no full hash, or "cwd" is no checkout or lacks one of them
+ *   {"submodules.commits": {"git": GIT, "platform": PLATFORM, "links": ..., "hashes": ["<hash>"]}}
+ *       final: {"commits":[SUBMODULE_COMMIT]}, in the order of "hashes" and without refs. A commit that the checkout
+ *       lacks is left out. Empty when one is no full hash, or "cwd" is no checkout.
+ *
+ *   SUBMODULE_COMMIT = {"hash":"<hash>","subject":"...","author":"Ada","time":1700000000,
+ *                       "refs":["HEAD -> main","tag: v1"],"is_new":true}
+ *           "is_new" is false for a commit that the pointer went back past.
+ *
+ *   For hc_call: {"submodules.is_checkout": {"folder": "/repo/libs/a", "parent": "/repo", "links": ...,
+ *                                            "path_rules": RULES}}    reply: {"is_checkout":true}
+ *       Whether the ops would let git read "folder" as the checkout of a submodule of "parent". It looks at the disk
+ *       and runs no git, so it does not tell a .git that is no repository, nor one with another work tree.
  */
 
 /*

@@ -1,7 +1,7 @@
 // The co-authors a commit message names in `Co-authored-by: Name <email>` trailers (people, or AI agents that sign
-// their commits this way). Only the message's last paragraph is read, as git reads trailers.
-// Ported from CoAuthors.swift at ee39bcc.
-using System.Globalization;
+// their commits this way). Only the message's last paragraph is read, as git reads trailers. The Rust core
+// (core/histq-core/src/authors.rs) reads them.
+using System.Text;
 
 namespace Histq.Core;
 
@@ -23,52 +23,18 @@ public static class CoAuthors
     {
         ArgumentNullException.ThrowIfNull(body);
         ArgumentNullException.ThrowIfNull(authorEmail);
-        var lines = body.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
-        var end = lines.Length;
-        while (end > 0 && IsBlank(lines[end - 1]))
-            end--;
-        var start = end;
-        while (start > 0 && !IsBlank(lines[start - 1]))
-            start--;
-
-        var seen = new HashSet<string>(StringComparer.Ordinal) { TrimSpaces(authorEmail).ToLowerInvariant() };
-        var result = new List<CoAuthor>();
-        foreach (var line in lines[start..Math.Min(end, start + MaxTrailerLines)])
-        {
-            if (line.Length > MaxTrailerLineLength)
-                continue;
-            var colon = line.IndexOf(':', StringComparison.Ordinal);
-            if (colon < 0 || TrimSpaces(line[..colon]).ToLowerInvariant() != "co-authored-by")
-                continue;
-            var value = line[(colon + 1)..];
-            var open = value.LastIndexOf('<');
-            var close = value.LastIndexOf('>');
-            if (open < 0 || close < 0 || open >= close)
-                continue;
-            var email = TrimSpaces(value[(open + 1)..close]);
-            var name = TrimSpaces(value[..open]);
-            if (email.Length == 0 || !seen.Add(email.ToLowerInvariant()))
-                continue;
-            result.Add(new CoAuthor(name.Length == 0 ? email : name, email));
-        }
-
-        return result;
+        var request = CoreMessage.Request(
+            "authors.co_authors",
+            new
+            {
+                author_email = authorEmail,
+                rules = NativeCore.TextRules,
+                max_lines = MaxTrailerLines,
+                max_line_length = MaxTrailerLineLength,
+            },
+            Encoding.UTF8.GetBytes(body));
+        return NativeCore.Call(request, reply => reply.Decode<Reply>()).CoAuthors;
     }
 
-    private static bool IsBlank(string line) => line.All(char.IsWhiteSpace);
-
-    /// <summary>Foundation's <c>trimmingCharacters(in: .whitespaces)</c>: tabs and space separators, never line
-    /// ends.</summary>
-    private static string TrimSpaces(string text)
-    {
-        var start = 0;
-        var end = text.Length;
-        while (start < end && IsSpace(text[start]))
-            start++;
-        while (end > start && IsSpace(text[end - 1]))
-            end--;
-        return text[start..end];
-
-        static bool IsSpace(char c) => c == '\t' || char.GetUnicodeCategory(c) == UnicodeCategory.SpaceSeparator;
-    }
+    private sealed record Reply(CoAuthor[] CoAuthors);
 }

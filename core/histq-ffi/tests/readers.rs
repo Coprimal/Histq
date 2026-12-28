@@ -2,6 +2,7 @@
 
 mod host;
 
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{env, fs};
@@ -385,6 +386,97 @@ fn the_calls_keep_their_layout() {
     ];
     let request = json!({"blame.parse": {}});
     assert_eq!(parse(request, &output.concat()), expected.concat());
+}
+
+/// The final JSON of an op that ended well.
+fn answer(request: &Value) -> Value {
+    let (kind, json) = run(request).end();
+    assert_eq!(kind, 1, "{json}");
+    serde_json::from_str(&json).unwrap()
+}
+
+#[test]
+fn the_submodule_messages_keep_their_shape() {
+    let folder = TempFolder::new("readers-submodules");
+    let (repo, checkout) = (&folder.0, folder.0.join("libs/a"));
+    fs::create_dir_all(&checkout).unwrap();
+    git(&checkout, &["init", "-q", "-b", "main"]);
+    let old = commit_empty(&checkout, "old");
+    git(&checkout, &["tag", "v1"]);
+    let new = commit_empty(&checkout, "new");
+    git(repo, &["init", "-q", "-b", "main"]);
+    let modules = "[submodule \"a\"]\n\tpath = libs/a\n\turl = ../a\n";
+    fs::write(repo.join(".gitmodules"), modules).unwrap();
+    let link = format!("160000,{old},libs/a");
+    git(repo, &["update-index", "--add", "--cacheinfo", &link]);
+    commit_empty(repo, "one");
+
+    let no_hooks = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let rules = if cfg!(windows) { "windows" } else { "posix" };
+    let platform = json!({
+        "hooks_off": no_hooks, "ssh_program": "ssh", "ask_pass": null, "unc_rules": rules, "path_rules": rules,
+        "ignore_env_case": cfg!(windows), "clone_protocols": null, "root_folder": "/", "git_folder": null,
+    });
+    let list = json!({"submodules.list": {
+        "git": ready(repo), "platform": platform, "links": "refuse",
+    }});
+    let submodule = json!({
+        "name": "a", "path": "libs/a", "url": "../a", "branch": null, "recorded": old, "state": "checked_out",
+        "head": new, "head_branch": "main", "changes": 0,
+    });
+    assert_eq!(answer(&list), json!({"submodules": [submodule]}));
+    let recorded = json!({"submodules.recorded": {
+        "git": ready(repo), "platform": platform, "revision": "HEAD",
+    }});
+    assert_eq!(answer(&recorded), json!({"recorded": {"libs/a": old}}));
+
+    // Back to the old commit, from the new one.
+    let change = |from: Value, to: &str, limit: u32| {
+        answer(&json!({"submodules.change": {
+            "git": ready(&checkout), "platform": platform, "links": "refuse", "from": from, "to": to, "limit": limit,
+        }}))
+    };
+    let shown = |hash: &str, subject: &str, refs: Value, is_new: bool| {
+        json!({
+            "hash": hash, "subject": subject, "author": "Ada", "time": 1_700_000_000, "refs": refs, "is_new": is_new,
+        })
+    };
+    let head = shown(&new, "new", json!(["HEAD -> main"]), false);
+    assert_eq!(
+        change(json!(new), &old, 9),
+        json!({"change": {"ahead": 0, "behind": 1, "commits": [head]}})
+    );
+    let head = shown(&new, "new", json!(["HEAD -> main"]), true);
+    assert_eq!(
+        change(json!(null), &new, 1),
+        json!({"change": {"ahead": 2, "behind": 0, "commits": [head]}})
+    );
+    let gone = "1".repeat(40);
+    for (from, to) in [(json!(gone), &*old), (json!(old), "HEAD")] {
+        assert_eq!(change(from, to, 9), json!({"change": null}));
+    }
+
+    let commits = |hashes: Value| {
+        answer(&json!({"submodules.commits": {
+            "git": ready(&checkout), "platform": platform, "links": "inside", "hashes": hashes,
+        }}))
+    };
+    let both = json!([
+        shown(&old, "old", json!([]), true),
+        shown(&new, "new", json!([]), true),
+    ]);
+    assert_eq!(commits(json!([old, gone, new])), json!({"commits": both}));
+    assert_eq!(commits(json!([old, "HEAD"])), json!({"commits": []}));
+
+    let request = json!({"submodules.is_checkout": {
+        "folder": checkout, "parent": repo, "links": "refuse", "path_rules": rules,
+    }});
+    assert_eq!(call_core(&request, b"").1, r#"{"is_checkout":true}"#);
+}
+
+fn commit_empty(repo: &Path, message: &str) -> String {
+    git(repo, &["commit", "-q", "--allow-empty", "-m", message]);
+    git(repo, &["rev-parse", "HEAD"])
 }
 
 /// Git has more to write than its pipe and the core hold while the host is busy with the first page. So it has to run

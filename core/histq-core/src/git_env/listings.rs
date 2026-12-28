@@ -160,16 +160,18 @@ pub struct Drivers {
     pub diff_drivers: Vec<String>,
 }
 
+/// Lists the keys for `drivers`; the git may end with `NO_MATCH`.
+pub const DRIVERS: [&str; 5] = [
+    "config",
+    "-z",
+    "--name-only",
+    "--get-regexp",
+    r"^(filter|diff)\.",
+];
+
 /// The filter and diff drivers of every config that git reads there.
 pub fn read_drivers(gits: &mut Gits) -> Result<Drivers, ListingError> {
-    let args = [
-        "config",
-        "-z",
-        "--name-only",
-        "--get-regexp",
-        r"^(filter|diff)\.",
-    ];
-    drivers(&records(&gits.run_allowing(&args, &NO_MATCH)?)?)
+    drivers(&records(&gits.run_allowing(&DRIVERS, &NO_MATCH)?)?)
 }
 
 /// The drivers that `keys` configure, one name for each key.

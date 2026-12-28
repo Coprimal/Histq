@@ -347,11 +347,11 @@ public static partial class GitInvocation
 
     /// <summary>Whether <c>PATH</c> and <c>Path</c> are one variable, as <see cref="GitRunner.EnvironmentKeyComparer"/>
     /// has it.</summary>
-    private static bool IgnoresEnvironmentCase => OperatingSystem.IsWindows();
+    internal static bool IgnoresEnvironmentCase => OperatingSystem.IsWindows();
 
     /// <summary>The <c>PLATFORM</c> of histq_core.h. A dictionary, like every request here: unlike a member, a null in
     /// one is sent, and the core wants every key.</summary>
-    private static Dictionary<string, object?> Platform(bool ignoreCase, string? gitFolder = null) => new()
+    internal static Dictionary<string, object?> Platform(bool ignoreCase, string? gitFolder = null) => new()
     {
         ["hooks_off"] = NoHooksPath,
         ["ssh_program"] = SshProgram,
@@ -402,7 +402,7 @@ public static partial class GitInvocation
     /// is what it needs besides its <c>GIT</c>. Throws <see cref="GitError"/>, <see cref="ReadSafetyError"/>,
     /// <see cref="BackgroundFetchError"/> and, when <paramref name="ct"/> is cancelled,
     /// <see cref="OperationCanceledException"/>.</summary>
-    private static async Task<T> RunAsync<T>(
+    internal static async Task<T> RunAsync<T>(
         string name, Dictionary<string, object?> request, GitRunner runner, string cwd,
         IReadOnlyDictionary<string, string> env, CancellationToken ct)
     {

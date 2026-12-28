@@ -26,7 +26,7 @@ use crate::{Error, Message, Op, Span, from_handle, lock, new_handle};
 pub(crate) struct Git {
     program: String,
     pub args: Vec<String>,
-    cwd: String,
+    pub cwd: String,
     pub env: BTreeMap<String, String>,
     stop_mode: StopModeName,
     stdin: Option<Span>,

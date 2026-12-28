@@ -501,6 +501,14 @@ enum StartRequest<'a> {
     BlameLines(read::BlameFile),
     #[serde(rename = "blame.read")]
     BlameRead(read::BlameFile),
+    #[serde(rename = "submodules.list")]
+    SubmodulesList(read::ListSubmodules),
+    #[serde(rename = "submodules.recorded")]
+    SubmodulesRecorded(read::RecordedSubmodules),
+    #[serde(rename = "submodules.change")]
+    SubmodulesChange(read::SubmoduleChange),
+    #[serde(rename = "submodules.commits")]
+    SubmodulesCommits(read::SubmoduleCommits),
     #[serde(rename = "search.add_log")]
     SearchAddLog(search::AddLog),
     #[serde(rename = "git_env.read")]
@@ -557,6 +565,10 @@ pub fn run_op(op: &Op, request: Message) -> Result<Message, Error> {
         StartRequest::FileHistoryPages(read) => read.run(op, &request),
         StartRequest::BlameLines(file) => file.lines(op, &request),
         StartRequest::BlameRead(file) => file.read(op, &request),
+        StartRequest::SubmodulesList(list) => list.run(op, &request),
+        StartRequest::SubmodulesRecorded(recorded) => recorded.run(op, &request),
+        StartRequest::SubmodulesChange(change) => change.run(op, &request),
+        StartRequest::SubmodulesCommits(commits) => commits.run(op, &request),
         StartRequest::SearchAddLog(add) => add.run(op.cancel()),
         StartRequest::GitEnvRead(list) => list.drivers(op, &request),
         StartRequest::GitEnvCredentialHelpers(list) => list.credential_helpers(op, &request),
@@ -622,6 +634,8 @@ enum CallRequest<'a> {
     CommitStatsParse {},
     #[serde(rename = "blame.parse")]
     BlameParse {},
+    #[serde(rename = "submodules.is_checkout", borrow)]
+    SubmodulesIsCheckout(read::IsCheckout<'a>),
     #[serde(rename = "search.new")]
     SearchNew(search::NewSearch),
     #[serde(rename = "search.add")]
@@ -704,6 +718,10 @@ enum CallRequest<'a> {
     IconsSniff {},
     #[serde(rename = "icons.message")]
     IconsMessage(model::IconProblem),
+    #[serde(rename = "authors.agents")]
+    AuthorsAgents {},
+    #[serde(rename = "authors.co_authors", borrow)]
+    AuthorsCoAuthors(model::CoAuthors<'a>),
     #[serde(rename = "workspace.read")]
     WorkspaceRead {},
     #[serde(rename = "workspace.resolve")]
@@ -763,6 +781,7 @@ fn run_call_on(json: &[u8], bytes: &[u8]) -> Result<Message, Error> {
         CallRequest::WorktreesParse(request) => request.run(bytes),
         CallRequest::CommitStatsParse {} => read::pack_commit_stats(bytes),
         CallRequest::BlameParse {} => read::pack_blame(bytes),
+        CallRequest::SubmodulesIsCheckout(request) => Ok(request.run()),
         CallRequest::SearchNew(request) => Ok(request.run()),
         CallRequest::SearchAdd { handle } => search::add(handle, bytes),
         CallRequest::SearchAddLog(request) => request.run(&CancelToken::new()),
@@ -805,6 +824,8 @@ fn run_call_on(json: &[u8], bytes: &[u8]) -> Result<Message, Error> {
         CallRequest::IconsFileName {} => Ok(model::icon_file_name(bytes)),
         CallRequest::IconsSniff {} => Ok(model::sniff_icon(bytes)),
         CallRequest::IconsMessage(problem) => Ok(problem.message()),
+        CallRequest::AuthorsAgents {} => Ok(model::agents()),
+        CallRequest::AuthorsCoAuthors(request) => request.run(bytes),
         CallRequest::WorkspaceRead {} => state::read_workspace(bytes),
         CallRequest::WorkspaceResolve(request) => Ok(request.run()),
         CallRequest::WorkspaceBuild(request) => Ok(request.run()),

@@ -1,5 +1,6 @@
 //! Histq's shared core: drives the installed git and holds the history.
 
+pub mod authors;
 pub mod base;
 pub mod commit_search;
 pub mod fuzzy;

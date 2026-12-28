@@ -10,6 +10,7 @@ mod parse;
 pub mod refs;
 pub mod stats;
 pub mod status;
+pub mod submodules;
 
 use crate::process::{CancelToken, GitCommand, GitError};
 

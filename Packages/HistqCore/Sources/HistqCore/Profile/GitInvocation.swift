@@ -431,7 +431,7 @@ public enum GitInvocation {
     // MARK: - The core
 
     /// The PLATFORM of histq_core.h: the rules of the Mac.
-    private struct Platform: Encodable {
+    struct Platform: Encodable {
         let hooks_off = "/dev/null"
         let ssh_program = "ssh"
         let ask_pass = "/usr/bin/false"
@@ -445,7 +445,7 @@ public enum GitInvocation {
     }
 
     /// The core wants every key, also those whose value is null.
-    private struct OrNull<Value: Encodable>: Encodable {
+    struct OrNull<Value: Encodable>: Encodable {
         let value: Value?
 
         func encode(to encoder: any Encoder) throws {
@@ -510,7 +510,7 @@ public enum GitInvocation {
 
     /// An op whose gits run in `cwd` with `env`; `fields`: what its request has besides the GIT. Throws `GitError`,
     /// `ReadSafetyError`, `BackgroundFetchError` and, when the task is cancelled, `CancellationError`.
-    private static func run<R: Decodable>(
+    static func run<R: Decodable>(
         _ name: String, _ fields: some Encodable = [String: String](), runner: GitRunner, cwd: URL,
         env: [String: String], _ type: R.Type
     ) async throws -> R {

@@ -26,6 +26,8 @@
 //! 2 s before the listing began.
 
 use std::ffi::OsString;
+use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
@@ -444,10 +446,19 @@ fn watched(
 }
 
 /// The folder that git reads in `file`, as it is written there.
-fn named_folder(file: &str, prefix: &str) -> Option<String> {
-    let text = std::fs::read_to_string(file).ok()?;
+pub(crate) fn named_folder(file: &str, prefix: &str) -> Option<String> {
+    let text = String::from_utf8(read_small(file)?).ok()?;
     let path = text.strip_prefix(prefix)?.trim_end_matches(['\n', '\r']);
     include_target(path, Some(file), None, HOST)
+}
+
+/// The content of a file that a person or git writes; `None` for a larger one.
+pub(crate) fn read_small(file: &str) -> Option<Vec<u8>> {
+    const LIMIT: u64 = 16 << 20;
+    let mut content = Vec::new();
+    let file = File::open(file).ok()?;
+    file.take(LIMIT + 1).read_to_end(&mut content).ok()?;
+    (content.len() as u64 <= LIMIT).then_some(content)
 }
 
 /// The system's config that `git var` does not name. Git for Windows reads one more before its own.
