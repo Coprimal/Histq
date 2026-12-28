@@ -3,6 +3,7 @@
 pub mod base;
 pub mod commit_search;
 pub mod fuzzy;
+pub mod git_env;
 pub mod graph;
 pub mod hostkey;
 pub mod icons;

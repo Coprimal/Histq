@@ -271,7 +271,7 @@ public sealed class NetworkTokenTests
         string[] expected =
         [
             "credential.helper=", $"credential.https://{Host}.helper=",
-            $"credential.https://{Host}.helper={GitInvocation.TokenHelper(0)}",
+            $"credential.https://{Host}.helper={GitInvocationTests.TokenHelper(0)}",
             .. Azure(AzureDevOpsClient.Host), .. Azure(VisualStudioHost),
         ];
         // Compared first, so a failure never prints the token.
@@ -469,9 +469,9 @@ public sealed class NetworkTokenTests
         Assert.Equal(
             [
                 $"credential.https://{Host}.helper=",
-                $"credential.https://{Host}.helper={GitInvocation.TokenHelper(0)}",
+                $"credential.https://{Host}.helper={GitInvocationTests.TokenHelper(0)}",
                 $"credential.https://{SecondHost}.helper=",
-                $"credential.https://{SecondHost}.helper={GitInvocation.TokenHelper(1)}",
+                $"credential.https://{SecondHost}.helper={GitInvocationTests.TokenHelper(1)}",
             ],
             entries[^4..]);
         foreach (var (host, mine, other) in new[] { (Host, FakeToken, SecondToken), (SecondHost, SecondToken, FakeToken) })
@@ -518,7 +518,10 @@ public sealed class NetworkTokenTests
         var entries = GitInvocationTests.ConfigEntries(env);
         Assert.DoesNotContain(entries, entry => entry.StartsWith($"credential.https://{Host}.", StringComparison.Ordinal));
         Assert.Equal(
-            [$"credential.https://{SecondHost}.helper=", $"credential.https://{SecondHost}.helper={GitInvocation.TokenHelper(0)}"],
+            [
+                $"credential.https://{SecondHost}.helper=",
+                $"credential.https://{SecondHost}.helper={GitInvocationTests.TokenHelper(0)}",
+            ],
             entries[^2..]);
         var names = env.Keys.Where(key => key.StartsWith("HISTQ_", StringComparison.Ordinal)).Order(StringComparer.Ordinal);
         Assert.Equal(["HISTQ_GIT_TOKEN_0", "HISTQ_GIT_USER_0"], names);
@@ -1782,7 +1785,7 @@ internal sealed class TokenSandbox : IDisposable
         {
             var credential = NetworkTokenTests.Credentials[n];
             env[$"GIT_CONFIG_KEY_{index}"] = $"credential.https://{credential.Host}.helper";
-            env[$"GIT_CONFIG_VALUE_{index}"] = GitInvocation.TokenHelper(n);
+            env[$"GIT_CONFIG_VALUE_{index}"] = GitInvocationTests.TokenHelper(n);
             env[$"HISTQ_GIT_TOKEN_{n}"] = credential.Token;
             env[$"HISTQ_GIT_USER_{n}"] = "x-access-token";
             index++;

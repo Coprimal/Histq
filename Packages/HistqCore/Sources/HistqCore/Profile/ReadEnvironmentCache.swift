@@ -123,7 +123,7 @@ public final class ReadEnvironmentCache: Sendable {
         async let located = Located.find(runner: runner, cwd: cwd, env: env)
         async let scopes = scopePaths(key, runner: runner, cwd: cwd, env: env)
         let records = try ConfigRecord.parse(await listing.stdout)
-        let drivers = try GitInvocation.drivers(in: records.map(\.key))
+        let drivers = try Self.drivers(in: records.map(\.key))
         if let located = await located, let scopes = await scopes,
            rootBefore == located.root, Self.realPath(cwd.path) == located.root,
            let validators = Self.validators(records, located: located, scopes: scopes, env: env, start: start)
@@ -133,6 +133,33 @@ public final class ReadEnvironmentCache: Sendable {
             state.withLock { $0.store(entry, for: key) }
         }
         return drivers
+    }
+
+    /// The filter and diff driver names among the config `keys` git listed. The names come from the repo, so they
+    /// are parsed as bytes (no Unicode normalization or grapheme merging) and a name that is not valid UTF-8 (which
+    /// no environment string can carry) throws. Two-part keys such as `diff.external` name no driver and are
+    /// skipped.
+    private static func drivers(in keys: [Data.SubSequence]) throws -> (filters: [String], diffs: [String]) {
+        try (subsections(of: "filter", in: keys, notUTF8: .filterDriverNotUTF8),
+             subsections(of: "diff", in: keys, notUTF8: .diffDriverNotUTF8))
+    }
+
+    /// The subsection names of `section` (`<section>.<name>.<variable>` keys) among the listed `keys`.
+    private static func subsections(
+        of section: String, in keys: [Data.SubSequence], notUTF8: GitInvocation.ReadSafetyError
+    ) throws -> [String] {
+        let prefix = Array("\(section).".utf8)
+        var names: [String] = []
+        for key in keys {
+            // `<section>.<name>.<variable>`: the name is everything between the first and the last dot. It can be
+            // empty: `* filter=` uses the driver `[filter ""]`.
+            guard key.starts(with: prefix), let lastDot = key.lastIndex(of: UInt8(ascii: ".")) else { continue }
+            let start = key.startIndex + prefix.count
+            guard start <= lastDot else { continue }
+            guard let name = String(validating: key[start..<lastDot], as: UTF8.self) else { throw notUTF8 }
+            names.append(name)
+        }
+        return names
     }
 
     /// The global and system config paths git names for `env` (`git var`, git 2.42 and later) and the

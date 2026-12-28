@@ -57,6 +57,11 @@ public sealed class GitInvocationTests
             new[] { "user.name=", "user.email=", "author.", "committer." }
                 .Any(prefix => entry.StartsWith(prefix, StringComparison.Ordinal))).ToList();
 
+    /// <summary>The credential helper that git gets for the credential number <paramref name="n"/>.</summary>
+    internal static string TokenHelper(int n) =>
+        @"!f() { test ""$1"" = get && printf 'username=%s\npassword=%s\n' "
+        + $"\"$HISTQ_GIT_USER_{n}\" \"$HISTQ_GIT_TOKEN_{n}\"; }}; f";
+
     /// <summary>The command-scope config entries of <paramref name="env"/>, in order, as <c>key=value</c>.</summary>
     internal static List<string> ConfigEntries(IReadOnlyDictionary<string, string> env)
     {
@@ -182,7 +187,7 @@ public sealed class GitInvocationTests
 
         var ssh = env["GIT_SSH_COMMAND"];
         Assert.Equal(
-            GitInvocation.SshCommand(new ProfileSshKey.Agent())
+            GitInvocation.Environment(null, new Dictionary<string, string>())["GIT_SSH_COMMAND"]
             + " -o IdentitiesOnly=yes -o IdentityAgent=none -o PubkeyAuthentication=no", ssh);
         Assert.DoesNotContain(" -i ", ssh, StringComparison.Ordinal);
         Assert.DoesNotContain("server", ssh, StringComparison.Ordinal);
@@ -347,6 +352,41 @@ public sealed class GitInvocationTests
                 Sandbox.MakeStatDirty(Path.Combine(repo, "tracked.txt"));
                 return new Built(repo);
             });
+
+    // A filter driver without a name, which `* filter=` uses, does not run during a read.
+    [Fact]
+    public async Task NamelessFilterDriverDoesNotRun()
+    {
+        static async Task<Built> Build(Sandbox sandbox)
+        {
+            var repo = await sandbox.MakeRepoAsync("repo");
+            await sandbox.GitAsync(["config", "filter..clean", sandbox.EvilCommand], repo);
+            await sandbox.GitAsync(["config", "filter..smudge", sandbox.EvilCommand], repo);
+            await File.WriteAllTextAsync(Path.Combine(repo, ".git", "info", "attributes"), "* filter=\n", Token);
+            Sandbox.MakeStatDirty(Path.Combine(repo, "tracked.txt"));
+            return new Built(repo);
+        }
+
+        await ExpectReadsRunNothing(
+            controls: [_ => ["status"], _ => ["diff"]], reads: [_ => StatusRead, _ => WipDiffRead], build: Build);
+
+        using var sandbox = await Sandbox.CreateAsync();
+        var repo = (await Build(sandbox)).Repo;
+        foreach (var cache in new[] { null, new ReadEnvironmentCache() })
+        {
+            var env = await GitInvocation.ReadEnvironmentAsync(
+                TestProfile, sandbox.Base, sandbox.Runner, repo, cache, Token);
+            // Once for each of the two keys.
+            Assert.Equal(
+                ["filter..clean=", "filter..smudge=", "filter..process=", "filter..required=false"],
+                ConfigEntries(env).Where(entry => entry.StartsWith("filter.", StringComparison.Ordinal)).Distinct());
+            foreach (var read in new string[][] { ["status"], ["diff", "--no-ext-diff"] })
+            {
+                await sandbox.Runner.RunAsync(read, repo, env, timeout: TimeSpan.FromSeconds(30), ct: Token);
+                Assert.False(sandbox.MarkerExists, $"`git {read[0]}` ran the marker");
+            }
+        }
+    }
 
     // A read fails closed when the config names a filter or diff driver that is not valid UTF-8.
     [Theory]
@@ -653,7 +693,8 @@ public sealed class GitInvocationTests
         Assert.Equal("x-access-token", username);
         Assert.False(staleKept);
         Assert.False(staleWrite);
-        Assert.Equal([$"{TokenHelperKey}=", $"{TokenHelperKey}={GitInvocation.TokenHelper(0)}"], networkEntries[^2..]);
+        Assert.Contains("fetch.bundleURI=", networkEntries);
+        Assert.Equal([$"{TokenHelperKey}=", $"{TokenHelperKey}={TokenHelper(0)}"], networkEntries[^2..]);
         var networkKeys = (await sandbox.Runner.RunAsync(
             ["config", "--name-only", "--get-regexp", @"^credential\."], repo, network, ct: Token)).Text;
         Assert.True(networkKeys.Contains(TokenHelperKey, StringComparison.Ordinal), "positive control: git sees the helper");
@@ -844,7 +885,8 @@ public sealed class GitInvocationTests
         var reset = entries.LastIndexOf("credential.helper=");
         var replayed = entries.LastIndexOf($"credential.helper={userHelper}");
         Assert.True(reset >= 0 && replayed >= 0 && reset < replayed, "the user's helper is not replayed after the reset");
-        Assert.Equal([$"{TokenHelperKey}=", $"{TokenHelperKey}={GitInvocation.TokenHelper(0)}"], entries[^2..]);
+        Assert.Contains("fetch.bundleURI=", entries);
+        Assert.Equal([$"{TokenHelperKey}=", $"{TokenHelperKey}={TokenHelper(0)}"], entries[^2..]);
         var carries = env.GetValueOrDefault("HISTQ_GIT_TOKEN_0") == FakeToken;
         Assert.True(carries, "the background fetch does not carry the token");
         Assert.Equal("https", env.GetValueOrDefault("GIT_ALLOW_PROTOCOL"));

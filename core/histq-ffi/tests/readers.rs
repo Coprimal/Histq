@@ -2,10 +2,6 @@
 
 mod host;
 
-use std::collections::HashMap;
-use std::io::Write as _;
-use std::path::{Path, PathBuf};
-use std::process::{self, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{env, fs};
@@ -13,100 +9,10 @@ use std::{env, fs};
 use histq_ffi::hc_cancel;
 use serde_json::{Value, json};
 
-use host::{CANCELLED, Probe, call_core, reply, run, set_host, start_op};
-
-// MARK: - Git
-
-/// A folder of this test, removed at its end.
-struct TempFolder(PathBuf);
-
-impl TempFolder {
-    fn new(name: &str) -> Self {
-        let path = env::temp_dir().join(format!("histq-ffi-{name}-{}", process::id()));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).unwrap();
-        Self(path)
-    }
-}
-
-impl Drop for TempFolder {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-/// The git on the PATH on Windows.
-fn git_program() -> PathBuf {
-    if cfg!(unix) {
-        // The Linux build VM's own git is too old for Histq.
-        return env::var_os("HISTQ_TEST_GIT").map_or_else(|| "/usr/bin/git".into(), PathBuf::from);
-    }
-    let path = env::var_os("PATH").unwrap();
-    let mut gits = env::split_paths(&path).map(|folder| folder.join("git.exe"));
-    gits.find(|git| git.is_file()).expect("git on the PATH")
-}
-
-/// Without a config of the user or the system.
-fn environment(home: &Path) -> HashMap<String, String> {
-    let variables = [
-        ("GIT_CONFIG_GLOBAL", "/dev/null"),
-        ("GIT_CONFIG_NOSYSTEM", "1"),
-        ("GIT_TERMINAL_PROMPT", "0"),
-        ("LC_ALL", "C"),
-        ("GIT_AUTHOR_NAME", "Ada"),
-        ("GIT_AUTHOR_EMAIL", "ada@histq.invalid"),
-        ("GIT_AUTHOR_DATE", "1700000000 +0000"),
-        ("GIT_COMMITTER_NAME", "Ada"),
-        ("GIT_COMMITTER_EMAIL", "ada@histq.invalid"),
-        ("GIT_COMMITTER_DATE", "1700000001 +0000"),
-        ("HOME", home.to_str().unwrap()),
-    ];
-    let variables = variables.map(|(name, value)| (name.into(), value.into()));
-    let mut variables = HashMap::from(variables);
-    if cfg!(windows) {
-        let own = ["PATH", "SystemRoot"];
-        variables.extend(own.map(|name| (name.into(), env::var(name).unwrap())));
-    } else {
-        variables.insert("PATH".into(), "/usr/bin:/bin:/usr/sbin:/sbin".into());
-    }
-    variables
-}
-
-/// Runs git with `input` and gives its output without the final newline.
-fn git_with(repo: &Path, args: &[&str], input: &str) -> String {
-    let mut git = Command::new(git_program())
-        .args(args)
-        .current_dir(repo)
-        .env_clear()
-        .envs(environment(repo))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stdin = git.stdin.take().unwrap();
-    stdin.write_all(input.as_bytes()).unwrap();
-    drop(stdin);
-    let output = git.wait_with_output().unwrap();
-    assert!(output.status.success(), "{args:?}");
-    String::from_utf8(output.stdout).unwrap().trim_end().into()
-}
-
-fn git(repo: &Path, args: &[&str]) -> String {
-    git_with(repo, args, "")
-}
-
-/// Adds every change and gives the hash of the new commit.
-fn commit(repo: &Path, message: &str) -> String {
-    git(repo, &["add", "-A"]);
-    git(repo, &["commit", "-q", "--no-gpg-sign", "-m", message]);
-    git(repo, &["rev-parse", "HEAD"])
-}
-
-/// The `GIT` of a request.
-fn ready(repo: &Path) -> Value {
-    json!({"program": git_program(), "args": [], "cwd": repo, "env": environment(repo),
-        "stop_mode": "kill_tree"})
-}
+use host::{
+    CANCELLED, Probe, TempFolder, call_core, commit, git, git_with, ready, reply, run, set_host,
+    start_op,
+};
 
 // MARK: - Layouts
 

@@ -130,10 +130,12 @@ pub mod paths {
     use std::fs;
     use std::iter;
 
+    use serde::Deserialize;
     use unicode_normalization::UnicodeNormalization;
 
     /// Which system's rules a path follows. The caller chooses, so all are tested on every system.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+    #[serde(rename_all = "lowercase")]
     pub enum PathRules {
         Posix,
         /// As `Posix`, but keys compare as Swift's `String` does, and `/private` goes as in Foundation

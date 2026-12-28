@@ -57,6 +57,30 @@ struct BackgroundFetchTests {
         }
     }
 
+    @Test("a background fetch turns off every hook in the config, the user's too; the repo's keep the token away")
+    func configHooksAreOff() async throws {
+        let sandbox = try await Sandbox()
+        defer { sandbox.remove() }
+        let global = sandbox.root.appending(path: "home/.gitconfig")
+        try Data("[hook \"mine\"]\n\tcommand = true\n\tevent = pre-push\n".utf8).write(to: global)
+        var base = sandbox.base
+        base["GIT_CONFIG_GLOBAL"] = global.path
+        let repo = try await sandbox.makeRepo("repo")
+        // Git 2.54 and later run it, whatever `core.hooksPath` says. (A fetch with git: tests/git_env.rs of the core.)
+        for (key, value) in [("command", sandbox.evil.path), ("event", "reference-transaction"), ("enabled", "true")] {
+            try await sandbox.git(["config", "hook.evil.\(key)", value], in: repo)
+        }
+        let env = try await Self.environment(base: base, sandbox: sandbox, repo: repo)
+        let hooks = GitInvocationTests.configEntries(env).filter { $0.hasPrefix("hook.") }
+        #expect(hooks.sorted() == ["hook.evil.enabled=false", "hook.mine.enabled=false"])
+
+        try await sandbox.git(["remote", "add", "origin", "https://\(GitInvocationTests.tokenHost)/o/r.git"], in: repo)
+        let decision = await GitInvocation.networkToken(
+            for: .fetch(remotes: ["origin"]), credentials: GitInvocationTests.credentials, base: base,
+            runner: sandbox.runner, cwd: repo)
+        #expect(decision == .repoNetworkConfig(keys: ["hook.evil.command", "hook.evil.event", "hook.evil.enabled"]))
+    }
+
     @Test("a repo's core.alternateRefsCommand does not run for its alternates during a background fetch")
     func alternateRefsCommandDoesNotRun() async throws {
         try await expectFetchRunsNothing(fetchSucceeds: true) { sandbox in

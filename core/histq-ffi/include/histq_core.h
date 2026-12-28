@@ -33,10 +33,11 @@
  *                                              4 GB when left out
  *          "program" and "cwd" must be absolute paths.
  *          "env" is also what keeps a downloaded repository from running its own programs. For a read, send the whole
- *          read environment (GitInvocation builds it: core.fsmonitor=false, core.hooksPath=/dev/null, no external diff,
+ *          read environment ("git_env.build": core.fsmonitor=false, core.hooksPath=/dev/null, no external diff,
  *          no filter or diff driver, no transport): "git.run" and "git.stream" add nothing to it.
- *          For the ops of THE LOG and THE READERS the args come before the verb, for -c options, "stdin" is refused like
- *          the options of "git.run" and "git.stream", and the rest counts for each git that the op runs.
+ *          For the ops of THE LOG, THE READERS and THE GIT ENVIRONMENT the args come before the verb, for -c options,
+ *          "stdin" is refused like the options of "git.run" and "git.stream", and the rest counts for each git that the
+ *          op runs.
  *          Without "stdin" git reads an empty one.
  *
  *   LINES = { u32 length | u8 source: 0 stdout, 1 stderr | u8 1 when cut, else 0 | u16 0 | the line }[...], as many as
@@ -60,17 +61,17 @@
  *                           reply: {"class":"auth"}, a CLASS, for a git that did not run here
  *
  *   The calls on text (syntax colours, fuzzy ranking, folding) stand further down, at TEXT CALLS, those on tabs,
- *   shortcuts and tab icons at MODEL CALLS, those on workspace files at WORKSPACE FILES, those on the log and its graph
- *   at THE LOG and THE GRAPH, those on other output of git at THE READERS, and those that find commits at THE COMMIT
- *   SEARCH.
+ *   shortcuts and tab icons at MODEL CALLS, those on workspace files at WORKSPACE FILES, those that build an "env" at
+ *   THE GIT ENVIRONMENT, those on the log and its graph at THE LOG and THE GRAPH, those on other output of git at THE
+ *   READERS, and those that find commits at THE COMMIT SEARCH.
  *
  * An unknown key is an error, so a misspelled option cannot go unnoticed.
  *
  * ERRORS. {"kind":"...","fields":{...}}. The kinds: "cancelled", "timeout", "launch_failed" {message},
  * "host_failed" {cause}, "git_failed" {class, exit_code, signal, stderr_tail}, "stdout_too_large" {limit, exit_code},
  * "invalid_message" {line, column} or {field}, "too_large", "no_handle", "no_host", "panic" {at}, those of
- * WORKSPACE FILES, THE LOG, HOST KEYS and FINDING GIT, and any kind the host itself answers with. The answer to
- * "process_started" is different: "no_host" or the host's own kind is then the cause of a "host_failed".
+ * WORKSPACE FILES, THE GIT ENVIRONMENT, THE LOG, HOST KEYS and FINDING GIT, and any kind the host itself answers with.
+ * The answer to "process_started" is different: "no_host" or the host's own kind is then the cause of a "host_failed".
  *
  *   CLASS = "host_key" | "index_lock" | "non_fast_forward" | "conflict" | "auth" | "other"
  *           What git ran into, read from the last 8 KB of both streams. The end of stdout stays in the core.
@@ -321,6 +322,131 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *       reply is always "done": what has no answer is then no repository, no file and no link.
  *       With that link_target a file behind no link takes no round of answers, or one or two when paths have to be looked
  *       up; each link of the file, up to 16, one more.
+ */
+
+/*
+ * THE GIT ENVIRONMENT: the whole "env" of each git that runs for the user, that of the shell in a terminal, and which
+ * command may carry an account's token.
+ *
+ * SECRETS. A request holds tokens. No reply, error or panic does: a reply names the variables that need one, and the
+ * host puts it there. A host never logs such a request.
+ *
+ * For hc_call. None looks at the disk or runs anything:
+ *
+ *   {"git_env.base": {"inherited": {"PATH": "/usr/bin", ...}, "base_rules": SYSTEM, "path": "/usr/bin:/bin",
+ *                     "home": "/Users/me", "user_folder": "/Users/me", "platform": PLATFORM}}
+ *       What every other environment starts from: PATH, HOME and the few variables that git and its helpers need of
+ *       "inherited", the environment of the app.
+ *       "path": null for the inherited PATH. With "windows" the "git_folder" is added at its end, unless it is there.
+ *       "home": null for USERPROFILE with "windows", and for "user_folder", what the system says, when there is none.
+ *       reply: {"env":{...}}
+ *   {"git_env.build": {"profile": PROFILE, "base": {...}, "access": ACCESS, "credentials": [CREDENTIAL],
+ *                      "platform": PLATFORM}}
+ *       "base" with the profile, or null for the user's own config, and with what "access" needs. The config entries
+ *       come after those of "base". Variables of "base" that carry a credential (HISTQ_GIT_TOKEN*, HISTQ_GIT_USER_*)
+ *       are dropped.
+ *       "credentials" count only for "network" and "background_fetch". Those that could say more in a config key or a
+ *       helper's answer than they are, and a second one for a host, are left out. The URLs are not checked: send only
+ *       what "git_env.network_token" attached, each with the host it gave.
+ *       reply: {"env":{...},"secrets":[{"name":"HISTQ_GIT_TOKEN_0","credential":0,"form":FORM}]}
+ *       The host sets each "name" to what "form" says of the credential at that place in the request. They are not in
+ *       "env": with one left out git gets no token, and fails for a "bearer".
+ *       Error: "ask_pass_missing", without fields, for "network" and "background_fetch" without an "ask_pass".
+ *   {"git_env.terminal": {"profile": PROFILE, "base": {...}, "base_rules": SYSTEM, "language": "en_US.UTF-8",
+ *                         "platform": PLATFORM}}
+ *       For a shell, where git and ssh may prompt. "base" is the whole environment of the app; what belongs to Histq or
+ *       to a git it runs is taken out. "language" is for LANG when it has none, or null to leave it so.
+ *       reply: {"added":{...},"env":{...}}: what the profile adds, nothing without one, and everything together
+ *
+ *   {"git_env.valid_host": {"host": "GHE.example.com:8443"}}
+ *       reply: {"host":"ghe.example.com:8443"}, or null for what is no host name with an optional port
+ *   {"git_env.usable_token": {"token": "..."}}
+ *       reply: {"valid":true}: printable ASCII without spaces and backslashes
+ *   {"git_env.is_token_url": {"url": "https://ghe.example.com/o/r", "host": "ghe.example.com",
+ *                             "allows_username": false}}
+ *       "host" as "git_env.valid_host" gives it. "allows_username" lets https://me@... through, never a password: for
+ *       Bitbucket and Azure DevOps.
+ *       reply: {"valid":true} when git may send the host's token there
+ *   {"git_env.is_lfs_stub": {}}     bytes: a pre-push hook
+ *       reply: {"valid":true} for the one that "git lfs install" writes, never for over 4096 bytes.
+ *       Look at the size of the file before reading it.
+ *
+ * For hc_start. The git arguments are the core's own, and all these gits only read config: without a "timeout_ms" each
+ * gets 10 s, and "allowed_exit_codes" does nothing. In the first two "env" is a read environment without drivers; for
+ * the two about remotes that of a write will do as well.
+ *
+ *   {"git_env.read": {"git": GIT}}
+ *       final: {"filter_drivers":["lfs"],"diff_drivers":[]}, for the ACCESS of a read in "cwd". A name can be empty,
+ *       and can come more than once.
+ *       Errors: "filter_driver_not_utf8", "diff_driver_not_utf8". Then nothing can turn that driver off: do not read.
+ *   {"git_env.credential_helpers": {"git": GIT}}
+ *       final: {"credential_helpers":[["credential.helper","osxkeychain"],["hook.lint.enabled","false"]]}, for the
+ *       ACCESS of a background fetch: the helpers of the user's own config, then an entry for each hook in any config,
+ *       which turns it off. "core.hooksPath" does not stop those.
+ *       Errors: "credential_helper_not_utf8"; "repo_sets_network_config" {keys}: the repository's own config has these
+ *       http.* or remote.<name>.proxy keys, so do not fetch until the user asks.
+ *   {"git_env.remotes": {"git": GIT}}
+ *       final: {"remotes":["origin"]}
+ *   {"git_env.remote_groups": {"git": GIT}}
+ *       final: {"groups":["all"]}: the names of the remote groups (remotes.<name>) of every config. "git fetch <name>"
+ *       takes the group when a remote has the name too.
+ *   {"git_env.network_token": {"git": GIT, "target": TARGET, "credentials": [CREDENTIAL], "platform": PLATFORM}}
+ *       Whether a command in "cwd" may carry tokens. "env" is the base, from "git_env.base": the op makes the read
+ *       environment itself. For a clone, "cwd" is any folder that is there.
+ *       final: one of
+ *         {"attach":[{"credential":0,"host":"github.com"}]}    send these to "git_env.build", in this order: the
+ *                               credential at that place in the request, with this "host" instead of its own. Only an
+ *                               account of Azure DevOps can have another one, <organization>.visualstudio.com.
+ *         {"no_token":{}}                        no credential is usable
+ *         {"repo_network_config":{"keys":[]}}    the repository's own config has these keys (credential.*, http.*,
+ *                               hook.*, remote.<name>.proxy, url.<base>.insteadof, url.<base>.pushinsteadof), or that
+ *                               of the submodule
+ *         {"remote_group":{"name":"all"}}        a fetch from this remote would fetch a group
+ *         {"other_url":{}}                       a URL is on no credential's host, or there is none
+ *         {"submodule_recursion":{"keys":[]}}    these keys make git go into submodules: never with a token
+ *         {"lookup_failed":{}}                   any doubt, also when a git failed or took too long
+ *       All but "attach" mean no token. A cancelled op ends with "cancelled".
+ *   {"git_env.pre_push": {"git": GIT, "credentials": 1, "platform": PLATFORM, "folder": "/tmp/HistqHooks-1"}}
+ *       The hook of a push with tokens: the only one in its "hooks_path", named "pre-push", and executable. It runs the
+ *       repository's own hook without the tokens, or the commands of git-lfs with them. "env" is the environment of a
+ *       write, which the repository's hook gets back; "credentials" how many "git_env.build" gets for the push.
+ *       "folder": where the op makes a new folder with the script in it, both for the user alone, or null for a host
+ *       that does so itself, as on Windows. The host removes the folder after the push.
+ *       final: {"script":"#!/bin/sh\n..."}
+ *       Error: "write_failed" {message}, also when "folder" is there already.
+ *
+ *   Each may also fail as its gits do, and with "listing_malformed" when git wrote something unexpected.
+ *
+ *   SYSTEM = "mac" | "windows" | "linux", whose variables are kept or taken out
+ *   PROFILE = that of the app's own file, or null
+ *   ACCESS = "write"                                   a user action
+ *            | "clone"                                 one that got no token: a write with "clone_protocols"
+ *            | {"read": {"filter_drivers": ["lfs"], "diff_drivers": []}}     an automatic read, with the drivers that
+ *                                                      the config names there
+ *            | {"network": "fetch"}                    a fetch or a clone with a token
+ *            | {"network": {"push": {"hooks_path": "/tmp/hooks"}}}           a push with a token; no hooks but these
+ *            | {"background_fetch": {"credential_helpers": [["credential.helper","osxkeychain"]]}}     a fetch nobody
+ *                                                      clicked, with what "git_env.credential_helpers" gave
+ *   TARGET = {"fetch": {"remotes": ["origin"]}}        every fetch URL of these remotes
+ *            | {"push": {"remote": "origin"}}          every push URL of this one
+ *            | {"clone": {"url": "https://..."}}       as the user typed it
+ *            | {"submodule": {"path": "libs/a"}}       a fetch or a clone of the submodule with this path in
+ *                                                      .gitmodules, but not of those in it
+ *   CREDENTIAL = {"kind": "github" | "gitlab" | "bitbucketCloud" | "bitbucketDataCenter" | "azureDevOps",
+ *                 "host": "github.com", "username": "me", "token": "..."}
+ *   FORM = "token"
+ *          | "username"    "x-access-token" for github, "x-token-auth" for bitbucketCloud, else its "username"
+ *          | "bearer"      "Authorization: Bearer " and the token
+ *   PLATFORM = {"hooks_off": "/dev/null",        where no hook can be; "NUL" on Windows
+ *               "ssh_program": "ssh",            or a path
+ *               "ask_pass": "/usr/bin/false",    a program that always fails, or null when the host has none
+ *               "unc_rules": RULES,              with "windows" a key on a share or a device is never used
+ *               "path_rules": RULES,             with "windows" a shell gets paths with "/" for "\"
+ *               "ignore_env_case": false,        whether PATH and Path are one variable. The first spelling stays.
+ *               "clone_protocols": null,         a GIT_ALLOW_PROTOCOL, or null
+ *               "root_folder": "/",              an absolute folder that is in no repository
+ *               "git_folder": null}              the folder of the git that runs
+ *       RULES = "posix" | "macos" | "windows". Every key must be there, as must the others here that may be null.
  */
 
 /*

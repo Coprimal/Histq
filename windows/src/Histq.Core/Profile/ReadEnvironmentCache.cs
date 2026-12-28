@@ -166,7 +166,7 @@ public sealed class ReadEnvironmentCache
         // Every task finishes before an error (the listing's first) is thrown.
         await Task.WhenAll(listing, located, scopes).ConfigureAwait(false);
         var records = ConfigRecord.Parse((await listing.ConfigureAwait(false)).Stdout);
-        var drivers = GitInvocation.Drivers(records.Select(record => record.Key).ToList());
+        var drivers = Drivers(records.Select(record => record.Key).ToList());
         if (await located.ConfigureAwait(false) is { } where && await scopes.ConfigureAwait(false) is { } scopePaths
             && SamePath(rootBefore, where.Root) && SamePath(RootOf(cwd), where.Root)
             && Validators(records, where, scopePaths, env, start) is { } validators)
@@ -179,6 +179,41 @@ public sealed class ReadEnvironmentCache
         }
 
         return drivers;
+    }
+
+    /// <summary>
+    /// The filter and diff driver names among the config <paramref name="keys"/> git listed. The names come from the
+    /// repo, so they are parsed as bytes (no Unicode normalization) and a name that is not valid UTF-8 (which no
+    /// environment string can carry) throws. Two-part keys such as <c>diff.external</c> name no driver and are skipped.
+    /// </summary>
+    private static (IReadOnlyList<string> Filters, IReadOnlyList<string> Diffs) Drivers(
+        IReadOnlyList<ReadOnlyMemory<byte>> keys) =>
+        (Subsections("filter", keys, GitInvocation.ReadSafetyErrorKind.FilterDriverNotUTF8),
+         Subsections("diff", keys, GitInvocation.ReadSafetyErrorKind.DiffDriverNotUTF8));
+
+    /// <summary>The subsection names of <paramref name="section"/>
+    /// (<c>&lt;section&gt;.&lt;name&gt;.&lt;variable&gt;</c> keys).</summary>
+    private static List<string> Subsections(
+        string section, IReadOnlyList<ReadOnlyMemory<byte>> keys, GitInvocation.ReadSafetyErrorKind notUTF8)
+    {
+        var prefix = Encoding.ASCII.GetBytes(section + ".");
+        var names = new List<string>();
+        foreach (var key in keys)
+        {
+            var bytes = key.Span;
+            // `<section>.<name>.<variable>`: the name is everything between the first and the last dot. It can be
+            // empty: `* filter=` uses the driver `[filter ""]`.
+            var lastDot = bytes.LastIndexOf((byte)'.');
+            if (!bytes.StartsWith(prefix) || prefix.Length > lastDot)
+            {
+                continue;
+            }
+
+            names.Add(GitInvocation.DecodeUTF8(bytes[prefix.Length..lastDot])
+                      ?? throw new GitInvocation.ReadSafetyError(notUTF8));
+        }
+
+        return names;
     }
 
     /// <summary>

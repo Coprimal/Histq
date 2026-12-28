@@ -184,7 +184,7 @@ fn may_run(path: &str) -> bool {
 }
 
 #[cfg(unix)]
-fn may_run(path: &str) -> bool {
+pub(crate) fn may_run(path: &str) -> bool {
     std::ffi::CString::new(path).is_ok_and(|path| {
         // SAFETY: a valid C string.
         unsafe { libc::access(path.as_ptr(), libc::X_OK) == 0 }

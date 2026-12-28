@@ -518,8 +518,8 @@ internal sealed partial class RepoTabSession
     private static string WithheldHint(NetworkTokenWithheld.WithheldReason reason) => reason switch
     {
         NetworkTokenWithheld.WithheldReason.RepoNetworkConfig config =>
-            $"This repository sets its own network settings ({ShownKeys(config.Keys)}), so Histq did not send your "
-            + "account token. Remove them from its config, or sign in with a credential helper of your own.",
+            $"This repository's config has settings that could expose your account token ({ShownKeys(config.Keys)}), "
+            + "so Histq did not send it. Remove them, or sign in with a credential helper of your own.",
         NetworkTokenWithheld.WithheldReason.SubmoduleRecursion recursion =>
             $"Submodule recursion is on ({ShownKeys(recursion.Keys)}), so Histq did not send your account token. Turn "
             + "it off, or sign in with a credential helper of your own.",

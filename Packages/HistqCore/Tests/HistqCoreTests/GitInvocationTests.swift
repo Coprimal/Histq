@@ -161,6 +161,37 @@ struct GitInvocationTests {
         }
     }
 
+    @Test("a filter driver without a name, which `* filter=` uses, does not run during a read")
+    func namelessFilterDriverDoesNotRun() async throws {
+        let build: @Sendable (Sandbox) async throws -> Built = { sandbox in
+            let repo = try await sandbox.makeRepo("repo")
+            try await sandbox.git(["config", "filter..clean", sandbox.evil.path], in: repo)
+            try await sandbox.git(["config", "filter..smudge", sandbox.evil.path], in: repo)
+            try Data("* filter=\n".utf8).write(to: repo.appending(path: ".git/info/attributes"))
+            try Sandbox.makeStatDirty(repo.appending(path: "tracked.txt"))
+            return Built(repo: repo)
+        }
+        try await expectReadsRunNothing(
+            controls: [{ _ in ["status"] }, { _ in ["diff"] }],
+            reads: [{ _ in Self.statusRead }, { _ in Self.wipDiffRead }], build: build)
+
+        let sandbox = try await Sandbox()
+        defer { sandbox.remove() }
+        let repo = try await build(sandbox).repo
+        for cache in [nil, ReadEnvironmentCache()] {
+            let env = try await GitInvocation.readEnvironment(
+                profile: Self.profile, base: sandbox.base, runner: sandbox.runner, cwd: repo, cache: cache)
+            // Once for each of the two keys.
+            #expect(Set(Self.configEntries(env).filter { $0.hasPrefix("filter.") }) == [
+                "filter..clean=", "filter..smudge=", "filter..process=", "filter..required=false",
+            ])
+            for read in [["status"], ["diff", "--no-ext-diff"]] {
+                _ = try await sandbox.runner.run(read, cwd: repo, env: env, timeout: .seconds(30))
+                #expect(!sandbox.markerExists, "`git \(read[0])` ran the marker")
+            }
+        }
+    }
+
     @Test(
         "a read fails closed when the config names a filter or diff driver that is not valid UTF-8",
         arguments: [("filter", GitInvocation.ReadSafetyError.filterDriverNotUTF8), ("diff", .diffDriverNotUTF8)])
@@ -584,6 +615,12 @@ struct GitInvocationTests {
         env.keys.contains { $0.hasPrefix("HISTQ_GIT_TOKEN") || $0.hasPrefix("HISTQ_GIT_USER_") }
     }
 
+    /// The credential helper that git gets for the credential number `n`.
+    static func tokenHelper(_ n: Int) -> String {
+        #"!f() { test "$1" = get && printf 'username=%s\npassword=%s\n' "#
+            + "\"$HISTQ_GIT_USER_\(n)\" \"$HISTQ_GIT_TOKEN_\(n)\"; }; f"
+    }
+
     /// The command-scope config entries of `env`, in order, as `key=value`.
     static func configEntries(_ env: [String: String]) -> [String] {
         (0..<(Int(env["GIT_CONFIG_COUNT"] ?? "") ?? 0)).map {
@@ -639,8 +676,9 @@ struct GitInvocationTests {
         #expect(username == "x-access-token")
         #expect(!staleKept)
         #expect(!staleWrite)
+        #expect(networkEntries.contains("fetch.bundleURI="))
         #expect(networkEntries.suffix(2) == [
-            "\(Self.tokenHelperKey)=", "\(Self.tokenHelperKey)=\(GitInvocation.tokenHelper(0))",
+            "\(Self.tokenHelperKey)=", "\(Self.tokenHelperKey)=\(Self.tokenHelper(0))",
         ])
         let networkKeys = try await sandbox.runner.run(
             ["config", "--name-only", "--get-regexp", "^credential\\."], cwd: repo, env: network).text
@@ -850,8 +888,9 @@ struct GitInvocationTests {
         let reset = try #require(entries.lastIndex(of: "credential.helper="))
         let replayed = try #require(entries.lastIndex(of: "credential.helper=\(userHelper)"))
         #expect(reset < replayed)
+        #expect(entries.contains("fetch.bundleURI="))
         #expect(entries.suffix(2) == [
-            "\(Self.tokenHelperKey)=", "\(Self.tokenHelperKey)=\(GitInvocation.tokenHelper(0))",
+            "\(Self.tokenHelperKey)=", "\(Self.tokenHelperKey)=\(Self.tokenHelper(0))",
         ])
         let carries = env["HISTQ_GIT_TOKEN_0"] == Self.token
         #expect(carries, "the background fetch does not carry the token")

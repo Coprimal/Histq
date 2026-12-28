@@ -27,7 +27,7 @@ pub(crate) struct Git {
     program: String,
     args: Vec<String>,
     cwd: String,
-    env: BTreeMap<String, String>,
+    pub env: BTreeMap<String, String>,
     stop_mode: StopModeName,
     stdin: Option<Span>,
     timeout_ms: Option<u64>,

@@ -88,7 +88,9 @@ fn write_kind<S: Serializer>(kind: &HostingKind, serializer: S) -> Result<S::Ok,
     serializer.serialize_str(kind.raw_name())
 }
 
-fn read_kind<'de, D: Deserializer<'de>>(deserializer: D) -> Result<HostingKind, D::Error> {
+pub(crate) fn read_kind<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<HostingKind, D::Error> {
     let name = String::deserialize(deserializer)?;
     HostingKind::from_raw_name(&name).ok_or_else(|| D::Error::custom("an unknown kind"))
 }

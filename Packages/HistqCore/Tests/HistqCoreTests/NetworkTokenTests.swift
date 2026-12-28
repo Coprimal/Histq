@@ -358,7 +358,7 @@ struct NetworkTokenTests {
             "http.https://\(host)/.extraHeader=Authorization: Bearer \(Self.azureToken)",
         ] }
         let expected = ["credential.helper=", "credential.https://\(Self.host).helper=",
-                        "credential.https://\(Self.host).helper=\(GitInvocation.tokenHelper(0))"]
+                        "credential.https://\(Self.host).helper=\(GitInvocationTests.tokenHelper(0))"]
             + azure(AzureDevOpsClient.host) + azure(Self.visualStudioHost)
         // Compared first, so a failure never prints the token.
         let entries = GitInvocationTests.configEntries(network)
@@ -372,13 +372,14 @@ struct NetworkTokenTests {
         // The GitHub credential alone has variables: the Azure ones have no index variables nor helper.
         #expect(histqKeys == ["HISTQ_GIT_TOKEN_0", "HISTQ_GIT_USER_0"])
 
-        // A background fetch gets the same header after the user's replayed helpers, and no helper for the host.
+        // A background fetch gets the same header after the user's replayed helpers (never interactive), and no helper
+        // for the host.
         let background = GitInvocationTests.configEntries(GitInvocation.environment(
             profile: Self.profile, base: base, access: .backgroundFetch(credentialHelpers: [
                 .init(key: "credential.helper", value: "osxkeychain"),
             ]), credentials: [Self.azureCredential]))
-        let backgroundExact = Array(background.suffix(5)) == ["credential.helper=osxkeychain"]
-            + azure(AzureDevOpsClient.host)
+        let backgroundExact = Array(background.suffix(6))
+            == ["credential.helper=osxkeychain", "credential.interactive=never"] + azure(AzureDevOpsClient.host)
         #expect(backgroundExact, "the background fetch's Azure entries")
 
         // No other environment gets it: not a write, a read or the terminal (even from a base that held it).
@@ -706,9 +707,9 @@ struct NetworkTokenTests {
         let entries = GitInvocationTests.configEntries(env)
         #expect(entries.suffix(4) == [
             "credential.https://\(Self.host).helper=",
-            "credential.https://\(Self.host).helper=\(GitInvocation.tokenHelper(0))",
+            "credential.https://\(Self.host).helper=\(GitInvocationTests.tokenHelper(0))",
             "credential.https://\(Self.secondHost).helper=",
-            "credential.https://\(Self.secondHost).helper=\(GitInvocation.tokenHelper(1))",
+            "credential.https://\(Self.secondHost).helper=\(GitInvocationTests.tokenHelper(1))",
         ])
         for (host, mine, other) in [(Self.host, Self.token, Self.secondToken),
                                     (Self.secondHost, Self.secondToken, Self.token)] {
@@ -747,7 +748,7 @@ struct NetworkTokenTests {
         #expect(!entries.contains { $0.hasPrefix("credential.https://\(Self.host).") }, "a helper for the dropped one")
         #expect(entries.suffix(2) == [
             "credential.https://\(Self.secondHost).helper=",
-            "credential.https://\(Self.secondHost).helper=\(GitInvocation.tokenHelper(0))",
+            "credential.https://\(Self.secondHost).helper=\(GitInvocationTests.tokenHelper(0))",
         ])
         let names = env.keys.filter { $0.hasPrefix("HISTQ_") }.sorted()
         #expect(names == ["HISTQ_GIT_TOKEN_0", "HISTQ_GIT_USER_0"])
@@ -1395,7 +1396,7 @@ struct TokenSandbox {
         var index = Int(env["GIT_CONFIG_COUNT"] ?? "") ?? 0
         for (n, credential) in NetworkTokenTests.credentials.enumerated() {
             env["GIT_CONFIG_KEY_\(index)"] = "credential.https://\(credential.host).helper"
-            env["GIT_CONFIG_VALUE_\(index)"] = GitInvocation.tokenHelper(n)
+            env["GIT_CONFIG_VALUE_\(index)"] = GitInvocationTests.tokenHelper(n)
             env["HISTQ_GIT_TOKEN_\(n)"] = credential.token
             env["HISTQ_GIT_USER_\(n)"] = "x-access-token"
             index += 1

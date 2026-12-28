@@ -614,28 +614,12 @@ public static partial class HostingHttp
     /// (<c>credential.https://&lt;host&gt;.helper</c>), where <c>*</c> would be a wildcard and <c>/</c> or <c>@</c>
     /// would change the URL.
     /// </summary>
-    public static string? ValidatedHost(string host)
-    {
-        var colon = host.IndexOf(':', StringComparison.Ordinal);
-        var name = colon < 0 ? host : host[..colon];
-        var nameOK = name.Length is > 0 and <= 253 && name[0] != '.' && name[0] != '-'
-            && name.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-');
-        if (!nameOK)
-        {
-            return null;
-        }
+    public static string? ValidatedHost(string host) =>
+        NativeCore.Call(
+            CoreMessage.Request("git_env.valid_host", new Dictionary<string, string> { ["host"] = host }),
+            reply => reply.Decode<ValidHost>()).Host;
 
-        if (colon >= 0)
-        {
-            var port = host[(colon + 1)..];
-            if (port.Length == 0 || !port.All(char.IsAsciiDigit) || !int.TryParse(port, out var number) || number is < 1 or > 65535)
-            {
-                return null;
-            }
-        }
-
-        return host.ToLowerInvariant();
-    }
+    private sealed record ValidHost(string? Host);
 
     /// <summary>
     /// Whether a code host's <paramref name="url"/> (a repository's <c>clone_url</c>) may be cloned as an account on
@@ -665,7 +649,11 @@ public static partial class HostingHttp
     /// tokens have neither.
     /// </summary>
     public static bool IsUsableToken(string token) =>
-        token.Length > 0 && token.All(c => c is >= '!' and <= '~' and not '\\');
+        NativeCore.Call(
+            CoreMessage.Request("git_env.usable_token", new Dictionary<string, string> { ["token"] = token }),
+            reply => reply.Decode<UsableToken>()).Valid;
+
+    private sealed record UsableToken(bool Valid);
 
     /// <summary>Whether both URLs are absolute with the same scheme, host and port (a default port counts as
     /// given).</summary>

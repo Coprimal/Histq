@@ -6,6 +6,7 @@
 //! that hands `start` (or `call`) a closure. The closure gets the same `Op` and the same guarantees as the ops here, and
 //! can pass a request it does not know on to `run_op` (or `run_call`).
 
+mod git_env;
 mod log;
 mod log_queries;
 mod model;
@@ -461,7 +462,7 @@ unsafe fn answer(reply: *mut HcMessage, run: impl FnOnce() -> Result<Message, Er
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-enum StartRequest {
+enum StartRequest<'a> {
     #[serde(rename = "git.run")]
     GitRun(process::Git),
     #[serde(rename = "git.stream")]
@@ -502,6 +503,18 @@ enum StartRequest {
     BlameRead(read::BlameFile),
     #[serde(rename = "search.add_log")]
     SearchAddLog(search::AddLog),
+    #[serde(rename = "git_env.read")]
+    GitEnvRead(git_env::List),
+    #[serde(rename = "git_env.credential_helpers")]
+    GitEnvCredentialHelpers(git_env::List),
+    #[serde(rename = "git_env.remotes")]
+    GitEnvRemotes(git_env::List),
+    #[serde(rename = "git_env.remote_groups")]
+    GitEnvRemoteGroups(git_env::List),
+    #[serde(rename = "git_env.network_token", borrow)]
+    GitEnvNetworkToken(git_env::NetworkToken<'a>),
+    #[serde(rename = "git_env.pre_push")]
+    GitEnvPrePush(git_env::PrePush),
     #[serde(rename = "lane.wait")]
     LaneWait(process::WaitInLane),
     #[serde(rename = "hostkey.scan")]
@@ -541,6 +554,12 @@ pub fn run_op(op: &Op, request: Message) -> Result<Message, Error> {
         StartRequest::BlameLines(file) => file.lines(op, &request),
         StartRequest::BlameRead(file) => file.read(op, &request),
         StartRequest::SearchAddLog(add) => add.run(op.cancel()),
+        StartRequest::GitEnvRead(list) => list.drivers(op, &request),
+        StartRequest::GitEnvCredentialHelpers(list) => list.credential_helpers(op, &request),
+        StartRequest::GitEnvRemotes(list) => list.remotes(op, &request),
+        StartRequest::GitEnvRemoteGroups(list) => list.remote_groups(op, &request),
+        StartRequest::GitEnvNetworkToken(gate) => gate.run(op, &request),
+        StartRequest::GitEnvPrePush(hook) => hook.run(op, &request),
     }
 }
 
@@ -687,6 +706,20 @@ enum CallRequest<'a> {
     WorkspaceBuild(state::Build),
     #[serde(rename = "workspace.rebase")]
     WorkspaceRebase(state::Rebase),
+    #[serde(rename = "git_env.base")]
+    GitEnvBase(histq_core::git_env::Base),
+    #[serde(rename = "git_env.build", borrow)]
+    GitEnvBuild(git_env::Build<'a>),
+    #[serde(rename = "git_env.terminal")]
+    GitEnvTerminal(git_env::Terminal),
+    #[serde(rename = "git_env.valid_host", borrow)]
+    GitEnvValidHost(git_env::ValidHost<'a>),
+    #[serde(rename = "git_env.usable_token", borrow)]
+    GitEnvUsableToken(git_env::UsableToken<'a>),
+    #[serde(rename = "git_env.is_token_url", borrow)]
+    GitEnvIsTokenUrl(git_env::IsTokenUrl<'a>),
+    #[serde(rename = "git_env.is_lfs_stub")]
+    GitEnvIsLfsStub {},
 }
 
 /// The calls of `hc_call`.
@@ -768,6 +801,13 @@ fn run_call_on(json: &[u8], bytes: &[u8]) -> Result<Message, Error> {
         CallRequest::WorkspaceResolve(request) => Ok(request.run()),
         CallRequest::WorkspaceBuild(request) => Ok(request.run()),
         CallRequest::WorkspaceRebase(request) => Ok(request.run()),
+        CallRequest::GitEnvBase(request) => Ok(git_env::base(request)),
+        CallRequest::GitEnvBuild(request) => request.run(),
+        CallRequest::GitEnvTerminal(request) => Ok(request.run()),
+        CallRequest::GitEnvValidHost(request) => Ok(request.run()),
+        CallRequest::GitEnvUsableToken(request) => Ok(request.run()),
+        CallRequest::GitEnvIsTokenUrl(request) => Ok(request.run()),
+        CallRequest::GitEnvIsLfsStub {} => Ok(git_env::is_lfs_stub(bytes)),
     }
 }
 
