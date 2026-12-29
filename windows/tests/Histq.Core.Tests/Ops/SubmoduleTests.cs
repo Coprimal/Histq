@@ -851,6 +851,71 @@ public sealed class SubmoduleTests
         Assert.Empty(await sandbox.GitAsync(["status", "--porcelain"], repo));
     }
 
+    // Without a repository of its own a submodule never makes git write to the one around it.
+    [Fact]
+    public async Task ASubmoduleWithoutItsOwnRepositoryLeavesTheOneAroundItAlone()
+    {
+        using var sandbox = await Sandbox.CreateAsync();
+        // Git splits its ceiling there, so it goes on upwards.
+        var parent = $"a{Path.PathSeparator}b";
+        Directory.CreateDirectory(Path.Combine(sandbox.Root, parent));
+        var source = await sandbox.MakeRepoAsync("sub-source");
+        await sandbox.GitAsync(["commit", "-q", "--allow-empty", "-m", "only here"], source);
+        var far = await sandbox.MakeRepoAsync("far");
+        var repo = await sandbox.MakeRepoAsync($"{parent}/super");
+        var sub = await sandbox.AddSubmoduleAsync(source, "libs/sub", repo);
+        await sandbox.GitAsync(["remote", "add", "origin", far], repo);
+        var before = await SubmoduleReader.RecordedAsync(sandbox.Unguarded, repo, sandbox.Base, "HEAD~1", Token);
+        var ops = FileOps(sandbox, repo);
+        // A fetch, a checkout or a commit in the outer repository shows in one of these.
+        async Task<(string, string, bool)> StateAsync() => (
+            await sandbox.GitAsync(["for-each-ref"], repo),
+            await File.ReadAllTextAsync(Path.Combine(repo, ".git", "HEAD"), Token),
+            File.Exists(Path.Combine(repo, ".git", "FETCH_HEAD")));
+        var untouched = await StateAsync();
+        Assert.False(untouched.Item3);
+        async Task ExpectAsync(Func<Task> write)
+        {
+            var error = await Assert.ThrowsAsync<SubmoduleUpdateFailure>(write);
+            Assert.Equal(
+                [new("libs/sub", "libs/sub has no usable repository of its own.")], error.Failures);
+            Assert.Equal(untouched, await StateAsync());
+        }
+
+        // The git folder of the checkout is empty.
+        File.Delete(Path.Combine(sub, ".git"));
+        Directory.CreateDirectory(Path.Combine(sub, ".git"));
+        await ExpectAsync(() => ops.UpdateSubmodulesAsync(["libs/sub"], initialize: true, recursive: true, Token));
+        await ExpectAsync(() => ops.DiscardAsync(["libs/sub"], Token));
+        Assert.Equal(
+            new SubmoduleAutoUpdate(), await ops.AutoUpdateSubmodulesAsync(before, sandbox.Base, Token));
+        Assert.Equal(untouched, await StateAsync());
+
+        // No checkout, and the git folder that a deinit leaves is empty.
+        Fixtures.RemoveTempDirectory(sub);
+        Directory.CreateDirectory(sub);
+        var modules = Path.Combine(repo, ".git", "modules", "libs", "sub");
+        Fixtures.RemoveTempDirectory(modules);
+        Directory.CreateDirectory(modules);
+        await ExpectAsync(() => ops.UpdateSubmodulesAsync(["libs/sub"], initialize: true, recursive: false, Token));
+    }
+
+    [Fact]
+    public async Task ASubmoduleComesBackFromTheGitFolderThatADeinitLeft()
+    {
+        using var sandbox = await Sandbox.CreateAsync();
+        var source = await sandbox.MakeRepoAsync("sub-source");
+        var repo = await sandbox.MakeRepoAsync("super");
+        var sub = await sandbox.AddSubmoduleAsync(source, "libs/sub", repo);
+        await sandbox.GitAsync(["submodule", "--quiet", "deinit", "-f", "libs/sub"], repo);
+        // A new commit, so the update must also fetch into that folder.
+        await sandbox.GitAsync(["commit", "-q", "--allow-empty", "-m", "new"], source);
+        var @new = await HeadAsync(sandbox, source);
+        await sandbox.GitAsync(["update-index", "--cacheinfo", $"160000,{@new},libs/sub"], repo);
+        Assert.Empty(await FileOps(sandbox, repo).UpdateSubmodulesAsync(["libs/sub"], initialize: true, recursive: true, Token));
+        Assert.Equal(@new, await HeadAsync(sandbox, sub));
+    }
+
     // Security (junctions). Not in the Mac suite: the Mac resolves symlinks; here any link is refused.
 
     // A submodule path whose parent folder is a link to a folder outside the repo: add, update, remove (forced too), sync

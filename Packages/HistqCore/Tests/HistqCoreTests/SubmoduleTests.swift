@@ -661,6 +661,76 @@ struct SubmoduleTests {
         #expect(try await sandbox.git(["status", "--porcelain"], in: repo).isEmpty)
     }
 
+    @Test("A submodule without a repository of its own never makes git write to the one around it")
+    func emptyGitFolder() async throws {
+        let sandbox = try await Sandbox()
+        defer { sandbox.remove() }
+        // Git splits its ceiling at the colon, so it goes on upwards.
+        try FileManager.default.createDirectory(
+            at: sandbox.root.appending(path: "a:b"), withIntermediateDirectories: true)
+        let source = try await sandbox.makeRepo("sub-source")
+        try await sandbox.git(["commit", "-q", "--allow-empty", "-m", "only here"], in: source)
+        let far = try await sandbox.makeRepo("far")
+        let repo = try await sandbox.makeRepo("a:b/super")
+        try await sandbox.git(["remote", "add", "origin", far.path], in: repo)
+        let sub = try await sandbox.addSubmodule(source, as: "libs/sub", in: repo)
+        let before = try await SubmoduleReader.recorded(
+            runner: sandbox.runner, cwd: repo, base: sandbox.base, revision: "HEAD~1")
+        let ops = GitOperations(runner: sandbox.runner, cwd: repo, env: Self.fileEnvironment(sandbox))
+        let files = FileManager.default
+        // A fetch, a checkout or a commit in the outer repository shows in one of these.
+        let state = {
+            let refs = try await sandbox.git(["for-each-ref"], in: repo)
+            let head = try String(contentsOf: repo.appending(path: ".git/HEAD"), encoding: .utf8)
+            return [refs, head, "\(files.fileExists(atPath: repo.appending(path: ".git/FETCH_HEAD").path))"]
+        }
+        let untouched = try await state()
+        #expect(untouched[2] == "false")
+        let expectRefused = { (write: () async throws -> Void) async throws in
+            await #expect {
+                try await write()
+            } throws: { error in
+                (error as? SubmoduleUpdateFailure)?.failures == [
+                    .init(path: "libs/sub", message: "libs/sub has no usable repository of its own.")
+                ]
+            }
+            #expect(try await state() == untouched)
+        }
+
+        // The git folder of the checkout is empty.
+        try files.removeItem(at: sub.appending(path: ".git"))
+        try files.createDirectory(at: sub.appending(path: ".git"), withIntermediateDirectories: false)
+        try await expectRefused { try await ops.updateSubmodules(["libs/sub"], initialize: true, recursive: true) }
+        try await expectRefused { try await ops.discard(["libs/sub"]) }
+        #expect(try await ops.autoUpdateSubmodules(before: before, base: sandbox.base) == SubmoduleAutoUpdate())
+        #expect(try await state() == untouched)
+
+        // No checkout, and the git folder that a deinit leaves is empty.
+        try files.removeItem(at: sub)
+        try files.createDirectory(at: sub, withIntermediateDirectories: false)
+        let modules = repo.appending(path: ".git/modules/libs/sub")
+        try files.removeItem(at: modules)
+        try files.createDirectory(at: modules, withIntermediateDirectories: false)
+        try await expectRefused { try await ops.updateSubmodules(["libs/sub"], initialize: true, recursive: false) }
+    }
+
+    @Test("A submodule comes back from the git folder that a deinit left")
+    func updateAfterDeinit() async throws {
+        let sandbox = try await Sandbox()
+        defer { sandbox.remove() }
+        let source = try await sandbox.makeRepo("sub-source")
+        let repo = try await sandbox.makeRepo("super")
+        let sub = try await sandbox.addSubmodule(source, as: "libs/sub", in: repo)
+        try await sandbox.git(["submodule", "--quiet", "deinit", "-f", "libs/sub"], in: repo)
+        // A new commit, so the update must also fetch into that folder.
+        try await sandbox.git(["commit", "-q", "--allow-empty", "-m", "new"], in: source)
+        let new = try await sandbox.git(["rev-parse", "HEAD"], in: source)
+        try await sandbox.git(["update-index", "--cacheinfo", "160000,\(new),libs/sub"], in: repo)
+        let ops = GitOperations(runner: sandbox.runner, cwd: repo, env: Self.fileEnvironment(sandbox))
+        #expect(try await ops.updateSubmodules(["libs/sub"], initialize: true, recursive: true).isEmpty)
+        #expect(try await sandbox.git(["rev-parse", "HEAD"], in: sub) == new)
+    }
+
     /// The write environment plus `protocol.file.allow=always`: test only, the fixtures' submodules are local folders.
     static func fileEnvironment(_ sandbox: Sandbox) -> [String: String] {
         var env = GitInvocation.environment(profile: nil, base: sandbox.base)

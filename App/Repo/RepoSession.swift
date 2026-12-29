@@ -7287,6 +7287,7 @@ final class RepoSession: Identifiable {
             case .invalidPath(let path): "\"\(path)\" is not a valid submodule folder."
             case .invalidName(let name): "The submodule name \"\(name)\" is not safe to use."
             case .notASubmodule(let path): "\(path) is not a submodule of this repository."
+            case .notItsOwnRepository(let path): "\(path) has no usable repository of its own."
             }
         case let error as SubmoduleUpdateFailure:
             // Each failed submodule with git's words, then those left alone for their configured update mode.

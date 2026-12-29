@@ -1843,7 +1843,7 @@ public struct GitOperations: Sendable {
             if paths.contains(path) { all.insert(path) }
         }
         let checkedOut = all.sorted().filter {
-            FileManager.default.fileExists(atPath: cwd.appending(path: $0 + "/.git").path)
+            SubmoduleReader.isCheckout(cwd.appending(path: $0, directoryHint: .isDirectory), inside: cwd)
         }
         return (all, checkedOut)
     }
