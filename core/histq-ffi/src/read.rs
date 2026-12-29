@@ -8,7 +8,7 @@ use std::time::Duration;
 use histq_core::base::paths::PathRules;
 use histq_core::git_env::listings::ListingError;
 use histq_core::git_env::{Platform, nullable};
-use histq_core::process::{CancelToken, GitCommand, GitError};
+use histq_core::process::{CancelToken, GitCommand};
 use histq_core::read::history::{self, BlameBatch, BlameCommit, HistoryPage, HistoryQuery};
 use histq_core::read::refs::{self, Head, RefsOutput};
 use histq_core::read::stats;
@@ -35,7 +35,7 @@ impl Packer {
     }
 
     /// No text starts at 0, so that says that there is none.
-    fn text_or_none(&mut self, text: Option<&[u8]>) {
+    pub fn text_or_none(&mut self, text: Option<&[u8]>) {
         match text {
             Some(text) => self.text(text),
             None => self.numbers([0, 0]),
@@ -44,27 +44,33 @@ impl Packer {
 
     /// The range of `part`, which lies in `text`, the last one added.
     fn part(&mut self, text: &[u8], part: &[u8]) {
+        self.part_of(self.bytes.len() - text.len(), text, part);
+    }
+
+    /// The same for the `text` that was added at `at`.
+    pub fn part_of(&mut self, at: usize, text: &[u8], part: &[u8]) {
         let offset = part.as_ptr().addr() - text.as_ptr().addr();
-        let start = self.bytes.len() - text.len() + offset;
-        self.numbers([start as u32, part.len() as u32]);
+        self.numbers([(at + offset) as u32, part.len() as u32]);
     }
 }
 
 /// The first one is bit 0.
-fn flags<const N: usize>(flags: [bool; N]) -> u32 {
+pub(crate) fn flags<const N: usize>(flags: [bool; N]) -> u32 {
     let flags = flags.into_iter().rev();
     flags.fold(0, |bits, flag| bits << 1 | u32::from(flag))
 }
 
 /// Runs `read` with a function that makes its commands.
-fn run<T>(
+pub(crate) fn run<T, E: Into<Error>>(
     git: Git,
     op: &Op,
     request: &Message,
-    read: impl FnOnce(&mut dyn FnMut() -> GitCommand, &CancelToken) -> Result<T, GitError>,
+    read: impl FnOnce(&mut dyn FnMut() -> GitCommand, &CancelToken) -> Result<T, E>,
 ) -> Result<T, Error> {
     git.refuse_all_but_log_options()?;
-    git.run_with(op, request, |new_git| Ok(read(new_git, op.cancel())?))
+    git.run_with(op, request, |new_git| {
+        read(new_git, op.cancel()).map_err(Into::into)
+    })
 }
 
 // MARK: - Status, refs, reflog and stashes
@@ -193,7 +199,7 @@ fn pack_refs(output: &RefsOutput) -> Result<Message, Error> {
 }
 
 /// The count of a list and a number, of which most lists have none.
-const LIST_HEADER: usize = 8;
+pub(crate) const LIST_HEADER: usize = 8;
 
 /// `REFLOG`.
 fn pack_reflog(output: &[u8]) -> Result<Message, Error> {
@@ -356,7 +362,7 @@ pub(crate) fn pack_commit_stats(output: &[u8]) -> Result<Message, Error> {
 
 /// The final message of an op whose items have everything.
 #[derive(Serialize)]
-struct Done {}
+pub(crate) struct Done {}
 
 /// Sends items to the host. It runs on the thread that reads git's output, so a slow host slows git down.
 struct Items<'a> {

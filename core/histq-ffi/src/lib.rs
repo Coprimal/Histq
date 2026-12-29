@@ -6,6 +6,7 @@
 //! that hands `start` (or `call`) a closure. The closure gets the same `Op` and the same guarantees as the ops here, and
 //! can pass a request it does not know on to `run_op` (or `run_call`).
 
+mod diff;
 mod git_env;
 mod log;
 mod log_queries;
@@ -104,6 +105,21 @@ impl HcMessage {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Span(pub u64, pub u64);
 
+impl Span {
+    /// Its part of a byte section.
+    fn of(self, bytes: &[u8]) -> Result<&[u8], Error> {
+        let Self(offset, length) = self;
+        let bytes = usize::try_from(offset)
+            .ok()
+            .and_then(|offset| bytes.get(offset..));
+        let length = usize::try_from(length).ok();
+        bytes
+            .zip(length)
+            .and_then(|(bytes, length)| bytes.get(..length))
+            .ok_or_else(|| Error::invalid_field("bytes"))
+    }
+}
+
 /// A JSON object and the raw bytes its spans point into. It has no `Debug`: it can hold secrets.
 #[derive(Default)]
 pub struct Message {
@@ -124,15 +140,8 @@ impl Message {
         from_json(&self.json)
     }
 
-    pub fn span(&self, Span(offset, length): Span) -> Result<&[u8], Error> {
-        let bytes = usize::try_from(offset)
-            .ok()
-            .and_then(|offset| self.bytes.get(offset..));
-        let length = usize::try_from(length).ok();
-        bytes
-            .zip(length)
-            .and_then(|(bytes, length)| bytes.get(..length))
-            .ok_or_else(|| Error::invalid_field("bytes"))
+    pub fn span(&self, span: Span) -> Result<&[u8], Error> {
+        span.of(&self.bytes)
     }
 
     /// Copies a host's message.
@@ -513,6 +522,24 @@ enum StartRequest<'a> {
     SubmodulesChange(read::SubmoduleChange),
     #[serde(rename = "submodules.commits")]
     SubmodulesCommits(read::SubmoduleCommits),
+    #[serde(rename = "diff.read")]
+    DiffRead(diff::ReadDiff),
+    #[serde(rename = "diff.patch_text")]
+    DiffPatchText(diff::ReadPatch),
+    #[serde(rename = "diff.compare_files")]
+    DiffCompareFiles(diff::ReadChangedFiles),
+    #[serde(rename = "diff.file")]
+    DiffFile(diff::ReadFile),
+    #[serde(rename = "patch.apply")]
+    PatchApply(diff::ApplyPatch),
+    #[serde(rename = "patch_file.commits")]
+    PatchFileCommits(diff::ExportCommits),
+    #[serde(rename = "patch_file.working_tree")]
+    PatchFileWorkingTree(diff::ExportWorkingTree),
+    #[serde(rename = "patch_file.file")]
+    PatchFileFile(diff::ExportFile),
+    #[serde(rename = "patch_file.preview")]
+    PatchFilePreview(diff::PreviewPatch),
     #[serde(rename = "search.add_log")]
     SearchAddLog(search::AddLog),
     #[serde(rename = "paths.first_link_in")]
@@ -575,6 +602,15 @@ pub fn run_op(op: &Op, request: Message) -> Result<Message, Error> {
         StartRequest::SubmodulesRecorded(recorded) => recorded.run(op, &request),
         StartRequest::SubmodulesChange(change) => change.run(op, &request),
         StartRequest::SubmodulesCommits(commits) => commits.run(op, &request),
+        StartRequest::DiffRead(read) => read.run(op, &request),
+        StartRequest::DiffPatchText(read) => read.run(op, &request),
+        StartRequest::DiffCompareFiles(read) => read.run(op, &request),
+        StartRequest::DiffFile(read) => read.run(op, &request),
+        StartRequest::PatchApply(patch) => patch.run(op, &request),
+        StartRequest::PatchFileCommits(export) => export.run(op, &request),
+        StartRequest::PatchFileWorkingTree(export) => export.run(op, &request),
+        StartRequest::PatchFileFile(export) => export.run(op, &request),
+        StartRequest::PatchFilePreview(preview) => preview.run(op, &request),
         StartRequest::SearchAddLog(add) => add.run(op.cancel()),
         StartRequest::PathsFirstLinkIn(first) => first.run(op),
         StartRequest::GitEnvRead(list) => list.drivers(op, &request),
@@ -641,6 +677,22 @@ enum CallRequest<'a> {
     CommitStatsParse {},
     #[serde(rename = "blame.parse")]
     BlameParse {},
+    #[serde(rename = "diff.parse")]
+    DiffParse(diff::ParseDiff),
+    #[serde(rename = "diff.parse_hunks")]
+    DiffParseHunks {},
+    #[serde(rename = "diff.unquote", borrow)]
+    DiffUnquote(diff::Unquote<'a>),
+    #[serde(rename = "diff.unquote_start")]
+    DiffUnquoteStart {},
+    #[serde(rename = "diff.header_names")]
+    DiffHeaderNames {},
+    #[serde(rename = "patch.build")]
+    PatchBuild(diff::BuildPatch),
+    #[serde(rename = "patch_file.validate")]
+    PatchFileValidate {},
+    #[serde(rename = "patch_file.mails")]
+    PatchFileMails {},
     #[serde(rename = "submodules.is_checkout", borrow)]
     SubmodulesIsCheckout(read::IsCheckout<'a>),
     #[serde(rename = "paths.kind", borrow)]
@@ -804,6 +856,14 @@ fn run_call_on(json: &[u8], bytes: &[u8]) -> Result<Message, Error> {
         CallRequest::WorktreesParse(request) => request.run(bytes),
         CallRequest::CommitStatsParse {} => read::pack_commit_stats(bytes),
         CallRequest::BlameParse {} => read::pack_blame(bytes),
+        CallRequest::DiffParse(request) => request.run(bytes),
+        CallRequest::DiffParseHunks {} => diff::pack_hunks(bytes),
+        CallRequest::DiffUnquote(request) => Ok(request.run(bytes)),
+        CallRequest::DiffUnquoteStart {} => Ok(diff::unquote_start(bytes)),
+        CallRequest::DiffHeaderNames {} => Ok(diff::header_names(bytes)),
+        CallRequest::PatchBuild(request) => request.run(bytes),
+        CallRequest::PatchFileValidate {} => diff::validate(bytes),
+        CallRequest::PatchFileMails {} => Ok(diff::mails(bytes)),
         CallRequest::SubmodulesIsCheckout(request) => Ok(request.run()),
         CallRequest::PathsKind(request) => Ok(request.run()),
         CallRequest::PathsSafe(request) => Ok(request.run()),

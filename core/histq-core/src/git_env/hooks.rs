@@ -23,7 +23,7 @@ const LFS_CHECK: &str = "command -v git-lfs >/dev/null 2>&1 || ";
 const LFS_COMMAND: &str = r#"git lfs pre-push "$@""#;
 
 /// The variables in which a push with a token differs from a write, but for the tokens and the config entries. Not
-/// `GIT_CONFIG_PARAMETERS`, where only the guard adds something (`guard::add_config`) and no token ever is.
+/// `GIT_CONFIG_PARAMETERS`, to which only `guard::add_config` adds something, never a token.
 const PUT_BACK: [&str; 7] = [
     "GIT_CONFIG_COUNT",
     "GIT_ALLOW_PROTOCOL",

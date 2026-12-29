@@ -12,6 +12,8 @@
  *   {"log.read": ...} and four more read a log or lay it out, and three ask about many commits, see THE LOG
  *   {"status.read": ...} and eight more read refs, worktrees, file histories, blames and so on, see THE READERS
  *   {"submodules.list": ...} and three more read submodules, see SUBMODULES in THE READERS
+ *   {"diff.read": ...} and three more read diffs, {"patch.apply": ...} applies some lines of one, and
+ *   {"patch_file.commits": ...} and three more write and preview patch files, see DIFFS AND PATCHES
  *   {"search.add_log": ...}         also for hc_call, see THE COMMIT SEARCH
  *   {"paths.first_link_in": ...}    final: {"link":null}, see PATH GUARDS
  *   {"lane.wait": {"ticket": 9}}    final: {}, see THE WRITE LANE
@@ -39,9 +41,9 @@
  *          "env" is also what keeps a downloaded repository from running its own programs. For a read, send the whole
  *          read environment ("git_env.build": core.fsmonitor=false, core.hooksPath=/dev/null, no external diff,
  *          no filter or diff driver, no transport): "git.run" and "git.stream" add nothing to it.
- *          For the ops of THE LOG, THE READERS and THE GIT ENVIRONMENT the args come before the verb, for -c options,
- *          "stdin" is refused like the options of "git.run" and "git.stream", and the rest counts for each git that the
- *          op runs.
+ *          For the ops of THE LOG, THE READERS, DIFFS AND PATCHES and THE GIT ENVIRONMENT the args come before the
+ *          verb, for -c options, "stdin" is refused like the options of "git.run" and "git.stream", and the rest counts
+ *          for each git that the op runs.
  *          Without "stdin" git reads an empty one.
  *
  *   LINES = { u32 length | u8 source: 0 stdout, 1 stderr | u8 1 when cut, else 0 | u16 0 | the line }[...], as many as
@@ -67,8 +69,8 @@
  *   The calls on text (syntax colours, fuzzy ranking, folding) stand further down, at TEXT CALLS, those on tabs,
  *   shortcuts, tab icons and co-authors at MODEL CALLS, those on workspace files at WORKSPACE FILES, those that build
  *   an "env" at THE GIT ENVIRONMENT, those on the log and its graph at THE LOG and THE GRAPH, those on other output of
- *   git at THE READERS, those that find commits at THE COMMIT SEARCH, and those on the paths of a worktree at PATH
- *   GUARDS.
+ *   git at THE READERS, those on diffs at DIFFS AND PATCHES, those that find commits at THE COMMIT SEARCH, and those on
+ *   the paths of a worktree at PATH GUARDS.
  *
  * An unknown key is an error, so a misspelled option cannot go unnoticed.
  *
@@ -76,8 +78,8 @@
  * "host_failed" {cause}, "refused_place" {file, place} (see THE GUARD),
  * "git_failed" {class, exit_code, signal, stderr_tail}, "stdout_too_large" {limit, exit_code},
  * "invalid_message" {line, column} or {field}, "too_large", "no_handle", "no_host", "panic" {at}, those of
- * WORKSPACE FILES, THE GIT ENVIRONMENT, THE LOG, PATH GUARDS, HOST KEYS, NEW SSH KEYS and FINDING GIT, and any kind the
- * host itself answers with.
+ * WORKSPACE FILES, THE GIT ENVIRONMENT, THE LOG, DIFFS AND PATCHES, PATH GUARDS, HOST KEYS, NEW SSH KEYS and FINDING
+ * GIT, and any kind the host itself answers with.
  * The answer to "process_started" is different: "no_host" or the host's own kind is then the cause of a "host_failed".
  *
  *   CLASS = "host_key" | "index_lock" | "non_fast_forward" | "conflict" | "auth" | "other"
@@ -88,8 +90,8 @@
  *   quote its arguments, and tokens outside of URLs are the host's to redact.
  *
  * The core itself never puts an argument, an environment value or stdin into an error; a wrong path or option is named
- * by its field. Only "git.find" names the path of a git that does not run, and "refused_place" a file of a repository
- * with a path that it holds.
+ * by its field. Only "git.find" names the path of a git that does not run, "refused_place" a file of a repository with
+ * a path that it holds, and "path_inside_link" the path that it is about.
  *
  * THREADS. Every function may be called from any thread, also from inside a callback. The core holds no lock while a
  * callback runs. A callback must not throw, unwind or longjmp into the core. Never unload the library.
@@ -834,6 +836,127 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *                                            "path_rules": RULES}}    reply: {"is_checkout":true}
  *       Whether the ops would let git read "folder" as the checkout of a submodule of "parent". It looks at the disk
  *       and runs no git, so it does not tell a .git that is no repository, nor one with another work tree.
+ */
+
+/*
+ * DIFFS AND PATCHES. RANGE as in THE LOG, GIT as above, TEXTS as in THE READERS: git's own bytes, from a repository or
+ * a file that nobody trusts. The git arguments are the core's own, and so are the exit codes that git may end with,
+ * whatever "allowed_exit_codes" says. "cwd" is the root of the worktree, and every path is from there and never a
+ * pattern. In all replies here that have no JSON, the bytes are only what is named.
+ *
+ * For hc_start:
+ *
+ *   {"diff.read": {"git": GIT, "source": SOURCE, "paths": ["src/a.c"], "context": 3, "ignores_whitespace": false}}
+ *       final: DIFF
+ *       Optional: "paths", all when left out or empty, and a rename needs both of its paths; "context", git's 3 lines
+ *       when left out or null, and never less than 1; "ignores_whitespace", false when left out: git gets -w, and
+ *       "patch.build" refuses these files.
+ *   {"diff.patch_text": {"git": GIT, "source": TEXT_SOURCE}}
+ *       final: the bytes of the whole diff as git prints it
+ *   {"diff.compare_files": {"git": GIT, "base": "main", "head": "topic"}}
+ *       final: the bytes of git diff --name-status -z. "head" as in "compare".
+ *   {"diff.file": {"git": GIT, "revision": "HEAD", "path": "src/a.c"}}
+ *       final: the bytes of the file, without any filter. "revision" is a commit, "" for the index, or ":2" or ":3" for
+ *       a side of a conflict.
+ *   All four: "missing_objects" {stderr_tail} says that the repository is a partial clone and lacks an object, which no
+ *   read ever fetches. "stderr_tail" as in "git_failed".
+ *
+ *   SOURCE = "unstaged"      the index and the worktree, without untracked files
+ *            | "staged"      HEAD, or nothing on a branch without a commit, and the index
+ *            | {"commit": "<revision>"}    its first parent, or nothing without one, and the commit, also for a merge
+ *            | {"compare": {"base": "main", "head": "topic"}}    two commits; with "head" null "base" and the worktree,
+ *                      without untracked files and changes in submodules
+ *   TEXT_SOURCE = "unstaged" | "staged" | {"commit": "<revision>"}
+ *            | "staged_against_parent"    the first parent of HEAD, or nothing without one, and the index
+ *            | {"branch": {"base": "main", "head": "topic"}}    what "head" changed since it left "base"
+ *
+ *   {"patch.apply": {"git": GIT, "action": ACTION, "paths": ["src/a.c"], "links": "inside" | "refuse",
+ *                    "path_rules": RULES}}    bytes: the patch of "patch.build"
+ *       final: {}
+ *       It writes: hold the turn in THE WRITE LANE, and give git the environment of a write. "timeout_ms" of the GIT is
+ *       the only limit. With "links" "refuse" the core looks at each of "paths", the old and the new path of the file,
+ *       right before git starts, as "paths.below_link" does without "leaf": "path_inside_link" {path} is the first one
+ *       through which git could leave the worktree. "inside" leaves links to git.
+ *   {"patch_file.commits": {"git": GIT, "hashes": ["<hash>"]}}
+ *       final: the bytes of a mail for each commit, for git am. "hashes" are in the order of the log, the newest first,
+ *       and the mails the other way round. A merge gets none. "invalid_object_id" {index}: which one is no hash.
+ *   {"patch_file.working_tree": {"git": GIT, "part": "unstaged" | "staged" | "all", "untracked": ["new.c"]}}
+ *       final: the bytes of a patch. "all" is against HEAD, or nothing on a branch without a commit. The files in
+ *       "untracked" are added as new ones, but not for "staged".
+ *   {"patch_file.file": {"git": GIT, "path": "src/a.c", "original_path": null, "source": FILE_SOURCE}}
+ *       final: the bytes of a patch, or of a mail for a commit. "original_path" is the old path of a rename.
+ *       FILE_SOURCE = "unstaged" | "staged" | "untracked" | {"commit": "<hash>"}
+ *   These three: "nothing_to_export" instead of an empty patch.
+ *   {"patch_file.preview": {"git": GIT}}    bytes: a patch with its last line feed
+ *       What it would do to the worktree. It checks the patch as "patch_file.validate" does, with the same errors, but
+ *       adds no line feed. The worktree, the index and the refs stay as they are, but a three-way check can leave
+ *       objects that nothing uses in the object folder. No merge driver of the config runs: a file that has one counts
+ *       as a conflict. "listing_malformed" when git wrote something unexpected about them.
+ *       final: {"files":[{"path":"src/a.c","additions":1,"deletions":0,"is_binary":false}],"verdict":VERDICT,
+ *               "is_mailbox":false,"mail_count":0}
+ *       Each path comes once, with the sum over all mails, in the order of the patch; for a rename it is the new one.
+ *       "is_mailbox" and "mail_count" as in "patch_file.mails".
+ *       VERDICT = "clean" | "three_way" | {"fails":"error: ..."}
+ *                 "three_way": only with git apply --3way, which may still leave conflicts. "fails" is git's own text,
+ *                 also when the name of a merge driver is not UTF-8: then nothing can turn it off, and nothing merges.
+ *
+ * For hc_call:
+ *
+ *   {"diff.parse": {"ignores_whitespace": false}}    bytes: the output of git diff
+ *       reply: DIFF. "ignores_whitespace", false when left out: git got -w.
+ *   {"diff.parse_hunks": {}}    bytes: a patch without the header of a file, as code hosts give it    reply: HUNKS
+ *   {"patch.build": {"action": ACTION, "selected": [900, 16]}}
+ *       bytes: a DIFF with exactly one file, then at "selected" { u32 hunk | u32 line }[...], the places of the lines
+ *       in the file and the hunk. Context is ignored. The texts can lie anywhere behind the records and share bytes,
+ *       but each LINE belongs to one hunk.
+ *       reply: the patch of these lines. With all lines that are added or removed it is that of the whole file, which
+ *       also adds, deletes or renames it or changes its mode, but never with "revert".
+ *       Errors, without fields and in this order: "whitespace_filtered", "combined_diff", "binary_file",
+ *       "hunk_out_of_range" for numbers that do not fit an i32, "empty_selection".
+ *   {"patch_file.validate": {}}    bytes: what may be a patch
+ *       reply: {"needs_newline":false}. When true, add a line feed at the end: without it git takes the patch for a
+ *       broken one. Errors: "patch_too_large" {limit} over 20 MB (20 << 20 bytes), "not_text" with a zero byte,
+ *       "no_diff".
+ *   {"patch_file.mails": {}}    bytes: any
+ *       reply: {"is_mailbox":true,"mail_count":2}. "is_mailbox": it starts as a mail of git format-patch, so git am can
+ *       apply it as commits. "mail_count": how many of them it has.
+ *   {"diff.unquote": {"prefix": "a/"}}    bytes: a path as it stands in the header of a diff, maybe quoted
+ *       reply: {"name":[0,7]} and the path. With "prefix" it is one behind --- or +++: that prefix and a tab at the
+ *       end go, and {"name":null} is /dev/null. Without "prefix" it is one behind "rename from " and the like. What is
+ *       not quoted from the start to the end comes back as it is.
+ *   {"diff.unquote_start": {}}    bytes: a text that starts with a quoted path
+ *       reply: {"name":[0,7],"end":9}, the path and where the text goes on; both null when no quotes close
+ *   {"diff.header_names": {}}    bytes: what stands behind "diff --git "
+ *       reply: {"names":[[0,7],[7,7]]}, the old and the new path without a/ and b/; or {"names":null} when that is not
+ *       certain, as for two different paths without quotes
+ *
+ *   ACTION = "stage"      lines of an unstaged diff go into the index
+ *          | "unstage"    lines of a staged diff go out of the index
+ *          | "discard"    lines of an unstaged diff go out of the worktree
+ *          | "revert"     lines of a commit go out of the worktree
+ *
+ *   DIFF    = u32 file count | u32 0 | FILE[file count] | HUNK of all files | LINE of all hunks | the texts
+ *   HUNKS   = u32 hunk count | u32 0 | HUNK[hunk count] | LINE of all hunks | the texts
+ *   FILE    = 60 bytes: 0 RANGE path before, none for an added file    8 RANGE path after, none for a deleted one
+ *                      16 RANGE mode before, such as 100644    24 RANGE mode after, both none when git shows none
+ *                      32 RANGE header: the lines from "diff " to "+++ ", each with its line feed
+ *                      40 RANGE hunks, count HUNKs    48 i32 similarity of a rename or copy in percent, 0 without
+ *                      52 u32 change: 0 added, 1 deleted, 2 modified, 3 renamed, 4 copied
+ *                      56 u32 flags: 1 "similarity" is known, 2 binary, 4 combined, 8 read with -w
+ *             A binary file has no hunks. A combined one is a merge against all its parents.
+ *   HUNK    = 36 bytes: 0 i32 old start    4 i32 old count    8 i32 new start    12 i32 new count
+ *                      16 RANGE section, what stands behind the second @@    24 RANGE lines, count LINEs
+ *                      32 u32 columns
+ *             In a combined diff the old range is that of the first parent, and "columns" says how many parents there
+ *             are. Then that many bytes stand right before each content, a " ", "+" or "-" for each parent; else it is
+ *             0.
+ *   LINE    = 20 bytes: 0 RANGE content without its prefix and its line feed, but with a carriage return
+ *                       8 i32 old line    12 i32 new line, 0 without
+ *                      16 u8 kind: 0 context, 1 added, 2 removed
+ *                      17 u8 flags: 1 it has an old line, 2 it has a new line, 4 the file ends here without a line feed
+ *                      18 u16 0
+ *             Start and count of a range together fit an i32. A header with larger numbers is none, so the file ends
+ *             before it.
  */
 
 /*
