@@ -4351,7 +4351,9 @@ fn a_worktree_of_a_linked_git_folder_passes() {
     }
     folder.write(commondir, &format!("{}\n", folder.at("a/gits/L")));
     assert!(may("linked", "status"));
-    // A drive, which only Windows has.
+    // A drive, which only Windows has. Nothing is there, so git goes on above: that ends here, and not in the checkout
+    // around the build folder, where the fixtures of the other tests are.
+    folder.git(".", &["init", "-q"]);
     folder.write(commondir, "D:/histq/x\n");
     assert!(may("linked", "status"));
 }
