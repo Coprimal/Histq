@@ -13,10 +13,14 @@ use std::fs::{self, OpenOptions};
 use std::hash::{BuildHasher, RandomState};
 use std::io::{self, Write};
 use std::path::Path;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
+#[cfg(windows)]
+use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
 
 /// A file that is not what it should be. It does not say why.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,11 +56,16 @@ pub enum OnLink {
     Follow,
 }
 
-/// Writes `value` to `file`, which only the user can read, and makes its folder. Nobody ever sees half a file: it is
-/// written beside `file`, then renamed.
+/// Writes `value` to `file`, as `save_bytes`.
 pub fn save(value: &impl Serialize, file: &Path, on_link: OnLink) -> io::Result<()> {
     // Through a map, so that the keys are in order.
     let json = serde_json::to_vec_pretty(&serde_json::to_value(value)?)?;
+    save_bytes(&json, file, on_link)
+}
+
+/// Writes `data` to `file`, which only the user can read, and makes its folder. Nobody ever sees half a file: it is
+/// written beside `file`, then renamed.
+pub fn save_bytes(data: &[u8], file: &Path, on_link: OnLink) -> io::Result<()> {
     let target;
     let mut file = file;
     if fs::symlink_metadata(file).is_ok_and(|metadata| metadata.is_symlink()) {
@@ -80,13 +89,43 @@ pub fn save(value: &impl Serialize, file: &Path, on_link: OnLink) -> io::Result<
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let mut writer = options.open(&temp)?;
-    let written = writer.write_all(&json).and_then(|()| writer.sync_all());
+    let written = writer.write_all(data).and_then(|()| writer.sync_all());
     drop(writer);
-    let saved = written.and_then(|()| fs::rename(&temp, file));
+    let saved = written.and_then(|()| rename(&temp, file));
     if saved.is_err() {
         let _ = fs::remove_file(&temp);
     }
     saved
+}
+
+/// Puts `from` in the place of `to`. On Windows either may be in use for a moment, for example by a virus scanner.
+pub(crate) fn rename(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    return fs::rename(from, to);
+    #[cfg(windows)]
+    retried(
+        || fs::rename(from, to),
+        |error| {
+            let code = error.raw_os_error().map(i32::cast_unsigned);
+            matches!(code, Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION))
+        },
+    )
+}
+
+/// Runs `action` again for up to a second while it fails with an error that `may_pass`.
+pub(crate) fn retried<T>(
+    mut action: impl FnMut() -> io::Result<T>,
+    may_pass: impl Fn(&io::Error) -> bool,
+) -> io::Result<T> {
+    let start = Instant::now();
+    loop {
+        match action() {
+            Err(error) if may_pass(&error) && start.elapsed() < Duration::from_secs(1) => {
+                thread::sleep(Duration::from_millis(20));
+            }
+            result => return result,
+        }
+    }
 }
 
 /// Written with uppercase digits, as Swift's `uuidString`, and read in any case.

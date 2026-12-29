@@ -1,8 +1,10 @@
 // Key feature and security tests for the undo journal core, each on a private copy of the dirty `graph` fixture
 // (staged, unstaged, renamed, binary and untracked changes, an untracked file named `-rf`): undo of a commit and of a
 // discard puts the whole state back (HEAD, branch, index, files), a discard made from a subfolder too; redo replays a
-// commit and a discard (refusing once a file it would delete was edited); undo and redo of a stage; a stage between two commits is undone in turn, and one the index moved on from (a
-// staged line, a terminal `git add`) is skipped, by redo and in the history Undo shows too. A message edit of HEAD
+// commit and a discard (refusing once a file it would delete was edited); undo and redo of a stage and an unstage; the
+// journals of 0.9.1 that the Rust core wrote again hold the same entries; a stage between two commits is undone in turn,
+// and one the index moved on from (a staged line, a terminal `git add`) is skipped, by redo and in the history Undo
+// shows too. A message edit of HEAD
 // keeps its tree, parents, author and the uncommitted changes and is undone (the M3 exit criterion); one of a stale
 // hash throws, and one with commit.gpgSign on signs (a signer that cannot run makes it throw). Security: a tampered
 // journal whose untracked file would land in a `.git` folder, on a drive, a share, a device name, an alternate data
@@ -544,6 +546,40 @@ public sealed class UndoJournalTests
         Assert.Equal(before, await fx.GitAsync("write-tree"));
         Assert.Equal(UndoJournal.Kind.Stage, (await fx.Ops.RedoAsync(Token)).Kind);
         Assert.Equal(staged, await fx.GitAsync("write-tree"));
+    }
+
+    // Undo of an unstage stages the same content again (a new file, and a file that is also edited since); redo unstages
+    // it again. The files never change.
+    [Fact]
+    public async Task UndoRedoUnstage()
+    {
+        using var fx = await Repo.CreateAsync();
+        var before = await fx.StateAsync();
+        await fx.Ops.UnstageAsync(["staged.txt", "src/app.swift"], Token);
+        var unstaged = await fx.StateAsync();
+        Assert.Contains("?? staged.txt", unstaged[2], StringComparison.Ordinal);
+        Assert.Contains(" M src/app.swift", unstaged[2], StringComparison.Ordinal);
+
+        Assert.Equal(UndoJournal.Kind.Unstage, (await fx.Ops.UndoAsync(Token)).Kind);
+        Assert.Equal(before, await fx.StateAsync());
+        Assert.Equal(UndoJournal.Kind.Unstage, (await fx.Ops.RedoAsync(Token)).Kind);
+        Assert.Equal(unstaged, await fx.StateAsync());
+    }
+
+    // A journal of 0.9.1, of either app, once the Rust core wrote it again.
+    [Theory]
+    [InlineData("swift")]
+    [InlineData("cs")]
+    public void JournalWrittenByTheCore(string app)
+    {
+        var states = new[] { $"{app}-0.9.1.json", $"{app}-0.9.1.rust.json" }.Select(name =>
+        {
+            var state = new UndoJournal(Path.Combine(AppContext.BaseDirectory, "UndoFixtures", name)).Load();
+            Assert.Equal((36, 3), (state.Undo.Count, state.Redo.Count));
+            return Encoding.UTF8.GetString(
+                SwiftJson.Serialize(state, SwiftJsonFormatting.None, SwiftJson.Iso8601Options));
+        }).ToArray();
+        Assert.Equal(states[0], states[1]);
     }
 
     // A stage the index moved on from (a staged line, a terminal git add) is skipped: undo takes the commit under it

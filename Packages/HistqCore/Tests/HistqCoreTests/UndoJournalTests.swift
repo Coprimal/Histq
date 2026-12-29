@@ -15,7 +15,9 @@
 // HEAD keeps its tree, parents, author and the uncommitted changes and is undone; one of a stale hash throws, and one
 // with commit.gpgSign on signs (a failing gpg.program makes it throw). On the `conflict` fixture: undo of a resolved
 // file brings back its stages and markers and redo resolves it again, undo refuses once the resolved file was edited,
-// and resolves undone and redone during a merge Histq started keep the merge's own undo.
+// and resolves undone and redone during a merge Histq started keep the merge's own undo. Undo and redo of a cherry-pick
+// (a commit, a merge with its mainline, one that stopped on a conflict and was continued) keep a local edit. The
+// journals of 0.9.1 that the Rust core wrote again hold the same entries.
 import Foundation
 import HistqCore
 import Testing
@@ -335,6 +337,73 @@ struct UndoJournalTests {
         #expect(redone.kind == .commit)
         #expect(try await fx.state() == committed)
         #expect(try fx.journal.load().nextRedo == nil)
+    }
+
+    @Test("undo of a clean cherry-pick puts the state back, a local edit included; redo picks again (a commit, a merge with its mainline)",
+          arguments: [nil, 1])
+    func undoRedoCherryPick(mainline: Int?) async throws {
+        let fx = try await Repo()
+        defer { fx.copy.remove() }
+        // A branch from before both picked commits: `series` adds docs/step-5.md, develop's merge src/feature.swift.
+        try await fx.git(["reset", "-q", "--hard"])
+        try await fx.git(["switch", "-q", "-c", "pick", "v0.1"])
+        try Data("local edit\n".utf8).write(to: fx.repo.appending(path: "README.md"))
+        let commit = try await fx.git(["rev-parse", mainline == nil ? "series" : "develop~2"])
+        #expect(try await fx.git(["log", "-1", "--format=%P", commit]).split(separator: " ").count == (mainline == nil ? 1 : 2))
+        let before = try await fx.state()
+
+        try await fx.ops.cherryPick([commit], mainline: mainline)
+        #expect(try await fx.git(["log", "-1", "--format=%P"]) == before[0], "one new commit, no merge")
+        #expect(fx.exists(mainline == nil ? "docs/step-5.md" : "src/feature.swift"))
+        let picked = try await fx.state()
+
+        #expect(try await fx.ops.undo().kind == .cherryPick)
+        #expect(try await fx.state() == before)
+        #expect(try await fx.ops.redo().kind == .cherryPick)
+        #expect(try await fx.state() == picked)
+    }
+
+    @Test("a cherry-pick that stops on a conflict is one entry once continued: undo puts the state back, redo picks again")
+    func undoRedoContinuedCherryPick() async throws {
+        let fx = try await Repo()
+        defer { fx.copy.remove() }
+        // A local commit on feature conflicts with origin/feature's; README.md stays edited.
+        try await fx.git(["reset", "-q", "--hard"])
+        try await fx.git(["switch", "-q", "feature"])
+        try Data("local\n".utf8).write(to: fx.repo.appending(path: "src/feature.swift"))
+        try await fx.git(["commit", "-q", "-am", "Local feature change"])
+        try Data("local edit\n".utf8).write(to: fx.repo.appending(path: "README.md"))
+        let before = try await fx.state()
+
+        await #expect(throws: GitError.self) { try await fx.ops.cherryPick(["origin/feature"]) }
+        #expect(try fx.journal.load().nextUndo == nil)
+        try await fx.ops.resolve(path: "src/feature.swift", content: Data("resolved\n".utf8))
+        try await fx.ops.continueOperation(.cherryPick)
+        #expect(try await fx.git(["log", "-1", "--format=%P %s"]) == "\(before[0]) Polish feature (pushed)")
+        let picked = try await fx.state()
+
+        let undone = try await fx.ops.undo()
+        #expect(undone.kind == .cherryPick && undone.title == "Cherry-pick origin/feature")
+        #expect(try await fx.state() == before)
+        #expect(try await fx.ops.redo().kind == .cherryPick)
+        #expect(try await fx.state() == picked)
+        #expect(try fx.bytes("src/feature.swift") == Data("resolved\n".utf8))
+    }
+
+    @Test("a journal of 0.9.1, of either app, holds the same entries once the Rust core wrote it again",
+          arguments: ["swift", "cs"])
+    func journalWrittenByTheCore(app: String) throws {
+        let folder = Fixtures.script.deletingLastPathComponent().deletingLastPathComponent()
+            .appending(path: "core/histq-core/tests/fixtures/undo")
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = .sortedKeys
+        let states = try ["\(app)-0.9.1.json", "\(app)-0.9.1.rust.json"].map {
+            let state = try UndoJournal(file: folder.appending(path: $0)).load()
+            #expect(state.undo.count == 36 && state.redo.count == 3, "\($0)")
+            return String(decoding: try encoder.encode(state), as: UTF8.self)
+        }
+        #expect(states[0] == states[1])
     }
 
     @Test("a stage between two commits is undone in turn: commit, stage, commit")
@@ -676,7 +745,7 @@ struct UndoJournalTests {
         try write(lines)
         try await fx.git(["add", "--", "long.txt"])
         try await fx.git(["commit", "-qm", "Long file"])
-        // The stash edits line 1; then line 50 is staged (Tower 5.1's undo dropped such an edit) and README.md edited.
+        // The stash edits line 1; then line 50 is staged (an undo must not drop such an edit) and README.md edited.
         try write(["line one\n"] + lines.dropFirst())
         try await fx.git(["stash", "push", "-q", "-m", "first line"])
         let stashes = try await fx.stashes()
