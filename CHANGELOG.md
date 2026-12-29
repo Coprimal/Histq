@@ -4,6 +4,8 @@ All notable changes to Histq are listed here. `scripts/publish-release.sh` uses 
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-29
+
 ### Changed
 - Large repositories reload faster, and a large conflicted file opens two to three times as fast. The graph, commit search, diffs, patches and conflicts now come from one core that both apps share.
 - The conflict editor finds the same conflicts as the Windows app, closer to git's own: in a few files it now shows a conflict that it left out before, or no longer shows one that git merges by itself.
@@ -11,6 +13,7 @@ All notable changes to Histq are listed here. `scripts/publish-release.sh` uses 
 ### Fixed
 - Security: opening a file, a conflict or a pull request template could run a program that a downloaded repository names. The same went for the preview of a patch, and for comparing a commit with the working tree when the repository has submodules.
 - Security: updating a submodule whose repository is damaged could change the repository around it.
+- Security: a name or path with a quote mark followed by a combining accent could break out of the quotes in a command that Histq hands to the shell.
 - Comparing a commit with the working tree no longer lists submodules that only have local changes.
 - The graph says when a commit search failed, and tries it again.
 
