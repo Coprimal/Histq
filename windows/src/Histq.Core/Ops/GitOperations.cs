@@ -899,18 +899,20 @@ public sealed partial class GitOperations
     /// points at. A true Windows symlink, at the path or below such a folder, is fine (git removes the link itself);
     /// this is the only guard that allows one (the walk passes <c>allowTrueSymlinks</c>, a worktree remove does not). A
     /// gitlink (mode 160000) is only checked for links above it: git never replaces a submodule's folder with a file.
-    /// Each folder is read, and each walked, once per call.
+    /// The files' folders are read once per call, and each folder walked once.
     /// </summary>
     internal async Task RequireReplacesInsideAsync(IReadOnlyList<string> listing)
     {
         var top = (await UndoJournal.TopLevelAsync(this).ConfigureAwait(false)).Ops.Cwd;
         var output = (await ExecAsync(listing).ConfigureAwait(false)).Stdout;
-        var folders = new Dictionary<string, RepoPath.EntryKind>(PathFlavor.Host.KeyComparer);
         var walks = new Dictionary<string, string?>(PathFlavor.Host.KeyComparer);
-        foreach (var (mode, path) in RepoPath.ListedEntries(output))
+        var entries = RepoPath.ListedEntries(output);
+        var below = RepoPath.AreBelowLink(top, [.. entries.Select(entry => entry.Path)], leaf: true);
+        for (var index = 0; index < entries.Count; index++)
         {
+            var (mode, path) = entries[index];
             var gitlink = mode == "160000";
-            if (RepoPath.IsBelowLink(top, path, folders, leaf: !gitlink))
+            if (gitlink ? RepoPath.IsBelowLink(top, path) : below[index])
             {
                 throw new GitOperationError(GitOperationErrorKind.PathInsideLink, path);
             }
@@ -938,10 +940,9 @@ public sealed partial class GitOperations
 
     /// <summary>The first of <paramref name="paths"/> (relative to <paramref name="top"/>) below a link throws; each
     /// folder is read once.</summary>
-    private static void RequireInside(string top, IEnumerable<string> paths)
+    private static void RequireInside(string top, IReadOnlyList<string> paths)
     {
-        var folders = new Dictionary<string, RepoPath.EntryKind>(PathFlavor.Host.KeyComparer);
-        if (paths.FirstOrDefault(path => RepoPath.IsBelowLink(top, path, folders)) is { } linked)
+        if (RepoPath.FirstBelowLink(top, paths) is { } linked)
         {
             throw new GitOperationError(GitOperationErrorKind.PathInsideLink, linked);
         }
@@ -961,8 +962,7 @@ public sealed partial class GitOperations
             throw new GitOperationError(GitOperationErrorKind.NoPaths);
         }
 
-        var folders = new Dictionary<string, RepoPath.EntryKind>(PathFlavor.Host.KeyComparer);
-        if (paths.FirstOrDefault(path => RepoPath.IsBelowLink(cwd, path, folders)) is { } linked)
+        if (RepoPath.FirstBelowLink(cwd, paths) is { } linked)
         {
             throw new GitOperationError(GitOperationErrorKind.PathInsideLink, linked);
         }
@@ -1253,6 +1253,10 @@ public sealed partial class GitOperations
         return Runner.RunAsync(args, Cwd, env, stdin, timeout, allowedExitCodes);
     }
 
+    /// <summary>For a command whose URL is not the user's own choice: git and the guard then refuse a path, and https and
+    /// ssh work as always.</summary>
+    private static readonly Dictionary<string, string> NotFromUser = new() { ["GIT_PROTOCOL_FROM_USER"] = "0" };
+
     // Network: ported from GitOperations.swift at 24127bc (networkExec, tokenDecision, tokenEnvironment, withheldExec,
     // withNetworkDeadline 1992-2059; backgroundEnvironment 594-609).
 
@@ -1265,20 +1269,24 @@ public sealed partial class GitOperations
     /// environment, with no hook at all for a fetch; a push keeps the repo's pre-push hook, run without the token by a
     /// wrapper (<see cref="GitInvocation.PrePushHooksFolderAsync"/>), unless it is git-lfs's stub. Anything else runs
     /// with <see cref="NetworkEnv"/> and no token (<see cref="WithheldExecAsync{T}"/>). A null
-    /// <paramref name="target"/> (git could not list the remotes) is no token.
+    /// <paramref name="target"/> (git could not list the remotes) is no token. With <paramref name="isAsked"/> false the
+    /// user did not choose the remote, and one that is a path is refused (<see cref="NotFromUser"/>).
     /// </summary>
     /// <exception cref="AskPassMissingError">A token-carrying command on Windows without histq-askpass.exe.</exception>
-    internal async Task<GitResult> NetworkExecAsync(IReadOnlyList<string> args, GitInvocation.NetworkTarget? target)
+    internal async Task<GitResult> NetworkExecAsync(
+        IReadOnlyList<string> args, GitInvocation.NetworkTarget? target, bool isAsked = true)
     {
+        var extraEnv = isAsked ? null : NotFromUser;
         var decision = await TokenDecisionAsync(target).ConfigureAwait(false);
         if (decision is not GitInvocation.TokenDecision.Attach attach || Credential is not { } credential)
         {
-            return await WithheldExecAsync(decision, () => ExecAsync(args, network: true)).ConfigureAwait(false);
+            return await WithheldExecAsync(decision, () => ExecAsync(args, network: true, extraEnv: extraEnv))
+                .ConfigureAwait(false);
         }
 
         if (target is not GitInvocation.NetworkTarget.Push)
         {
-            return await ExecAsync(args, network: true,
+            return await ExecAsync(args, network: true, extraEnv: extraEnv,
                 environment: TokenEnvironment(new GitInvocation.NetworkKind.Fetch(), credential, attach.Credentials))
                 .ConfigureAwait(false);
         }
@@ -1289,7 +1297,7 @@ public sealed partial class GitOperations
             .ConfigureAwait(false);
         try
         {
-            return await ExecAsync(args, network: true,
+            return await ExecAsync(args, network: true, extraEnv: extraEnv,
                 environment: TokenEnvironment(new GitInvocation.NetworkKind.Push(hooks), credential, attach.Credentials))
                 .ConfigureAwait(false);
         }

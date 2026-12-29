@@ -420,7 +420,7 @@ public sealed class WindowsGitProbeTests
 
             var url = "file://" + (Fixtures.ShellPath(bare).StartsWith('/') ? "" : "/") + Fixtures.ShellPath(bare);
             var push = await copy.Runner.RunAsync(
-                ["push", url, "HEAD:refs/heads/probe"], repo, env, timeout: TimeSpan.FromSeconds(30),
+                ["push", "--end-of-options", url, "HEAD:refs/heads/probe"], repo, env, timeout: TimeSpan.FromSeconds(30),
                 allowedExitCodes: Sandbox.AnyExit, ct: Token);
             Assert.True(push.ExitCode == 0, $"push: exit {push.ExitCode}: {push.StderrTail}");
             Assert.True(File.Exists(marker), "the repo's pre-push hook did not run");

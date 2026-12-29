@@ -590,6 +590,7 @@ impl Walk<'_> {
             _ => Contact::Promisors,
         };
         let mut check = self.check(Remotes {
+            pushes: false,
             contact,
             updates: None,
             ..*remotes

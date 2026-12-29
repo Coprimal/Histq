@@ -3,11 +3,8 @@
 // substitute name, so `\??\Global\UNC\server\share` reads as a relative `Global\UNC\server\share` and a raw
 // `\Device\Mup\...` as `ice\Mup\...`. Only two shapes are taken as local links: a symlink flagged relative whose
 // substitute name is a plain relative path, and a symlink or junction whose substitute name is a drive-absolute
-// `\??\X:\...`. Every other link is refused. Pure, over bytes, so it is tested on any host; the bytes come from
-// Histq.Platform (ReparsePoint.Read) through WorkspaceDisk.WindowsReparseReader.
-using System.Buffers.Binary;
-using System.Text;
-
+// `\??\X:\...`. Every other link is refused. The core reads it ("paths.reparse" of histq_core.h), over bytes, so it is
+// tested on any host; the bytes come from Histq.Platform (ReparsePoint.Read) through WorkspaceDisk.WindowsReparseReader.
 namespace Histq.Core;
 
 public static class ReparseData
@@ -31,59 +28,14 @@ public static class ReparseData
     /// </summary>
     public static string? Target(ReadOnlySpan<byte> buffer)
     {
-        if (buffer.Length < 8)
+        var reply = NativeCore.Call("{\"paths.reparse\":{}}"u8, buffer, view => view.Decode<Reply>());
+        return reply.Kind switch
         {
-            return WorkspaceDisk.RefusedLink;
-        }
-
-        var tag = BinaryPrimitives.ReadUInt32LittleEndian(buffer);
-        if (IsPlainFile(tag))
-        {
-            return null;
-        }
-
-        var dataLength = BinaryPrimitives.ReadUInt16LittleEndian(buffer[4..]);
-        if (tag is not (SymlinkTag or MountPointTag) || 8 + dataLength > buffer.Length)
-        {
-            return WorkspaceDisk.RefusedLink;
-        }
-
-        var data = buffer.Slice(8, dataLength);
-        var header = tag == SymlinkTag ? 12 : 8;
-        if (data.Length < header)
-        {
-            return WorkspaceDisk.RefusedLink;
-        }
-
-        var offset = BinaryPrimitives.ReadUInt16LittleEndian(data);
-        var length = BinaryPrimitives.ReadUInt16LittleEndian(data[2..]);
-        var relative = tag == SymlinkTag && (BinaryPrimitives.ReadUInt32LittleEndian(data[8..]) & RelativeFlag) != 0;
-        var names = data[header..];
-        if (length == 0 || offset % 2 != 0 || length % 2 != 0 || offset + length > names.Length)
-        {
-            return WorkspaceDisk.RefusedLink;
-        }
-
-        var name = Encoding.Unicode.GetString(names.Slice(offset, length));
-        if (name.Contains('\0', StringComparison.Ordinal))
-        {
-            return WorkspaceDisk.RefusedLink;
-        }
-
-        if (relative)
-        {
-            return name.Contains(':', StringComparison.Ordinal) || name[0] is '\\' or '/' ? WorkspaceDisk.RefusedLink : name;
-        }
-
-        // `\??\X:\...`: the drive-absolute form junctions and absolute symlinks store.
-        return name.Length >= 7 && name.StartsWith(@"\??\", StringComparison.Ordinal) && char.IsAsciiLetter(name[4])
-            && name[5] == ':' && name[6] == '\\'
-            ? name[4..]
-            : WorkspaceDisk.RefusedLink;
+            "plain" => null,
+            "link" => reply.Target,
+            _ => WorkspaceDisk.RefusedLink,
+        };
     }
 
-    /// <summary>Tags that name no other place, so the path is opened as it is: the cloud files family
-    /// (IO_REPARSE_TAG_CLOUD..CLOUD_F, OneDrive's placeholders), IO_REPARSE_TAG_DEDUP and IO_REPARSE_TAG_WOF.</summary>
-    private static bool IsPlainFile(uint tag) =>
-        (tag & 0xFFFF0FFF) == 0x9000001A || tag is 0x80000013 or 0x80000017;
+    private sealed record Reply(string Kind, string? Target);
 }

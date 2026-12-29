@@ -1655,13 +1655,13 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
     /// sides, its original path): read again on the side whose card lists the file now (a file just staged opens its
     /// staged diff), or closed when its changes are gone, unless it is the edited file, which follows its path
     /// (followStatusForEditor at 52c12c9: saved back to HEAD, or deleted while untracked, its editor stays). Another
-    /// file's stage, unstage or discard leaves the diff and its scroll as they are. The focus never moves (the user may
-    /// be typing in the commit box).
+    /// file's stage, unstage or discard leaves the diff and its scroll as they are, and so does a refused status
+    /// (<see cref="WorkingStatus.HasOtherEntry"/>). The focus never moves (the user may be typing in the commit box).
     /// </summary>
     private void FollowOpenWipFile(WipPanel wip, WorkingStatus? before, WorkingStatus? after)
     {
         if (_session.OpenFile is not { Wip: not null } open || !IsFileOpen
-            || SameEntry(EntryOf(before, open.File), EntryOf(after, open.File)))
+            || !WorkingStatus.HasOtherEntry(before, after, open.File))
         {
             return;
         }
@@ -1712,20 +1712,6 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
         }
     }
 
-    /// <summary>The status entry of <paramref name="file"/> (by its path, or a rename's old path); null for none.</summary>
-    private static StatusEntry? EntryOf(WorkingStatus? status, FileChange file) =>
-        status?.Entries.FirstOrDefault(entry => string.Equals(entry.Path, file.Path, StringComparison.Ordinal))
-        ?? (file.OriginalPath is { } original
-            ? status?.Entries.FirstOrDefault(entry => string.Equals(entry.Path, original, StringComparison.Ordinal))
-            : null);
-
-    /// <summary>Two status entries tell the same change: kind, staged and unstaged sides, original path, submodule.</summary>
-    private static bool SameEntry(StatusEntry? a, StatusEntry? b) =>
-        a is null || b is null
-            ? a is null && b is null
-            : a.Kind == b.Kind && a.Index == b.Index && a.Worktree == b.Worktree && a.IsSubmodule == b.IsSubmodule
-              && string.Equals(a.OriginalPath, b.OriginalPath, StringComparison.Ordinal);
-
     /// <summary>The WIP row's Discard All Changes… (RepoMenus.wip at fa39b0c): asks, then discards every staged and
     /// unstaged change and deletes the untracked files, through the session.</summary>
     private async Task ConfirmDiscardAllChangesAsync()
@@ -1763,9 +1749,10 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
     }
 
     /// <summary>
-    /// The first data's selection, as on the Mac (RepoSession.loadDetail): the WIP row when the worktree has changes,
-    /// else HEAD's commit; once, and only while no row was selected and no sidebar row waits for its row. Waits for
-    /// data with the status, and for HEAD's row while the log is not complete. The row is not scrolled into view.
+    /// The first data's selection, as on the Mac (RepoSession.loadDetail): the WIP row when the worktree has changes, or
+    /// when they are refused (<see cref="WorkingStatus.Refusal"/>: its detail says why), else HEAD's commit; once, and
+    /// only while no row was selected and no sidebar row waits for its row. Waits for data with the status, and for
+    /// HEAD's row while the log is not complete. The row is not scrolled into view.
     /// </summary>
     private void SelectDefault(GraphData data)
     {
@@ -1777,7 +1764,7 @@ public sealed partial class RepoLayoutView : UserControl, IRepoMenuHost
 
         if (data.Snapshot.Status is not { } status)
             return;
-        GraphItem? target = status.Entries.Count > 0
+        GraphItem? target = status.Entries.Count > 0 || status.Refusal is not null
             ? new GraphItem(GraphItemKind.Wip, "wip")
             : status.Branch.Commit is { } head ? new GraphItem(GraphItemKind.Commit, head) : null;
         // Selected as a click does, but never scrolled to: the first data can come before the canvas has a height, and

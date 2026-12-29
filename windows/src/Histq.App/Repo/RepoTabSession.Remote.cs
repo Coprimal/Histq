@@ -301,13 +301,22 @@ internal sealed partial class RepoTabSession
     /// are busy (<see cref="WriteAction.Pull"/>) from the click through the read and the question to the pull's end, so
     /// a second click never queues a second pull nor asks twice (M6 follow-up). An auto-stash pull that stopped (git
     /// keeps the changes until continue or abort) is a warning toast; changes that did not all come back are a warning
-    /// naming their stash. True when it pulled and the changes, if stashed, came back. UI thread; returns there.
+    /// naming their stash. When the changes are not known (<see cref="WorkingStatus.Refusal"/>) nothing is pulled and
+    /// the failure says why. True when it pulled and the changes, if stashed, came back. UI thread; returns there.
     /// </summary>
     internal async Task<bool> PullAsync(GitOperations.PullMode? mode = null)
     {
         if (_disposed)
             return false;
         WorkingStatus? status = ShownStatus;
+        if (status?.Refusal is { } refusal)
+        {
+            WriteFailed?.Invoke(Failure(new RepoOperation(PullTitle), refusal));
+            // The next click pulls once the repository is repaired.
+            RefreshStatus();
+            return false;
+        }
+
         if (status is null || (status.Staged.Count == 0 && status.Unstaged.Count == 0 && status.Conflicted.Count == 0))
             return await RunPullAsync(mode, autostash: false);
 

@@ -187,7 +187,8 @@ internal sealed class PrActionsCard
     }
 
     /// <summary>The Resolve buttons' state (resolveControls): off with the reason under them while they cannot start,
-    /// the running merge with its spinner from its click on. UI thread.</summary>
+    /// the running merge with its spinner from its click on. With a refused status (<see cref="WorkingStatus.Refusal"/>)
+    /// they stay on under its reason, since the session reads it again before it merges. UI thread.</summary>
     private void UpdateResolve()
     {
         if (_released || _detail is not { } detail)
@@ -197,19 +198,22 @@ internal sealed class PrActionsCard
         string head = DisplayText.Sanitize(pull.Head.Ref);
         bool resolving = _session.IsRunning(RepoTabSession.ResolveTitle(pull.Base.Ref, pull.Head.Ref));
         string? blocked = resolving ? $"Merging {@base} into {head}…" : ResolveBlocked(pull);
-        _resolveAI.Help = $"Merge {@base} into {head} here, then suggest resolutions with AI";
+        GitError? refusal = _session.ShownStatus?.Refusal;
+        string merge = refusal is null ? "Merge" : "Read the changes again, then merge";
+        _resolveAI.Help = $"{merge} {@base} into {head} here, then suggest resolutions with AI";
         _resolveAI.Unavailable = blocked;
         _resolveManual.IsEnabled = blocked is null;
-        ToolTipService.SetToolTip(_resolveManual, blocked ?? $"Merge {@base} into {head} here and open the conflict editor");
-        _resolveText.Text = blocked ?? "";
-        _resolveNote.Visibility = blocked is null ? Visibility.Collapsed : Visibility.Visible;
+        ToolTipService.SetToolTip(_resolveManual, blocked ?? $"{merge} {@base} into {head} here and open the conflict editor");
+        string? note = blocked ?? (refusal is null ? null : "Histq couldn't read the changes: " + refusal.StderrTail);
+        _resolveText.Text = note ?? "";
+        _resolveNote.Visibility = note is null ? Visibility.Collapsed : Visibility.Visible;
         PrUi.SetSpinner(_resolveSpinner, resolving);
     }
 
-    /// <summary>Why Resolve cannot start now; null when it can (resolveBlocked). The merge needs the head branch from
-    /// the code host's remote (a fork's lives elsewhere, and a branch of the same name here would be the wrong one), a
-    /// clean tree, no operation in progress and nothing else running (another resolve, or a write its checks would
-    /// miss).</summary>
+    /// <summary>Why Resolve cannot start now; null when it can, or when the status is refused (resolveBlocked). The merge
+    /// needs the head branch from the code host's remote (a fork's lives elsewhere, and a branch of the same name here
+    /// would be the wrong one), a clean tree, no operation in progress and nothing else running (another resolve, or a
+    /// write its checks would miss).</summary>
     private string? ResolveBlocked(HostedPullRequest pull)
     {
         if (_session.Hosting.Api?.Remote is null)
@@ -231,7 +235,8 @@ internal sealed class PrActionsCard
     /// <summary>The Resolve buttons' click (and the AI one's QA seam): checks again, since a seam or a second click may
     /// come after the update that enabled it. It never asks: only the refs read after the session's fetch tell a local
     /// head branch that is just behind (fast-forwarded) from one with commits of its own (refused), and the session
-    /// checks the tree again then (resolve(withAI:)).</summary>
+    /// checks the tree again then (resolve(withAI:)), also after a refused status: it goes on when the repository is
+    /// repaired, else it says why not.</summary>
     private void Resolve(bool withAI)
     {
         if (_released || _detail is not { } detail)

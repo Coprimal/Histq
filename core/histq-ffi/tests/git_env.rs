@@ -1204,12 +1204,18 @@ mod unix {
         let network: HashMap<String, String> =
             serde_json::from_value(network["env"].take()).unwrap();
         assert_eq!(network.values().filter(|value| *value == TOKEN).count(), 3);
+        // Where the guard adds its settings to the push.
+        let settings = (
+            "GIT_CONFIG_PARAMETERS",
+            r"'a.b'='it'\''s' 'url.c.insteadOf'='/'",
+        );
         let mut sh = Command::new("/bin/sh")
             .arg(&file)
             .args(["origin", REMOTE])
             .current_dir(repo)
             .env_clear()
             .envs(network)
+            .env(settings.0, settings.1)
             .stdin(Stdio::piped())
             .spawn()
             .unwrap();
@@ -1226,6 +1232,7 @@ mod unix {
         for name in ["PWD", "OLDPWD", "SHLVL", "_"] {
             seen.remove(name);
         }
+        assert_eq!(seen.remove(settings.0).as_deref(), Some(settings.1));
         assert_eq!(json!(seen), write);
         assert!(!repo.join("ran").exists());
         let args = fs::read_to_string(repo.join("args")).unwrap();

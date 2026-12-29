@@ -50,7 +50,8 @@ impl Fixture {
             ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
             ("HOME".into(), folder.join("home").into()),
         ];
-        for name in ["PATH", "SystemRoot"] {
+        // Without the last two git on Windows has no place for the file that it hands to a `textconv`.
+        for name in ["PATH", "SystemRoot", "TEMP", "TMP"] {
             env.extend(env::var_os(name).map(|value| (name.into(), value)));
         }
         let fixture = Self { folder, env };
@@ -1257,6 +1258,839 @@ fn with_submodule(name: &str) -> Fixture {
     folder
 }
 
+const NO_BUNDLES: [(&str, &str); 2] = [("fetch.bundleURI", ""), ("transfer.bundleURI", "false")];
+const NO_FILES: (&str, &str) = (
+    "lfs.customtransfer.lfs-standalone-file.path",
+    "histq-refused",
+);
+const NO_ROOTS: [(&str, &str); 2] = [
+    ("url.https://localhost:1/slash/.insteadOf", "/"),
+    ("url.https://localhost:1/backslash/.insteadOf", r"\"),
+];
+const NO_DIFF: (&str, &str) = ("commit.verbose", "false");
+const SHARE: &str = "//histq.invalid/x";
+const SHARE_FILE: &str = "file:////histq.invalid/x";
+/// What keeps every URL on that server as it is, but for a longer `insteadOf` of the user.
+const SERVER: [&str; 2] = ["//histq.invalid/", r"\\histq.invalid\"];
+
+/// `first`, and what lets git-lfs copy from each of `files`, which are the URLs of the remote `name`.
+fn and_own(first: &[(&str, &str)], name: &str, files: &[&str]) -> Vec<(String, String)> {
+    let owned = |(key, value): (&str, &str)| (key.to_owned(), value.to_owned());
+    let mut all: Vec<_> = first.iter().copied().map(owned).collect();
+    if !files.is_empty() {
+        all.extend([("remote.lfsdefault", name), ("remote.lfspushdefault", name)].map(owned));
+    }
+    for (at, file) in files.iter().enumerate() {
+        let agent = format!("histq-own-{}", at + 1);
+        let args = format!("-c 'lfs.url={file}' -c 'lfs.pushurl={file}' lfs standalone-file");
+        let of_agent = |key: &str| format!("lfs.customtransfer.{agent}.{key}");
+        all.extend([
+            (of_agent("path"), "git".into()),
+            (of_agent("args"), args),
+            (of_agent("concurrent"), "false".into()),
+            (format!("lfs.{file}.standalonetransferagent"), agent.clone()),
+        ]);
+    }
+    all
+}
+
+/// All five, what keeps each of `kept` as it is, and the same.
+fn all_settings_of(name: &str, kept: &[&str], files: &[&str]) -> Vec<(String, String)> {
+    let keys = kept.iter().map(|url| format!("url.{url}.insteadOf"));
+    let keys: Vec<_> = keys.collect();
+    let mut first = [&NO_BUNDLES[..], &[NO_FILES], &NO_ROOTS].concat();
+    first.extend(keys.iter().map(|key| &**key).zip(kept.iter().copied()));
+    and_own(&first, name, files)
+}
+
+fn all_settings(kept: &[&str], files: &[&str]) -> Vec<(String, String)> {
+    all_settings_of("origin", kept, files)
+}
+
+/// The `file://` URL of a path on this computer.
+fn file_url(path: &str) -> String {
+    let path = path.replace('\\', "/");
+    let encoded = path.trim_start_matches('/').bytes().map(|byte| match byte {
+        b'-' | b'.' | b'_' | b'~' | b'/' | b':' => char::from(byte).to_string(),
+        _ if byte.is_ascii_alphanumeric() => char::from(byte).to_string(),
+        _ => format!("%{byte:02X}"),
+    });
+    format!("file:///{}", encoded.collect::<String>())
+}
+
+/// The `.lfsconfig` of a commit can send git-lfs to a path. It only may use one when the user's remote is one, and what
+/// counts for that is the remote that git-lfs takes, also where git goes to none.
+#[test]
+fn git_lfs_uses_no_path_beside_a_remote_in_the_network() {
+    let folder = Fixture::new("histq-guard-lfs");
+    let guard = Guard::new(PathRules::Windows, NEW);
+    let git = "repo/.git/config";
+    let old = fs::read_to_string(folder.at(git)).unwrap();
+    let mut wrong = Vec::new();
+    let mut check = |config: &str, args: &str, wanted: &[(String, String)]| {
+        folder.write(git, &format!("{old}{config}"));
+        let words: Vec<_> = args.split(' ').map(Into::into).collect();
+        let (at, cancel) = (folder.at("repo"), CancelToken::new());
+        let settings = guard.settings(Path::new(&at), &words, &folder.env, &cancel);
+        if settings.as_deref() != Ok(wanted) {
+            wrong.push(format!("{args}: {config}{settings:?}"));
+        }
+    };
+    let remote = |name: &str, url: &str| format!("[remote \"{name}\"]\nurl = {url}\n");
+    let of_branch = |name: &str| format!("[branch \"main\"]\nremote = {name}\n");
+    let far = remote("origin", "https://a.invalid/x");
+    let share = remote("origin", SHARE);
+    let none = all_settings(&[], &[]);
+    let near_share = all_settings(&SERVER, &[SHARE_FILE]);
+    let on_drive = all_settings(&[], &["file:///D:/x"]);
+    let up_on_drive = all_settings_of("up", &[], &["file:///D:/x"]);
+
+    for args in [
+        "switch other",
+        "restore -- a",
+        "stash pop",
+        "-c merge.directoryRenames=false merge other",
+        "push --end-of-options origin",
+        "pull",
+    ] {
+        check(&far, args, &none);
+        check(&share, args, &near_share);
+    }
+    // Git compares the case too.
+    let kept = ["//HISTQ.invalid/", r"\\HISTQ.invalid\"];
+    let wanted = all_settings(&kept, &["file:////HISTQ.invalid/x"]);
+    check(&remote("origin", "//HISTQ.invalid/x"), "pull", &wanted);
+    let main = of_branch("up");
+    for (config, wanted) in [
+        // The remote that git-lfs takes is a path.
+        (
+            remote("origin", "file://histq.invalid/x"),
+            &all_settings(&[], &["file://histq.invalid/x"]),
+        ),
+        (remote("origin", "D:/x"), &on_drive),
+        (
+            remote("origin", "../x"),
+            &all_settings(&[], &[&file_url(&folder.at("x"))]),
+        ),
+        (remote("up", "D:/x"), &up_on_drive),
+        (remote("up", "D:/x") + &far + &main, &up_on_drive),
+        // It is none, or none is there.
+        (String::new(), &none),
+        (remote("origin", "git@a.invalid:x"), &none),
+        (remote("up", "https://a.invalid/x") + &share + &main, &none),
+        (share.clone() + &main, &none),
+        (share.clone() + &of_branch("."), &none),
+        (share.clone() + "url = https://a.invalid/x\n", &none),
+        (share.clone() + "pushurl = https://a.invalid/x\n", &none),
+        (remote("up", "D:/x") + &remote("b", "D:/y"), &none),
+        (
+            remote("up", "D:/x") + "[remote \"b\"]\nfetch = +a:b\n",
+            &none,
+        ),
+        // More decides where it goes, or git may not read all of it.
+        (
+            share.clone() + "[url \"https://a.invalid/\"]\ninsteadOf = //\n",
+            &none,
+        ),
+        (share.clone() + "[remote]\nlfsDefault = origin\n", &none),
+        (share.clone() + "[remote]\npushDefault = origin\n", &none),
+        (share.clone() + "[remote]\nlfsPushDefault = origin\n", &none),
+        (
+            share.clone() + "[branch \"main\"]\npushRemote = origin\n",
+            &none,
+        ),
+        (share.clone() + "[lfs]\nurl = https://a.invalid/x\n", &none),
+        (
+            share.clone() + "[lfs]\npushUrl = https://a.invalid/x\n",
+            &none,
+        ),
+        (share.clone() + "lfsUrl = https://a.invalid/x\n", &none),
+        (share.clone() + "lfsPushUrl = https://a.invalid/x\n", &none),
+        (
+            share.clone() + &of_branch("origin") + "remote = up\n",
+            &none,
+        ),
+    ] {
+        check(&config, "switch other", wanted);
+    }
+    folder.write("repo/.git/more", &share);
+    check("[include]\npath = more\n", "switch other", &near_share);
+    check(
+        "[includeIf \"gitdir:/x/\"]\npath = more\n",
+        "switch other",
+        &none,
+    );
+    // Not clear in which folder.
+    check(&share, "-C sub switch other", &none);
+
+    // A `push` that names its remote goes there alone, whatever the branch has.
+    let near = |url: &str| remote("up", url);
+    let (up, origin) = (
+        "push --end-of-options up main",
+        "push --end-of-options origin main",
+    );
+    let to_up = all_settings_of("up", &SERVER, &[SHARE_FILE]);
+    let web = "pushurl = https://a.invalid/x\n";
+    for (config, args, wanted) in [
+        (share.clone() + &near("https://a.invalid/x"), up, &none),
+        (near("D:/x") + &far + &main, origin, &none),
+        (far.clone() + &near(SHARE), up, &to_up),
+        (
+            near("https://a.invalid/x") + &share + &main,
+            origin,
+            &near_share,
+        ),
+        // Only its URLs for a push count.
+        (far.clone() + "pushurl = D:/x\n", origin, &on_drive),
+        (
+            far.clone() + "pushurl = D:/x\n",
+            "pull --end-of-options origin main",
+            &none,
+        ),
+        (share.clone() + web, origin, &none),
+        (far.clone() + "pushurl = D:/x\n" + web, origin, &none),
+        // Git goes to those of the group instead.
+        (
+            remote("origin", "D:/x") + "[remotes]\norigin = up\n" + &near("https://a.invalid/x"),
+            origin,
+            &none,
+        ),
+    ] {
+        check(&config, args, wanted);
+    }
+
+    // For a `clone` the repository around it says nothing.
+    for config in [&far, &share] {
+        check(config, "clone -- https://a.invalid/x new", &none);
+        check(config, "clone -- git@a.invalid:x new", &none);
+        check(config, "clone -- //histq.invalid/x new", &near_share);
+        check(config, "clone -- D:/x new", &on_drive);
+    }
+    // Without a branch it is `origin`, and a branch that nobody can read may have another one.
+    folder.git("repo", &["checkout", "-q", "--detach"]);
+    check(&(share.clone() + &main), "switch other", &near_share);
+    folder.write("repo/.git/HEAD", "ref: refs/heads/a..b\n");
+    check(&share, "switch other", &none);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Git also takes another place for a URL that starts with a separator, so that must not meet one of the user's.
+#[test]
+fn only_what_can_start_git_lfs_reads_no_url_with_a_root() {
+    let folder = Fixture::new("histq-guard-roots");
+    let guard = Guard::new(PathRules::Windows, NEW);
+    let git = "repo/.git/config";
+    let old = fs::read_to_string(folder.at(git)).unwrap();
+    let far = "[remote \"origin\"]\nurl = https://a.invalid/x\n";
+    let mut wrong = Vec::new();
+    let mut check = |config: &str, args: &str, wanted: &[(String, String)]| {
+        folder.write(git, &format!("{old}{far}{config}"));
+        let words: Vec<_> = args.split(' ').map(Into::into).collect();
+        let (at, cancel) = (folder.at("repo"), CancelToken::new());
+        let settings = guard.settings(Path::new(&at), &words, &folder.env, &cancel);
+        if settings.as_deref() != Ok(wanted) {
+            wrong.push(format!("{args}: {config}{settings:?}"));
+        }
+    };
+    let share = "[remote \"share\"]\nurl = //histq.invalid/x\n[remotes]\ng = share\n";
+    let none = all_settings(&[], &[]);
+    let few = &none[..3];
+    let to_share = all_settings(&SERVER, &[]);
+    // Neither a filter nor a hook of git-lfs, but some show or change the URL of a remote.
+    for args in [
+        "fetch",
+        "fetch --all",
+        "fetch --end-of-options origin",
+        "ls-remote --get-url origin",
+        "ls-remote --end-of-options origin",
+        "remote -v",
+        "remote get-url origin",
+        "remote rename origin b",
+        "config --list",
+        "config --remove-section a",
+        "rev-parse HEAD",
+        "cat-file -p HEAD",
+        "log --submodule=short",
+    ] {
+        check("", args, few);
+        check(share, args, few);
+    }
+    check(share, "fetch --end-of-options share", few);
+    // Beside a share the guard refuses this one.
+    check("", "-c a.b=c remote -v", few);
+    // These go to no remote.
+    for args in [
+        "am",
+        "apply a",
+        "checkout -- a",
+        "cherry-pick a",
+        "-c a.b=c merge other",
+        "rebase main",
+        "reset --hard",
+        "restore -- a",
+        "revert a",
+        "stash pop",
+        "status",
+        "switch other",
+        "worktree add ../new",
+        "clone -- https://a.invalid/x new",
+        "anything else",
+    ] {
+        check("", args, &none);
+        check(share, args, &none);
+    }
+    let contacts = [
+        "pull",
+        "pull --all",
+        "pull --end-of-options origin main",
+        "push",
+        "push --end-of-options origin main",
+        "submodule add -- https://a.invalid/x new",
+        "submodule update",
+    ];
+    for args in contacts {
+        check("", args, &none);
+        // Only one goes there too.
+        let goes_there = args == "pull --all";
+        check(share, args, if goes_there { &to_share } else { &none });
+    }
+    // With this key the path alone changes nothing.
+    let with_key = format!("{share}[remote]\nlfsDefault = share\n");
+    check(&with_key, "push --end-of-options share main", &to_share);
+    check(share, "pull --end-of-options share main", &to_share);
+    let push = "push --end-of-options origin main";
+    for (config, wanted) in [
+        (r#"[remote "b"]url = \\\\histq.invalid\\x"#, &none),
+        ("[remote \"b\"]\nurl = /x\n", &none),
+        ("[remote \"b\"]\npushurl = //histq.invalid/x\n", &none),
+        ("[remote]\npushDefault = //histq.invalid/x\n", &none),
+        ("[branch \"b\"]\nremote = //histq.invalid/x\n", &none),
+        ("[branch \"b\"]\npushRemote = //histq.invalid/x\n", &none),
+        ("[submodule \"b\"]\nurl = //histq.invalid/x\n", &none),
+        // No URL to which it goes, or none for certain.
+        ("[includeIf \"gitdir:/x/\"]\npath = more\n", &none),
+        (
+            "pushurl = //histq.invalid/x\n[remote]\nlfsDefault = origin\n",
+            &to_share,
+        ),
+        (
+            "pushurl = https://a.invalid/y\nurl = //histq.invalid/x\n",
+            &none,
+        ),
+        // None of these starts with one.
+        ("[remote \"b\"]\nurl = D:/x\n", &none),
+        ("[remote \"b\"]\nurl = ../x\n", &none),
+        ("[remote \"b\"]\nurl = file://histq.invalid/x\n", &none),
+        ("[remote \"b\"]\nurl = a:/x\n", &none),
+        // Git rewrites a URL only once.
+        ("[url \"//histq.invalid/\"]\ninsteadOf = b:\n", &none),
+    ] {
+        folder.write("repo/.git/more", share);
+        check(config, push, wanted);
+    }
+    for (args, wanted) in [
+        ("push --end-of-options //histq.invalid/x main", &to_share),
+        (r"push --end-of-options \\histq.invalid\x main", &to_share),
+        ("pull --end-of-options /x main", &all_settings(&["/x"], &[])),
+        // What it clones has another remote than this repository.
+        ("submodule add -- //histq.invalid/x new", &to_share),
+        // Then a nested one may be `//histq.invalid/y`.
+        (
+            "pull --end-of-options file://histq.invalid/x main",
+            &to_share,
+        ),
+        ("pull --end-of-options D:/x main", &none),
+    ] {
+        check("", args, wanted);
+    }
+    let pull = "pull --end-of-options origin main";
+    let main = "[branch \"main\"]\nremote = share\n[remote]\nlfsDefault = share\n";
+    for (config, args, wanted) in [
+        // A `pull` takes the first URL, and none of a push.
+        ("pushurl = //histq.invalid/x\n", pull, &none),
+        ("url = //histq.invalid/x\n", pull, &none),
+        ("url = //histq.invalid/x\n", push, &to_share),
+        // An empty one can be the end of all before it, so it is not clear where git goes.
+        ("url =\nurl = //histq.invalid/x\n", push, &none),
+        (main, "pull", &to_share),
+        (main, "submodule add -- ../y new", &to_share),
+    ] {
+        let config = format!("{config}{share}");
+        check(&config, args, wanted);
+    }
+    for (file, text) in [
+        ("repo/.git/remotes/b", "URL: //histq.invalid/x\n"),
+        ("repo/.git/branches/b", "//histq.invalid/x#main\n"),
+    ] {
+        check("", push, &none);
+        folder.write(file, text);
+        check("", push, &none);
+        check("", "push --end-of-options b main", &to_share);
+        check("", "switch other", &none);
+        fs::remove_file(folder.at(file)).unwrap();
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A `git` in `repo` as the apps run it.
+fn guarded(folder: &Fixture, guard: Option<Guard>, args: &[&str]) -> GitCommand {
+    let mut git = GitCommand::new(git_program(), folder.at("repo"), StopMode::KillTree);
+    git.env.clone_from(&folder.env);
+    git.args = args.iter().map(Into::into).collect();
+    git.guard = guard.map(Arc::new);
+    git
+}
+
+/// Beside a remote that is a path. A repository can name one only for that.
+#[test]
+fn git_lfs_uses_no_path_where_git_may_not_or_nobody_asked() {
+    let folder = Fixture::new("histq-guard-unasked");
+    let guard = Guard::new(PathRules::Windows, NEW);
+    let config = "[remote \"origin\"]\nurl = D:/x\n[remote \"up\"]\nurl = https://a.invalid/x\n\
+                  [remote \"z\"]\nurl = /z\n";
+    let old = fs::read_to_string(folder.at("repo/.git/config")).unwrap();
+    folder.write("repo/.git/config", &format!("{old}{config}"));
+    let mut wrong = Vec::new();
+    let mut check = |env: Option<(&str, &str)>, args: &str, wanted: &[(String, String)]| {
+        let words: Vec<_> = args.split(' ').map(Into::into).collect();
+        let mut all = folder.env.clone();
+        all.extend(env.map(|(name, value)| (name.into(), value.into())));
+        let (at, cancel) = (folder.at("repo"), CancelToken::new());
+        let settings = guard.settings(Path::new(&at), &words, &all, &cancel);
+        if settings.as_deref() != Ok(wanted) {
+            wrong.push(format!("{env:?} {args}: {settings:?}"));
+        }
+    };
+    let none = all_settings(&[], &[]);
+    let own = all_settings(&[], &["file:///D:/x"]);
+    let gone = [
+        ("GIT_ALLOW_PROTOCOL", "https"),
+        ("GIT_ALLOW_PROTOCOL", "ssh:https:git"),
+        ("GIT_ALLOW_PROTOCOL", ""),
+        ("GIT_PROTOCOL_FROM_USER", "0"),
+    ];
+    for env in gone {
+        for args in [
+            "switch other",
+            "pull --end-of-options up main",
+            "push --end-of-options up main",
+            "submodule update",
+            "submodule update --no-fetch",
+            "fetch --end-of-options up",
+            "ls-remote --end-of-options up",
+            "clone -- https://a.invalid/x new",
+            "commit --file=-",
+            "add -A",
+        ] {
+            check(Some(env), args, &none);
+        }
+        // They go nowhere, and show or change what stands there.
+        for args in [
+            "remote -v",
+            "remote get-url z",
+            "ls-remote --get-url z",
+            "remote rename z y",
+            "config --list",
+            "config --unset a.b",
+        ] {
+            check(Some(env), args, &none[..3]);
+        }
+    }
+    for env in [
+        None,
+        Some(("GIT_ALLOW_PROTOCOL", "ssh:https:http:git:file")),
+    ] {
+        check(env, "switch other", &own);
+        check(env, "pull --end-of-options origin main", &own);
+        check(env, "submodule update --no-fetch", &own);
+        // What it clones has remotes of its own, and nobody asked for those.
+        check(env, "submodule update", &none);
+        check(env, "submodule add -- https://a.invalid/x new", &none);
+        check(env, "submodule add -- D:/x new", &none);
+        check(env, "submodule add -- ../x new", &none);
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// As git-lfs makes one of it, and encoded, because before 3.8.1 it cuts the line of a key at the first `=`, and
+/// because a shell gets it too.
+#[test]
+fn a_remote_that_is_a_path_gets_the_url_that_git_lfs_looks_for() {
+    let folder = Fixture::new("histq-guard-lfs-url");
+    let guard = Guard::new(PathRules::Windows, NEW);
+    let old = fs::read_to_string(folder.at("repo/.git/config")).unwrap();
+    let mut wrong = Vec::new();
+    let mut check = |config: &str, args: &[&str], kept: &[&str], files: &[&str]| {
+        folder.write("repo/.git/config", &format!("{old}{config}"));
+        let words: Vec<_> = args.iter().map(Into::into).collect();
+        let (at, cancel) = (folder.at("repo"), CancelToken::new());
+        let settings = guard.settings(Path::new(&at), &words, &folder.env, &cancel);
+        if settings.as_deref() != Ok(&*all_settings(kept, files)) {
+            wrong.push(format!("{args:?}: {config}{settings:?}"));
+        }
+    };
+    let origin = |url: &str| format!("[remote \"origin\"]\nurl = {}\n", quoted(url));
+    let near = file_url(&folder.at("a b"));
+    for (url, file) in [
+        ("D:/a b=c%d", "file:///D:/a%20b%3Dc%25d"),
+        ("D:/a?b#c\td", "file:///D:/a%3Fb%23c%09d"),
+        ("D:/it's!\u{e9}", "file:///D:/it%27s%21%C3%A9"),
+        ("D:/x/", "file:///D:/x"),
+        (r"d:\x\y.git", "file:///d:/x/y.git"),
+        ("D:/../a/./b//../c", "file:///D:/a/c"),
+        ("file:///D:/x/", "file:///D:/x"),
+        ("file:///D:/a b=c", "file:///D:/a%20b%3Dc"),
+        ("file:///D:/a%20b", "file:///D:/a%20b"),
+        (
+            "file:////histq.invalid/a%20b",
+            "file:////histq.invalid/a%20b",
+        ),
+        ("file://histq.invalid/x/", "file://histq.invalid/x"),
+        ("//histq.invalid/x/", "file:////histq.invalid/x"),
+        (r"\\histq.invalid\x y\z", "file:////histq.invalid/x%20y/z"),
+        ("//histq.invalid/x/../../y", "file:////histq.invalid/x/y"),
+        ("../a b", &near),
+    ] {
+        let is_on_share = url.starts_with(['/', '\\']);
+        let kept = if is_on_share { &SERVER[..] } else { &[] };
+        check(&origin(url), &["switch", "other"], kept, &[file]);
+    }
+    // An entry for a root would count for all below it, and it is not clear where the others lead.
+    for url in [
+        "/",
+        "/..",
+        "//",
+        "D:/",
+        r"D:\",
+        "D:/x/..",
+        r"\\?\D:\x",
+        r"\??\D:\x",
+        "//./x/y",
+        "D:x",
+        "file://histq.invalid",
+        "file://histq.invalid/",
+        "file:///",
+        "file:///%2F",
+        "file:///D:/",
+        "file:///D:/%2F",
+        "file:///%44:/",
+    ] {
+        check(&origin(url), &["switch", "other"], &[], &[]);
+    }
+    for url in ["//histq.invalid", "//histq.invalid/.."] {
+        check(&origin(url), &["switch", "other"], &SERVER, &[]);
+    }
+    // The agent would go to the name.
+    let named = format!("[remote {}]\nurl = D:/x\n", quoted(SHARE_FILE));
+    check(&named, &["switch", "other"], &[], &[]);
+    // What the repository makes of a URL stays so.
+    let rewrites = |key: &str| format!("[url \"D:/\"]\n{key} = //histq.invalid/\n");
+    let both = ["file:///D:/x", SHARE_FILE];
+    let switch = ["switch", "other"];
+    check(
+        &(origin(SHARE) + &rewrites("insteadOf")),
+        &switch,
+        &[],
+        &both,
+    );
+    check(
+        &(origin(SHARE) + &rewrites("pushInsteadOf")),
+        &switch,
+        &SERVER,
+        &both,
+    );
+    // The whole URL would beat this one.
+    let drive = if cfg!(windows) { &near[8..10] } else { "" };
+    let rooted = file_url(&format!("{drive}/srv/x"));
+    check(
+        &(origin("/srv/x") + "[url \"D:/\"]\ninsteadOf = /srv/\n"),
+        &switch,
+        &[],
+        &["file:///D:/x", &rooted],
+    );
+    check(&origin("/srv/x"), &switch, &["/srv/x"], &[&rooted]);
+
+    check("", &["clone", "--", "../a b", "new"], &[], &[&near]);
+    check("", &["clone", "--", "D:/x/", "new"], &[], &["file:///D:/x"]);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// They write no file of the worktree, and a hook of the user may go to a remote that is a path.
+#[test]
+fn an_add_and_a_commit_leave_each_url_as_it_is() {
+    let folder = Fixture::new("histq-guard-commit");
+    let guard = Guard::new(PathRules::Windows, NEW);
+    let old = fs::read_to_string(folder.at("repo/.git/config")).unwrap();
+    let all = all_settings(&[], &[]);
+    let first = [&NO_BUNDLES[..], &[NO_FILES]].concat();
+    let first_of_commit = [&first[..], &[NO_DIFF]].concat();
+    let of_commit = and_own(&first_of_commit, "", &[]);
+    let mut wrong = Vec::new();
+    let mut check = |args: &str, wanted: &[(String, String)]| {
+        let words: Vec<_> = args.split(' ').map(Into::into).collect();
+        let (at, cancel) = (folder.at("repo"), CancelToken::new());
+        let settings = guard.settings(Path::new(&at), &words, &folder.env, &cancel);
+        if settings.as_deref() != Ok(wanted) {
+            wrong.push(format!("{args}: {settings:?}"));
+        }
+    };
+    for (url, files) in [
+        ("https://a.invalid/x", &[][..]),
+        ("D:/x", &["file:///D:/x"]),
+        (SHARE, &[SHARE_FILE]),
+    ] {
+        let of_add = &and_own(&first, "origin", files);
+        let of_commit = and_own(&first_of_commit, "origin", files);
+        let config = format!("{old}[remote \"origin\"]\nurl = {url}\n");
+        folder.write("repo/.git/config", &config);
+        check("add -A", of_add);
+        check("--literal-pathspecs add -A -- a", of_add);
+        for args in [
+            "commit --file=-",
+            "commit -F -",
+            "commit -m a",
+            "commit --amend --no-edit --no-gpg-sign",
+            "-c merge.directoryRenames=false commit --amend --file=- --gpg-sign",
+        ] {
+            check(args, &of_commit);
+        }
+    }
+    folder.write("repo/.git/config", &old);
+    // With an editor or a diff in it they can write one, or what they do is not known.
+    for args in [
+        "commit",
+        "commit --amend",
+        "commit --file=- -v",
+        "commit --file=- --edit",
+        "-c Commit.Verbose=2 commit --file=-",
+        "-C sub commit --file=-",
+        "--other commit --file=-",
+        "add -p",
+        "add -e",
+    ] {
+        check(args, &all);
+    }
+    // The end of this merge puts back what it had stashed.
+    let commit = "commit --file=-";
+    folder.write("repo/.git/MERGE_AUTOSTASH", "");
+    check(commit, &all);
+    fs::remove_file(folder.at("repo/.git/MERGE_AUTOSTASH")).unwrap();
+    check(commit, &of_commit);
+    // There it is no file.
+    folder.write(
+        "repo/.git/config",
+        &format!("{old}[extensions]\nrefStorage = reftable\n"),
+    );
+    check(commit, &all);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Git shows the diff of all that is not staged when there is nothing to commit, and for that starts the filter.
+#[test]
+fn a_guarded_commit_starts_no_smudge_filter() {
+    let folder = Fixture::new("histq-guard-smudge");
+    for (key, value) in [
+        ("user.name", "Ada"),
+        ("user.email", "ada@histq.invalid"),
+        ("filter.x.clean", "cat"),
+        ("filter.x.smudge", "echo x >> ../smudged && cat"),
+        ("diff.x.textconv", "cat"),
+        ("commit.verbose", "2"),
+    ] {
+        folder.git("repo", &["config", key, value]);
+    }
+    folder.write("repo/.gitattributes", "*.bin filter=x diff=x\n");
+    folder.write("repo/a.bin", "1\n");
+    folder.git("repo", &["add", "-A"]);
+    folder.git("repo", &["commit", "-qm", "one"]);
+    folder.write("repo/a.bin", "2\n");
+    let commits = |guard| {
+        let git = guarded(&folder, guard, &["commit", "-m", "two"]);
+        let error = git.run(&CancelToken::new()).unwrap_err();
+        (fs::remove_file(folder.at("smudged")).is_ok(), error)
+    };
+    let (is_smudged, error) = commits(None);
+    assert!(is_smudged, "{error:?}");
+    let (is_smudged, error) = commits(Some(Guard::new(PathRules::Windows, NEW)));
+    assert!(!is_smudged, "{error:?}");
+}
+
+/// What git itself says it got.
+#[test]
+fn a_guarded_git_gets_the_settings_behind_its_own() {
+    let folder = Fixture::new("histq-guard-settings");
+    folder.git("repo", &["remote", "add", "origin", "https://a.invalid/x"]);
+    // Any command that is not known gets all of them.
+    let alias = "alias.lines=config --list --show-scope";
+    let settings = |guard: Option<Guard>, more: &[(&str, &str)]| {
+        let mut git = guarded(&folder, guard, &["-c", alias, "lines"]);
+        let more = more.iter().map(|(name, value)| (name.into(), value.into()));
+        git.env.extend(more);
+        let output = git.run(&CancelToken::new()).unwrap().stdout;
+        let output = String::from_utf8(output).unwrap();
+        let lines = output
+            .lines()
+            .filter_map(|line| line.strip_prefix("command\t"));
+        let mut lines: Vec<_> = lines.map(str::to_owned).collect();
+        // Its own option is still the last one.
+        assert_eq!(lines.pop().as_deref(), Some(alias));
+        lines
+    };
+    let own = [
+        ("GIT_CONFIG_COUNT", "1"),
+        ("GIT_CONFIG_KEY_0", "fetch.bundleURI"),
+        ("GIT_CONFIG_VALUE_0", "https://a.invalid/x"),
+        ("GIT_CONFIG_PARAMETERS", r"'user.name'='Ada'\''s' 'a.b=c d'"),
+    ];
+    let own_lines = [
+        "fetch.bundleuri=https://a.invalid/x",
+        "user.name=Ada's",
+        "a.b=c d",
+    ];
+    let added = [
+        "fetch.bundleuri=",
+        "transfer.bundleuri=false",
+        "lfs.customtransfer.lfs-standalone-file.path=histq-refused",
+        "url.https://localhost:1/slash/.insteadof=/",
+        r"url.https://localhost:1/backslash/.insteadof=\",
+    ];
+    let windows = || Some(Guard::new(PathRules::Windows, NEW));
+    assert_eq!(settings(windows(), &own), [&own_lines[..], &added].concat());
+    assert_eq!(settings(windows(), &[]), added);
+    assert_eq!(settings(windows(), &[("GIT_CONFIG_PARAMETERS", "")]), added);
+    for guard in [None, Some(Guard::new(PathRules::Posix, NEW))] {
+        assert_eq!(settings(guard, &own), own_lines);
+    }
+
+    let url = "/it's! \u{e9}";
+    folder.git("repo", &["remote", "set-url", "origin", url]);
+    let at = folder.at("repo");
+    let drive = if cfg!(windows) { &at[..2] } else { "" };
+    let file = file_url(&format!("{drive}{url}"));
+    let of_share = [
+        &*format!("url.{url}.insteadof={url}"),
+        "remote.lfsdefault=origin",
+        "remote.lfspushdefault=origin",
+        "lfs.customtransfer.histq-own-1.path=git",
+        &format!(
+            "lfs.customtransfer.histq-own-1.args=-c 'lfs.url={file}' -c 'lfs.pushurl={file}' lfs standalone-file"
+        ),
+        "lfs.customtransfer.histq-own-1.concurrent=false",
+        &format!("lfs.{file}.standalonetransferagent=histq-own-1"),
+    ];
+    assert_eq!(
+        settings(windows(), &own),
+        [&own_lines[..], &added, &of_share].concat()
+    );
+}
+
+/// Paths on this computer stand in for the share. On Unix they start with a separator too.
+#[test]
+fn a_guarded_git_still_goes_to_a_remote_that_is_a_path() {
+    let folder = Fixture::new("histq-guard-real-share");
+    folder.git(".", &["clone", "-q", "--bare", "repo", "near"]);
+    folder.git(".", &["clone", "-q", "--bare", "repo", "bare"]);
+    let near = format!(
+        "file:///{}",
+        folder.at("near").replace('\\', "/").trim_start_matches('/')
+    );
+    let share = folder.at("bare");
+    folder.git("repo", &["remote", "add", "origin", &near]);
+    folder.git("repo", &["remote", "add", "share", &share]);
+    folder.git("repo", &["config", "user.name", "Ada"]);
+    folder.git("repo", &["config", "user.email", "ada@histq.invalid"]);
+    folder.commit("repo");
+    let run = |args: &str| {
+        let words: Vec<_> = args.split(' ').collect();
+        let git = guarded(&folder, Some(Guard::new(PathRules::Windows, NEW)), &words);
+        let output = git.run(&CancelToken::new());
+        let output = output.unwrap_or_else(|error| panic!("{args}: {error:?}"));
+        String::from_utf8(output.stdout).unwrap()
+    };
+    for args in [
+        "push -q --end-of-options share main",
+        "push -q --end-of-options origin main",
+        "fetch -q --end-of-options share",
+        "fetch -q --all",
+        "pull -q --end-of-options share main",
+        "merge -q share/main",
+    ] {
+        run(args);
+    }
+    let lines = |name: &str, url: &str| format!("{name}\t{url} (fetch)\n{name}\t{url} (push)\n");
+    assert_eq!(
+        run("remote -v"),
+        lines("origin", &near) + &lines("share", &share)
+    );
+    assert_eq!(run("remote get-url share"), format!("{share}\n"));
+    assert_eq!(run("ls-remote --get-url share"), format!("{share}\n"));
+    run(&format!("clone -q -- {share} ../copy"));
+
+    // A hook gets the settings too. Without its drive the path starts with a separator on Windows too.
+    let rooted = &share[share.find(['/', '\\']).unwrap()..];
+    folder.git("repo", &["remote", "set-url", "share", rooted]);
+    let hook = "repo/.git/hooks/post-commit";
+    folder.write(hook, "#!/bin/sh\ngit push -q share HEAD:refs/heads/hook\n");
+    #[cfg(unix)]
+    fs::set_permissions(
+        folder.at(hook),
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    folder.write("repo/new", "");
+    run("add -A");
+    // Not one of those that are known.
+    run("commit -q -m a");
+    assert!(!fs::exists(folder.at("bare/refs/heads/hook")).unwrap());
+    run("commit --amend --no-edit");
+    assert!(fs::exists(folder.at("bare/refs/heads/hook")).unwrap());
+}
+
+/// The guard does not read that config, and the longest start of a URL wins.
+#[test]
+fn a_share_still_goes_where_the_config_of_the_user_says() {
+    let folder = Fixture::new("histq-guard-moved");
+    folder.git(".", &["clone", "-q", "--bare", "repo", "bare"]);
+    let new = folder.at("").replace('\\', "/");
+    for (at, start) in ["//histq.invalid/", "//histq.invalid/git/"]
+        .iter()
+        .enumerate()
+    {
+        let config = format!("[url {}]\ninsteadOf = {start}\n", quoted(&new));
+        folder.write("home/.gitconfig", &config);
+        let (url, name) = (format!("{start}bare"), format!("refs/heads/new{at}"));
+        folder.write("repo/.git/config", "[core]\nrepositoryFormatVersion = 0\n");
+        folder.git("repo", &["remote", "add", "origin", &url]);
+        let head = format!("HEAD:{name}");
+        let args = ["push", "-q", "--end-of-options", "origin", &head];
+        let push = guarded(&folder, Some(Guard::new(PathRules::Windows, NEW)), &args);
+        push.run(&CancelToken::new()).unwrap();
+        assert!(fs::exists(folder.at(&format!("bare/{name}"))).unwrap());
+    }
+}
+
+/// The guard does not see that git goes to such a URL, here because it stands in the user's own config.
+#[cfg(unix)]
+#[test]
+fn a_url_that_the_guard_does_not_know_leads_nowhere() {
+    let folder = Fixture::new("histq-guard-closed");
+    folder.git(".", &["clone", "-q", "--bare", "repo", "bare"]);
+    let share = folder.at("bare");
+    folder.git("repo", &["config", "--global", "remote.mine.url", &share]);
+    let push = |guard| {
+        let args = ["push", "--end-of-options", "mine", "HEAD:refs/heads/new"];
+        guarded(&folder, guard, &args).run(&CancelToken::new())
+    };
+    let error = push(Some(Guard::new(PathRules::Windows, NEW))).unwrap_err();
+    let error = format!("{error:?}");
+    // A git that was built without curl names only the helper it lacks.
+    let is_https = ["https://localhost:1/slash/", "'remote-https' is not"];
+    assert!(is_https.iter().any(|text| error.contains(text)), "{error}");
+    assert!(!fs::exists(folder.at("bare/refs/heads/new")).unwrap());
+    push(None).unwrap();
+    assert!(fs::exists(folder.at("bare/refs/heads/new")).unwrap());
+}
+
 /// What git 2.56 on Windows opened no server for, whatever stands behind it, and the rest.
 #[test]
 fn a_url_that_nobody_asked_for_must_lead_to_the_network() {
@@ -2246,6 +3080,33 @@ fn without_a_submodule_only_the_promisors_of_nested_ones_count() {
     assert!(!results());
 }
 
+/// Git compares only a part of the mode of a submodule, but the whole one of a sparse folder.
+#[test]
+fn an_entry_is_a_submodule_when_git_takes_it_for_one() {
+    let folder = Fixture::new("histq-guard-modes");
+    let guard = Guard::new(PathRules::Windows, NEW);
+    folder.git("repo", &["remote", "add", "origin", "https://a.invalid/x"]);
+    folder.git("repo", &["init", "-q", "clone"]);
+    let far = "[remote \"origin\"]\nurl = //histq.invalid/x\n";
+    folder.write("repo/clone/.git/config", far);
+    for (mode, is_module) in [
+        (SUBMODULE, true),
+        (0o160_644, true),
+        (0o160_755, true),
+        (0o360_000, true),
+        (FOLDER, true),
+        (0o040_755, false),
+        (FILE, false),
+        (0o120_000, false),
+    ] {
+        let mut index = Index::new(2);
+        index.add(b"clone", mode);
+        fs::write(folder.at("repo/.git/index"), index.with(&[])).unwrap();
+        // Only with a submodule does it go to the remote of a nested repository.
+        assert_eq!(!folder.may_run(&guard, "fetch", &[]), is_module, "{mode:o}");
+    }
+}
+
 /// By itself a `push` stays in its repository.
 #[test]
 fn a_push_goes_into_submodules_only_when_it_is_told_to() {
@@ -3062,6 +3923,159 @@ fn a_relative_url_of_a_submodule_needs_a_remote_in_the_network() {
     ] {
         assert!(may(args, &[]), "{args}");
     }
+}
+
+/// `submodule update` clones from the URL in the config, and reads that of `.gitmodules` only when there is none.
+#[test]
+fn an_update_takes_the_url_of_a_submodule_from_the_config() {
+    let folder = with_submodule("histq-guard-known-url");
+    let guard = Guard::new(PathRules::Windows, NEW);
+    let (git, modules) = ("repo/.git/config", "repo/.gitmodules");
+    let read = |file: &str| fs::read_to_string(folder.at(file)).unwrap();
+    let (old, old_modules) = (read(git), read(modules));
+    let known = "url = https://a.invalid/sub\n";
+    // On the branch of a fork no relative URL has a base.
+    let config = old.replace("[submodule \"sub\"]", "[other]");
+    let config = format!("{config}[branch \"main\"]\nremote = https://b.invalid/fork\n");
+    let own = |text: &str| format!("{config}[submodule \"sub\"]\nactive = true\n{text}");
+    let relative = "[submodule \"sub\"]\npath = sub\nurl = ../sub\n";
+    let maybe = "[includeIf \"gitdir:/nowhere/\"]\npath = more\n";
+    let more = format!("[submodule \"sub\"]\n{known}");
+    let update = "submodule update";
+    let mut wrong = Vec::new();
+    let mut check = |name: &str, args: &str, is_fine: bool| {
+        if folder.may_run(&guard, args, &[]) != is_fine {
+            wrong.push(format!("{name}: {args}"));
+        }
+    };
+
+    folder.write(modules, relative);
+    folder.write(git, &own(known));
+    for args in [
+        update,
+        "submodule --quiet update --no-fetch --checkout -- sub",
+        "submodule update --init",
+        "submodule update --remote",
+        "submodule update --recursive",
+    ] {
+        check("known", args, true);
+    }
+    // What the new commit brings is not known, and with a `-c` it is not clear what git reads.
+    for args in [
+        "pull --recurse-submodules",
+        "-c a.b=c submodule update",
+        "submodule update --init --recursive",
+    ] {
+        check("known", args, false);
+    }
+
+    for (name, config, module, is_fine) in [
+        ("none", own(""), relative, false),
+        // Git stops at the first of these, and clones from an empty one.
+        ("no value", own("url\n"), relative, false),
+        ("empty", own("url =\n"), relative, false),
+        (
+            "then empty",
+            own(&format!("{known}url =\n")),
+            relative,
+            false,
+        ),
+        ("two", own(&format!("{known}{known}")), relative, true),
+        // The one in the config still counts, each of them.
+        (
+            "a server",
+            own("url = //histq.invalid/x\n"),
+            relative,
+            false,
+        ),
+        (
+            "then a server",
+            own(&format!("{known}url = //histq.invalid/x\n")),
+            relative,
+            false,
+        ),
+        (
+            "first a server",
+            own(&format!("url = //histq.invalid/x\n{known}")),
+            relative,
+            false,
+        ),
+        // Of another name.
+        (
+            "another case",
+            own(&format!("[submodule \"Sub\"]\n{known}")),
+            relative,
+            false,
+        ),
+        (
+            "no name",
+            own(&format!("[submodule]\n{known}")),
+            relative,
+            false,
+        ),
+        (
+            "no name on both sides",
+            own(&format!("[submodule]\n{known}")),
+            "[submodule]\nurl = ../x\n",
+            false,
+        ),
+        (
+            "one more",
+            own(known),
+            "[submodule \"sub\"]\nurl = ../a\n[submodule \"b\"]\npath = sub\nurl = ../b\n",
+            false,
+        ),
+        (
+            "twice",
+            own(known),
+            "[submodule \"sub\"]\nurl = ../a\n[submodule \"sub\"]\nurl = ../b\n",
+            true,
+        ),
+        // Git may not read it, or something else there.
+        ("includeIf", own("") + maybe, relative, false),
+        ("both", own(known) + maybe, relative, false),
+        (
+            "include",
+            own("") + "[include]\npath = more\n",
+            relative,
+            true,
+        ),
+    ] {
+        folder.write(git, &config);
+        folder.write(modules, module);
+        folder.write("repo/.git/more", &more);
+        check(name, update, is_fine);
+    }
+    folder.write(git, &own(known));
+    folder.write(modules, relative);
+    for (file, text) in [("config.worktree", &*more), ("branches/x", "a.invalid:x\n")] {
+        let file = format!("repo/.git/{file}");
+        folder.write(&file, text);
+        check(&file, update, false);
+        fs::remove_file(folder.at(&file)).unwrap();
+    }
+
+    // A nested one has its own config.
+    folder.write(git, &old);
+    folder.write(modules, &old_modules);
+    let sub = "repo/.git/modules/sub/config";
+    let old_sub = read(sub);
+    let known = format!("[submodule \"in\"]\n{known}");
+    folder.write(
+        "repo/sub/.gitmodules",
+        "[submodule \"in\"]\npath = in\nurl = ../../../in\n",
+    );
+    for (name, file, text, is_fine) in [
+        ("none", sub, &old_sub, false),
+        ("of the parent", git, &old, false),
+        ("its own", sub, &old_sub, true),
+    ] {
+        let known = if name == "none" { "" } else { &*known };
+        folder.write(file, &format!("{text}{known}"));
+        check(name, "submodule update --recursive", is_fine);
+        folder.write(file, text);
+    }
+    assert_eq!(wrong, Vec::<String>::new());
 }
 
 /// What people have as a remote. Nobody looks at it.

@@ -29,6 +29,16 @@ pub(super) struct Place {
     pub is_linked: bool,
 }
 
+/// The remote of the user from which git-lfs may copy, when that is a path; else it has nothing.
+#[derive(Clone, Default)]
+pub(super) struct OwnRemote {
+    pub name: String,
+    /// See `Check::kept`.
+    pub kept: Vec<String>,
+    /// Its URLs, each as git-lfs makes a `file://` URL of it, and encoded for a key and a shell.
+    pub files: Vec<String>,
+}
+
 /// One check. It looks at nothing twice.
 pub(super) struct Check<'a> {
     pub folder: &'a str,
@@ -43,8 +53,9 @@ pub(super) struct Check<'a> {
     /// Whether the last place that is not near is one that this user may not even look at.
     is_denied: bool,
     remotes: Remotes<'a>,
-    /// Every `url.<base>.insteadOf` and `pushInsteadOf` of the last config: the base, and what it replaces.
-    rewrites: Vec<(String, String)>,
+    /// Every `url.<base>.insteadOf` and `pushInsteadOf` of the last config: the base, what it replaces, and whether
+    /// only for a push.
+    rewrites: Vec<(String, String, bool)>,
     /// The remotes of the last config that have a URL, each with those.
     known: HashMap<String, Vec<String>>,
     /// The URLs from which a relative one of a submodule can start. Empty when that is not clear.
@@ -60,7 +71,7 @@ pub(super) struct Check<'a> {
     pub is_nested: bool,
     /// The servers that nested remotes may name, because the user goes there with the same command.
     pub servers: Vec<String>,
-    /// Those to which the user goes with this one.
+    /// Those to which the user goes with this one, as they are written.
     pub asked_servers: Vec<String>,
     /// Whether nested remotes may be a path, because the user goes to one with the same command.
     pub allows_paths: bool,
@@ -68,6 +79,13 @@ pub(super) struct Check<'a> {
     pub paths: Vec<(String, GitError)>,
     /// Whether the user goes to one with this one.
     pub asks_path: bool,
+    /// The remote that git-lfs takes for the last repository, as long as no `.lfsconfig` says something else.
+    pub own: OwnRemote,
+    /// How the URLs start to which the user goes and that git must take as they are, although they start with a
+    /// separator.
+    pub kept: Vec<String>,
+    /// Whether a merge may have stashed something, which the commit at its end puts back.
+    pub has_autostash: bool,
     /// Whether the command adds a submodule.
     pub adds_module: bool,
     /// Whether the command goes on to the remotes of submodules.
@@ -126,6 +144,9 @@ impl<'a> Check<'a> {
             allows_paths: false,
             paths: Vec::new(),
             asks_path: false,
+            own: OwnRemote::default(),
+            kept: Vec::new(),
+            has_autostash: false,
             adds_module: false,
             recurses: false,
             has_modules: false,
@@ -260,6 +281,10 @@ impl<'a> Check<'a> {
             self.has_unclear_modules |= self.submodules(&config.found, true).is_err();
         }
         self.modules.push(modules);
+        // With another format it is no file.
+        let is_other = |(_, value): &(String, Value)| value.name == "extensions.refstorage";
+        self.has_autostash = config.found.iter().any(is_other)
+            || self.entry(&joined(git, "MERGE_AUTOSTASH"))?.kind != Kind::Missing;
 
         let file = joined(git, "HEAD");
         let head = self.read(&file)?.unwrap_or_default();
@@ -504,7 +529,9 @@ impl<'a> Check<'a> {
                 if value.subsection.contains(char::REPLACEMENT_CHARACTER) {
                     return Err(refused(file, None));
                 }
-                self.rewrites.push((value.subsection.clone(), replaced));
+                let is_push = name == "url.pushinsteadof";
+                self.rewrites
+                    .push((value.subsection.clone(), replaced, is_push));
             }
         }
         self.tops = work_trees;
@@ -529,6 +556,7 @@ impl<'a> Check<'a> {
             [(file, _), ..] => return Err(refused(file, None)),
         };
         self.remotes(git, common, hash, &found)?;
+        self.own = self.own_remote(git, common, hash, &found);
         Ok(Config { hash, found })
     }
 
@@ -643,6 +671,7 @@ impl<'a> Check<'a> {
                 }
             }
         }
+        self.kept.clear();
         self.is_careful = !old.is_empty() || found.iter().any(is_doubtful);
         let goes_to_all = |(_, value): &(String, Value)| value.name == "fetch.all";
         let contact = match self.remotes.contact {
@@ -650,8 +679,8 @@ impl<'a> Check<'a> {
             Contact::Default if self.is_careful || found.iter().any(goes_to_all) => Contact::Any,
             contact => contact,
         };
-        // Each with its file and its remote.
-        let mut urls: Vec<(String, String, String)> = Vec::new();
+        // Each with its file and its remote, and whether it is only for a push.
+        let mut urls: Vec<(String, String, String, bool)> = Vec::new();
         // To what else git goes, by the name of a remote or a URL, and whether the user asked for that.
         let mut names: Vec<(&String, String, bool)> = Vec::new();
         self.known.clear();
@@ -663,9 +692,9 @@ impl<'a> Check<'a> {
                 "remote.url" => {
                     let known = self.known.entry(own.clone()).or_default();
                     known.push(text.clone().into());
-                    urls.push((file.clone(), own.clone(), text.into()));
+                    urls.push((file.clone(), own.clone(), text.into(), false));
                 }
-                "remote.pushurl" => urls.push((file.clone(), own.clone(), text.into())),
+                "remote.pushurl" => urls.push((file.clone(), own.clone(), text.into(), true)),
                 // One of them is enough.
                 "remote.promisor" | "remote.partialclonefilter" => {
                     names.push((file, own.clone(), false))
@@ -745,21 +774,28 @@ impl<'a> Check<'a> {
             let content = self.read(&file)?.unwrap_or_default();
             let content = str::from_utf8(&content).map_err(|_| refused(&file, None))?;
             let lines = content.lines().filter_map(|line| line.strip_prefix(start));
+            // Without a key in front, a branch may stand behind it.
+            let lines = lines.map(|line| match line.split_once('#') {
+                Some((url, _)) if start.is_empty() => url,
+                _ => line,
+            });
             for url in lines.map(str::trim).filter(|url| !url.is_empty()) {
-                urls.push((file.clone(), name.clone(), url.into()));
+                urls.push((file.clone(), name.clone(), url.into(), false));
             }
         }
 
         let is_default = |name: &str| {
             let is_named = |other: &str| other.eq_ignore_ascii_case(name);
             // Of one with more than one URL, git may find it by one and go to another.
-            let count = urls.iter().filter(|(_, other, _)| other == name).count();
+            let count = urls.iter().filter(|(_, other, ..)| other == name).count();
             is_named("origin")
                 || own.iter().any(|(_, own)| is_named(own))
                 || (!has_origin && !is_own)
                 || count > 1
         };
-        for (file, name, url) in &urls {
+        // Each URL that the user asked for, with its remote and whether this command takes it from there.
+        let mut gone = Vec::new();
+        for (at, (file, name, url, is_push)) in urls.iter().enumerate() {
             let mut unasked = names.iter().filter(|(.., is_asked)| !is_asked);
             let is_unasked = unasked.any(|(_, other, _)| other.eq_ignore_ascii_case(name));
             let is_asked = match contact {
@@ -776,6 +812,19 @@ impl<'a> Check<'a> {
                 _ => continue,
             };
             self.url(file, url, is_asked)?;
+            let mut others = urls[..at].iter().filter(|(_, other, ..)| other == name);
+            // A push goes to all, and anything else to the first.
+            let is_used = if self.remotes.pushes {
+                *is_push
+                    || !urls
+                        .iter()
+                        .any(|(_, other, _, is_push)| *is_push && other == name)
+            } else {
+                !is_push && others.all(|(.., is_push)| *is_push)
+            };
+            if is_asked {
+                gone.push((name, is_used, url));
+            }
         }
         for (file, name, is_asked) in names {
             if !self.known.contains_key(&name) {
@@ -798,15 +847,31 @@ impl<'a> Check<'a> {
             (self.known.contains_key(*name) || !configured.contains_key(*name))
                 && !found.iter().any(|(_, value)| is_group(value, name))
         });
-        let texts = urls.iter().filter(|(_, name, _)| Some(&**name) == asked);
-        let mut texts: Vec<_> = texts.map(|(.., url)| &**url).collect();
+        if asked.is_some() || contact == Contact::All {
+            let is_meant = |name: &str| asked.is_none_or(|asked| asked == name);
+            gone.retain(|(name, is_used, _)| *is_used && is_meant(name));
+        } else if !gone.iter().all(|(.., url)| has_root(url)) {
+            // It is not clear to which of them git goes.
+            gone.clear();
+        }
+        let gone: Vec<_> = gone.iter().map(|(.., url)| (*url).clone()).collect();
+        for url in &gone {
+            self.keep(url);
+        }
+        // A URL in its place.
+        if let Some(url) = asked.filter(|_| gone.is_empty() && is_asked) {
+            self.keep(url);
+        }
+        let texts = urls.iter().filter(|(_, name, ..)| Some(&**name) == asked);
+        let mut texts: Vec<_> = texts.map(|(_, _, url, _)| &**url).collect();
         if texts.is_empty() {
             texts.extend(asked);
         }
         let forms: Vec<_> = texts.iter().flat_map(|text| self.forms(text)).collect();
         self.asks_path = !forms.is_empty() && forms.iter().all(|url| is_path(url));
         self.asked_servers = if self.asks_path {
-            forms.iter().filter_map(|url| server_of(url)).collect()
+            let servers = forms.iter().filter_map(|url| written_server(url));
+            servers.map(Into::into).collect()
         } else {
             Vec::new()
         };
@@ -815,7 +880,7 @@ impl<'a> Check<'a> {
         let is_unnamed = matches!(contact, Contact::Default | Contact::Any) && !is_asked;
         if is_unnamed && !self.known.contains_key("origin") {
             let mut rewrites = self.rewrites.iter();
-            let mut is_there = rewrites.any(|(_, replaced)| "origin".starts_with(&**replaced));
+            let mut is_there = rewrites.any(|(_, replaced, _)| "origin".starts_with(&**replaced));
             let mut folders = vec![git.to_owned()];
             folders.extend(self.tops.iter().skip(1).cloned());
             for folder in folders {
@@ -828,6 +893,131 @@ impl<'a> Check<'a> {
             }
         }
         Ok(())
+    }
+
+    /// The remote that git-lfs surely takes, when its URLs are all paths. In a `push` that names one it takes that, and
+    /// its URLs for a push. Else it takes that of the branch, `remote.lfsdefault`, the only one or `origin`.
+    fn own_remote(
+        &mut self,
+        git: &str,
+        common: &str,
+        hash: usize,
+        found: &[(String, Value)],
+    ) -> OwnRemote {
+        const KEYS: [&str; 8] = [
+            "branch.pushremote",
+            "lfs.pushurl",
+            "lfs.url",
+            "remote.lfsdefault",
+            "remote.lfspushdefault",
+            "remote.lfspushurl",
+            "remote.lfsurl",
+            "remote.pushdefault",
+        ];
+        let pushes = self.remotes.pushes;
+        let mut urls = self.known.values().flatten();
+        if !(pushes || urls.any(|url| is_place(url)))
+            || found.iter().any(|(_, value)| KEYS.contains(&&*value.name))
+        {
+            return OwnRemote::default();
+        }
+        let named = match self.remotes.contact {
+            Contact::One(name) if pushes => Some(name),
+            _ => None,
+        };
+        // The branch does not matter then, and a group goes to its members.
+        let branch = match named {
+            Some(name) if found.iter().any(|(_, value)| is_group(value, name)) => {
+                return OwnRemote::default();
+            }
+            Some(_) => String::new(),
+            None => match self.branch(git, common, hash, found) {
+                Ok(Some(branch)) => branch,
+                _ => return OwnRemote::default(),
+            },
+        };
+        let is_own = |value: &&Value| {
+            value.name == "branch.remote" && !branch.is_empty() && value.subsection == branch
+        };
+        let values = found.iter().map(|(_, value)| value);
+        let own: Vec<_> = values.clone().filter(is_own).collect();
+        let mut others = values
+            .clone()
+            .filter(|value| value.name.starts_with("remote."));
+        let remote = match *own {
+            _ if let Some(name) = named => name.into(),
+            [value] => String::from_utf8_lossy(&value.bytes).into_owned(),
+            [] if self.known.contains_key("origin") => "origin".into(),
+            [] => match others.next().map(|first| &first.subsection) {
+                Some(only) if others.all(|other| other.subsection == *only) => only.clone(),
+                _ => return OwnRemote::default(),
+            },
+            _ => return OwnRemote::default(),
+        };
+        let has = |value: &Value, key: &str| value.name == key && value.subsection == remote;
+        let has_push_url = pushes && values.clone().any(|value| has(value, "remote.pushurl"));
+        let is_url = |value: &&Value| {
+            has(value, "remote.pushurl") || (!has_push_url && has(value, "remote.url"))
+        };
+        let urls = values
+            .filter(is_url)
+            .map(|value| String::from_utf8_lossy(&value.bytes));
+        let urls: Vec<_> = urls.collect();
+        // Git starts a filter and a hook at the top, for which a config can name more than one folder.
+        let top = match &*self.tops {
+            [top] => Some(&**top),
+            _ => None,
+        };
+        let forms: Vec<_> = urls.iter().flat_map(|url| self.forms(url)).collect();
+        // The agent of git-lfs takes a name that is a `file://` URL for the place itself.
+        let names_place = remote.starts_with("file:");
+        if names_place
+            || !self.known.contains_key(&remote)
+            || !forms.iter().all(|url| is_place(url))
+        {
+            return OwnRemote::default();
+        }
+        OwnRemote {
+            name: remote,
+            kept: urls.iter().flat_map(|url| self.kept(url)).collect(),
+            files: forms.iter().filter_map(|url| file_url(url, top)).collect(),
+        }
+    }
+
+    /// The same for a `clone` of the URL in `names`.
+    pub fn cloned_remote(&self, names: &[&str]) -> OwnRemote {
+        let is_asked = self.remotes.is_asked;
+        let urls = names.iter().filter(|url| is_asked && is_place(url));
+        OwnRemote {
+            name: "origin".into(),
+            kept: Vec::new(),
+            files: urls
+                .filter_map(|url| file_url(url, Some(self.folder)))
+                .collect(),
+        }
+    }
+
+    /// The starts of a URL that need an entry of their own, so that the last two of `SETTINGS` do not change `url`, to
+    /// which the user goes. The longest start wins, for git and for git-lfs, and one of the repository's own beats
+    /// those two already. On a server it is only the server, so that also most in the user's own config win, which
+    /// nobody reads here. None for `\\?\` and `\??\`, behind which stands any server. No key has a line break.
+    fn kept(&self, url: &str) -> Vec<String> {
+        let mut rewrites = self.rewrites.iter();
+        let is_changed = rewrites.any(|(_, start, is_push)| !is_push && url.starts_with(&**start));
+        let rest = url.trim_start_matches(|c| is_separator(c, RULES));
+        let name = rest.split(|c| is_separator(c, RULES)).next();
+        let name = name.filter(|name| !["", ".", "..", "?", "??"].contains(name));
+        match (url.len() - rest.len(), name) {
+            (0, _) | (_, None) => Vec::new(),
+            _ if is_changed || url.contains(['\n', '\r', '\0']) => Vec::new(),
+            (1, _) => vec![url.into()],
+            (_, Some(server)) => on_server(server).into(),
+        }
+    }
+
+    fn keep(&mut self, url: &str) {
+        let kept = self.kept(url);
+        self.kept.extend(kept);
     }
 
     /// The branch that is checked out, empty for none. `None` when that is not clear.
@@ -901,7 +1091,8 @@ impl<'a> Check<'a> {
         Ok(is_there)
     }
 
-    /// The URLs from which `submodule update` clones: those in the config, and those that `init` copies there.
+    /// The URLs from which `submodule update` clones: those in the config, and those that `init` copies there, which it
+    /// does for none that has one.
     fn submodules(
         &mut self,
         found: &[(String, Value)],
@@ -912,12 +1103,18 @@ impl<'a> Check<'a> {
             // Git takes it as it is, also a relative one.
             self.cloned(file, value.path(file)?, false)?;
         }
+        let prefers_config = self.remotes.prefers_config && !self.is_careful;
         for work_tree in self.tops.clone() {
             let file = joined(&work_tree, MODULES);
             if let Some(content) = self.read(&file)? {
                 let values = config_values(&content).ok_or_else(|| refused(&file, None))?;
                 for value in values.iter().filter(|value| value.name == "submodule.url") {
-                    self.submodule(&file, value.path(&file)?, false)?;
+                    let name = &value.subsection;
+                    let is_unread =
+                        prefers_config && !name.is_empty() && has_known_url(found, name);
+                    if !is_unread {
+                        self.submodule(&file, value.path(&file)?, false)?;
+                    }
                 }
             } else if has_submodule {
                 // Then git reads that of the index or of `HEAD`.
@@ -958,6 +1155,9 @@ impl<'a> Check<'a> {
     /// part of `x`: when that is a link, for a part of what it leads to.
     fn cloned(&mut self, file: &str, url: &str, is_asked: bool) -> Result<(), GitError> {
         self.url(file, url, is_asked)?;
+        if is_asked {
+            self.keep(url);
+        }
         for form in self.forms(url) {
             let Some((host, _)) = form.split_once(':').filter(|(host, _)| is_host(host)) else {
                 continue;
@@ -980,6 +1180,9 @@ impl<'a> Check<'a> {
         for name in names {
             if !self.known.contains_key(*name) {
                 self.url(ARGUMENTS, name, is_asked)?;
+                if is_asked {
+                    self.keep(name);
+                }
             }
         }
         for url in modules {
@@ -1008,8 +1211,12 @@ impl<'a> Check<'a> {
     /// also tries `<path>/.git` and `<path>.git`. Outside the repository those are the user's own, and nothing looks
     /// at them.
     fn is_fine(&mut self, url: &str, error: &GitError) -> Result<bool, GitError> {
-        let is_near = |server| self.servers.contains(&server);
-        if url == "." || is_network(url) || server_of(url).is_some_and(is_near) {
+        let is_near = |server: &str| {
+            self.servers
+                .iter()
+                .any(|near| near.eq_ignore_ascii_case(server))
+        };
+        if url == "." || is_network(url) || written_server(url).is_some_and(is_near) {
             return Ok(true);
         }
         let Some(path) = path_on_drive(url).filter(|_| self.allows_paths) else {
@@ -1027,7 +1234,7 @@ impl<'a> Check<'a> {
     /// `text` as it is, and all that `insteadOf` may make of it.
     fn forms(&self, text: &str) -> Vec<String> {
         let rewrites = self.rewrites.iter();
-        let rewritten = rewrites.filter_map(|(base, replaced)| {
+        let rewritten = rewrites.filter_map(|(base, replaced, _)| {
             let rest = text.strip_prefix(&**replaced)?;
             Some(format!("{base}{rest}"))
         });
@@ -1340,25 +1547,29 @@ fn own_values<'a>(
     found.iter().filter(is_own).map(|(_, value)| value)
 }
 
+/// Whether git certainly reads a URL for the submodule `name` in the config.
+fn has_known_url(found: &[(String, Value)], name: &str) -> bool {
+    found.iter().any(|(_, value)| {
+        value.is_certain && value.name == "submodule.url" && value.subsection == name
+    })
+}
+
 /// `submodule update` clones each submodule that is active, and takes the URL from `.gitmodules` when the config has
 /// none.
 fn has_only_known_urls(found: &[(String, Value)]) -> Result<(), GitError> {
-    let has_url = |name: &str| {
-        found.iter().any(|(_, value)| {
-            value.is_certain && value.name == "submodule.url" && value.subsection == name
-        })
-    };
     let mut active = found
         .iter()
         .filter(|(_, value)| value.name == "submodule.active");
-    match active.find(|(_, value)| !value.has_subsection || !has_url(&value.subsection)) {
+    match active
+        .find(|(_, value)| !value.has_subsection || !has_known_url(found, &value.subsection))
+    {
         Some((file, _)) => Err(refused(file, None)),
         None => Ok(()),
     }
 }
 
 /// Whether `git submodule` puts `url` behind that of a remote.
-fn is_relative_url(url: &str) -> bool {
+pub(super) fn is_relative_url(url: &str) -> bool {
     ["./", "../", r".\", r"..\"]
         .iter()
         .any(|start| url.starts_with(start))
@@ -1429,8 +1640,13 @@ fn is_host(text: &str) -> bool {
     text.chars().all(is_known) && text.contains(|c: char| c.is_ascii_alphanumeric())
 }
 
-/// The server that `url` names with a path, when that is clear.
+/// The same in the one form of a name, to compare it.
 pub(super) fn server_of(url: &str) -> Option<String> {
+    written_server(url).map(str::to_ascii_lowercase)
+}
+
+/// The server that `url` names with a path, when that is clear.
+fn written_server(url: &str) -> Option<&str> {
     let path = url.strip_prefix("file:").unwrap_or(url);
     let is_separator = |c| is_separator(c, RULES);
     let mut names = path.split(is_separator);
@@ -1438,13 +1654,123 @@ pub(super) fn server_of(url: &str) -> Option<String> {
     let server = names.next().filter(|name| is_server && is_host(name))?;
     // Git reads escapes in a `file://`.
     let is_clear = !path.contains('%') && names.all(|name| name != "..");
-    is_clear.then(|| server.to_ascii_lowercase())
+    is_clear.then_some(server)
 }
 
 /// Whether `url` surely is a path, wherever it leads. `.` is the repository itself.
-fn is_path(url: &str) -> bool {
+pub(super) fn is_path(url: &str) -> bool {
     let is_absolute = url.starts_with(|c| is_separator(c, RULES));
     url != "." && (is_absolute || server_of(url).is_some() || names_no_server(url))
+}
+
+/// Whether it starts with a separator, so that the last two of `SETTINGS` would change it.
+fn has_root(url: &str) -> bool {
+    url.starts_with(|c| is_separator(c, RULES))
+}
+
+/// How each URL on `server` starts.
+pub(super) fn on_server(server: &str) -> [String; 2] {
+    [format!("//{server}/"), format!(r"\\{server}\")]
+}
+
+/// Whether `url` leads to no network, but maybe to a server.
+fn is_place(url: &str) -> bool {
+    is_path(url) || url.starts_with("file://")
+}
+
+/// How git-lfs writes the path `url` as a URL, for the key of an entry: it finds that by a pattern without spaces,
+/// before 3.8.1 it cuts the line at the first `=`, and it decodes both before it compares them. A relative one starts
+/// at `folder`. `None` when that is not clear, and for the root of a drive, so that git-lfs copies nothing.
+fn file_url(url: &str, folder: Option<&str>) -> Option<String> {
+    if url.contains(['\n', '\r', '\0']) {
+        return None;
+    }
+    if let Some(path) = url.strip_prefix("file://") {
+        // It takes that as it is.
+        let path = path.trim_end_matches('/');
+        let server = if path.starts_with('/') { "" } else { "//" };
+        let is_place = is_below_root(&format!("{server}{}", decoded(path)));
+        return is_place.then(|| format!("file://{}", encoded(path, "%")));
+    }
+    let path = if is_unc_or_device(url, RULES) {
+        url.into()
+    } else if has_root(url) {
+        // On the drive of the folder in which git runs.
+        let root = if cfg!(windows) {
+            paths::root(folder?, HOST).0
+        } else {
+            String::new()
+        };
+        is_below_root(url).then(|| format!("{root}{url}"))?
+    } else if is_absolute(url, RULES) {
+        url.into()
+    } else if url.contains(':') {
+        // From a folder of its own on that drive.
+        return None;
+    } else {
+        format!("{}/{url}", folder?)
+    };
+    let path = path.replace('\\', "/");
+    let start = if path.starts_with("//") { "//" } else { "/" };
+    // Nothing leads out of a share or a drive.
+    let fixed = match path.chars().next() {
+        _ if start == "//" => 2,
+        Some('/') => 0,
+        _ => 1,
+    };
+    let mut names: Vec<&str> = Vec::new();
+    for name in path.split('/') {
+        match name {
+            "?" | "??" => return None,
+            // The name of a device.
+            "." if start == "//" && names.is_empty() => return None,
+            "" | "." => {}
+            ".." => names.truncate(fixed.max(names.len().saturating_sub(1))),
+            name => names.push(name),
+        }
+    }
+    let path = format!("{start}{}", names.join("/"));
+    is_below_root(&path).then(|| format!("file://{}", encoded(&path, "")))
+}
+
+/// Whether the path, which starts with a separator, names more than a server or a drive.
+fn is_below_root(path: &str) -> bool {
+    let mut names = path
+        .split(|c| is_separator(c, RULES))
+        .filter(|name| !name.is_empty());
+    let is_root =
+        |name: &str| path.starts_with("//") || path.starts_with(r"\\") || name.ends_with(':');
+    names
+        .next()
+        .is_some_and(|first| !is_root(first) || names.next().is_some())
+}
+
+/// Without what ends the path of a URL or the key, and with nothing in it that a shell knows, but for `kept`.
+fn encoded(path: &str, kept: &str) -> String {
+    let mut all = String::new();
+    for byte in path.bytes() {
+        let c = char::from(byte);
+        if c.is_ascii_alphanumeric() || "-._~/:".contains(c) || kept.contains(c) {
+            all.push(c);
+        } else {
+            all.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    all
+}
+
+fn decoded(path: &str) -> String {
+    let mut all = Vec::new();
+    let mut rest = path.as_bytes();
+    while let [first, next @ ..] = rest {
+        let code = next.get(..2).and_then(|code| str::from_utf8(code).ok());
+        let code = code.and_then(|code| u8::from_str_radix(code, 16).ok());
+        (rest, _) = match code.filter(|_| *first == b'%') {
+            Some(byte) => (&next[2..], all.push(byte)),
+            None => (next, all.push(*first)),
+        };
+    }
+    String::from_utf8_lossy(&all).into_owned()
 }
 
 /// Whether `url` surely is a path that names no server: one on a drive, or a relative one. What starts with a separator

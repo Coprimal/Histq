@@ -543,13 +543,15 @@ public sealed partial class WipPanel : UserControl
             Draw();
     }
 
-    /// <summary>The cards from the status and the session's moves, the busy buttons, which cards show and the commit
-    /// box's count. In place: a list that did not change keeps its rows and scroll.</summary>
+    /// <summary>The cards from the status (with the reason in Unstaged when git was not asked for it) and the session's
+    /// moves, the busy buttons, which cards show and the commit box's count. In place: a list that did not change keeps
+    /// its rows and scroll.</summary>
     private void Draw()
     {
         (_conflictedFiles, _unstagedFiles, _stagedFiles) = Lists(_status, _session.Moves);
         _conflicted.Show(_conflictedFiles, OpenPath(staged: false));
         _unstaged.Show(_unstagedFiles, OpenPath(staged: false));
+        _unstaged.ShowFailure(_status?.Refusal?.StderrTail);
         _staged.Show(_stagedFiles, OpenPath(staged: true));
 
         bool conflicts = _conflictedFiles.Count > 0;
@@ -654,24 +656,40 @@ public sealed partial class WipPanel : UserControl
     private static Dictionary<string, long> Sizes(List<FileChange> files, string root, Func<bool> superseded)
     {
         var sizes = new Dictionary<string, long>(StringComparer.Ordinal);
-        var folders = new Dictionary<string, RepoPath.EntryKind>(PathFlavor.Host.KeyComparer);
-        foreach (FileChange file in files)
+        IEnumerable<string> paths = files
+            .Where(file => file.Kind != FileChangeKind.Deleted && !file.IsSubmodule && RepoPath.IsSafe(file.Path))
+            .Select(file => file.Path);
+        // The links of many paths in one look, but not of all: a newer read must not wait for them.
+        foreach (string[] some in paths.Chunk(200))
         {
             if (superseded())
                 break;
-            if (file.Kind == FileChangeKind.Deleted || file.IsSubmodule || !RepoPath.IsSafe(file.Path))
-                continue;
+            IReadOnlyList<bool> below;
             try
             {
-                if (RepoPath.IsBelowLink(root, file.Path, folders, leaf: true))
-                    continue;
-                var info = new FileInfo(Path.Join(root, file.Path));
-                if (info.Exists && !info.Attributes.HasFlag(FileAttributes.ReparsePoint))
-                    sizes[file.Path] = info.Length;
+                below = RepoPath.AreBelowLink(root, some, leaf: true);
             }
             catch (Exception)
             {
-                // One entry that cannot be read shows no size; the others still do.
+                continue; // No sizes for these.
+            }
+
+            foreach ((string path, bool isBelowLink) in some.Zip(below))
+            {
+                if (superseded())
+                    return sizes;
+                if (isBelowLink)
+                    continue;
+                try
+                {
+                    var info = new FileInfo(Path.Join(root, path));
+                    if (info.Exists && !info.Attributes.HasFlag(FileAttributes.ReparsePoint))
+                        sizes[path] = info.Length;
+                }
+                catch (Exception)
+                {
+                    // One entry that cannot be read shows no size; the others still do.
+                }
             }
         }
 
@@ -1009,6 +1027,17 @@ public sealed partial class WipPanel : UserControl
         private readonly TextBlock _count;
         private readonly Button _mode;
 
+        /// <summary>As the one of <see cref="FilesCard"/>.</summary>
+        private readonly TextBlock _failure = new()
+        {
+            FontSize = 13,
+            Opacity = 0.6,
+            Margin = new Thickness(6, 4, 6, 4),
+            TextWrapping = TextWrapping.Wrap,
+            IsTextSelectionEnabled = true,
+            Visibility = Visibility.Collapsed,
+        };
+
         public WipCard(string title, string glyph, string empty, bool tree, Func<string> root)
         {
             RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
@@ -1030,6 +1059,7 @@ public sealed partial class WipPanel : UserControl
             var body = new Grid { Padding = new Thickness(6, 0, 6, 6) };
             Grid.SetRow(body, 1);
             body.Children.Add(List);
+            body.Children.Add(_failure);
             Children.Add(body);
             _mode.Click += (_, _) =>
             {
@@ -1054,6 +1084,15 @@ public sealed partial class WipPanel : UserControl
             if (!string.Equals(_count.Text, count, StringComparison.Ordinal))
                 _count.Text = count;
             List.Update(files, open);
+        }
+
+        /// <summary>Why the files are not known, in place of the rows and the count; null when they are.</summary>
+        internal void ShowFailure(string? reason)
+        {
+            _failure.Text = reason is null ? "" : "Histq couldn't read the changes: " + DisplayText.Sanitize(reason);
+            SetShown(_failure, reason is not null);
+            SetShown(List, reason is null);
+            SetShown(_count, reason is null);
         }
 
         /// <summary>The title and the count at the text size now. UI thread.</summary>

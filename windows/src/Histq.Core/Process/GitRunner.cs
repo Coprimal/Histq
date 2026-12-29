@@ -46,13 +46,16 @@ public enum GitErrorKind
 
     /// <summary>An auto-stash could not be put back cleanly: the changes are kept in the stash <see cref="GitError.StashHash"/>.</summary>
     AutostashKept,
+
+    /// <summary>No git started: a file of the repository names a place that may be on another computer.</summary>
+    RefusedPlace,
 }
 
 /// <summary>
-/// Why a git command failed. Every kind but <see cref="GitErrorKind.Timeout"/>, <see cref="GitErrorKind.LaunchFailed"/>
-/// and <see cref="GitErrorKind.AutostashKept"/> carries the exit code and the last 8 KB of stderr. Every text it carries
-/// passes through <see cref="DisplayText.RedactUrlCredentials"/> once, here, so no reader ever sees a URL's userinfo.
-/// Equal when the kind, exit code and stderr tail are equal.
+/// Why a git command failed. Every kind but <see cref="GitErrorKind.Timeout"/>, <see cref="GitErrorKind.LaunchFailed"/>,
+/// <see cref="GitErrorKind.AutostashKept"/> and <see cref="GitErrorKind.RefusedPlace"/> carries the exit code and the
+/// last 8 KB of stderr. Every text it carries passes through <see cref="DisplayText.RedactUrlCredentials"/> once, here,
+/// so no reader ever sees a URL's userinfo. Equal when the kind, exit code and stderr tail are equal.
 /// </summary>
 public sealed class GitError : Exception, IEquatable<GitError>
 {
@@ -72,7 +75,8 @@ public sealed class GitError : Exception, IEquatable<GitError>
     public int? ExitCode { get; }
 
     /// <summary>The stderr tail; for <see cref="GitErrorKind.LaunchFailed"/> the launch error, for
-    /// <see cref="GitErrorKind.AutostashKept"/> a sentence naming the stash.</summary>
+    /// <see cref="GitErrorKind.AutostashKept"/> a sentence naming the stash, for
+    /// <see cref="GitErrorKind.RefusedPlace"/> one naming the file and the place.</summary>
     public string StderrTail => Kind switch
     {
         GitErrorKind.Timeout => "",
@@ -106,6 +110,22 @@ public sealed class GitError : Exception, IEquatable<GitError>
 
     public static GitError AutostashKept(string hash) =>
         new(GitErrorKind.AutostashKept, null, hash, $"Changes kept in stash {hash[..Math.Min(7, hash.Length)]}.");
+
+    /// <param name="file">The file that names <paramref name="place"/>, the name of a variable, or <c>arguments</c> for a
+    /// remote of the command.</param>
+    /// <param name="place">Null when it cannot be told.</param>
+    public static GitError RefusedPlace(string file, string? place)
+    {
+        // Both can come from a file of the repository.
+        var (from, to) = (DisplayText.Sanitize(file), place is null ? null : DisplayText.Sanitize(place));
+        var shown = DisplayText.RedactUrlCredentials((from, to) switch
+        {
+            ("arguments", _) => "The remote may be a folder on another computer. Git was not started.",
+            (_, null) => $"{from} may name a place on another computer. Git was not started.",
+            _ => $"{from} names a place that may be on another computer ({to}). Git was not started.",
+        });
+        return new(GitErrorKind.RefusedPlace, null, shown, shown);
+    }
 
     private static GitError WithExit(GitErrorKind kind, int exit, string stderrTail, bool stderrCut = false) =>
         new(kind, exit, DisplayText.RedactUrlCredentials(stderrTail, stderrCut), $"git exited with code {exit}.");
@@ -158,6 +178,8 @@ public sealed class GitError : Exception, IEquatable<GitError>
                 return WithExit(KindOf(fields?.Class), fields?.ExitCode ?? -1, fields?.StderrTail ?? "");
             case "stdout_too_large":
                 return Other(fields?.ExitCode ?? -1, $"git wrote more than {fields?.Limit} bytes.");
+            case "refused_place":
+                return RefusedPlace(fields?.File ?? "a file", fields?.Place);
             default:
                 var reason = fields?.Message ?? (fields?.Field is { } field ? $"{field} is not valid" : error.Kind);
                 return LaunchFailed($"The program could not be run: {reason}.");
@@ -167,7 +189,8 @@ public sealed class GitError : Exception, IEquatable<GitError>
     private sealed record ErrorMessage(ErrorFields? Fields);
 
     private sealed record ErrorFields(
-        string? Class, int? ExitCode, string? StderrTail, long? Limit, string? Message, string? Field);
+        string? Class, int? ExitCode, string? StderrTail, long? Limit, string? Message, string? Field, string? File,
+        string? Place);
 
     public bool Equals(GitError? other) =>
         other is not null && Kind == other.Kind && ExitCode == other.ExitCode
@@ -216,6 +239,39 @@ public sealed class GitRunner
     /// <summary>The queue of <see cref="MutateAsync{T}"/>. Many runners never write, so the first write makes it.</summary>
     private CoreHandle? _lane;
 
+    /// <summary>What the core's guard goes by: it checks a repository before each git, and by other rules than those of
+    /// Windows it lets everything through.</summary>
+    private readonly PathFlavor _rules;
+
+    /// <summary>The git's version for the guard; null counts as an old one, which makes some commands slower.</summary>
+    private readonly GitVersion? _version;
+
+    private readonly Lock _guardLock = new();
+
+    /// <summary>The guard, made with the first command or <see cref="Watch"/>. Under <see cref="_guardLock"/>.</summary>
+    private CoreHandle? _guard;
+
+    /// <summary>A second one for commands in <see cref="_realRoot"/>: each knows its worktree by one name only. Under
+    /// <see cref="_guardLock"/>.</summary>
+    private CoreHandle? _realGuard;
+
+    private string? _realRoot;
+
+    /// <summary>What <see cref="Changed"/> told since the last command; null when anything may have changed. Under
+    /// <see cref="_guardLock"/>.</summary>
+    private HashSet<string>? _changed = new(StringComparer.Ordinal);
+
+    /// <summary>For the git that <see cref="GitExecutable"/> found, whose version makes the guard's checks quicker. For
+    /// another git make another runner.</summary>
+    /// <param name="onStarted">As for <see cref="GitRunner(string, Action{Process}?)"/>.</param>
+    /// <param name="rules">The path rules of the guard: the host's, but a test can ask for those of Windows.</param>
+    public GitRunner(GitExecutable git, Action<Process>? onStarted = null, PathFlavor? rules = null)
+        : this(git.ExecutablePath, onStarted)
+    {
+        _version = git.Version;
+        _rules = rules ?? PathFlavor.Host;
+    }
+
     /// <param name="executable">The absolute path of git (<see cref="GitExecutable.ExecutablePath"/>).</param>
     /// <param name="onStarted">Called with each git process right after it starts (the App attaches it to its job
     /// object, so git dies with Histq), on a thread of the core and not for one that has already exited. The process was
@@ -226,6 +282,7 @@ public sealed class GitRunner
     {
         Executable = executable;
         _onStarted = onStarted;
+        _rules = PathFlavor.Host;
     }
 
     public string Executable { get; }
@@ -379,6 +436,92 @@ public sealed class GitRunner
         return entered;
     }
 
+    /// <summary>A watcher now reports with <see cref="Changed"/> all that changes in the worktree
+    /// <paramref name="root"/>, so the guard looks only there; null when it stopped, and then each command goes through
+    /// the whole worktree. The root as the folders of the commands name it, and as <paramref name="realRoot"/> its real
+    /// path, which the folders of others name.</summary>
+    internal void Watch(string? root, string? realRoot = null)
+    {
+        lock (_guardLock)
+        {
+            // Nothing is watched before the first call.
+            if (root is null && _guard is null)
+            {
+                return;
+            }
+
+            static string? Text(string? path) => path is not null && RepoPath.IsText(path) ? path : null;
+            Tell(_guard ??= NewGuard(), "guard.watch", "root", Text(root));
+            _realRoot = realRoot is null || PathFlavor.Host.KeysEqual(realRoot, root!) ? null : realRoot;
+            if (_realRoot is not null)
+            {
+                _realGuard ??= NewGuard();
+            }
+
+            Tell(_realGuard, "guard.watch", "root", Text(_realRoot));
+            _changed = new(StringComparer.Ordinal);
+        }
+    }
+
+    /// <summary>The watcher saw a change at <paramref name="path"/>, relative to the watched worktree with <c>/</c>; null
+    /// when anything may have changed. The guard is told right before the next command.</summary>
+    internal void Changed(string? path)
+    {
+        lock (_guardLock)
+        {
+            // JSON cannot hold half a character.
+            if (path is null || !RepoPath.IsText(path) || _changed?.Count >= RepoWatcher.MaxPaths)
+            {
+                _changed = null;
+            }
+
+            _changed?.Add(path!);
+        }
+    }
+
+    /// <summary>The number of the guard for a command in <paramref name="cwd"/>, once the guard knows what changed. This
+    /// runner keeps it.</summary>
+    private ulong Guard(string cwd)
+    {
+        lock (_guardLock)
+        {
+            if (_changed is not { Count: 0 })
+            {
+                Tell(_guard, "guard.changed", "paths", _changed);
+                Tell(_realGuard, "guard.changed", "paths", _changed);
+                _changed = new(StringComparer.Ordinal);
+            }
+
+            var isReal = _realRoot is { } root
+                && PathFlavor.Host.Relative(root, cwd)?.Split('/')[0] is { } way && way != "..";
+            return (isReal ? _realGuard! : _guard ??= NewGuard()).Id;
+        }
+    }
+
+    /// <summary>Nothing to tell to one that is not made yet: it knows nothing. Under <see cref="_guardLock"/>.</summary>
+    private static void Tell(CoreHandle? guard, string name, string key, object? value)
+    {
+        if (guard is not null)
+        {
+            // A dictionary, because a null must be sent.
+            NativeCore.Call(
+                CoreMessage.Request(name, new Dictionary<string, object?> { ["guard"] = guard.Id, [key] = value }),
+                static _ => true);
+        }
+    }
+
+    private CoreHandle NewGuard() => NativeCore.Call(
+        CoreMessage.Request(
+            "guard.new",
+            new
+            {
+                rules = RepoPath.Rules(_rules),
+                git = _version is { } version ? new[] { version.Major, version.Minor, version.Patch } : null,
+            }),
+        reply => new CoreHandle(reply.Decode<MadeGuard>().Guard));
+
+    private sealed record MadeGuard(ulong Guard);
+
     private sealed record NewLane(ulong Lane);
 
     private sealed record Entered(ulong Ticket, bool Ready);
@@ -388,7 +531,7 @@ public sealed class GitRunner
     {
         RequireLaunchable(git.Program, git.Env);
         OnCommand?.Invoke(git.Args, git.Env);
-        return CoreMessage.Request(name, git, stdin);
+        return CoreMessage.Request(name, git with { Guard = Guard(git.Cwd) }, stdin);
     }
 
     /// <summary>The <c>GIT</c> of an op of the log or a reader, which makes the arguments of its git commands itself,
@@ -401,6 +544,7 @@ public sealed class GitRunner
         {
             ReportStart = _onStarted is not null,
             ReportFinish = isObserved,
+            Guard = Guard(cwd),
         };
     }
 
@@ -437,6 +581,7 @@ public sealed class GitRunner
         string Program, IReadOnlyList<string> Args, string Cwd, IReadOnlyDictionary<string, string> Env)
     {
         public string StopMode => "kill_tree";
+        public ulong? Guard { get; init; }
         public int[]? Stdin { get; init; }
         public long? TimeoutMs { get; init; }
         public IReadOnlyCollection<int>? AllowedExitCodes { get; init; }

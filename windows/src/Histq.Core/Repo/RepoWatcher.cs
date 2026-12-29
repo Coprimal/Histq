@@ -26,14 +26,19 @@ public enum RefreshScope
 public sealed record RepoDirectories
 {
     /// <summary>Internal: every instance comes from <see cref="Parse"/> (or a test), so none skips its UNC guard.</summary>
-    internal RepoDirectories(string worktree, string gitDir, string commonDir)
+    internal RepoDirectories(string worktree, string gitDir, string commonDir, string? opened = null)
     {
         Worktree = worktree;
         GitDir = gitDir;
         CommonDir = commonDir;
+        Opened = opened ?? worktree;
     }
 
     public string Worktree { get; }
+
+    /// <summary><see cref="Worktree"/> as the folder that was opened names it: through the same links and on the same
+    /// drive.</summary>
+    public string Opened { get; }
 
     public string GitDir { get; }
 
@@ -43,15 +48,16 @@ public sealed record RepoDirectories
     /// Resolves the folders of the repo at <paramref name="cwd"/>, each as its real path (every link resolved, as the
     /// file system reports changes). <paramref name="env"/> is the read environment for <paramref name="cwd"/>. Throws
     /// <see cref="GitError"/> when <paramref name="cwd"/> is not in a worktree (a plain folder, a bare repo) or a folder
-    /// is a network (UNC) or device path (see <see cref="Parse"/>).
+    /// is a network (UNC) or device path that is not on the drive of <paramref name="cwd"/> (see <see cref="Parse"/>).
     /// </summary>
     public static async Task<RepoDirectories> ResolveAsync(
         GitRunner runner, string cwd, IReadOnlyDictionary<string, string> env, CancellationToken ct = default)
     {
         var result = await runner.RunAsync(
-            ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir", "--git-common-dir"], cwd, env,
+            ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir", "--git-common-dir", "--show-prefix"],
+            cwd, env,
             timeout: TimeSpan.FromSeconds(10), ct: ct).ConfigureAwait(false);
-        return Parse(result.Text, result.ExitCode, PathFlavor.Host, WorkspaceDisk.Host.RealPath);
+        return Parse(result.Text, result.ExitCode, PathFlavor.Host, WorkspaceDisk.Host.RealPath, cwd, WorkspaceDisk.HostIsLocalRoot);
     }
 
     /// <summary>
@@ -60,16 +66,29 @@ public sealed record RepoDirectories
     /// <c>commondir</c> file can name a network share, and watching or probing a share sends the user's credentials
     /// to its host. So a UNC or device path (<paramref name="flavor"/>'s rules) throws <see cref="GitError"/>, checked
     /// before any file system call and again on the real path (a link can lead to a share); so does a folder whose real
-    /// path cannot be had.
+    /// path cannot be had. But on a drive connected to a share git prints the share behind it: when
+    /// <paramref name="cwd"/> is on a drive that <paramref name="isLocalRoot"/> says is not local, what is on the share
+    /// of the worktree is taken as on that drive, which the user connected.
     /// </summary>
     internal static RepoDirectories Parse(
-        string output, int exitCode, PathFlavor flavor, Func<string, string?> realPath)
+        string output, int exitCode, PathFlavor flavor, Func<string, string?> realPath, string? cwd = null,
+        Func<string, bool>? isLocalRoot = null)
     {
         GitError Refused() => GitError.Other(exitCode, "unexpected rev-parse output");
         var lines = output.Split('\n');
         if (lines.Length < 3)
         {
             throw Refused();
+        }
+
+        var opened = cwd is null || lines.Length < 4 ? null : TopOf(cwd, lines[3], flavor);
+        // Without a link on the way, a folder of the same name elsewhere is what the drive stands for.
+        var hasNoLink = opened is not null
+            && realPath(cwd!) is { } realCwd && flavor.KeysEqual(realCwd, flavor.Standardized(cwd!));
+        if (hasNoLink && flavor.IsUncOrDevice(lines[0])
+            && isLocalRoot?.Invoke(flavor.RootAndParts(opened!).Root) == false)
+        {
+            lines = OnDrive(lines, opened!, flavor);
         }
 
         var folders = new string[3];
@@ -90,7 +109,60 @@ public sealed record RepoDirectories
             folders[i] = real;
         }
 
-        return new RepoDirectories(folders[0], folders[1], folders[2]);
+        // Certainly the same folder: by its real path, or on a drive that stands for a folder.
+        var isSame = opened is not null
+            && ((realPath(opened) is { } realOpened && flavor.KeysEqual(realOpened, folders[0]))
+                || (hasNoLink && !flavor.KeysEqual(flavor.RootAndParts(opened).Root, flavor.RootAndParts(folders[0]).Root)
+                    && FolderAbove(folders[0], opened, flavor) is not null));
+        return new RepoDirectories(folders[0], folders[1], folders[2], isSame ? opened : null);
+    }
+
+    /// <summary><paramref name="cwd"/> without <paramref name="prefix"/>, its way from the top of the worktree
+    /// (<c>sub/</c>); null when it does not end with it (a link on the way), or is not on a drive.</summary>
+    private static string? TopOf(string cwd, string prefix, PathFlavor flavor)
+    {
+        if (!flavor.IsAbsolute(cwd) || flavor.IsUncOrDevice(cwd))
+        {
+            return null;
+        }
+
+        var (root, parts) = flavor.RootAndParts(cwd);
+        var top = parts.Count - flavor.RootAndParts(prefix).Parts.Count;
+        if (top < 0)
+        {
+            return null;
+        }
+
+        var opened = flavor.Resolve(root, string.Join('/', parts.Take(top)));
+        return flavor.KeysEqual(flavor.Resolve(opened, prefix), flavor.Standardized(cwd)) ? opened : null;
+    }
+
+    /// <summary>The folder that the root of <paramref name="onDrive"/>'s drive stands for, when that is
+    /// <paramref name="path"/> elsewhere; null when their last parts differ.</summary>
+    private static string? FolderAbove(string path, string onDrive, PathFlavor flavor)
+    {
+        var (root, parts) = flavor.RootAndParts(path);
+        var way = flavor.RootAndParts(onDrive).Parts;
+        var above = parts.Count - way.Count;
+        return above >= 0 && parts.Skip(above).SequenceEqual(way, flavor.KeyComparer)
+            ? flavor.Resolve(root, string.Join('/', parts.Take(above)))
+            : null;
+    }
+
+    /// <summary><paramref name="printed"/>, the worktree first, with each path on the share of the worktree
+    /// <paramref name="opened"/> on that one's drive.</summary>
+    private static string[] OnDrive(string[] printed, string opened, PathFlavor flavor)
+    {
+        if (FolderAbove(printed[0], opened, flavor) is not { } share)
+        {
+            return printed;
+        }
+
+        var drive = flavor.RootAndParts(opened).Root;
+        return [.. printed.Select(path =>
+            flavor.IsUncOrDevice(path) && flavor.Relative(share, path) is { } way && way.Split('/')[0] != ".."
+                ? flavor.Resolve(drive, way)
+                : path)];
     }
 }
 
@@ -104,7 +176,13 @@ public sealed record RepoDirectories
 /// </summary>
 /// <param name="ownStateDir">Histq's own state folder (its logs), whose changes never count: a repo that contains it
 /// (a dotfiles repo in the home folder, a QA run on the Histq checkout) must not refresh on them.</param>
-public sealed class RepoWatcher(string? ownStateDir = null) : IDisposable
+/// <param name="runner">Its guard is told every change in the worktree at once, also those that need no refresh.
+/// Only with the worktree on a local drive: a server may leave out changes without an error, and then each command looks
+/// at the whole worktree.</param>
+/// <param name="isLocalRoot">Whether the root of a drive is that of a local one (null:
+/// <see cref="WorkspaceDisk.HostIsLocalRoot"/>).</param>
+public sealed class RepoWatcher(
+    string? ownStateDir = null, GitRunner? runner = null, Func<string, bool>? isLocalRoot = null) : IDisposable
 {
     /// <summary>The quiet time after the last change before the refresh runs.</summary>
     public static readonly TimeSpan DebounceInterval = TimeSpan.FromMilliseconds(250);
@@ -201,6 +279,11 @@ public sealed class RepoWatcher(string? ownStateDir = null) : IDisposable
             {
                 StartWatchers(roots);
                 WatchRoot(directories.Worktree);
+                if ((isLocalRoot ?? WorkspaceDisk.HostIsLocalRoot)(PathFlavor.Host.RootAndParts(directories.Worktree).Root))
+                {
+                    runner?.Watch(directories.Opened, directories.Worktree);
+                }
+
                 return;
             }
             catch (Exception caught)
@@ -258,7 +341,7 @@ public sealed class RepoWatcher(string? ownStateDir = null) : IDisposable
                 Received(e.FullPath);
             };
             // Changes were dropped (the buffer overflowed) or the folder went away: reload everything.
-            watcher.Error += (_, _) => Received(null);
+            watcher.Error += (_, e) => Failed(e.GetException());
             _watchers.Add(watcher);
             watcher.EnableRaisingEvents = true;
         }
@@ -341,6 +424,12 @@ public sealed class RepoWatcher(string? ownStateDir = null) : IDisposable
             _stopped = true;
             _onChange = null;
             _onGone = null;
+            if (_directories is not null)
+            {
+                // Before the watchers stop.
+                runner?.Watch(null);
+            }
+
             watchers = [.. _watchers];
             _watchers.Clear();
             debounce = _debounce;
@@ -415,6 +504,7 @@ public sealed class RepoWatcher(string? ownStateDir = null) : IDisposable
     /// </summary>
     private void Received(string? path)
     {
+        TellGuard(path);
         // Read outside the lock (a file system call); only needed just after an own change.
         var changed = path is not null && Volatile.Read(ref _exactTimes) && Volatile.Read(ref _ownChangeEnd) != 0
             && Environment.TickCount64 - Volatile.Read(ref _ownChangeEndTick) <= (long)OwnChangeGrace.TotalMilliseconds
@@ -468,6 +558,37 @@ public sealed class RepoWatcher(string? ownStateDir = null) : IDisposable
 
             _lastChange = Environment.TickCount64;
             _debounce.Change(DebounceInterval, Timeout.InfiniteTimeSpan);
+        }
+    }
+
+    /// <summary>A watcher dropped changes, or it stopped for good after any other error.</summary>
+    internal void Failed(Exception error)
+    {
+        if (error is not InternalBufferOverflowException)
+        {
+            runner?.Watch(null);
+        }
+
+        Received(null);
+    }
+
+    /// <summary>A change at <paramref name="path"/> (null: anywhere). What is outside the worktree, such as the git dir
+    /// of a linked one, the guard looks at before every git, and in <c>.git</c> git writes all the time.</summary>
+    private void TellGuard(string? path)
+    {
+        if (runner is null || Volatile.Read(ref _directories) is not { } directories)
+        {
+            return;
+        }
+
+        if (path is null)
+        {
+            runner.Changed(null);
+        }
+        else if (RelativePath(path, directories.Worktree) is { Length: > 0 } relative
+            && !relative.StartsWith(".git/", StringComparison.Ordinal))
+        {
+            runner.Changed(relative);
         }
     }
 
@@ -608,12 +729,14 @@ public sealed class RepoWatcher(string? ownStateDir = null) : IDisposable
         }
     }
 
-    /// <summary>Whether the volume of <paramref name="root"/> keeps exact change times from this clock.</summary>
+    /// <summary>Whether the volume of <paramref name="root"/> keeps exact change times from this clock (a connected
+    /// drive has the server's).</summary>
     private static bool HasExactTimes(string root)
     {
         try
         {
-            return new DriveInfo(root).DriveFormat is var format
+            var drive = new DriveInfo(root);
+            return drive.DriveType != DriveType.Network && drive.DriveFormat is var format
                 && (format.Equals("NTFS", StringComparison.OrdinalIgnoreCase)
                     || format.Equals("ReFS", StringComparison.OrdinalIgnoreCase)
                     || format.Equals("apfs", StringComparison.OrdinalIgnoreCase));

@@ -11919,14 +11919,14 @@ namespace Histq.App
         }
 
         /// <summary>The probe's git: the tab's runner and base environment in its worktree, and its <c>origin</c>'s bare
-        /// repository (<c>--git-dir</c>). Each call resumes off the UI thread's context only inside.</summary>
+        /// repository. Each call resumes off the UI thread's context only inside.</summary>
         internal sealed record SyncGit(GitRunner Runner, IReadOnlyDictionary<string, string> Env, string Root)
         {
             public async Task<string> TextAsync(params string[] args) =>
                 (await Runner.RunAsync(args, Root, Env, timeout: GitLimit).ConfigureAwait(false)).Text;
 
             public async Task<string> BareTextAsync(string bare, params string[] args) =>
-                (await Runner.RunAsync(["--git-dir=" + bare, .. args], bare, Env, timeout: GitLimit)
+                (await Runner.RunAsync(args, bare, Env, timeout: GitLimit)
                     .ConfigureAwait(false)).Text;
 
             /// <summary>The commit <paramref name="reference"/> names; null when it names none.</summary>
@@ -11998,7 +11998,7 @@ namespace Histq.App
             /// (false when it lacks either).</summary>
             public async Task<bool> BareIsAncestorAsync(string bare, string ancestor, string commit) =>
                 (await Runner.RunAsync(
-                    ["--git-dir=" + bare, "merge-base", "--is-ancestor", ancestor, commit], bare, Env,
+                    ["merge-base", "--is-ancestor", ancestor, commit], bare, Env,
                     timeout: GitLimit, allowedExitCodes: [0, 1, 128]).ConfigureAwait(false)).ExitCode == 0;
         }
 

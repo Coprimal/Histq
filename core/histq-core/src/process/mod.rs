@@ -27,7 +27,7 @@ use std::thread::{self, JoinHandle, Scope, ScopedJoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::base::redact;
-use crate::git_env::guard::Guard;
+use crate::git_env::guard::{Guard, add_config};
 
 #[cfg(unix)]
 #[path = "unix.rs"]
@@ -224,7 +224,7 @@ pub struct GitCommand {
     /// Git is stopped once it wrote more than this to stdout, and the command fails.
     pub max_stdout_bytes: Option<usize>,
     pub stop_mode: StopMode,
-    /// Checks the repository of `cwd` and those nested in it, right before git starts.
+    /// Checks the repository of `cwd` and those nested in it, right before git starts, and adds config to `env`.
     pub guard: Option<Arc<Guard>>,
     /// Called on the running thread once git has started, before its stdin is written and its output read. The pid
     /// stays git's until the hook returns, also when git has already exited.
@@ -282,7 +282,8 @@ impl GitCommand {
             return Err(GitError::Cancelled);
         }
         if let Some(guard) = &self.guard {
-            guard.check(&self.cwd, &self.args, &self.env, cancel)?;
+            let settings = guard.settings(&self.cwd, &self.args, &self.env, cancel)?;
+            add_config(&mut self.env, &settings);
         }
         let launched = Instant::now();
         let launch_failed = |error: io::Error| GitError::LaunchFailed(error.to_string());

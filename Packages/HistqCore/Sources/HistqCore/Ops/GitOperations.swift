@@ -1346,8 +1346,10 @@ public struct GitOperations: Sendable {
             if head.text.trimmingCharacters(in: .whitespacesAndNewlines) == "refs/heads/\(branch)" {
                 try await ops.exec(["merge", "--ff-only", "--end-of-options", source])
             } else {
+                // Nothing for a submodule comes from here.
                 try await ops.exec(
-                    ["fetch", "--no-write-fetch-head", "--end-of-options", ".", "\(source):refs/heads/\(branch)"])
+                    ["fetch", "--no-write-fetch-head", "--no-recurse-submodules", "--end-of-options", ".",
+                     "\(source):refs/heads/\(branch)"])
             }
         }
     }

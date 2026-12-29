@@ -47,7 +47,7 @@ public sealed class SubmoduleTests
 
     /// <summary>The operations on <paramref name="repo"/> with <see cref="Fixtures.FileProtocolEnvironment"/>.</summary>
     private static GitOperations FileOps(Sandbox sandbox, string repo, UndoJournal? journal = null) =>
-        new(sandbox.Runner, repo, Fixtures.FileProtocolEnvironment(sandbox.Base), journal);
+        new(sandbox.Unguarded, repo, Fixtures.FileProtocolEnvironment(sandbox.Base), journal);
 
     /// <summary>A runner whose git cannot start: any git call throws.</summary>
     private static GitRunner NoGit(Sandbox sandbox) => new(Path.Combine(sandbox.Root, "nonexistent", "git"));
@@ -518,7 +518,7 @@ public sealed class SubmoduleTests
         await sandbox.GitAsync(["clone", "-q", parent, clone], sandbox.Root);
 
         var failure = await Assert.ThrowsAsync<SubmoduleUpdateFailure>(() => GitOperations.CloneSubmodulesAsync(
-            clone, sandbox.Runner, NetworkTokenTests.TokenProfile, box.Base, NetworkTokenTests.Credentials, _ => { },
+            clone, sandbox.Unguarded, NetworkTokenTests.TokenProfile, box.Base, NetworkTokenTests.Credentials, _ => { },
             Token));
         Assert.Equal(
             ["byext", "byfile", "bypath", "relative"], failure.Failures.Select(entry => entry.Path).Order(StringComparer.Ordinal));
@@ -1419,7 +1419,7 @@ public sealed class SubmoduleTests
 
     /// <summary>A runner that records the arguments of every git process it starts in <paramref name="started"/>.</summary>
     private static GitRunner Recording(Sandbox sandbox, List<string[]> started) =>
-        new(sandbox.Runner.Executable)
+        new(new GitExecutable(sandbox.Runner.Executable, GitExecutable.MinimumVersion), rules: PathFlavor.Posix)
         {
             OnCommand = (args, _) =>
             {

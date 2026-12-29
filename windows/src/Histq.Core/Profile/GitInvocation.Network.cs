@@ -373,7 +373,8 @@ public static partial class GitInvocation
     /// environment), so no other hook runs. The caller deletes the folder after the push.
     /// <para>
     /// The repo's hook never sees a token: it runs with the same arguments and input, and with <paramref name="env"/>
-    /// again, as in a push without the tokens. Only git-lfs's generated stub (<see cref="IsLfsPrePushStub"/>, in a repo
+    /// again, as in a push without the tokens. Only <c>GIT_CONFIG_PARAMETERS</c> stays as the push has it, with what the
+    /// guard adds for every git (never a token). Only git-lfs's generated stub (<see cref="IsLfsPrePushStub"/>, in a repo
     /// whose own config names no program git-lfs would run) gets them, for git-lfs's upload: the hook then runs the
     /// stub's two commands itself. <paramref name="credentials"/> is the set the push runs with.
     /// </para>

@@ -701,7 +701,7 @@ public sealed partial class GitOperations
                         null, SubmoduleReader.OwnRepository(@base, folder), Runner, folder).ConfigureAwait(false);
                     status = await StatusReader.ReadAsync(Runner, folder, readEnv).ConfigureAwait(false);
                 }
-                catch (GitError error) when (error.Kind != GitErrorKind.Timeout)
+                catch (GitError error) when (error.Kind is not (GitErrorKind.Timeout or GitErrorKind.RefusedPlace))
                 {
                     // A `.git` git cannot read (as SubmoduleReader lists it): not checked out.
                     continue;
@@ -783,8 +783,6 @@ public sealed partial class GitOperations
             : RepoPath.Lstat(modules) == RepoPath.EntryKind.Directory ? modules
             : null;
         string[] checkout = ["--literal-pathspecs", "submodule", "update", "--checkout"];
-        // As `git submodule update`: a submodule's URL is not the user's own choice.
-        var notFromUser = new Dictionary<string, string> { ["GIT_PROTOCOL_FROM_USER"] = "0" };
         if (repo is null)
         {
             // Not cloned yet: the clone is the network step, so `submodule update` itself runs in the gated
@@ -797,7 +795,7 @@ public sealed partial class GitOperations
                 ? null
                 : TokenEnvironment(new GitInvocation.NetworkKind.Fetch(), Credential!, matched);
             await WithheldExecAsync(decision, () => ExecAsync([.. checkout, "--", target.Path], network: true,
-                extraEnv: notFromUser, environment: cloneEnv)).ConfigureAwait(false);
+                extraEnv: NotFromUser, environment: cloneEnv)).ConfigureAwait(false);
             return;
         }
 
@@ -813,7 +811,7 @@ public sealed partial class GitOperations
                 : TokenEnvironment(new GitInvocation.NetworkKind.Fetch(), sub.Credential!, matched);
             await WithheldExecAsync(decision, async () =>
             {
-                await sub.ExecAsync(["fetch", "--no-recurse-submodules"], network: true, extraEnv: notFromUser,
+                await sub.ExecAsync(["fetch", "--no-recurse-submodules"], network: true, extraEnv: NotFromUser,
                     environment: fetchEnv).ConfigureAwait(false);
                 if (!await sub.HasCommitAsync(target.Commit).ConfigureAwait(false))
                 {
@@ -822,7 +820,7 @@ public sealed partial class GitOperations
                     var remote = remotes.Count == 1 ? remotes[0] : "origin";
                     await sub.ExecAsync(
                         ["fetch", "--no-recurse-submodules", "--end-of-options", remote, target.Commit], network: true,
-                        extraEnv: notFromUser, environment: fetchEnv).ConfigureAwait(false);
+                        extraEnv: NotFromUser, environment: fetchEnv).ConfigureAwait(false);
                 }
 
                 return true;

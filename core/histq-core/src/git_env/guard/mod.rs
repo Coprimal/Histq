@@ -38,6 +38,16 @@
 //! nothing nested, but for the promisors. A `push` that recurses takes them from the commits that it sends, so there
 //! every remote of every nested repository counts.
 //!
+//! SETTINGS. What only comes while git runs cannot be checked, so each git that passes gets the config in `SETTINGS`,
+//! which keeps git-lfs from every path that a `.lfsconfig` names. The last two also change what git itself takes for a
+//! URL. So each such URL to which the user goes gets an entry that keeps it, or all on its server, as it is, and one
+//! that the guard does not know of leads nowhere. When the remote that git-lfs takes is a path, it may copy from there,
+//! and from no other (see `OwnRemote`). That needs a git that may use files, and that the user asked for it or that it
+//! asks no remote, because the repository's config names the remote. Then its programs may run too. But git-lfs also
+//! starts where they do not: in a clone, and in a push with a token. Left open is a relative path in a `.lfsconfig` to
+//! a link in the worktree that leads to a server. Git only makes such a link with `core.symlinks`, which Git for
+//! Windows leaves off.
+//!
 //! WHAT GIT MAY NOT READ ALLOWS NOTHING. All that a config says is judged, but only what git reads for certain makes a
 //! remote known, the default one, or the base of a relative URL: the config of the repository with each plain
 //! `include.path`, and its `config.worktree` when that config turns it on. With anything about remotes, branches or
@@ -62,10 +72,10 @@ mod repository;
 use std::ffi::OsString;
 use std::path::Path;
 
-use self::commands::{Command, Contact, Remotes};
+use self::commands::{Command, Contact, LfsRemote, Remotes};
 use self::index::Passed;
 use self::nested::{Nested, Work};
-use self::repository::{ARGUMENTS, Check, INDEX};
+use self::repository::{ARGUMENTS, Check, INDEX, OwnRemote, on_server};
 pub(crate) use self::repository::{joined, trimmed};
 use super::cache::{is_variable, variable};
 use crate::base::paths::{self, PathRules};
@@ -99,11 +109,39 @@ const OBEYS_NO_LAZY_FETCH: GitVersion = GitVersion {
     minor: 45,
     patch: 1,
 };
+/// What keeps git from a path that only comes after the check. Git copies each path in a list of bundles, which stands
+/// at the URL in `fetch.bundleURI` or comes from the server. And the `.lfsconfig` of any commit can name one for
+/// git-lfs. With the next entry git-lfs copies nothing from a `file://` URL, because nobody has that program. It looks
+/// at any other path before it takes a program, but first it applies `insteadOf`: then it asks this computer, where
+/// nothing answers at that port. Each has a key of its own, because git-lfs keeps no order of two values.
+const SETTINGS: [(&str, &str); 5] = [
+    ("fetch.bundleURI", ""),
+    ("transfer.bundleURI", "false"),
+    (
+        "lfs.customtransfer.lfs-standalone-file.path",
+        "histq-refused",
+    ),
+    ("url.https://localhost:1/slash/.insteadOf", "/"),
+    ("url.https://localhost:1/backslash/.insteadOf", r"\"),
+];
+/// How many of them stay for a git that must take each URL as it is written.
+const WITHOUT_REWRITES: usize = 3;
+/// Those of a `commit` that only cleans: a verbose one with nothing to commit shows a diff, and writes files for that.
+const OF_COMMIT: [(&str, &str); 4] = [
+    SETTINGS[0],
+    SETTINGS[1],
+    SETTINGS[2],
+    ("commit.verbose", "false"),
+];
+/// Where git takes the config of a `-c`.
+const PARAMETERS: &str = "GIT_CONFIG_PARAMETERS";
 /// Of a git that asks no remote.
 const NONE: Remotes = Remotes {
     contact: Contact::Nobody,
     is_asked: false,
     updates: None,
+    prefers_config: false,
+    pushes: false,
 };
 
 /// Checks the repository of a folder before a git starts there, and those nested in it.
@@ -136,8 +174,19 @@ impl Guard {
         env: &[(OsString, OsString)],
         cancel: &CancelToken,
     ) -> Result<(), GitError> {
+        self.settings(folder, args, env, cancel).map(|_| ())
+    }
+
+    /// The same check, and the config that this git needs behind its own when it passes.
+    pub fn settings(
+        &self,
+        folder: &Path,
+        args: &[OsString],
+        env: &[(OsString, OsString)],
+        cancel: &CancelToken,
+    ) -> Result<Vec<(String, String)>, GitError> {
         if self.rules != RULES {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let is_set = |name: &&&str| env.iter().any(|(other, _)| is_variable(other, name));
         if let Some(name) = ELSEWHERE.iter().find(is_set) {
@@ -166,6 +215,7 @@ impl Guard {
         check.recurses = recurses && command.needs_module;
         check.repository()?;
         check.arguments(&command.names, &command.modules)?;
+        let settings = settings(&command, &check, recurses);
         // By now it is clear.
         nested.updates = nested.updates.and(check.updates.then_some(true));
         let goes_on = (check.has_modules || !command.needs_module)
@@ -193,7 +243,8 @@ impl Guard {
         }
         let skips_own = self.refuses_names || command.is_shallow;
         let work = Work::new(check, home, nested, skips_own);
-        self.nested.check(&work, &self.passed, cancel)
+        self.nested.check(&work, &self.passed, cancel)?;
+        Ok(settings)
     }
 
     /// A watcher now reports what changes in the worktree `root`, with `changed`; `None` when it stopped. Without one
@@ -208,6 +259,56 @@ impl Guard {
     }
 }
 
+/// The config for a git that passed.
+fn settings(command: &Command, check: &Check, recurses: bool) -> Vec<(String, String)> {
+    let own = match command.lfs_remote {
+        LfsRemote::Unknown => OwnRemote::default(),
+        _ if command.keeps_urls => OwnRemote::default(),
+        LfsRemote::OfRepository => check.own.clone(),
+        LfsRemote::Cloned => check.cloned_remote(&command.names),
+    };
+    let settings = match command.cleaning {
+        // Its end puts back what a merge had stashed.
+        Some(settings) if !check.has_autostash => settings,
+        _ if command.keeps_urls => &SETTINGS[..WITHOUT_REWRITES],
+        _ => &SETTINGS,
+    };
+    let mut entries: Vec<(String, String)> = Vec::new();
+    let mut add = |key: String, value: &str| {
+        let entry = (key, value.into());
+        if !entries.contains(&entry) {
+            entries.push(entry);
+        }
+    };
+    for (key, value) in settings {
+        add((*key).into(), value);
+    }
+    if settings.len() == SETTINGS.len() {
+        // A nested remote may be a path on a server to which the user goes.
+        let servers = check.asked_servers.iter().filter(|_| recurses);
+        let servers = servers.flat_map(|server| on_server(server));
+        for url in check.kept.iter().chain(&own.kept).cloned().chain(servers) {
+            add(format!("url.{url}.insteadOf"), &url);
+        }
+    }
+    if !own.files.is_empty() {
+        // Up to 3.8.0 a `.lfsconfig` may name the remote, and git-lfs opens a name that is a `file://` URL.
+        add("remote.lfsdefault".into(), &own.name);
+        add("remote.lfspushdefault".into(), &own.name);
+    }
+    for (at, url) in own.files.iter().enumerate() {
+        // What git-lfs itself has for a `file://` URL. That is another git-lfs, which reads the `.lfsconfig` again, and
+        // git may have written another one since the first took this agent. So it gets the only URL that it may open.
+        let agent = format!("histq-own-{}", at + 1);
+        let args = format!("-c 'lfs.url={url}' -c 'lfs.pushurl={url}' lfs standalone-file");
+        add(format!("lfs.customtransfer.{agent}.path"), "git");
+        add(format!("lfs.customtransfer.{agent}.args"), &args);
+        add(format!("lfs.customtransfer.{agent}.concurrent"), "false");
+        add(format!("lfs.{url}.standalonetransferagent"), &agent);
+    }
+    entries
+}
+
 /// Whether the checkout at `folder` has a repository of its own, and git leaves the places that are near for nothing in
 /// it. Its `~` is that of the app.
 pub(crate) fn has_near_repository(folder: &str) -> bool {
@@ -216,6 +317,31 @@ pub(crate) fn has_near_repository(folder: &str) -> bool {
     let (passed, cancel) = (Passed::default(), CancelToken::new());
     let mut check = Check::new(folder, home, NONE, &passed, &cancel);
     check.dot_git(trimmed(folder)).unwrap_or(false)
+}
+
+/// Adds config to the environment of a git, behind what is there and in front of its own `-c`. Not in
+/// `GIT_CONFIG_COUNT`: Git for Windows starts a filter through a shell, which makes a path of its own of the value `/`.
+pub(crate) fn add_config(env: &mut Vec<(OsString, OsString)>, config: &[(String, String)]) {
+    if config.is_empty() {
+        return;
+    }
+    let mut all = OsString::new();
+    env.retain(|(name, value)| {
+        let is_other = !is_variable(name, PARAMETERS);
+        if !is_other {
+            all.clone_from(value);
+        }
+        is_other
+    });
+    // As git does it.
+    let quoted = |text: &str| text.replace('\'', r"'\''").replace('!', r"'\!'");
+    for (key, value) in config {
+        if !all.is_empty() {
+            all.push(" ");
+        }
+        all.push(format!("'{}'='{}'", quoted(key), quoted(value)));
+    }
+    env.push((PARAMETERS.into(), all));
 }
 
 fn refused(file: &str, place: Option<&str>) -> GitError {

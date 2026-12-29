@@ -23,8 +23,9 @@ public sealed class PullRequestDiffTests
             Clone = clone;
             Source = source;
             Target = target;
+            // Without the guard, which refuses the folder that is the remote here.
             Ops = new GitOperations(
-                sandbox.Runner, clone, profile: null, sandbox.Base, networkTimeout: TimeSpan.FromSeconds(30));
+                sandbox.Unguarded, clone, profile: null, sandbox.Base, networkTimeout: TimeSpan.FromSeconds(30));
         }
 
         public Sandbox Sandbox { get; }
@@ -78,6 +79,8 @@ public sealed class PullRequestDiffTests
 
                 var clone = Path.Combine(sandbox.Root, "clone");
                 await sandbox.GitAsync(["clone", "-q", origin, Fixtures.ShellPath(clone)], sandbox.Root);
+                // Git refuses it too: a pull request's remote is on the network.
+                await sandbox.GitAsync(["config", "protocol.file.allow", "always"], clone);
                 // A FETCH_HEAD that must stay byte for byte.
                 await sandbox.GitAsync(["fetch", "-q", "origin"], clone);
 

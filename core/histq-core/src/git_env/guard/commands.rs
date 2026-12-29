@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::ffi::OsString;
 
 use super::super::cache::{is_variable, variable};
-use super::HOST;
+use super::{HOST, OF_COMMIT, SETTINGS, WITHOUT_REWRITES};
 use crate::base::paths::is_absolute;
 
 /// What stands in front of the verb and changes nothing here.
@@ -259,6 +259,27 @@ const SHALLOW: [(&str, &[&str]); 4] = [
     ),
 ];
 
+/// The commands that write no file of the worktree, each with its options as in `READS`: of git-lfs they start the
+/// clean filter and `post-commit`, and neither asks for a URL. See `Parsed::cleaning` for the rest. What stays out
+/// shows a diff, or may do so in an editor. Seen with git 2.54, and read in git-lfs 3.8.1.
+const CLEANS: [(&str, &[&str]); 2] = [
+    ("add", &["-A"]),
+    (
+        "commit",
+        &[
+            "--amend",
+            "--file=",
+            "--gpg-sign",
+            "--no-edit",
+            "--no-gpg-sign",
+            // The standard input.
+            "-",
+            "-F",
+            "-m",
+        ],
+    ),
+];
+
 /// The verbs that ask a remote, in git 2.54.
 const CONTACTS: [&str; 15] = [
     "archive",
@@ -277,6 +298,10 @@ const CONTACTS: [&str; 15] = [
     "send-pack",
     "submodule",
 ];
+
+/// Those that start no filter and none of the hooks of git-lfs, which are `pre-push`, `post-checkout`, `post-commit`
+/// and `post-merge`. All but `config` show or change the URL of a remote, or go to one.
+const NO_LFS: [&str; 4] = ["config", "fetch", "ls-remote", "remote"];
 
 /// Those with which the user asks for one or more remotes.
 const ASKS: [&str; 5] = ["clone", "fetch", "ls-remote", "pull", "push"];
@@ -307,6 +332,22 @@ pub(super) struct Remotes<'a> {
     pub is_asked: bool,
     /// Whether it ends in a `submodule update`; `Some(false)` when only the repository's `submodule.recurse` says so.
     pub updates: Option<bool>,
+    /// Whether it is certainly a `submodule update`, which only reads the URL of a submodule in `.gitmodules` when none
+    /// stands in the config.
+    pub prefers_config: bool,
+    /// Whether it takes the `pushurl` of a remote.
+    pub pushes: bool,
+}
+
+/// Which remote git-lfs takes for a command.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LfsRemote {
+    /// Not clear, or none that may be a path.
+    Unknown,
+    /// See `Check::own`.
+    OfRepository,
+    /// The URL from which a `clone` clones.
+    Cloned,
 }
 
 pub(super) struct Command<'a> {
@@ -331,6 +372,11 @@ pub(super) struct Command<'a> {
     pub enters_worktrees: bool,
     /// The only one, when that is clear. Git also takes the end of a path.
     pub worktree: Option<&'a str>,
+    pub lfs_remote: LfsRemote,
+    /// Whether it starts no git-lfs, and shows or changes each URL that is written somewhere, or goes to one.
+    pub keeps_urls: bool,
+    /// The settings of one in `CLEANS`. A hook of the user gets them too, and may push to a remote that is a path.
+    pub cleaning: Option<&'static [(&'static str, &'static str)]>,
 }
 
 impl<'a> Command<'a> {
@@ -348,9 +394,12 @@ impl<'a> Command<'a> {
             .is_none_or(|allowed| allowed.split(':').any(|name| name == "file"));
         // Else git takes the URL for one that a repository brought along.
         let is_of_user = variable(env, "GIT_PROTOCOL_FROM_USER").is_none_or(|value| value == "1");
+        let may_use_files = uses_files && is_of_user;
         let modules = parsed.modules();
         let is_asking = !parsed.may_be_other && ASKS.contains(&parsed.verb);
         let updates = parsed.updates(env);
+        let prefers_config =
+            parsed.is_certain && parsed.verb == "submodule" && updates == Some(true);
         let fetches_in_modules = updates == Some(true) && !parsed.options.contains(&"--no-fetch");
 
         let asks_nobody = obeys && variable(env, "GIT_NO_LAZY_FETCH") == Some("1");
@@ -383,21 +432,45 @@ impl<'a> Command<'a> {
         };
         let enters_worktrees = parsed.enters_worktrees();
         let worktree = parsed.names.get(1).filter(|path| is_absolute(path, HOST));
+        let is_elsewhere = parsed.may_be_other || args.iter().any(|arg| arg == "-C");
+        // What a `submodule` clones has another remote than this repository.
+        let clones_modules =
+            !modules.is_empty() || (fetches_in_modules && parsed.verb == "submodule");
+        let lfs_remote = if is_elsewhere || !may_use_files || clones_modules {
+            LfsRemote::Unknown
+        } else if parsed.verb == "clone" {
+            LfsRemote::Cloned
+        } else {
+            LfsRemote::OfRepository
+        };
+        let is_certain_verb = |verbs: &[&str]| !parsed.may_be_other && verbs.contains(&parsed.verb);
+        let goes_nowhere = contact == Contact::Nobody && is_certain_verb(&NO_LFS);
+        let keeps_urls = is_own
+            || goes_nowhere
+            || is_certain_verb(&["config"])
+            || (may_use_files && is_certain_verb(&NO_LFS));
+        let names = match contact {
+            Contact::One(name) => vec![name],
+            Contact::Any if is_asking || parsed.may_be_other => parsed.names.clone(),
+            _ => Vec::new(),
+        };
         Self {
             is_own,
             is_shallow,
             remotes: Remotes {
                 contact,
-                is_asked: (is_asking && is_clear || !modules.is_empty())
-                    && uses_files
-                    && is_of_user,
+                is_asked: (is_asking && is_clear || !modules.is_empty()) && may_use_files,
                 updates,
+                prefers_config,
+                pushes: parsed.verb == "push",
             },
             nested_remotes: Remotes {
                 contact: nested_contact,
                 is_asked: false,
                 updates: updates
                     .filter(|_| parsed.verb != "submodule" || parsed.is_told_to_recurse()),
+                prefers_config,
+                pushes: false,
             },
             asks_config: recurses == Some(false) && parsed.is_certain,
             needs_module: parsed.is_certain && matches!(parsed.verb, "fetch" | "pull"),
@@ -405,11 +478,12 @@ impl<'a> Command<'a> {
             modules,
             enters_worktrees,
             worktree: worktree.copied().filter(|_| enters_worktrees),
-            names: match contact {
-                Contact::One(name) => vec![name],
-                Contact::Any if is_asking || parsed.may_be_other => parsed.names,
-                _ => Vec::new(),
-            },
+            lfs_remote,
+            keeps_urls,
+            cleaning: parsed
+                .cleaning(args)
+                .filter(|_| may_use_files && !is_elsewhere),
+            names,
         }
     }
 }
@@ -502,6 +576,20 @@ impl<'a> Parsed<'a> {
             })
         };
         self.options.iter().all(is_known).then_some(*name)
+    }
+
+    /// See `Command::cleaning`. Without a message a `commit` opens an editor.
+    fn cleaning(&self, args: &[Cow<str>]) -> Option<&'static [(&'static str, &'static str)]> {
+        if self.known(&CLEANS)? == "add" {
+            return Some(&SETTINGS[..WITHOUT_REWRITES]);
+        }
+        let has_message = |option: &&str| {
+            matches!(*option, "--no-edit" | "-F" | "-m") || option.starts_with("--file=")
+        };
+        // A `-c` beats the settings.
+        let is_verbose = |arg: &Cow<str>| arg.to_ascii_lowercase().starts_with("commit.verbose");
+        let is_quiet = self.options.iter().any(has_message) && !args.iter().any(is_verbose);
+        is_quiet.then_some(&OF_COMMIT)
     }
 
     fn is_own(&self, env: &[(OsString, OsString)]) -> bool {

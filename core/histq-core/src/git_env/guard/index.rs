@@ -19,6 +19,8 @@ const MODE: usize = 24;
 const OBJECT: usize = 40;
 const SPARSE_FOLDER: u32 = 0o040_000;
 const SUBMODULE: u32 = 0o160_000;
+/// The part of a mode by which git knows a submodule. A sparse folder it only knows by the whole.
+const KIND: u32 = 0o170_000;
 /// What has an `EOIE` in front of its content, and that content as git looks for it, also with SHA-256.
 const HEADER: usize = 8;
 const END: usize = 4 + 20;
@@ -48,7 +50,7 @@ pub(super) fn read(content: &[u8], hash: usize) -> Result<(Option<String>, bool)
         let entry = Entry::read(content, at, hash).ok_or(None)?;
         let mode = number(content, at + MODE);
         let is_folder = mode == Some(SPARSE_FOLDER);
-        has_submodule |= is_folder || mode == Some(SUBMODULE);
+        has_submodule |= is_folder || mode.is_some_and(|mode| mode & KIND == SUBMODULE);
         let mut start = Some(at);
         let name = if is_compressed {
             let (removed, rest) = varint(content, entry.name).ok_or(None)?;

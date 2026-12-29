@@ -1311,8 +1311,9 @@ public sealed class GitOperationsTests
     }
 
     // A commit in a local worktree whose `.git` file names its git folder through the admin share
-    // (`//localhost/C$/...`) is refused before git runs with GitDirOnShare (the auto-stash files git would put back
-    // cannot be checked there), HEAD unchanged. Windows only; skipped when the admin share is not reachable.
+    // (`//localhost/C$/...`) is refused by the guard before any git starts, HEAD and the index unchanged. Behind the
+    // guard the commit itself refuses it too, with GitDirOnShare (the auto-stash files git would put back cannot be
+    // checked there). Windows only; skipped when the admin share is not reachable.
     [Fact]
     public async Task CommitRefusesAGitFolderOnAShare()
     {
@@ -1328,17 +1329,18 @@ public sealed class GitOperationsTests
         await File.WriteAllTextAsync(fx.PathOf(".git"), $"gitdir: {shared}\n", Token);
         // Git for Windows sees a git folder reached through a share as owned by someone else ("dubious ownership"), and
         // reads safe.directory only from protected config: command-scope `safe.directory=*` for this row's git calls
-        // and operations only (never the product's runner, never the other rows).
+        // and operations only (never the product's runner, never the other rows). The setup's git goes to the share, so it
+        // runs without the guard.
         var safe = new Dictionary<string, string>(fx.Copy.Base, GitRunner.EnvironmentKeyComparer);
         var index = int.Parse(safe.GetValueOrDefault("GIT_CONFIG_COUNT", "0"), System.Globalization.CultureInfo.InvariantCulture);
         safe[$"GIT_CONFIG_KEY_{index}"] = "safe.directory";
         safe[$"GIT_CONFIG_VALUE_{index}"] = "*";
         safe["GIT_CONFIG_COUNT"] = (index + 1).ToString(System.Globalization.CultureInfo.InvariantCulture);
         var copy = fx.Copy with { Base = safe };
-        var ops = new GitOperations(fx.Copy.Runner, fx.Folder, GitInvocation.Environment(null, safe, GitInvocation.Access.Write));
-        var sanity = await fx.Copy.Runner.RunAsync(
-            ["rev-parse", "--path-format=absolute", "--git-path", "MERGE_AUTOSTASH"], fx.Folder, safe,
-            allowedExitCodes: [0, 128], ct: Token);
+        var write = GitInvocation.Environment(null, safe, GitInvocation.Access.Write);
+        var unguarded = Fixtures.Unguarded(fx.Copy.Runner.Executable);
+        string[] sanityArgs = ["rev-parse", "--path-format=absolute", "--git-path", "MERGE_AUTOSTASH"];
+        var sanity = await unguarded.RunAsync(sanityArgs, fx.Folder, safe, allowedExitCodes: [0, 128], ct: Token);
         // A refusal fails with git's own words (a GitError carries none), so it can be diagnosed.
         Assert.True(sanity.ExitCode == 0,
             $"git rev-parse --git-path through {shared} exited with {sanity.ExitCode}: {sanity.StderrTail.Trim()}");
@@ -1348,12 +1350,24 @@ public sealed class GitOperationsTests
         await File.WriteAllTextAsync(fx.PathOf("staged.txt"), "staged\n", Token);
         await copy.GitAsync(["add", "--", "staged.txt"], fx.Folder, ct: Token);
         var head = await copy.GitAsync(["rev-parse", "HEAD"], fx.Folder, ct: Token);
+        var staged = await File.ReadAllBytesAsync(Path.Combine(gitDir, "index"), Token);
+
+        // A git that is not there: the guard refuses before anything starts, else the launch would fail.
+        var noGit = new GitRunner(Path.Combine(fx.Copy.Folder, "missing", "git.exe"));
+        var refused = await Assert.ThrowsAsync<GitError>(() => noGit.RunAsync(sanityArgs, fx.Folder, safe, ct: Token));
+        Assert.Equal(GitErrorKind.RefusedPlace, refused.Kind);
+        Assert.Contains("//localhost/", refused.StderrTail, StringComparison.Ordinal);
+        refused = await Assert.ThrowsAsync<GitError>(
+            () => new GitOperations(fx.Copy.Runner, fx.Folder, write).CommitAsync("On a share", ct: Token));
+        Assert.Equal(GitErrorKind.RefusedPlace, refused.Kind);
+        Assert.Equal(head, await copy.GitAsync(["rev-parse", "HEAD"], fx.Folder, ct: Token));
+        Assert.Equal(staged, await File.ReadAllBytesAsync(Path.Combine(gitDir, "index"), Token));
 
         var error = await Assert.ThrowsAsync<GitOperationError>(async () =>
         {
             try
             {
-                await ops.CommitAsync("On a share", ct: Token);
+                await new GitOperations(unguarded, fx.Folder, write).CommitAsync("On a share", ct: Token);
             }
             catch (GitError gitError)
             {

@@ -449,7 +449,9 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *   {"git_env.pre_push": {"git": GIT, "credentials": 1, "platform": PLATFORM, "folder": "/tmp/HistqHooks-1"}}
  *       The hook of a push with tokens: the only one in its "hooks_path", named "pre-push", and executable. It runs the
  *       repository's own hook without the tokens, or the commands of git-lfs with them. "env" is the environment of a
- *       write, which the repository's hook gets back; "credentials" how many "git_env.build" gets for the push.
+ *       write, which the repository's hook gets back, but for GIT_CONFIG_PARAMETERS: there it keeps what the push has,
+ *       which is what the guard adds (SETTINGS below). Never put a credential in that variable or in a "-c" of the
+ *       push. "credentials": how many "git_env.build" gets for the push.
  *       "folder": where the op makes a new folder with the script in it, both for the user alone, or null for a host
  *       that does so itself, as on Windows. The host removes the folder after the push.
  *       final: {"script":"#!/bin/sh\n..."}
@@ -942,13 +944,80 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *   - fetch.all, submodule.active and the keys above are not seen in the config of the user or the system.
  *   - A relative URL of a submodule is joined with that of the default remote, and the result must lead to the network.
  *     It is refused when it leaves the path of the remote, when it has another "..", when the default remote has no URL
- *     in the repository's config (as "."), and without a remote of the branch when none is called "origin".
+ *     in the repository's config (as "."), and without a remote of the branch when none is called "origin". "submodule
+ *     update" (not a pull that ends in one) takes the URL of a submodule from the repository's config when one stands
+ *     there that git reads for certain. Then only that one counts, and not the one in .gitmodules.
  *   - A submodule URL host:path is refused when a link with the name of all before the ":" stands in the worktree.
  *   - "submodule update" without a .gitmodules is refused when the index may have a submodule: git takes that of the
  *     index.
  *   - A read with GIT_NO_LAZY_FETCH=1, as in a read environment, asks no promisor when "guard.new" got a git from
  *     2.45.1 on. Older ones do not know the variable, or fetch in spite of it.
  *   - remote add (without --fetch), remove, rename, set-url and get-url ask nobody, so a remote can always be repaired.
+ *
+ * SETTINGS. Some places only come while git runs, too late for a check. So the core adds these entries to the
+ * GIT_CONFIG_PARAMETERS of "env" for every git that passes the guard, behind those that are there: they beat those of
+ * GIT_CONFIG_COUNT, and a "-c" in "args" beats them. The host adds none:
+ *   - fetch.bundleURI="" and transfer.bundleURI=false. A list of bundles from any server can name \\server\share\x, and
+ *     git copies that. A repository that was cloned with --bundle-uri works, and fetches all from its remote.
+ *   - lfs.customtransfer.lfs-standalone-file.path=histq-refused, a program that does not exist. The .lfsconfig of a
+ *     commit may name a file:// URL, and now git-lfs copies nothing from there or to there, as if that place were
+ *     away. Submodules get this too.
+ *   - url.https://localhost:1/slash/.insteadOf=/ and url.https://localhost:1/backslash/.insteadOf=\, for
+ *     //server/share and \\server\share in a .lfsconfig: git-lfs then asks this computer, where nothing answers at
+ *     that port. Git takes them for its own URLs too, but only for one that starts with a separator: not for D:/x, a
+ *     relative one or file://. These two are left out only
+ *       - for the commands that start neither a filter nor a hook of git-lfs: fetch, ls-remote, remote, config, and
+ *         those that open no nested repository (see there), so each URL that is read is the one that stands there,
+ *       - for "add -A" and a commit that opens no editor, see below.
+ *   - url.//server/.insteadOf=//server/ and the same with \\server\, with those two, for the server of each URL that
+ *     starts with two separators and to which the user goes with this command: the longest start of a URL wins, so it
+ *     stays as it is. The name is spelled as in that URL, because git compares the case too. With one separator, as in
+ *     \x, the whole URL gets such an entry. For a push that is each pushurl, or each url without one, for the others
+ *     the first url. When it is not clear which those are, all that it could be must start with one. Also for a URL
+ *     in "args", for that of a new submodule or of the remote behind which a relative one stands, for the remote that
+ *     git-lfs takes (next entry), and for a server where a nested repository may have a remote, because the user goes
+ *     there. None when an insteadOf of the repository changes that URL, and none for \\?\ and \??\, behind which any
+ *     server can stand.
+ *     Any other URL that starts with a separator, as that of a remote in the user's own config, leads nowhere, and
+ *     git fails with "https://localhost:1/slash/" in its message. So does a clone of a relative path from a folder on a
+ *     share, because git makes a full one of it.
+ *   - For each URL of the remote that git-lfs takes, when all of them are paths, as LFS on a share needs, an agent of
+ *     its own, with <n> from 1: lfs.<file URL>.standalonetransferagent=histq-own-<n>, and
+ *     lfs.customtransfer.histq-own-<n>.path=git, .args=-c 'lfs.url=<file URL>' -c 'lfs.pushurl=<file URL>' lfs
+ *     standalone-file, and .concurrent=false. Git-lfs starts it for that URL and all below it, and it opens that URL
+ *     alone, also when git has written another .lfsconfig meanwhile. With them come remote.lfsdefault and
+ *     remote.lfspushdefault, both the name of that remote: up to git-lfs 3.8.0 a .lfsconfig may set them, and a name
+ *     that is a file:// URL is opened as it is.
+ *     That remote is for a clone the URL after "--" (named "origin"), for a push the one that "args" name after
+ *     --end-of-options, else that of the branch that is checked out, or "origin", or the only one. Its URLs are for a
+ *     push each pushurl, or each url without one, also as each insteadOf of the repository makes them. In doubt there
+ *     are no such entries: when the config cannot be read for certain (see REMOTES), says more about where git-lfs goes
+ *     (lfs.url, lfs.pushurl, remote.*.lfsurl, lfspushurl, lfsdefault, lfspushdefault, remote.pushDefault,
+ *     branch.*.pushRemote), or with "-C" in "args", and none for the root of a drive.
+ *   - A git that may not use files (GIT_ALLOW_PROTOCOL without "file") or that the user did not ask for
+ *     (GIT_PROTOCOL_FROM_USER other than 1) gets the first five and no more, but the first three for what goes to no
+ *     remote: config, the subcommands of remote that ask nobody, and the reads that open no nested repository.
+ *   - commit.verbose=false, only for a commit with --file=, -F, -m or --no-edit and else none but --amend, --gpg-sign
+ *     and --no-gpg-sign. Such a commit and "add -A" write no file of the worktree, so of git-lfs they start only what
+ *     asks for no URL. Both get no insteadOf, so a hook may push to any path. With commit.verbose=2 and nothing to
+ *     commit it would show a diff, for which git may write some. A commit that puts back what a merge had stashed
+ *     (MERGE_AUTOSTASH) gets what any other command does.
+ *   - THE COST: the hooks of the user get all this too. So in a post-checkout or post-merge a "git push backup" fails
+ *     when backup is //nas/x.git, but for the server of the remote that git-lfs takes. In a post-commit it works, but
+ *     for a commit with other options than those above. No hook can push new LFS objects to a path that is not the
+ *     remote that git-lfs takes. And a hook that then checks files out has less to keep git-lfs away.
+ *     No LFS objects come from or go to a path in these cases, only with a git that the user starts:
+ *       - "submodule add" and "submodule update" of a submodule whose own remote is a path, and any other command of
+ *         the superproject that checks it out: only a command in the submodule gets them,
+ *       - a remote in a short form of which only an insteadOf in the config of the user or the system makes a path,
+ *       - a submodule on no branch that a command of the superproject checks out, when the remote that git-lfs takes
+ *         there is a path with another name than any remote of the submodule: git-lfs then looks for that name, and
+ *         the objects of an https:// remote do not come either,
+ *       - a path with a "%" that is no file:// URL, and before git-lfs 3.8.1 one with a "=" behind one separator.
+ *     An insteadOf in the config of the user or the system counts as ever for a URL on a server, but for one that is
+ *     shorter than //server/. For a URL with one separator none does.
+ *   - NOT STOPPED: a .lfsconfig that names a symbolic link in the worktree, which leads to a server. Git only makes one
+ *     with core.symlinks, which Git for Windows leaves off.
  *
  * OTHER REPOSITORIES get the check of an opened one when the command starts a git there:
  *   - those of the alternates, when a remote is asked,

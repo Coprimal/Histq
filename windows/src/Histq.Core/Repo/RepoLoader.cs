@@ -37,16 +37,17 @@ public sealed class RepoLoader(
             : GraphLayout.Coloring.Branch;
 
     /// <summary>
-    /// The synthetic rows: the WIP row when the working tree has changes (hanging from HEAD, above the commits), then
-    /// one per other worktree with changes (right above its HEAD), then the stashes (each right above the commit it was
-    /// made on), newest first.
+    /// The synthetic rows: the WIP row when the working tree has changes (hanging from HEAD, above the commits) or when
+    /// they are not known (<see cref="WorkingStatus.Refusal"/>: the row leads to the reason, and hangs from nothing),
+    /// then one per other worktree with changes (right above its HEAD), then the stashes (each right above the commit it
+    /// was made on), newest first.
     /// </summary>
     /// <param name="worktrees">The other worktrees with changes, in <c>git worktree list</c> order.</param>
     public static IReadOnlyList<GraphSyntheticRow> SyntheticRows(
         WorkingStatus status, IReadOnlyList<Stash> stashes, IReadOnlyList<Worktree> worktrees)
     {
         var rows = new List<GraphSyntheticRow>();
-        if (status.Entries.Count > 0)
+        if (status.Entries.Count > 0 || status.Refusal is not null)
         {
             rows.Add(new GraphSyntheticRow(GraphSyntheticRowKind.Wip, "wip", status.Branch.Commit));
         }
@@ -253,8 +254,9 @@ public sealed class RepoLoader(
 
     /// <summary>
     /// The status and the stashes now, read as a load reads them (the cached common dir and bareness): a bare repo has
-    /// no changes (an empty status) and no stash. For the checks between loads, which compare them with a snapshot's.
-    /// Throws <see cref="GitError"/> and <see cref="OperationCanceledException"/>.
+    /// no changes (an empty status) and no stash, a refused status is <see cref="WorkingStatus.Refusal"/>. For the checks
+    /// between loads, which compare them with a snapshot's. Throws <see cref="GitError"/> and
+    /// <see cref="OperationCanceledException"/>.
     /// </summary>
     public async Task<(WorkingStatus Status, IReadOnlyList<Stash> Stashes)> StatusAndStashesAsync(
         CancellationToken ct = default)
@@ -273,7 +275,9 @@ public sealed class RepoLoader(
     /// <summary>
     /// Starts reading the status. A failure is marked observed at once, so a load that ends before awaiting it (in doubt,
     /// failed, cancelled) leaves no unobserved task exception; a load that awaits it still gets the failure. A bare repo
-    /// (no working tree, so git refuses the status) has no changes: no WIP row.
+    /// (no working tree, so git refuses the status) has no changes: no WIP row. When the guard refuses the status, for a
+    /// repository nested in the worktree, only the changes are not known (<see cref="WorkingStatus.Refusal"/>): the
+    /// history opens no nested one.
     /// </summary>
     private Task<WorkingStatus> StartStatus(
         IReadOnlyDictionary<string, string> env, Task<RepoInfo> info, CancellationToken ct)
@@ -292,11 +296,17 @@ public sealed class RepoLoader(
         {
             return await StatusReader.ReadAsync(runner, cwd, env, ct).ConfigureAwait(false);
         }
-        catch (GitError)
+        catch (GitError error)
         {
+            var none = new WorkingStatus(new WorkingStatusBranch(null, null, null, null, null), []);
+            if (error.Kind == GitErrorKind.RefusedPlace)
+            {
+                return none with { Refusal = error };
+            }
+
             if ((await info.ConfigureAwait(false)).IsBare)
             {
-                return new WorkingStatus(new WorkingStatusBranch(null, null, null, null, null), []);
+                return none;
             }
 
             throw;

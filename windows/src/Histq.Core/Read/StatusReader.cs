@@ -20,6 +20,10 @@ public sealed record WorkingStatusBranch(string? Commit, string? Name, string? U
 /// <param name="Entries">In git's order.</param>
 public sealed record WorkingStatus(WorkingStatusBranch Branch, IReadOnlyList<StatusEntry> Entries)
 {
+    /// <summary>Why git was not asked (<see cref="GitErrorKind.RefusedPlace"/>): the changes are not known then, and
+    /// <see cref="Entries"/> is empty.</summary>
+    public GitError? Refusal { get; init; }
+
     public IReadOnlyList<StatusEntry> Conflicted => Entries.Where(entry => entry.Kind == StatusEntryKind.Unmerged).ToList();
 
     /// <summary>Entries with a change in the index (staged).</summary>
@@ -32,9 +36,33 @@ public sealed record WorkingStatus(WorkingStatusBranch Branch, IReadOnlyList<Sta
         Entries.Where(entry => entry.Kind == StatusEntryKind.Untracked).ToList();
 
     public bool Equals(WorkingStatus? other) =>
-        other is not null && Branch == other.Branch && Entries.SequenceEqual(other.Entries);
+        other is not null && Branch == other.Branch && Entries.SequenceEqual(other.Entries)
+        && Equals(Refusal, other.Refusal);
 
     public override int GetHashCode() => HashCode.Combine(Branch, Entries.Count);
+
+    /// <summary>
+    /// Whether an open <paramref name="file"/> of the working changes must follow the new status: its own entry (by its
+    /// path, or a rename's old path) is another one in <paramref name="after"/> than in <paramref name="before"/>. Never
+    /// for a <see cref="Refusal"/>, which says nothing about the file, so what is open stays; the next status that is
+    /// known counts as another one, whatever it says.
+    /// </summary>
+    public static bool HasOtherEntry(WorkingStatus? before, WorkingStatus? after, FileChange file) =>
+        after?.Refusal is null
+        && (before?.Refusal is not null || !SameEntry(EntryOf(before, file), EntryOf(after, file)));
+
+    private static StatusEntry? EntryOf(WorkingStatus? status, FileChange file) =>
+        status?.Entries.FirstOrDefault(entry => string.Equals(entry.Path, file.Path, StringComparison.Ordinal))
+        ?? (file.OriginalPath is { } original
+            ? status?.Entries.FirstOrDefault(entry => string.Equals(entry.Path, original, StringComparison.Ordinal))
+            : null);
+
+    /// <summary>The same kind, sides and original path (or no entry in both).</summary>
+    private static bool SameEntry(StatusEntry? a, StatusEntry? b) =>
+        a is null || b is null
+            ? a is null && b is null
+            : a.Kind == b.Kind && a.Index == b.Index && a.Worktree == b.Worktree && a.IsSubmodule == b.IsSubmodule
+              && string.Equals(a.OriginalPath, b.OriginalPath, StringComparison.Ordinal);
 }
 
 /// <summary>The kind of a <see cref="StatusEntry"/>.</summary>

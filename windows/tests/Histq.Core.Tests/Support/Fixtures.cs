@@ -33,6 +33,11 @@ internal static class Fixtures
     /// </summary>
     public static Task<string> GitAsync() => ResolvedGit.Value;
 
+    /// <summary>A runner of <paramref name="git"/> without the guard, which on Windows refuses what a test sets up on
+    /// purpose: a remote or a submodule that is a folder, where the user did not name it.</summary>
+    public static GitRunner Unguarded(string git) =>
+        new(new GitExecutable(git, GitExecutable.MinimumVersion), rules: PathFlavor.Posix);
+
     /// <summary>
     /// The bash that runs scripts: /bin/bash on the Mac; on Windows the <c>bin\bash.exe</c> of the Git install that
     /// holds <see cref="GitAsync"/> (found from <c>cmd\git.exe</c>, <c>bin\git.exe</c> or <c>mingw64\bin\git.exe</c>).
@@ -419,11 +424,12 @@ internal sealed record FixtureCopy(
 {
     public string Repo(string name) => Path.Combine(Root, name);
 
-    /// <summary>Runs git with the hermetic base environment and returns its stdout without the final newline.</summary>
+    /// <summary>Runs git with the hermetic base environment and returns its stdout without the final newline. A setup
+    /// command, so without the guard.</summary>
     public async Task<string> GitAsync(
         IReadOnlyList<string> args, string repo, byte[]? stdin = null, CancellationToken ct = default)
     {
-        var text = (await Runner.RunAsync(args, repo, Base, stdin, TimeSpan.FromSeconds(30), ct: ct)
+        var text = (await Fixtures.Unguarded(Runner.Executable).RunAsync(args, repo, Base, stdin, TimeSpan.FromSeconds(30), ct: ct)
             .ConfigureAwait(false)).Text;
         return text.EndsWith('\n') ? text[..^1] : text;
     }

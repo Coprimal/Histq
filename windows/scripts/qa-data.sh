@@ -1127,7 +1127,7 @@
 #       (-HistqPushProbe, G1 over sshd), clone-ssh and clone-local (-HistqCloneProbe, a folder with a space),
 #       clonedialog (-HistqCloneDialogProbe over ssh with a submodule), submodules (-HistqSubmoduleProbe), the op-runs
 #       op-run-submodules (list, update over ssh, remove, a file-transport add refused by git), op-run-pull
-#       (fetch-refspec, pull fastForwardOnly, pull-branch, prune-if-deleted pruned and kept), op-run-remotes (add,
+#       (fetch-refspec, pull fastForwardOnly, pull-branch, prune-if-deleted refused: a folder), op-run-remotes (add,
 #       rename, set URL, a bad name refused, set-upstream, remove), op-run-remote-writes (push-mirror, push-tag,
 #       delete-remote-tag, delete-remote-branch, rename-remote-branch, delete-both), op-run-tree (worktree add with a
 #       space, remove, prune, checkout-file, apply-patch) and op-run-am (am of a 2-mail series, undo, redo), sync
@@ -14085,8 +14085,10 @@ elif kind == "patch":
     for step_id in ("copy", "save", "apply", "undo", "redo", "conflict", "abort"):
         frame(s[step_id], step_id)
 elif kind == "oprun-pull":
-    st = op_steps()
-    refspec, pull, branch, pruned, kept = st[1], st[2], st[4], st[5], st[6]
+    # Nobody asks for the ls-remote of a prune, so the guard lets it go to no remote that is a folder.
+    prunes = [p.strip() for p in spec.split(";") if p.strip().startswith("prune-if-deleted ")]
+    st = op_steps(refused=prunes)
+    refspec, pull, branch = st[1], st[2], st[4]
     remote_main = refs(refspec, "refsAfter").get("refs/heads/qa-refspec")
     check("refs/heads/qa-refspec" not in refs(refspec, "refsBefore") and sha(remote_main),
           f"fetch-refspec: the remote's main fetched into qa-refspec: {v(remote_main)}")
@@ -14099,11 +14101,10 @@ elif kind == "oprun-pull":
           and a.get("refs/heads/feature-behind") == a.get("refs/remotes/origin/feature") and a.get("HEAD") == b.get("HEAD"),
           f"pull-branch feature-behind (not checked out): {v(b.get('refs/heads/feature-behind'))} ->"
           f" {v(a.get('refs/heads/feature-behind'))}, HEAD unchanged")
-    check(pruned.get("outcome") == "pruned" and "refs/remotes/origin/qa-gone" in refs(pruned, "refsBefore")
-          and "refs/remotes/origin/qa-gone" not in refs(pruned, "refsAfter"),
-          f"prune-if-deleted of a branch gone from the remote: {j(pruned.get('outcome'))}")
-    check(kept.get("outcome") == "kept" and "refs/remotes/origin/main" in refs(kept, "refsAfter"),
-          f"prune-if-deleted of a branch the remote still has: {j(kept.get('outcome'))}")
+    for prune in st[5:7]:
+        kinds = [e.get("kind") for e in items(prune.get("errors"))]
+        check("RefusedPlace" in kinds and refs(prune, "refsAfter") == refs(prune, "refsBefore"),
+              f"{v(prune.get('step'))}: refused before git, refs unchanged: {j(kinds)}")
 elif kind == "oprun-remotes":
     bad = [p.strip() for p in spec.split(";") if p.strip().startswith("remote-add -x ")]
     st = op_steps(refused=bad)

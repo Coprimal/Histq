@@ -258,12 +258,14 @@ public sealed class PatchBuilderTests
         await fx.Copy.GitAsync(
             ["clone", "-q", "--filter=blob:none", "--no-checkout", "--", FileUrl(fx.Folder), clone], fx.Copy.Folder,
             ct: Token);
-        var env = await GitInvocation.ReadEnvironmentAsync(null, fx.Copy.Base, fx.Copy.Runner, clone, ct: Token);
+        // The remote it lacks objects of is a folder.
+        var unguarded = Fixtures.Unguarded(fx.Copy.Runner.Executable);
+        var env = await GitInvocation.ReadEnvironmentAsync(null, fx.Copy.Base, unguarded, clone, ct: Token);
 
         await Assert.ThrowsAsync<DiffReadError>(() =>
-            DiffReader.CommitAsync("HEAD", fx.Copy.Runner, clone, env, ct: Token));
+            DiffReader.CommitAsync("HEAD", unguarded, clone, env, ct: Token));
         await Assert.ThrowsAsync<DiffReadError>(() =>
-            DiffReader.FileAsync("HEAD", "README.md", fx.Copy.Runner, clone, env, Token));
+            DiffReader.FileAsync("HEAD", "README.md", unguarded, clone, env, Token));
         // Control: the full repo reads the same objects.
         Assert.NotEmpty(await DiffReader.FileAsync("HEAD", "README.md", fx.Copy.Runner, fx.Folder, fx.ReadEnv, Token));
     }
