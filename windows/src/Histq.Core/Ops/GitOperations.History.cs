@@ -202,8 +202,10 @@ public sealed partial class GitOperations
             }
             else
             {
+                // Nothing for a submodule comes from here.
                 await ops.ExecAsync(
-                    ["fetch", "--no-write-fetch-head", "--end-of-options", ".", $"{source}:refs/heads/{branch}"])
+                    ["fetch", "--no-write-fetch-head", "--no-recurse-submodules", "--end-of-options", ".",
+                     $"{source}:refs/heads/{branch}"])
                     .ConfigureAwait(false);
             }
         }, ct).ConfigureAwait(false);

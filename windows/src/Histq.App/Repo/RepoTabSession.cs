@@ -684,7 +684,7 @@ internal sealed partial class RepoTabSession : IDisposable
             return;
         GitExecutable git = await GitWarmup.GitAsync(_preferences.Get<string>(PrefKey.GitPath), ct).ConfigureAwait(false);
         Mark?.Invoke("gitResolved");
-        var runner = new GitRunner(git.ExecutablePath, OnStarted.Value);
+        var runner = new GitRunner(git, OnStarted.Value);
         Dictionary<string, string> @base = GitInvocation.BaseEnvironment(gitExecutable: git.ExecutablePath);
         _runner = runner;
         _base = @base;
@@ -875,12 +875,12 @@ internal sealed partial class RepoTabSession : IDisposable
             Dictionary<string, string> env = await ReadEnvironmentAsync(_path, ct).ConfigureAwait(false);
             if (await DirectoriesAsync(env, ct).ConfigureAwait(false) is not { } directories)
             {
-                // Not resolved this time (a timeout, git not started): the next pass tries again.
+                // Not resolved this time (a timeout, git not started or refused): the next pass tries again.
                 _watchTried = _noDirectories;
                 return;
             }
 
-            var watcher = new RepoWatcher(_ownStateDir);
+            var watcher = new RepoWatcher(_ownStateDir, _runner);
             watcher.Start(directories, OnWatcherChange, PostFolderGone);
             lock (_gate)
             {
@@ -1145,8 +1145,9 @@ internal sealed partial class RepoTabSession : IDisposable
 
     /// <summary>
     /// The repo's folders (<see cref="RepoDirectories"/>), resolved once; null for a bare repo (no top folder) or a
-    /// network or device one (refused, never probed), which is remembered for the session's life: it is not tried again.
-    /// A timeout or a git that could not start is only this pass's null: the next pass tries again.
+    /// network or device one (refused, never probed; one on a connected drive is not), which is remembered for the
+    /// session's life: it is not tried again. A timeout or a git that could not start, or that the guard refused, is only
+    /// this pass's null: the next pass tries again.
     /// </summary>
     private async Task<RepoDirectories?> DirectoriesAsync(IReadOnlyDictionary<string, string> env, CancellationToken ct)
     {
@@ -1156,7 +1157,8 @@ internal sealed partial class RepoTabSession : IDisposable
         {
             _directories = await RepoDirectories.ResolveAsync(_runner!, _path, env, ct).ConfigureAwait(false);
         }
-        catch (GitError error) when (error.Kind is not (GitErrorKind.Timeout or GitErrorKind.LaunchFailed))
+        catch (GitError error) when (error.Kind is not (GitErrorKind.Timeout or GitErrorKind.LaunchFailed
+            or GitErrorKind.RefusedPlace))
         {
             _noDirectories = true;
         }

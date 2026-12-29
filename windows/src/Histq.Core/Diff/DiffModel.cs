@@ -1,10 +1,6 @@
-// The diff model: unified diffs (`git diff`, `git diff --cached`, `git diff-tree`) as files, hunks and lines, and git's
-// C-style path quoting. DiffReader loads and parses them.
+// The diff model: unified diffs as files, hunks and lines, which DiffReader loads, and the quoted paths in their headers.
 //
-// A line keeps its exact bytes (CR, non-UTF-8 text) so PatchBuilder can replay it, and header paths are C-unquoted byte
-// for byte (git always quotes control bytes, `"` and `\`, and bytes >= 0x80 unless the repo sets `core.quotePath=false`,
-// which leaves them raw; both forms parse). Ported from DiffModel.swift (1-161, 608-750) at fa39b0c.
-using System.Globalization;
+// A line keeps its exact bytes (CR, non-UTF-8 text) so PatchBuilder can replay it, and so do the paths.
 using System.Text;
 
 namespace Histq.Core;
@@ -92,7 +88,7 @@ public sealed class FileDiff
     internal FileDiff(
         FileDiffChange change, byte[]? oldPath, byte[]? newPath, string? oldMode, string? newMode, int? similarity,
         bool isBinary, bool isCombined, bool ignoresWhitespace, IReadOnlyList<DiffHunk> hunks,
-        IReadOnlyList<byte[]> headerLines)
+        byte[] header)
     {
         Change = change;
         OldPathBytes = oldPath;
@@ -106,7 +102,7 @@ public sealed class FileDiff
         IsCombined = isCombined;
         IgnoresWhitespace = ignoresWhitespace;
         Hunks = hunks;
-        HeaderLines = headerLines;
+        Header = header;
     }
 
     public FileDiffChange Change { get; }
@@ -139,8 +135,9 @@ public sealed class FileDiff
 
     public IReadOnlyList<DiffHunk> Hunks { get; }
 
-    /// <summary>The raw header lines, <c>diff ...</c> through <c>+++ ...</c>, as git printed them.</summary>
-    internal IReadOnlyList<byte[]> HeaderLines { get; }
+    /// <summary>The raw header lines, <c>diff ...</c> through <c>+++ ...</c>, as git printed them; empty for a diff that
+    /// git did not print.</summary>
+    internal byte[] Header { get; }
 
     /// <summary>The unquoted path bytes (exact, even when they are not UTF-8).</summary>
     internal byte[]? OldPathBytes { get; }
@@ -203,299 +200,39 @@ public sealed class DiffReadError : Exception, IEquatable<DiffReadError>
     public override int GetHashCode() => StringComparer.Ordinal.GetHashCode(StderrTail);
 }
 
-/// <summary><c>@@ -1,3 +1,4 @@ section</c> (or <c>@@@ -1,3 -1,3 +1,4 @@@</c> with <c>parents</c> old ranges).</summary>
-internal sealed class HunkHeader
-{
-    private HunkHeader(List<(int Start, int Count)> ranges, string section)
-    {
-        Ranges = ranges;
-        Section = section;
-    }
-
-    public IReadOnlyList<(int Start, int Count)> Ranges { get; }
-
-    public string Section { get; }
-
-    public static HunkHeader? Parse(ReadOnlySpan<byte> line, int parents)
-    {
-        var marker = new string('@', parents + 1);
-        var text = Encoding.UTF8.GetString(line);
-        if (!text.StartsWith(marker + " ", StringComparison.Ordinal))
-        {
-            return null;
-        }
-
-        var afterOpen = text[(marker.Length + 1)..];
-        var close = afterOpen.IndexOf(" " + marker, StringComparison.Ordinal);
-        if (close < 0)
-        {
-            return null;
-        }
-
-        var fields = afterOpen[..close].Split(' ', StringSplitOptions.RemoveEmptyEntries);
-        if (fields.Length != parents + 1)
-        {
-            return null;
-        }
-
-        var ranges = new List<(int, int)>();
-        for (var position = 0; position < fields.Length; position++)
-        {
-            var field = fields[position];
-            var sign = position < parents ? '-' : '+';
-            if (field.Length == 0 || field[0] != sign)
-            {
-                return null;
-            }
-
-            var parts = field[1..].Split(',');
-            if (!TryInt(parts[0], out var start))
-            {
-                return null;
-            }
-
-            var count = 1;
-            if (parts.Length > 1 && !TryInt(parts[1], out count))
-            {
-                return null;
-            }
-
-            ranges.Add((start, count));
-        }
-
-        var rest = afterOpen[(close + 1 + marker.Length)..];
-        return new HunkHeader(ranges, rest.StartsWith(' ') ? rest[1..] : rest);
-    }
-
-    /// <summary>Swift's <c>Int(String)</c>: an optional sign and ASCII digits only.</summary>
-    private static bool TryInt(string text, out int value) =>
-        int.TryParse(text, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out value);
-}
-
-/// <summary>git's C-style path quoting (<c>quote_c_style</c>), on bytes.</summary>
+/// <summary>The paths in the header of a diff, which git quotes as C does when they need it
+/// (core/histq-core/src/diff/quoting.rs).</summary>
 internal static class PathQuoting
 {
-    /// <summary>A header name as printed after <c>rename from</c>, <c>diff --cc</c>, ...: unquoted when it starts with <c>"</c>.</summary>
-    public static byte[] Name(ReadOnlySpan<byte> bytes)
-    {
-        if (!bytes.IsEmpty && bytes[0] == (byte)'"' && Unquote(bytes) is (byte[] name, int end) && end == bytes.Length)
-        {
-            return name;
-        }
+    /// <summary>A path as it stands behind <c>rename from</c>, <c>diff --cc</c>, ...: unquoted when it is quoted from its
+    /// start to its end.</summary>
+    public static byte[] Name(ReadOnlySpan<byte> bytes) =>
+        NativeCore.Call("""{"diff.unquote":{}}"""u8, bytes, static reply => reply.Bytes.ToArray());
 
-        return bytes.ToArray();
-    }
+    /// <summary>The path behind <c>---</c> or <c>+++</c>, without <paramref name="prefix"/> (<c>a/</c> or <c>b/</c>) and
+    /// without the TAB git adds to one with a space; null for <c>/dev/null</c>.</summary>
+    public static byte[]? PatchName(ReadOnlySpan<byte> bytes, string prefix) =>
+        NativeCore.Call(
+            CoreMessage.Request("diff.unquote", new { prefix }).Json, bytes,
+            static reply => reply.Decode<NameReply>().Name is null ? null : reply.Bytes.ToArray());
 
-    /// <summary>
-    /// A <c>---</c>/<c>+++</c> name: null for <c>/dev/null</c>, else unquoted, without the <c>a/</c>/<c>b/</c> prefix and
-    /// without the TAB git appends to a name (quoted or not) that contains a space. A raw TAB is never part of a name: a
-    /// name with a TAB is quoted.
-    /// </summary>
-    public static byte[]? PatchName(ReadOnlySpan<byte> bytes, string prefix)
-    {
-        var raw = bytes;
-        if (!raw.IsEmpty && raw[^1] == (byte)'\t')
-        {
-            raw = raw[..^1];
-        }
+    /// <summary>The two paths of <c>diff --git &lt;a&gt; &lt;b&gt;</c> (after <c>diff --git </c>), without their prefixes;
+    /// null when it is not certain where the first one ends.</summary>
+    public static (byte[] Old, byte[] New)? GitHeaderNames(ReadOnlySpan<byte> rest) =>
+        NativeCore.Call<(byte[], byte[])?>("""{"diff.header_names":{}}"""u8, rest, static reply =>
+            reply.Decode<HeaderReply>().Names is [[_, var end], _]
+                ? (reply.Bytes[..end].ToArray(), reply.Bytes[end..].ToArray())
+                : null);
 
-        if (raw.SequenceEqual("/dev/null"u8))
-        {
-            return null;
-        }
+    /// <summary>The path in the quotes that <paramref name="bytes"/> starts with, and the index after the closing one;
+    /// null when none closes them.</summary>
+    public static (byte[] Name, int End)? Unquote(ReadOnlySpan<byte> bytes) =>
+        NativeCore.Call<(byte[], int)?>("""{"diff.unquote_start":{}}"""u8, bytes, static reply =>
+            reply.Decode<QuotedReply>().End is { } end ? (reply.Bytes.ToArray(), end) : null);
 
-        return StripPrefix(Name(raw), prefix);
-    }
+    private sealed record NameReply(int[]? Name);
 
-    /// <summary>
-    /// The two names of <c>diff --git &lt;a&gt; &lt;b&gt;</c> (after <c>diff --git </c>), without their prefixes. Unquoted
-    /// names with spaces are split where both halves are the same path (as git apply does); null when ambiguous.
-    /// </summary>
-    public static (byte[] Old, byte[] New)? GitHeaderNames(ReadOnlySpan<byte> rest)
-    {
-        if (!rest.IsEmpty && rest[0] == (byte)'"')
-        {
-            if (Unquote(rest) is not (byte[] a, int end) || end >= rest.Length || rest[end] != (byte)' ')
-            {
-                return null;
-            }
+    private sealed record HeaderReply(int[][]? Names);
 
-            return (StripPrefix(a, "a/"), StripPrefix(Name(rest[(end + 1)..]), "b/"));
-        }
-
-        // An unquoted a-name never contains `"`, so ` "` starts a quoted b-name.
-        for (var split = 0; split < rest.Length - 1; split++)
-        {
-            if (rest[split] == (byte)' ' && rest[split + 1] == (byte)'"')
-            {
-                return (StripPrefix(rest[..split].ToArray(), "a/"), StripPrefix(Name(rest[(split + 1)..]), "b/"));
-            }
-        }
-
-        // `a/X b/X`: X has (count - 5) / 2 bytes.
-        if (rest.Length < 5 || (rest.Length - 5) % 2 != 0)
-        {
-            return null;
-        }
-
-        var length = (rest.Length - 5) / 2;
-        var first = rest.Slice(2, length);
-        var second = rest[(5 + length)..];
-        if (!rest.StartsWith("a/"u8) || rest[2 + length] != (byte)' ' || !rest.Slice(3 + length, 2).SequenceEqual("b/"u8)
-            || !first.SequenceEqual(second))
-        {
-            return null;
-        }
-
-        return (first.ToArray(), second.ToArray());
-    }
-
-    /// <summary>
-    /// Unquotes a C-quoted string starting at <paramref name="bytes"/>[0] (a <c>"</c>). Returns the bytes and the index
-    /// after the closing quote.
-    /// </summary>
-    public static (byte[] Name, int End)? Unquote(ReadOnlySpan<byte> bytes)
-    {
-        var output = new List<byte>();
-        var index = 1;
-        while (index < bytes.Length)
-        {
-            var current = bytes[index];
-            if (current == (byte)'"')
-            {
-                return (output.ToArray(), index + 1);
-            }
-
-            if (current != (byte)'\\')
-            {
-                output.Add(current);
-                index++;
-                continue;
-            }
-
-            index++;
-            if (index >= bytes.Length)
-            {
-                return null;
-            }
-
-            var escaped = bytes[index];
-            switch (escaped)
-            {
-                case (byte)'a':
-                    output.Add(0x07);
-                    break;
-                case (byte)'b':
-                    output.Add(0x08);
-                    break;
-                case (byte)'t':
-                    output.Add(0x09);
-                    break;
-                case (byte)'n':
-                    output.Add(0x0A);
-                    break;
-                case (byte)'v':
-                    output.Add(0x0B);
-                    break;
-                case (byte)'f':
-                    output.Add(0x0C);
-                    break;
-                case (byte)'r':
-                    output.Add(0x0D);
-                    break;
-                case >= (byte)'0' and <= (byte)'3':
-                    if (index + 2 >= bytes.Length)
-                    {
-                        return null;
-                    }
-
-                    var value = 0;
-                    for (var k = 0; k < 3; k++)
-                    {
-                        var digit = bytes[index + k];
-                        if (digit is < (byte)'0' or > (byte)'7')
-                        {
-                            return null;
-                        }
-
-                        value = value * 8 + (digit - (byte)'0');
-                    }
-
-                    output.Add((byte)value);
-                    index += 2;
-                    break;
-                default:
-                    output.Add(escaped);
-                    break;
-            }
-
-            index++;
-        }
-
-        return null;
-    }
-
-    /// <summary>
-    /// <paramref name="prefix"/> + <paramref name="path"/>, C-quoted as git prints it when the path needs it (control
-    /// bytes, <c>"</c>, <c>\</c>, DEL, bytes >= 0x80).
-    /// </summary>
-    public static byte[] Quoted(ReadOnlySpan<byte> path, string prefix)
-    {
-        var bytes = new byte[prefix.Length + path.Length];
-        Encoding.ASCII.GetBytes(prefix, bytes);
-        path.CopyTo(bytes.AsSpan(prefix.Length));
-        if (!bytes.Any(b => b < 0x20 || b == (byte)'"' || b == (byte)'\\' || b >= 0x7F))
-        {
-            return bytes;
-        }
-
-        var output = new List<byte> { (byte)'"' };
-        foreach (var b in bytes)
-        {
-            switch (b)
-            {
-                case 0x07:
-                    output.AddRange("\\a"u8);
-                    break;
-                case 0x08:
-                    output.AddRange("\\b"u8);
-                    break;
-                case 0x09:
-                    output.AddRange("\\t"u8);
-                    break;
-                case 0x0A:
-                    output.AddRange("\\n"u8);
-                    break;
-                case 0x0B:
-                    output.AddRange("\\v"u8);
-                    break;
-                case 0x0C:
-                    output.AddRange("\\f"u8);
-                    break;
-                case 0x0D:
-                    output.AddRange("\\r"u8);
-                    break;
-                case (byte)'"' or (byte)'\\':
-                    output.Add((byte)'\\');
-                    output.Add(b);
-                    break;
-                case < 0x20 or >= 0x7F:
-                    output.Add((byte)'\\');
-                    output.AddRange(Encoding.ASCII.GetBytes(Convert.ToString(b, 8).PadLeft(3, '0')));
-                    break;
-                default:
-                    output.Add(b);
-                    break;
-            }
-        }
-
-        output.Add((byte)'"');
-        return output.ToArray();
-    }
-
-    private static byte[] StripPrefix(byte[] name, string prefix)
-    {
-        var bytes = Encoding.ASCII.GetBytes(prefix);
-        return name.AsSpan().StartsWith(bytes) ? name[bytes.Length..] : name;
-    }
+    private sealed record QuotedReply(int? End);
 }

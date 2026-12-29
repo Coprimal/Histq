@@ -8,17 +8,17 @@
 //! tree before its status is read.
 
 use std::collections::{HashMap, HashSet};
-use std::path::{MAIN_SEPARATOR, MAIN_SEPARATOR_STR, Path};
+use std::path::Path;
 
 use serde::Deserialize;
 
 use crate::base::ids::Oid;
-use crate::base::paths::{self, PathRules, is_safe_path, is_separator, is_unc_or_device};
-use crate::git_env::cache::{include_target, named_folder, read_small};
+use crate::base::paths::{self, PathRules, is_safe_path, is_separator};
+use crate::git_env::guard::{has_near_repository, joined, trimmed};
 use crate::git_env::listings::{
     DRIVERS, Drivers, Gits, ListingError, NO_MATCH, drivers, entry, records,
 };
-use crate::git_env::signature::{Kind, is_certain_name, kind_at, look, real_path};
+use crate::git_env::signature::{Kind, kind_at, real_path};
 use crate::git_env::{Access, Platform, Variables, build};
 use crate::process::{CancelToken, GitCommand, GitError, run_together};
 use crate::read::parse::{integer, only_line, split_once, time, words};
@@ -603,107 +603,10 @@ fn has_own_git(folder: &str, links: Links, rules: PathRules) -> bool {
                 && matches!(kind_at(&git), Some(Kind::File | Kind::Folder))
         }
     };
-    is_there && (rules != PathRules::Windows || is_near(folder, &git).is_some())
-}
-
-/// `None` when git would go to a server to open the repository of the checkout at `folder`, whose `.git` is `git`: on
-/// Windows even a look at one can send the user's credentials there. The folders of the repository must exist; only
-/// its config may name a work tree that is gone. A `.git` that is itself a link counts as one that would.
-fn is_near(folder: &str, git: &str) -> Option<()> {
-    let is_folder = |path: &String| kind_near(folder, path) == Some(Kind::Folder);
-    let git_folder = match kind_at(git)? {
-        Kind::Folder => git.into(),
-        Kind::File => named_folder(git, "gitdir: ").filter(is_folder)?,
-        _ => return None,
-    };
-    let common_file = joined(&git_folder, "commondir");
-    let common_folder = match kind_at(&common_file)? {
-        Kind::Missing => git_folder.clone(),
-        Kind::File => named_folder(&common_file, "").filter(is_folder)?,
-        _ => return None,
-    };
-    for config in [
-        joined(&common_folder, "config"),
-        joined(&git_folder, "config.worktree"),
-    ] {
-        match kind_at(&config)? {
-            Kind::Missing => {}
-            Kind::File => {
-                let content = read_small(&config)?;
-                let paths = work_trees(&content);
-                // Git writes one. Each costs a look that cannot be stopped.
-                if paths.len() > 4 {
-                    return None;
-                }
-                for path in paths {
-                    let path = include_target(path?, Some(&config), None, PathRules::Windows)?;
-                    kind_near(folder, &path)?;
-                }
-            }
-            _ => return None,
-        }
-    }
-    Some(())
-}
-
-/// What stands at the absolute `path` when that is on a drive of this computer, or else on the drive or share of the
-/// checkout at `folder`, which the user opened; there no link counts. `None` for any other place, which is not touched.
-fn kind_near(folder: &str, path: &str) -> Option<Kind> {
-    const RULES: PathRules = PathRules::Windows;
-    if !is_unc_or_device(path, RULES)
-        && let Some(found) = look(path)
-    {
-        return Some(found.kind);
-    }
-    // The first part of these is no server.
-    let (root, _) = paths::root(path, RULES);
-    if root.starts_with(r"\\?\") || root.starts_with(r"\\.\") {
-        return None;
-    }
-    let (way, _) = paths::relative(folder, path, RULES)?;
-    let mut current = trimmed(folder).to_owned();
-    for name in way.split('/').filter(|name| *name != ".") {
-        if name == ".." {
-            current.truncate(current.rfind(|c| is_separator(c, RULES))?);
-            continue;
-        }
-        current = joined(&current, name);
-        match kind_at(&current).filter(|_| is_certain_name(name, RULES))? {
-            Kind::Folder => {}
-            other => return Some(other),
-        }
-    }
-    Some(Kind::Folder)
-}
-
-/// The value of each `worktree` in a config, whatever its section; `None` for one that is not written as git itself
-/// writes the path of a submodule. Git follows no include for it.
-fn work_trees(config: &[u8]) -> Vec<Option<&str>> {
-    const KEY: &[u8] = b"worktree";
-    let mut found = Vec::new();
-    for line in config.split(|&byte| byte == b'\n') {
-        for (at, key) in line.windows(KEY.len()).enumerate() {
-            let before = line[..at].last();
-            let is_longer =
-                before.is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'-');
-            let rest = line[at + KEY.len()..].trim_ascii_start();
-            let Some(value) = rest.strip_prefix(b"=") else {
-                continue;
-            };
-            if is_longer || !key.eq_ignore_ascii_case(KEY) {
-                continue;
-            }
-            let value = value.trim_ascii();
-            let quoted = value.strip_prefix(b"\"");
-            let quoted = quoted.and_then(|value| value.strip_suffix(b"\""));
-            // Without quotes these start a comment.
-            let special: &[u8] = if quoted.is_some() { b"\"\\" } else { b"\"\\#;" };
-            let value = quoted.unwrap_or(value);
-            let is_plain = !value.iter().any(|byte| special.contains(byte));
-            found.push(str::from_utf8(value).ok().filter(|_| is_plain));
-        }
-    }
-    found
+    // On Windows git may go to no server to open it. A `.git` that is itself a link counts as one that leads there.
+    let is_near =
+        || matches!(kind_at(&git), Some(Kind::File | Kind::Folder)) && has_near_repository(folder);
+    is_there && (rules != PathRules::Windows || is_near())
 }
 
 /// The folder above the checkout, in which git looks for no repository. On Windows it has `/` for `\`.
@@ -718,16 +621,4 @@ fn ceiling(folder: &str, links: Links, rules: PathRules) -> Option<String> {
         PathRules::Windows => ceiling.replace('\\', "/"),
         PathRules::Posix | PathRules::MacOs => ceiling.into(),
     })
-}
-
-/// Without the separators at its end, where a look would follow a link.
-fn trimmed(folder: &str) -> &str {
-    let trimmed = folder.trim_end_matches(|c| is_separator(c, PathRules::HOST));
-    if trimmed.is_empty() { folder } else { trimmed }
-}
-
-fn joined(folder: &str, path: &str) -> String {
-    let folder = folder.trim_end_matches(|c| is_separator(c, PathRules::HOST));
-    let path = path.replace('/', MAIN_SEPARATOR_STR);
-    format!("{folder}{MAIN_SEPARATOR}{path}")
 }

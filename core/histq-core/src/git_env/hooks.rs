@@ -3,7 +3,8 @@
 //! That push has a hooks folder of its own (`NetworkKind::Push`), whose only hook, `pre-push`, is the script made here.
 //! It stands for the repository's own hook, which must never see a token. Only the hook of git-lfs gets them, since it
 //! uploads with them: the script then runs its two commands itself, so nothing that is read later from the repository's
-//! file runs with a token. Any other hook runs after the script has put back what it would see without the tokens.
+//! file runs with a token. Any other hook runs after the script has put back what it would see without the tokens. The
+//! settings of the guard stay, which such a hook also gets in a push without a token.
 
 use std::fmt::Write as _;
 use std::fs::{self, File};
@@ -21,10 +22,10 @@ const MAX_LFS_HOOK: usize = 4096;
 const LFS_CHECK: &str = "command -v git-lfs >/dev/null 2>&1 || ";
 const LFS_COMMAND: &str = r#"git lfs pre-push "$@""#;
 
-/// The variables in which a push with a token differs from a write, but for the tokens and the config entries.
-const PUT_BACK: [&str; 8] = [
+/// The variables in which a push with a token differs from a write, but for the tokens and the config entries. Not
+/// `GIT_CONFIG_PARAMETERS`, to which only `guard::add_config` adds something, never a token.
+const PUT_BACK: [&str; 7] = [
     "GIT_CONFIG_COUNT",
-    "GIT_CONFIG_PARAMETERS",
     "GIT_ALLOW_PROTOCOL",
     "GIT_ASKPASS",
     "SSH_ASKPASS",

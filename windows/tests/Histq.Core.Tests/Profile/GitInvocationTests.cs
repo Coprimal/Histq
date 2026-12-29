@@ -432,7 +432,7 @@ public sealed class GitInvocationTests
                 return new Built(repo);
             });
 
-    // A repo's gpg.program does not run for a signed stash commit with log.showSignature set.
+    // A repo's gpg.program does not run for a signed stash commit with log.showSignature and format.pretty set.
     [Fact]
     public Task SignatureProgramDoesNotRun()
     {
@@ -443,6 +443,7 @@ public sealed class GitInvocationTests
             {
                 var repo = await sandbox.MakeRepoAsync("repo");
                 await sandbox.GitAsync(["config", "log.showSignature", "true"], repo);
+                await sandbox.GitAsync(["config", "format.pretty", "format:%G?"], repo);
                 await sandbox.GitAsync(["config", "gpg.program", sandbox.EvilCommand], repo);
                 var tree = await sandbox.GitAsync(["rev-parse", "HEAD^{tree}"], repo);
                 var parent = await sandbox.GitAsync(["rev-parse", "HEAD"], repo);
@@ -569,7 +570,7 @@ public sealed class GitInvocationTests
         Func<Built, IReadOnlyList<string>>[] shipped = [_ => LogReader.Arguments, _ => RefReader.Arguments];
         return ExpectReadsRunNothing(
             controls: [show, .. shipped], reads: [show, .. shipped], readsMayFail: true,
-            withoutVariable: withoutVariable,
+            withoutVariable: withoutVariable, guarded: false,
             build: async sandbox =>
             {
                 var source = await sandbox.MakeRepoAsync("source");
@@ -916,11 +917,13 @@ public sealed class GitInvocationTests
     /// For each control, a fresh repo from <paramref name="build"/> runs the marker with the plain (write) environment.
     /// Then a fresh repo runs every read, in order, with the read environment (less <paramref name="withoutVariable"/>,
     /// to test one guard alone): no marker after any of them, each exits 0 (any code if <paramref name="readsMayFail"/>),
-    /// and <c>.git/index</c> is never rewritten.
+    /// and <c>.git/index</c> is never rewritten. Not <paramref name="guarded"/> where the core's guard would refuse the
+    /// repository before the environment is tested.
     /// </summary>
     private static async Task ExpectReadsRunNothing(
         Func<Built, IReadOnlyList<string>>[] controls, Func<Built, IReadOnlyList<string>>[] reads,
-        Func<Sandbox, Task<Built>> build, bool readsMayFail = false, string? withoutVariable = null)
+        Func<Sandbox, Task<Built>> build, bool readsMayFail = false, string? withoutVariable = null,
+        bool guarded = true)
     {
         foreach (var control in controls)
         {
@@ -932,7 +935,7 @@ public sealed class GitInvocationTests
             // A control may fail once its marker script exits 1; only the marker matters.
             try
             {
-                await controlSandbox.Runner.RunAsync(
+                await controlSandbox.Unguarded.RunAsync(
                     args, controlBuilt.Repo, plain, timeout: TimeSpan.FromSeconds(30), allowedExitCodes: Sandbox.AnyExit,
                     ct: Token);
             }
@@ -944,13 +947,14 @@ public sealed class GitInvocationTests
         }
 
         using var sandbox = await Sandbox.CreateAsync();
+        var runner = guarded ? sandbox.Runner : sandbox.Unguarded;
         var built = await build(sandbox);
         var index = Path.Combine(built.Repo, ".git", "index");
         var indexDate = File.GetLastWriteTimeUtc(index);
-        var env = await GitInvocation.ReadEnvironmentAsync(TestProfile, sandbox.Base, sandbox.Runner, built.Repo, ct: Token);
+        var env = await GitInvocation.ReadEnvironmentAsync(TestProfile, sandbox.Base, runner, built.Repo, ct: Token);
         // The cache's own listing (`--show-origin --list`) must find the same drivers.
         var cached = await GitInvocation.ReadEnvironmentAsync(
-            TestProfile, sandbox.Base, sandbox.Runner, built.Repo, new ReadEnvironmentCache(), Token);
+            TestProfile, sandbox.Base, runner, built.Repo, new ReadEnvironmentCache(), Token);
         AssertSameEnvironment(env, cached, "the cached read environment differs from the listed one");
         if (withoutVariable is not null)
         {
@@ -960,7 +964,7 @@ public sealed class GitInvocationTests
         foreach (var read in reads)
         {
             var args = read(built);
-            await sandbox.Runner.RunAsync(
+            await runner.RunAsync(
                 args, built.Repo, env, timeout: TimeSpan.FromSeconds(30), allowedExitCodes: readsMayFail ? Sandbox.AnyExit : [0],
                 ct: Token);
             Assert.False(sandbox.MarkerExists, $"`git {string.Join(' ', args)}` ran the marker");
@@ -970,7 +974,7 @@ public sealed class GitInvocationTests
         // The app's own reads: the core builds their arguments, `reads` only has copies.
         try
         {
-            await StatusReader.ReadAsync(sandbox.Runner, built.Repo, env, Token);
+            await StatusReader.ReadAsync(runner, built.Repo, env, Token);
         }
         catch (GitError) when (readsMayFail)
         {
@@ -978,7 +982,7 @@ public sealed class GitInvocationTests
 
         try
         {
-            await RefReader.ReadAsync(sandbox.Runner, built.Repo, env, Token);
+            await RefReader.ReadAsync(runner, built.Repo, env, Token);
         }
         catch (GitError) when (readsMayFail)
         {
@@ -1298,6 +1302,9 @@ internal sealed class Sandbox : IDisposable
 
     public GitRunner Runner { get; }
 
+    /// <summary><see cref="Fixtures.Unguarded"/>, of the same git.</summary>
+    public GitRunner Unguarded => Fixtures.Unguarded(Runner.Executable);
+
     public string Marker => Path.Combine(Root, "marker");
 
     public string Evil => Path.Combine(Root, "bin", "evil.sh");
@@ -1329,21 +1336,24 @@ internal sealed class Sandbox : IDisposable
 
     public void Dispose() => Fixtures.RemoveTempDirectory(Root);
 
-    /// <summary>A runner of the same git that counts the processes it started, and the number started so far.</summary>
+    /// <summary>A runner of the same git, without the guard, that counts the processes it started, and the number started
+    /// so far.</summary>
     public (GitRunner Runner, Func<int> Count) CountingRunner()
     {
         var count = 0;
-        var runner = new GitRunner(Runner.Executable, _ => Interlocked.Increment(ref count));
+        var runner = new GitRunner(
+            new GitExecutable(Runner.Executable, GitExecutable.MinimumVersion), _ => Interlocked.Increment(ref count),
+            PathFlavor.Posix);
         return (runner, () => Volatile.Read(ref count));
     }
 
-    /// <summary>Runs a setup command with the hermetic environment; returns its trimmed stdout. A failure names the
-    /// command, its folder and git's stderr.</summary>
+    /// <summary>Runs a setup command with the hermetic environment and without the guard; returns its trimmed stdout. A
+    /// failure names the command, its folder and git's stderr.</summary>
     public async Task<string> GitAsync(IReadOnlyList<string> args, string dir, byte[]? stdin = null)
     {
         try
         {
-            var result = await Runner.RunAsync(args, dir, Base, stdin, TimeSpan.FromSeconds(30), ct: Token);
+            var result = await Unguarded.RunAsync(args, dir, Base, stdin, TimeSpan.FromSeconds(30), ct: Token);
             return result.Text.Trim();
         }
         catch (GitError error)

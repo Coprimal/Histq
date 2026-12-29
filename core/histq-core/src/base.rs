@@ -180,7 +180,7 @@ pub mod paths {
     }
 
     /// In any case, and with the code points that HFS+ ignores in a name, as git's `is_hfs_dotgit`.
-    fn is_dot_git(part: &str) -> bool {
+    pub(crate) fn is_dot_git(part: &str) -> bool {
         let is_ignored = |c: &char| matches!(c, '\u{200C}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{206A}'..='\u{206F}' | '\u{FEFF}');
         let visible = part.chars().filter(|c| !is_ignored(c));
         visible.map(|c| c.to_ascii_lowercase()).eq(".git".chars())
@@ -506,6 +506,20 @@ pub mod redact {
         }
         shown.push_str(rest);
         shown
+    }
+
+    /// `text` from a file that nobody trusts, for one line of a message: without the user part of every URL, with
+    /// U+FFFD for each character that would move the text around it, and cut when it is very long.
+    pub fn one_line(text: &str) -> String {
+        const LONGEST: usize = 1000;
+        let is_harmful = |c: char| {
+            c.is_control() || matches!(c, '\u{2028}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+        };
+        let shown = url_credentials(text).replace(is_harmful, "\u{FFFD}");
+        match shown.char_indices().nth(LONGEST) {
+            Some((end, _)) => format!("{}…", &shown[..end]),
+            None => shown,
+        }
     }
 
     /// `url_credentials` for the end of a longer text. Its first line may start inside a URL, where nothing shows that a

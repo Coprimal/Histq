@@ -724,6 +724,9 @@ internal sealed partial class RepoTabSession
         EditableFileRefusalKind.NotRegular => "This is no longer a regular file.",
         EditableFileRefusalKind.Binary =>
             "The text has a NUL character near its start, so the file would read as binary. It was not saved.",
+        // ERROR_UNABLE_TO_MOVE_REPLACEMENT and its _2: the words of Windows would say that the old file is still there.
+        EditableFileRefusalKind.Unreadable when (uint)refusal.Code is 0x80070498 or 0x80070499 =>
+            "Windows stopped halfway through the save. The new text is in a .tmp file in the same folder, and still in the editor.",
         _ => "Histq could not save this file: " + ErrorText(refusal.Code) + ".",
     });
 
@@ -835,9 +838,11 @@ internal sealed partial class RepoTabSession
         }
     }
 
-    /// <summary>The system's words for HResult <paramref name="code"/> (strerror on the Mac), without a final period.</summary>
+    /// <summary>The system's words for HResult <paramref name="code"/> (strerror on the Mac), without a final period; 0 is
+    /// an error without a number.</summary>
     private static string ErrorText(int code) =>
-        Marshal.GetExceptionForHR(code)?.Message.TrimEnd('.', ' ', '\r', '\n') is { Length: > 0 } text
+        code == 0 ? "an unknown error"
+        : Marshal.GetExceptionForHR(code)?.Message.TrimEnd('.', ' ', '\r', '\n') is { Length: > 0 } text
             ? text
             : "error 0x" + code.ToString("X8", System.Globalization.CultureInfo.InvariantCulture);
 

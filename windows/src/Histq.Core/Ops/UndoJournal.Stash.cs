@@ -445,7 +445,7 @@ public sealed partial class UndoJournal
             {
                 await ops.ExecAsync(["--literal-pathspecs", "checkout", "-m", "--", path.Path]).ConfigureAwait(false);
             }
-            catch (GitError)
+            catch (GitError error) when (error.Kind != GitErrorKind.RefusedPlace)
             {
                 throw new UndoError(UndoErrorKind.ConflictGone);
             }
@@ -620,10 +620,9 @@ public sealed partial class UndoJournal
     /// (<see cref="RepoPath.IsBelowLink"/>); each folder is read once.</summary>
     private static void RequirePathsInside(IReadOnlyList<StashedPath> paths, string cwd)
     {
-        var folders = new Dictionary<string, RepoPath.EntryKind>(PathFlavor.Host.KeyComparer);
-        if (paths.FirstOrDefault(path => RepoPath.IsBelowLink(cwd, path.Path, folders)) is { } linked)
+        if (RepoPath.FirstBelowLink(cwd, [.. paths.Select(path => path.Path)]) is { } linked)
         {
-            throw UndoError.UnsafePath(linked.Path);
+            throw UndoError.UnsafePath(linked);
         }
     }
 

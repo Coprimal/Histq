@@ -200,6 +200,7 @@ fn a_read_runs_nothing() {
             "commit.gpgSign=true",
             "core.fsmonitor=false",
             "log.showSignature=false",
+            "format.pretty=medium",
             "diff.submodule=short",
             "diff.autoRefreshIndex=false",
             "core.hooksPath=/dev/null",
@@ -888,6 +889,104 @@ fn the_listings_of_a_repository() {
     assert_eq!(list("git_env.credential_helpers", &ready), Err(error));
 }
 
+#[test]
+fn a_guarded_git_does_not_start_in_a_repository_that_names_a_server() {
+    let folder = TempFolder::new("guard");
+    let repo = &folder.0;
+    new_repo(repo, &[]);
+    let new =
+        |git: Value| call(&json!({"guard.new": {"rules": "windows", "git": git}}))["guard"].clone();
+    let guard = new(json!([2, 54, 0]));
+    let mut request = ready(repo);
+    request["args"] = json!(["rev-parse", "--is-bare-repository"]);
+    request["report_finish"] = json!(true);
+    let events = |guard: &Value| {
+        let mut request = request.clone();
+        request["guard"] = guard.clone();
+        let probe = run(&json!({"git.run": request}));
+        let end = probe.end();
+        // The report of a git that ran, and the end.
+        (probe.events.lock().unwrap().len(), end)
+    };
+    let (count, (kind, _)) = events(&guard);
+    assert_eq!((count, kind), (2, 1));
+
+    let config = repo.join(".git").join("config");
+    git(repo, &["config", "core.hooksPath", "//histq.invalid/x"]);
+    let refused = |place: Value| {
+        let fields = json!({"file": config, "place": place});
+        (1, (2, json!({"kind": "refused_place", "fields": fields})))
+    };
+    let error = |guard: &Value| {
+        let (count, (kind, json)) = events(guard);
+        (count, (kind, serde_json::from_str::<Value>(&json).unwrap()))
+    };
+    assert_eq!(error(&guard), refused(json!("//histq.invalid/x")));
+    // Without the guard, and with one that checks nothing.
+    let posix = call(&json!({"guard.new": {"rules": "posix"}}))["guard"].clone();
+    for guard in [json!(null), posix] {
+        assert_eq!(events(&guard).0, 2);
+    }
+
+    // What an old git opens, or any that nobody named.
+    let nested = repo.join(".git").join("modules").join("sub");
+    git(repo, &["init", "-q", "--bare", ".git/modules/sub"]);
+    git(repo, &["init", "-q", "--bare", ".git/modules/sub/hooks/x"]);
+    let nested = nested.join("hooks").join("x").join("config");
+    fs::write(&nested, "[include]\npath = //histq.invalid/x\n").unwrap();
+    fs::write(&config, "[core]\n").unwrap();
+    for (guard, is_open) in [
+        (guard.clone(), true),
+        (new(json!([2, 53, 1])), false),
+        (new(json!(null)), false),
+    ] {
+        let mut request = request.clone();
+        request["guard"] = guard;
+        request["args"] = json!(["merge-tree", "--write-tree", "HEAD", "HEAD"]);
+        let refused = run(&json!({"git.run": request}))
+            .end()
+            .1
+            .contains("refused_place");
+        assert_eq!(refused, !is_open);
+    }
+    fs::remove_dir_all(repo.join(".git").join("modules")).unwrap();
+
+    fs::write(&config, "[broken").unwrap();
+    assert_eq!(error(&guard), refused(json!(null)));
+
+    // A nested one counts only for a command that opens it, and with a watcher once that has reported it.
+    fs::write(&config, "[core]\n").unwrap();
+    let watch = |root: Value| call(&json!({"guard.watch": {"guard": guard, "root": root}}));
+    let changed = |paths: Value| call(&json!({"guard.changed": {"guard": guard, "paths": paths}}));
+    let status = || {
+        let mut request = request.clone();
+        request["args"] = json!(["status"]);
+        request["guard"] = guard.clone();
+        run(&json!({"git.run": request})).end().0
+    };
+    assert_eq!(watch(json!(repo)), json!({}));
+    assert_eq!(status(), 1);
+    fs::create_dir(repo.join("new")).unwrap();
+    fs::write(repo.join("new/.git"), "gitdir: //histq.invalid/x").unwrap();
+    assert_eq!(status(), 1);
+    assert_eq!(changed(json!(["new"])), json!({}));
+    assert_eq!(status(), 2);
+    assert_eq!(events(&guard).0, 2);
+    fs::remove_file(repo.join("new/.git")).unwrap();
+    assert_eq!(status(), 1);
+    changed(json!(null));
+    watch(json!(null));
+    assert_eq!(status(), 1);
+    let relative = json!({"guard.watch": {"guard": guard, "root": "repo"}});
+    let (status, reply) = call_with(relative.to_string().as_bytes(), b"");
+    assert!(status == 1 && reply.contains("root"), "{reply}");
+    fs::write(&config, "[broken").unwrap();
+
+    // No git runs without the check that was asked for.
+    let no_handle = json!({"kind": "no_handle", "fields": {}});
+    assert_eq!(error(&json!(0)), (1, (2, no_handle)));
+}
+
 fn is_git_since(repo: &Path, version: [u32; 2]) -> bool {
     let output = git(repo, &["version"]);
     let numbers = output.trim_start_matches("git version ").split('.');
@@ -1106,12 +1205,18 @@ mod unix {
         let network: HashMap<String, String> =
             serde_json::from_value(network["env"].take()).unwrap();
         assert_eq!(network.values().filter(|value| *value == TOKEN).count(), 3);
+        // Where the guard adds its settings to the push.
+        let settings = (
+            "GIT_CONFIG_PARAMETERS",
+            r"'a.b'='it'\''s' 'url.c.insteadOf'='/'",
+        );
         let mut sh = Command::new("/bin/sh")
             .arg(&file)
             .args(["origin", REMOTE])
             .current_dir(repo)
             .env_clear()
             .envs(network)
+            .env(settings.0, settings.1)
             .stdin(Stdio::piped())
             .spawn()
             .unwrap();
@@ -1128,6 +1233,7 @@ mod unix {
         for name in ["PWD", "OLDPWD", "SHLVL", "_"] {
             seen.remove(name);
         }
+        assert_eq!(seen.remove(settings.0).as_deref(), Some(settings.1));
         assert_eq!(json!(seen), write);
         assert!(!repo.join("ran").exists());
         let args = fs::read_to_string(repo.join("args")).unwrap();

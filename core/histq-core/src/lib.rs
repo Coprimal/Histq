@@ -3,6 +3,8 @@
 pub mod authors;
 pub mod base;
 pub mod commit_search;
+pub mod diff;
+pub mod editable;
 pub mod fuzzy;
 pub mod git_env;
 pub mod graph;
@@ -12,8 +14,10 @@ pub mod log_queries;
 pub mod log_store;
 #[cfg(unix)]
 pub mod login_shell;
+pub mod merge;
 pub mod process;
 pub mod read;
+pub mod repo_paths;
 pub mod shortcuts;
 pub mod ssh_key;
 pub mod state;

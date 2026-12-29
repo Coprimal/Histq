@@ -6,10 +6,10 @@
 //
 // Junctions (security): Git for Windows takes a junction for a plain folder, so a patch for `j/x` would write the file
 // the junction `j` points at. Before git writes, every path the patch names is checked with RepoPath.IsBelowLink (a
-// PathInsideLink refusal): `apply --numstat -z` lists each file's new path and `apply -R --numstat -z` its old one (a
-// rename's or copy's source, a deletion), from the top level. A plain apply and `apply --3way` (a per-file merge, no
-// rename detection) write nothing else. For am the listing reads what am applies, not the raw bytes: the series is
-// split with `git mailsplit` and each mail's patch taken out with `git mailinfo`, as am does (a base64 or
+// PathInsideLink refusal): each file's new path and its old one (a rename's or copy's source, a deletion), as git reads
+// them from the top level and without a look at any of them (PatchFile.PathsAsync). A plain apply and `apply --3way` (a
+// per-file merge, no rename detection) write nothing else. For am the listing reads what am applies, not the raw bytes:
+// the series is split with `git mailsplit` and each mail's patch taken out with `git mailinfo`, as am does (a base64 or
 // quoted-printable body is decoded there, invisible to a listing of the raw mailbox), into a temp folder outside the
 // repo, and am gets `--patch-format=mbox` so it parses the input the same way. Am's 3-way fallback is a tree merge
 // whose base holds only the patch's files, so a rename on HEAD's side lands a patch at a file HEAD tracks (a patch for
@@ -18,12 +18,12 @@
 // detection is off (NoDirectoryRenames, as every write that runs git's merge machinery). Neither command auto-stashes,
 // so NoAutostash is not needed. A stopped am's continue and skip (GitOperations.History.cs) apply the mails am split
 // into `rebase-apply/` on start, from `next` to `last`: they are listed the same way, with HEAD's and the index's files
-// (a continue commits the index), and an am whose `apply-opt` holds options (`-p`, `--directory`: begun outside
-// Histq) is refused, as those move the paths it writes. The fallback's merge replaces whatever is at a file's path, so
-// for HEAD's and the index's files a path that is itself a folder link, or a real folder holding one, is refused too
-// (GitOperations.RequireReplacesInsideAsync; a submodule's folder is never replaced, so a gitlink is not walked).
-// Every listing is decoded strictly (RepoPath.ListedPaths, RepoPath.ListedEntries, PatchFile.NumstatPaths): Git for
-// Windows writes a path that is not UTF-8 under another name than a lossy decode gives, so such a path is refused
+// (a continue commits the index), and an am whose `apply-opt` holds options (`-p`, `--directory`: begun outside Histq)
+// is refused, as those move the paths it writes. The fallback's merge replaces whatever is at a file's path, so for
+// HEAD's and the index's files a path that is itself a folder link, or a real folder holding one, is refused too
+// (GitOperations.RequireReplacesInsideAsync; a submodule's folder is never replaced, so a gitlink is not walked). Every
+// listing is decoded strictly (RepoPath.ListedPaths, RepoPath.ListedEntries, PatchFile.PathsAsync): Git for Windows
+// writes a path that is not UTF-8 under another name than a lossy decode gives, so such a path is refused
 // (UnreadablePath, git-quoted).
 //
 // Ported from GitOperations.swift at 888c259 (PatchApplyOutcome, applyPatchToWorkingTree, applyMailbox 1376-1434).
@@ -131,15 +131,8 @@ public sealed partial class GitOperations
 
     // Helpers (inside the lane: only ExecAsync).
 
-    /// <summary>Every path <paramref name="patch"/> names, read as <c>git apply</c> reads it from this folder (the top
-    /// level): each file's new path (<c>apply --numstat -z</c>) and old one (the same with <c>-R</c>: a rename's or
-    /// copy's source, a deleted file).</summary>
-    private async Task<List<string>> PatchPathsAsync(byte[] patch)
-    {
-        var forward = await ExecAsync(["apply", "--numstat", "-z"], patch).ConfigureAwait(false);
-        var reverse = await ExecAsync(["apply", "-R", "--numstat", "-z"], patch).ConfigureAwait(false);
-        return [.. PatchFile.NumstatPaths(forward.Stdout), .. PatchFile.NumstatPaths(reverse.Stdout)];
-    }
+    /// <summary><see cref="PatchFile.PathsAsync"/> in this folder, the top level.</summary>
+    private Task<List<string>> PatchPathsAsync(byte[] patch) => PatchFile.PathsAsync(patch, Runner, Cwd, Env);
 
     /// <summary>
     /// What <c>am</c> of <paramref name="mailbox"/> can write, refused with

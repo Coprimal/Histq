@@ -68,8 +68,8 @@ public sealed class GitToolchainTests
             var read = GitInvocation.Environment(null, @base, GitInvocation.Access.Read(["lfs"], ["img"]));
             (string Key, string Value)[] config =
             [
-                ("core.fsmonitor", "false"), ("log.showSignature", "false"), ("diff.submodule", "short"),
-                ("diff.autoRefreshIndex", "false"), ("core.hooksPath", GitInvocation.NoHooksPath), ("diff.external", ""),
+                ("core.fsmonitor", "false"), ("log.showSignature", "false"), ("format.pretty", "medium"),
+                ("diff.submodule", "short"), ("diff.autoRefreshIndex", "false"), ("core.hooksPath", GitInvocation.NoHooksPath), ("diff.external", ""),
                 ("i18n.logOutputEncoding", "UTF-8"),
                 ("filter.lfs.clean", ""), ("filter.lfs.smudge", ""), ("filter.lfs.process", ""),
                 ("filter.lfs.required", "false"), ("diff.img.textconv", ""), ("diff.img.command", ""),

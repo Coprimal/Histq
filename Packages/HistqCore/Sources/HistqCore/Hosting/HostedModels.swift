@@ -707,7 +707,7 @@ public struct HostedPullRequestFile: Codable, Sendable, Equatable, Identifiable 
         return FileDiff(
             change: change, oldPath: change == .added ? nil : old, newPath: change == .deleted ? nil : new,
             oldMode: nil, newMode: nil, similarity: nil, isBinary: false, isCombined: false,
-            hunks: DiffReader.parseHunks(Data(patch.utf8)), headerLines: [])
+            hunks: DiffReader.parseHunks(Data(patch.utf8)), header: Data())
     }
 }
 

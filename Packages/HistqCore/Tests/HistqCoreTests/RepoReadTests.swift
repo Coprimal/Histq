@@ -201,14 +201,8 @@ struct RepoReadTests {
         #expect(Array(args[(end + 1)...]) == ["--output=x", "main", "--", "-rf"])
         let worktree = DiffReader.compareArguments(base: "HEAD", head: nil, paths: ["docs/*.md"], context: 3)
         #expect(worktree.suffix(4) == ["--end-of-options", "HEAD", "--", "docs/*.md"])
+        #expect(worktree.contains("--ignore-submodules=dirty") && !args.contains("--ignore-submodules=dirty"))
         #expect(worktree.contains("-U3") && worktree.contains("--no-ext-diff") && worktree.contains("--no-textconv"))
-
-        let files = DiffReader.compareFilesArguments(base: "--output=x", head: "main")
-        #expect(files.first == "diff" && files.suffix(4) == ["--end-of-options", "--output=x", "main", "--"])
-        for flag in ["--no-relative", "--no-color", "-z", "-M", "--name-status", "--no-ext-diff", "--no-textconv"] {
-            #expect(files.firstIndex(of: flag).map { $0 < files.count - 4 } == true, "\(flag)")
-        }
-        #expect(DiffReader.compareFilesArguments(base: "HEAD", head: nil).suffix(3) == ["--end-of-options", "HEAD", "--"])
     }
 
     @Test("-w is passed only when asked, and never to the patch text: a whitespace-only edit still shows there")

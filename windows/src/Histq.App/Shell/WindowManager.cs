@@ -701,7 +701,7 @@ internal sealed partial class WindowManager
             Trace.WriteLine($"Histq: the clone's or Init's git runs outside the app's job: {error.Message}");
         }
 
-        return (new GitRunner(git.ExecutablePath, join), GitInvocation.BaseEnvironment(gitExecutable: git.ExecutablePath));
+        return (new GitRunner(git, join), GitInvocation.BaseEnvironment(gitExecutable: git.ExecutablePath));
     }
 
     /// <summary>A toast of the clone in <paramref name="window"/> (QA builds: recorded for the Clone dialog

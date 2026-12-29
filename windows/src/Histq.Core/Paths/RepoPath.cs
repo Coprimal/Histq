@@ -1,19 +1,8 @@
 // The guards every path inside a worktree goes through before a file call: a path recorded in the undo journal (an
 // untrusted file outside the repo) or listed by git must stay inside the worktree and out of every `.git`, and no link
 // may lead a read or a write elsewhere (on Windows to `\\host\share`, which sends the user's credentials to the host).
-// Ported from UndoJournal.swift isSafePath (1168-1177) and safeFile (1182-1196) at fa39b0c, with the Windows rules
-// added: both separators split a path (so a tampered `a\..\..\x` cannot pass), drive letters (`C:\`, drive-relative
-// `C:foo`), UNC and device paths, NTFS alternate data streams (any colon), the reserved device names, a trailing dot or
-// space (Windows drops them, so `.git.` is `.git`) and the 8.3 short name `GIT~1`. Folders and the leaf are checked
-// without following links: a symlink or a junction (any reparse point that names another place) is refused.
-// FirstLinkIn (a folder git deletes as a whole, such as a worktree to remove) is a Windows addition, ported for the
-// worktree remove of GitOperations.swift at 888c259 (removeWorktree 1129-1150), which has no such guard. Where a forced
-// write replaces an entry (IsBelowLink's leaf, and FirstLinkIn with allowTrueSymlinks), a true Windows symlink
-// (IO_REPARSE_TAG_SYMLINK, IsWindowsSymlink) is fine: Git for Windows reports it as a symlink and removes the link
-// itself; a junction, a mount point or any other reparse point is walked as a plain folder, so it is refused. A folder
-// git deletes as a whole (a worktree to remove) stays strict: any link below it is refused, a true symlink too.
-using System.Runtime.InteropServices;
-using System.Security;
+// The checks are the core's (the "paths." calls of histq_core.h), and this file asks it. A path with half a character
+// (a name of Windows can hold one, JSON cannot) is refused here. Git's listings are read here.
 
 namespace Histq.Core;
 
@@ -33,10 +22,6 @@ public static class RepoPath
         Other,
     }
 
-    /// <summary>The code points HFS+ ignores in names (git's <c>is_hfs_dotgit</c> drops them too).</summary>
-    private static readonly (int First, int Last)[] Ignorable =
-        [(0x200C, 0x200F), (0x202A, 0x202E), (0x206A, 0x206F), (0xFEFF, 0xFEFF)];
-
     /// <summary>Windows device names, reserved with any extension and in any case (<c>con.txt</c>, <c>Aux</c>).</summary>
     private static readonly HashSet<string> ReservedNames = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -55,36 +40,13 @@ public static class RepoPath
     /// </summary>
     public static bool IsSafe(string relative, PathFlavor? flavor = null)
     {
-        var rules = flavor ?? PathFlavor.Host;
-        if (relative.Length == 0 || relative.Contains('\0', StringComparison.Ordinal))
+        if (!IsText(relative))
         {
             return false;
         }
 
-        if (rules == PathFlavor.Windows && (rules.IsUncOrDevice(relative) || rules.IsAbsolute(relative)))
-        {
-            return false;
-        }
-
-        if (relative[0] == '/')
-        {
-            return false;
-        }
-
-        foreach (var part in Parts(relative, rules))
-        {
-            if (part.Length == 0 || part is "." or ".." || IsDotGit(part))
-            {
-                return false;
-            }
-
-            if (rules == PathFlavor.Windows && !IsSafeWindowsName(part))
-            {
-                return false;
-            }
-        }
-
-        return true;
+        var request = CoreMessage.Request("paths.safe", new { path = relative, rules = Rules(flavor ?? PathFlavor.Host) });
+        return NativeCore.Call(request, reply => reply.Decode<SafeReply>()).Safe;
     }
 
     /// <summary>Whether <paramref name="path"/> exists and is a link (a symlink, a junction or another reparse point),
@@ -120,40 +82,21 @@ public static class RepoPath
     /// </summary>
     internal static string CheckedFolders(string cwd, string relative, bool create)
     {
-        if (!IsSafe(relative))
+        if (!IsText(cwd) || !IsText(relative))
         {
             throw UndoError.UnsafePath(relative);
         }
 
-        var parts = Parts(relative, PathFlavor.Host);
-        var folder = cwd;
-        for (var index = 0; index < parts.Length - 1; index++)
+        var request = CoreMessage.Request(
+            "paths.checked_folders", new { cwd, path = relative, create, rules = Rules(PathFlavor.Host) });
+        try
         {
-            folder = Path.Combine(folder, parts[index]);
-            switch (Lstat(folder))
-            {
-                case EntryKind.Directory:
-                    continue;
-                case EntryKind.Missing when create:
-                    try
-                    {
-                        Directory.CreateDirectory(folder);
-                    }
-                    catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-                    {
-                        throw UndoError.UnsafePath(relative);
-                    }
-
-                    continue;
-                case EntryKind.Missing:
-                    // Nothing under a missing folder: the rest cannot be a link either.
-                    return Path.Combine(cwd, Path.Combine(parts));
-                default:
-                    throw UndoError.UnsafePath(relative);
-            }
+            return NativeCore.Call(request, reply => reply.Decode<FolderReply>()).Path;
         }
-
-        return Path.Combine(cwd, Path.Combine(parts));
+        catch (CoreException error) when (error.Kind == "unsafe_path")
+        {
+            throw UndoError.UnsafePath(relative);
+        }
     }
 
     /// <summary>
@@ -163,92 +106,37 @@ public static class RepoPath
     /// which git would fold before looking (a <c>..</c> or an empty component, a trailing separator aside; a rooted or
     /// drive-relative path; a colon on Windows). <c>.</c> components are skipped. The folders are walked from
     /// <paramref name="cwd"/> down; the walk stops at the first missing folder or file (git then finds no such path).
-    /// <paramref name="folders"/> caches what each folder is across many paths. The session checks the files of a hunk
-    /// or line apply with it too. <paramref name="leaf"/>: the leaf counts too when it is a folder link or an entry
-    /// that cannot be read (<see cref="IsFolderLinkOrOther"/>), for a write that replaces whatever is at the path (a
-    /// forced checkout of a file removes a folder there, and Git for Windows walks a junction as a plain folder); a
-    /// file link, and on Windows a true symlink (<see cref="IsWindowsSymlink"/>), is fine (git removes the link itself).
+    /// For many paths ask <see cref="AreBelowLink"/>.
+    /// <paramref name="leaf"/>: the leaf counts too when it is a folder link or an entry that cannot be read, for a
+    /// write that replaces whatever is at the path (a forced checkout of a file removes a folder there, and Git for
+    /// Windows walks a junction as a plain folder); a file link, and on Windows a true symlink
+    /// (<see cref="IsWindowsSymlink"/>), is fine (git removes the link itself).
     /// </summary>
-    public static bool IsBelowLink(
-        string cwd, string relative, Dictionary<string, EntryKind>? folders = null, bool leaf = false)
+    public static bool IsBelowLink(string cwd, string relative, bool leaf = false) =>
+        AreBelowLink(cwd, [relative], leaf)[0];
+
+    /// <summary><see cref="IsBelowLink"/> for each of <paramref name="paths"/>, in their order; each folder is read
+    /// once.</summary>
+    public static IReadOnlyList<bool> AreBelowLink(string cwd, IReadOnlyList<string> paths, bool leaf = false)
     {
-        if (relative.Length == 0 || Path.IsPathRooted(relative)
-            || (OperatingSystem.IsWindows() && relative.Contains(':', StringComparison.Ordinal)))
+        if (paths.Count == 0 || !IsText(cwd))
         {
-            return true;
+            return [.. paths.Select(_ => true)];
         }
 
-        var parts = Parts(relative, PathFlavor.Host);
-        // One trailing separator names a folder (`git status` lists an untracked one as `dir/`).
-        var count = parts.Length > 1 && parts[^1].Length == 0 ? parts.Length - 1 : parts.Length;
-        var kept = new List<string>(count);
-        for (var index = 0; index < count; index++)
-        {
-            switch (parts[index])
-            {
-                case "..":
-                case "" when index > 0:
-                    return true;
-                case "." or "":
-                    continue;
-                default:
-                    kept.Add(parts[index]);
-                    break;
-            }
-        }
-
-        var folder = cwd;
-        for (var index = 0; index < kept.Count - 1; index++)
-        {
-            folder = Path.Combine(folder, kept[index]);
-            if (folders is null || !folders.TryGetValue(folder, out var kind))
-            {
-                kind = Lstat(folder);
-                folders?.Add(folder, kind);
-            }
-
-            switch (kind)
-            {
-                case EntryKind.Directory:
-                    continue;
-                case EntryKind.Link or EntryKind.Other:
-                    return true;
-                default:
-                    return false;
-            }
-        }
-
-        return leaf && kept.Count > 0 && IsFolderLinkOrOther(Path.Combine(folder, kept[^1]));
+        // An empty path is one below a link.
+        var asked = paths.Select(path => IsText(path) ? path : "");
+        var request = CoreMessage.Request(
+            "paths.below_link", new { cwd, paths = asked, leaf, rules = Rules(PathFlavor.Host) });
+        var below = NativeCore.Call(request, reply => reply.Decode<BelowReply>()).BelowLink;
+        // Not one answer for each path: none can be told.
+        return below.Count == paths.Count ? below : [.. paths.Select(_ => true)];
     }
 
-    /// <summary>Whether <paramref name="path"/> is a folder link (a junction, a folder symlink, a mount point: a
-    /// <see cref="EntryKind.Link"/> with the directory attribute) or an entry that cannot be read
-    /// (<see cref="EntryKind.Other"/>), read without following a link; an attribute read that fails counts (fail
-    /// closed). On Windows a true symlink does not (<see cref="IsWindowsSymlink"/>: git removes the link itself); off
-    /// Windows every folder symlink does.</summary>
-    internal static bool IsFolderLinkOrOther(string path)
-    {
-        switch (Lstat(path))
-        {
-            case EntryKind.Other:
-                return true;
-            case EntryKind.Link when IsWindowsSymlink(path):
-                return false;
-            case EntryKind.Link:
-                try
-                {
-                    return File.GetAttributes(path).HasFlag(FileAttributes.Directory);
-                }
-                catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException
-                                                  or NotSupportedException)
-                {
-                    return true;
-                }
-
-            default:
-                return false;
-        }
-    }
+    /// <summary>The first of <paramref name="paths"/> that <see cref="IsBelowLink"/> (its leaf aside); null without
+    /// one.</summary>
+    internal static string? FirstBelowLink(string cwd, IReadOnlyList<string> paths) =>
+        paths.Zip(AreBelowLink(cwd, paths)).FirstOrDefault(path => path.Second).First;
 
     /// <summary>
     /// The paths of a NUL-separated git listing (<c>-z</c>: raw bytes, never quoted), empty fields dropped, each with
@@ -350,181 +238,77 @@ public static class RepoPath
     /// what it points at; <paramref name="folder"/> itself is refused whatever link it is), only for a real folder at a
     /// file's path a forced write replaces; a worktree remove leaves it false (any folder link refused). A folder that
     /// cannot be read is returned (fail closed). Used before a worktree remove, by the submodule remove and update, and
-    /// for a real folder at a file's path a forced write replaces.
+    /// for a real folder at a file's path a forced write replaces. Not on the UI thread: it waits for the walk.
     /// </summary>
     public static string? FirstLinkIn(string folder, bool allowTrueSymlinks = false)
     {
-        switch (Lstat(folder))
+        if (!IsText(folder))
         {
-            case EntryKind.Missing:
-                return null;
-            case EntryKind.Directory:
-                break;
-            default:
-                return folder;
+            return folder;
         }
 
-        var options = new EnumerationOptions
-        {
-            AttributesToSkip = 0,
-            IgnoreInaccessible = false,
-            RecurseSubdirectories = false,
-            ReturnSpecialDirectories = false,
-        };
-        var pending = new Stack<string>([folder]);
-        while (pending.TryPop(out var current))
-        {
-            try
-            {
-                foreach (var entry in new DirectoryInfo(current).EnumerateFileSystemInfos("*", options))
-                {
-                    if (!entry.Attributes.HasFlag(FileAttributes.Directory))
-                    {
-                        continue;
-                    }
-
-                    switch (Lstat(entry.FullName))
-                    {
-                        case EntryKind.Directory:
-                            pending.Push(entry.FullName);
-                            break;
-                        case EntryKind.Missing:
-                            // Gone meanwhile: nothing to follow.
-                            break;
-                        case EntryKind.Link when allowTrueSymlinks && IsWindowsSymlink(entry.FullName):
-                            // A forced write: Git for Windows removes a true symlink as a link.
-                            break;
-                        default:
-                            return entry.FullName;
-                    }
-                }
-            }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException or SecurityException)
-            {
-                return current;
-            }
-        }
-
-        return null;
+        var request = CoreMessage.Request("paths.first_link_in", new { folder, allowTrueSymlinks });
+        return NativeCore.RunAsync(request, reply => reply.Decode<LinkReply>().Link).GetAwaiter().GetResult();
     }
 
     /// <summary>
     /// What <paramref name="path"/> is, without following a link (its own attributes). A reparse point counts as a
-    /// <see cref="EntryKind.Link"/> unless Histq.Platform's reader says it names no other place (a cloud file
-    /// placeholder, a deduplicated file: <see cref="ReparseData.Target"/> null); unread, every reparse point is a link.
+    /// <see cref="EntryKind.Link"/> unless it names no other place (a cloud file placeholder, a deduplicated file:
+    /// <see cref="ReparseData.Target"/> null); unread, every reparse point is a link.
     /// </summary>
-    internal static EntryKind Lstat(string path)
+    internal static EntryKind Lstat(string path) => Kind(path).Kind switch
     {
-        FileAttributes attributes;
-        try
-        {
-            attributes = File.GetAttributes(path);
-        }
-        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException)
-        {
-            return EntryKind.Missing;
-        }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException
-                                          or NotSupportedException)
-        {
-            // PathTooLongException is an IOException: unreadable entries fail closed.
-            return EntryKind.Other;
-        }
-
-        if (attributes.HasFlag(FileAttributes.ReparsePoint) && !IsPlainReparsePoint(path))
-        {
-            return EntryKind.Link;
-        }
-
-        if (attributes.HasFlag(FileAttributes.Directory))
-        {
-            return EntryKind.Directory;
-        }
-
-        return attributes.HasFlag(FileAttributes.Device) ? EntryKind.Other : EntryKind.File;
-    }
+        "missing" => EntryKind.Missing,
+        "file" => EntryKind.File,
+        "folder" => EntryKind.Directory,
+        "link" => EntryKind.Link,
+        _ => EntryKind.Other,
+    };
 
     /// <summary>
     /// Whether <paramref name="path"/> is a true Windows symlink (reparse tag <c>IO_REPARSE_TAG_SYMLINK</c>), read
-    /// without following it (<c>FindFirstFileW</c>: <c>dwReserved0</c> holds the tag of a reparse point). Git for
-    /// Windows reports such a link as a symlink and removes the link itself, never what it points at; it walks a
-    /// junction, a mount point or any other reparse point as a plain folder. False off Windows, and when the tag cannot
-    /// be read (fail closed: the caller refuses the link).
+    /// without following it. Git for Windows reports such a link as a symlink and removes the link itself, never what it
+    /// points at; it walks a junction, a mount point or any other reparse point as a plain folder. False off Windows, and
+    /// when the tag cannot be read (fail closed: the caller refuses the link).
     /// </summary>
-    internal static bool IsWindowsSymlink(string path)
+    internal static bool IsWindowsSymlink(string path) => Kind(path).IsWindowsSymlink;
+
+    private static KindReply Kind(string path) =>
+        IsText(path)
+            ? NativeCore.Call(CoreMessage.Request("paths.kind", new { path }), reply => reply.Decode<KindReply>())
+            : new KindReply("other");
+
+    /// <summary>Whether JSON can hold <paramref name="path"/>: no half of a character stands alone in it.</summary>
+    internal static bool IsText(string path)
     {
-        if (!OperatingSystem.IsWindows())
+        for (var index = 0; index < path.Length; index++)
         {
-            return false;
+            if (char.IsSurrogate(path[index]) && !char.IsSurrogatePair(path, index++))
+            {
+                return false;
+            }
         }
 
-        var handle = FindFirstFileW(path, out var data);
-        if (handle == -1 || handle == 0)
-        {
-            return false;
-        }
-
-        FindClose(handle);
-        return ((FileAttributes)data.Attributes).HasFlag(FileAttributes.ReparsePoint)
-            && data.Reserved0 == ReparseData.SymlinkTag;
+        return true;
     }
+
+    /// <summary>The core's name of <paramref name="flavor"/>.</summary>
+    internal static string Rules(PathFlavor flavor) => flavor == PathFlavor.Windows ? "windows" : "posix";
+
+    private sealed record KindReply(string Kind, bool IsWindowsSymlink = false);
+
+    private sealed record SafeReply(bool Safe);
+
+    private sealed record BelowReply(IReadOnlyList<bool> BelowLink);
+
+    private sealed record FolderReply(string Path);
+
+    private sealed record LinkReply(string? Link);
 
     /// <summary>The components of <paramref name="relative"/>, empty ones kept: split on <c>/</c>, and on <c>\</c> too
     /// by Windows rules.</summary>
     internal static string[] Parts(string relative, PathFlavor flavor) =>
         flavor == PathFlavor.Windows ? relative.Split(['/', '\\']) : relative.Split('/');
-
-    /// <summary>A reparse point that names no other place, so the entry is read as it is (Windows only).</summary>
-    private static bool IsPlainReparsePoint(string path) =>
-        OperatingSystem.IsWindows() && WorkspaceDisk.WindowsReparseReader?.Invoke(path) is { } data
-        && ReparseData.Target(data) is null;
-
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern nint FindFirstFileW(string fileName, out FindData data);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool FindClose(nint handle);
-
-    /// <summary>WIN32_FIND_DATAW (the three FILETIMEs as pairs of DWORDs, so no field is padded).</summary>
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    private struct FindData
-    {
-        public uint Attributes;
-        public uint CreationLow;
-        public uint CreationHigh;
-        public uint AccessLow;
-        public uint AccessHigh;
-        public uint WriteLow;
-        public uint WriteHigh;
-        public uint SizeHigh;
-        public uint SizeLow;
-
-        /// <summary>The reparse tag when <see cref="Attributes"/> has FILE_ATTRIBUTE_REPARSE_POINT.</summary>
-        public uint Reserved0;
-        public uint Reserved1;
-
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
-        public string FileName;
-
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)]
-        public string AlternateFileName;
-    }
-
-    /// <summary><c>.git</c> in any case once the code points HFS+ ignores are dropped.</summary>
-    private static bool IsDotGit(string part)
-    {
-        var visible = new System.Text.StringBuilder(part.Length);
-        foreach (var rune in part.EnumerateRunes())
-        {
-            if (!Ignorable.Any(range => rune.Value >= range.First && rune.Value <= range.Last))
-            {
-                visible.Append(rune.ToString());
-            }
-        }
-
-        return string.Equals(visible.ToString(), ".git", StringComparison.OrdinalIgnoreCase);
-    }
 
     /// <summary>One component by the Windows rules: no colon, no character NTFS forbids, no trailing dot or space, not
     /// a reserved device name (the part before the first dot, its trailing spaces dropped), not <c>GIT~n</c>.</summary>

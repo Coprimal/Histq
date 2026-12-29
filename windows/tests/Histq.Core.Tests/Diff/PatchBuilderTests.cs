@@ -72,6 +72,19 @@ public sealed class PatchBuilderTests
         public void Dispose() => Copy.Dispose();
     }
 
+    // Git for Windows writes a name that is not UTF-8 under another one, so its links cannot be checked: refused.
+    [Fact]
+    public async Task ALineOfAFileWhoseNameIsNotUtf8IsRefused()
+    {
+        using var fx = await Repo.CreateAsync();
+        var file = Assert.Single(DiffReader.Parse(
+            "diff --git \"a/x\\206/y\" \"b/x\\206/y\"\n--- \"a/x\\206/y\"\n+++ \"b/x\\206/y\"\n@@ -1 +1 @@\n-a\n+b\n"u8.ToArray()));
+
+        var error = await Assert.ThrowsAsync<GitOperationError>(
+            () => fx.ApplyAsync(file, file.ChangedLineIDs, PatchBuilder.Action.Discard));
+        Assert.Equal(new GitOperationError(GitOperationErrorKind.UnreadablePath, @"x\206/y"), error);
+    }
+
     // Staging 2 of 4 changed lines leaves exactly those lines in the index, and unstaging reverses it line by line.
     [Fact]
     public async Task StageTwoOfFourLinesThenUnstage()
@@ -258,12 +271,14 @@ public sealed class PatchBuilderTests
         await fx.Copy.GitAsync(
             ["clone", "-q", "--filter=blob:none", "--no-checkout", "--", FileUrl(fx.Folder), clone], fx.Copy.Folder,
             ct: Token);
-        var env = await GitInvocation.ReadEnvironmentAsync(null, fx.Copy.Base, fx.Copy.Runner, clone, ct: Token);
+        // The remote it lacks objects of is a folder.
+        var unguarded = Fixtures.Unguarded(fx.Copy.Runner.Executable);
+        var env = await GitInvocation.ReadEnvironmentAsync(null, fx.Copy.Base, unguarded, clone, ct: Token);
 
         await Assert.ThrowsAsync<DiffReadError>(() =>
-            DiffReader.CommitAsync("HEAD", fx.Copy.Runner, clone, env, ct: Token));
+            DiffReader.CommitAsync("HEAD", unguarded, clone, env, ct: Token));
         await Assert.ThrowsAsync<DiffReadError>(() =>
-            DiffReader.FileAsync("HEAD", "README.md", fx.Copy.Runner, clone, env, Token));
+            DiffReader.FileAsync("HEAD", "README.md", unguarded, clone, env, Token));
         // Control: the full repo reads the same objects.
         Assert.NotEmpty(await DiffReader.FileAsync("HEAD", "README.md", fx.Copy.Runner, fx.Folder, fx.ReadEnv, Token));
     }

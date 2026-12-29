@@ -581,7 +581,7 @@ internal sealed partial class ProfilesPane : StackPanel
     private static async Task<ProfileIdentity> GlobalIdentityAsync(string? gitPath)
     {
         GitExecutable git = await GitWarmup.GitAsync(gitPath).ConfigureAwait(false);
-        var runner = new GitRunner(git.ExecutablePath);
+        var runner = new GitRunner(git);
         Dictionary<string, string> env = GitInvocation.Environment(
             null, GitInvocation.BaseEnvironment(gitExecutable: git.ExecutablePath), GitInvocation.Access.Read([]));
         string cwd = Environment.SystemDirectory is { Length: > 0 } system ? system : System.IO.Path.GetTempPath();

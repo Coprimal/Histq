@@ -514,11 +514,8 @@ public enum GitInvocation {
         _ name: String, _ fields: some Encodable = [String: String](), runner: GitRunner, cwd: URL,
         env: [String: String], _ type: R.Type
     ) async throws -> R {
-        let observer = GitRunner.processObserver
-        let git = runner.logRequest(cwd: cwd, env: env, observed: observer != nil)
         do {
-            let request = try CoreMessage(name, ReaderRequest(git: git, fields: fields))
-            return try await RustCore.run(request) { try GitRunner.report($0, to: observer) }.decode()
+            return try await runner.runOp(name, fields, cwd: cwd, env: env).decode()
         } catch let failure as CoreFailure {
             throw error(from: failure)
         }

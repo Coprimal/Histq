@@ -718,7 +718,7 @@ internal sealed partial class OnboardingCard
             try
             {
                 GitExecutable git = await GitWarmup.GitAsync(preferences.Get<string>(PrefKey.GitPath)).ConfigureAwait(false);
-                var runner = new GitRunner(git.ExecutablePath);
+                var runner = new GitRunner(git);
                 Dictionary<string, string> env = GitInvocation.Environment(
                     null, GitInvocation.BaseEnvironment(gitExecutable: git.ExecutablePath), GitInvocation.Access.Read([]));
                 string cwd = Environment.SystemDirectory is { Length: > 0 } system ? system : Path.GetTempPath();

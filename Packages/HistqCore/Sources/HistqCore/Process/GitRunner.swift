@@ -187,10 +187,12 @@ public actor GitRunner {
 
     /// The `GIT` of an op of the log, which makes the arguments of its git commands itself. With an observer, `report`
     /// gets the items without bytes.
-    nonisolated func logRequest(cwd: URL, env: [String: String], observed: Bool) -> GitRequest {
+    nonisolated func logRequest(
+        cwd: URL, env: [String: String], observed: Bool, timeout: Duration? = nil
+    ) -> GitRequest {
         GitRequest(
-            program: executable.path, args: [], cwd: cwd.path, env: env, stdin: nil, timeout_ms: nil,
-            report_finish: observed)
+            program: executable.path, args: [], cwd: cwd.path, env: env, stdin: nil,
+            timeout_ms: timeout.map(Self.milliseconds), report_finish: observed)
     }
 
     /// Runs `body` after every write queued before it has finished, so writes in one repository run one at

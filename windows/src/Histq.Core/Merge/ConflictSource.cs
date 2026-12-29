@@ -1,11 +1,9 @@
-// Loads one conflicted path for the conflict editor: which index stages exist (`git ls-files -u`), their bytes (`:1`
-// base, `:2` A, `:3` B) and the A/B labels the caller supplies (RepoState knows them, swapped during a rebase). Both
-// sides present gives a text merge (add/add has no base) unless a stage holds a NUL byte (binary: a take A / take B
-// chooser); a side missing gives the keep/delete chooser. With a size limit, a stage over it is not read at all (its
-// size comes from `git cat-file -s`): the chooser reads the kept stage when clicked.
+// One conflicted path for the conflict editor, loaded by the Rust core (core/histq-core/src/merge.rs): which index stages
+// exist (`git ls-files -u`), their bytes (`:1` base, `:2` A, `:3` B) and the A/B labels the caller supplies (RepoState
+// knows them, swapped during a rebase). Both sides present gives a text merge (add/add has no base) unless a stage holds
+// a NUL byte (binary: a take A / take B chooser); a side missing gives the keep/delete chooser. With a size limit, a
+// stage over it is not read at all (its size comes from `git cat-file -s`): the chooser reads the kept stage when clicked.
 // Ported from ConflictSource.swift at d4011a0.
-using System.Text;
-
 namespace Histq.Core;
 
 /// <summary>The names shown on panes A and B (e.g. a branch name; during a rebase A = upstream, B = the commit being
@@ -83,52 +81,48 @@ public sealed record ConflictSource(string Path, ConflictLabels Labels, Conflict
     /// are read first. Throws <see cref="ConflictSourceError"/> (no unmerged entry, a size git did not give) and
     /// <see cref="GitError"/>.
     /// </summary>
-    public static async Task<ConflictSource> LoadAsync(
+    public static Task<ConflictSource> LoadAsync(
         string path, ConflictLabels labels, GitRunner runner, string cwd, IReadOnlyDictionary<string, string> env,
-        long? sizeLimit = null, CancellationToken ct = default)
+        long? sizeLimit = null, CancellationToken ct = default) =>
+        CoreReads.RunAsync(
+            "merge.source", git => new { git, path, sizeLimit },
+            reply => new ConflictSource(path, labels, Unpack(reply)), runner, cwd, env, ct,
+            mapError: error => error.Kind switch
+            {
+                "not_conflicted" => new ConflictSourceError(ConflictSourceErrorKind.NotConflicted, path),
+                "unreadable_size" => new ConflictSourceError(
+                    ConflictSourceErrorKind.UnreadableSize, error.Fields<SizeFields>().Object),
+                _ => DiffReader.MapError(error),
+            });
+
+    private static ConflictContent Unpack(CoreView reply)
     {
-        var result = await runner.RunAsync(StagesArguments(path), cwd, env, ct: ct).ConfigureAwait(false);
-        var objects = ParseStageObjects(result.Stdout, path);
-        if (objects.Count == 0)
+        var content = reply.Decode<PackedContent>();
+        if (content.TooLarge is { } large)
         {
-            throw new ConflictSourceError(ConflictSourceErrorKind.NotConflicted, path);
+            return new ConflictContent.TooLarge(large.Size, large.Stages);
         }
 
-        var stages = objects.Keys.ToHashSet();
-        if (sizeLimit is { } limit)
-        {
-            var size = await LargestSizeAsync(objects.Values, runner, cwd, env, ct).ConfigureAwait(false);
-            if (size > limit)
-            {
-                return new ConflictSource(path, labels, new ConflictContent.TooLarge(size, stages));
-            }
-        }
-
-        async Task<byte[]?> BlobAsync(int stage)
-        {
-            if (!stages.Contains(stage))
-            {
-                return null;
-            }
-
-            ct.ThrowIfCancellationRequested();
-            return await StageAsync(stage, path, runner, cwd, env, ct).ConfigureAwait(false);
-        }
-
-        var @base = await BlobAsync(1).ConfigureAwait(false);
-        var a = await BlobAsync(2).ConfigureAwait(false);
-        var b = await BlobAsync(3).ConfigureAwait(false);
-        if (a is not null && b is not null)
-        {
-            var isBinary = new[] { @base, a, b }.Any(blob => blob is not null && Array.IndexOf(blob, (byte)0) >= 0);
-            ConflictContent content = isBinary
-                ? new ConflictContent.Binary(@base, a, b)
-                : new ConflictContent.Text(@base, a, b);
-            return new ConflictSource(path, labels, content);
-        }
-
-        return new ConflictSource(path, labels, new ConflictContent.ModifyDelete(@base, a, b));
+        var stages = (content.Text ?? content.Binary ?? content.ModifyDelete)!;
+        var (@base, a, b) = (Stage(reply, stages.Base), Stage(reply, stages.A), Stage(reply, stages.B));
+        return content.Text is not null ? new ConflictContent.Text(@base, a!, b!)
+            : content.Binary is not null ? new ConflictContent.Binary(@base, a!, b!)
+            : new ConflictContent.ModifyDelete(@base, a, b);
     }
+
+    private static byte[]? Stage(CoreView reply, int[]? range) =>
+        range is null ? null : reply.Bytes.Slice(range[0], range[1]).ToArray();
+
+    private sealed record SizeFields(string Object);
+
+    /// <summary>The <c>CONTENT</c> of histq_core.h: one of its members.</summary>
+    private sealed record PackedContent(
+        PackedStages? Text, PackedStages? Binary, PackedStages? ModifyDelete, PackedSize? TooLarge);
+
+    /// <summary>Each a <c>RANGE</c> of the byte section.</summary>
+    private sealed record PackedStages(int[]? Base, int[]? A, int[]? B);
+
+    private sealed record PackedSize(long Size, HashSet<int> Stages);
 
     /// <summary>The bytes of stage <paramref name="stage"/> (1 base, 2 A, 3 B) of <paramref name="path"/>: what a
     /// too-large conflict's chooser keeps. Throws when git can't read it (never null: a missing side is not an empty
@@ -137,51 +131,4 @@ public sealed record ConflictSource(string Path, ConflictLabels Labels, Conflict
         int stage, string path, GitRunner runner, string cwd, IReadOnlyDictionary<string, string> env,
         CancellationToken ct = default) =>
         DiffReader.FileAsync($":{stage}", path, runner, cwd, env, ct);
-
-    /// <summary>The largest of the blobs' sizes (<c>git cat-file -s</c>, one per blob, run together). A failed read
-    /// throws: a size taken as 0 would let a huge file through the limit.</summary>
-    private static async Task<long> LargestSizeAsync(
-        IEnumerable<string> objects, GitRunner runner, string cwd, IReadOnlyDictionary<string, string> env,
-        CancellationToken ct)
-    {
-        var sizes = await Task.WhenAll(objects.Select(async @object =>
-        {
-            var result = await runner.RunAsync(["cat-file", "-s", @object], cwd, env, ct: ct).ConfigureAwait(false);
-            return long.TryParse(result.Text.Trim(), System.Globalization.NumberStyles.None,
-                System.Globalization.CultureInfo.InvariantCulture, out var size)
-                ? size
-                : throw new ConflictSourceError(ConflictSourceErrorKind.UnreadableSize, @object);
-        })).ConfigureAwait(false);
-        return sizes.Max();
-    }
-
-    internal static string[] StagesArguments(string path) => ["--literal-pathspecs", "ls-files", "-u", "-z", "--", path];
-
-    /// <summary>Each stage of <paramref name="path"/> in <c>ls-files -u -z</c> output
-    /// (<c>&lt;mode&gt; &lt;object&gt; &lt;stage&gt;\t&lt;path&gt;\0</c>) and its blob's object id.</summary>
-    internal static Dictionary<int, string> ParseStageObjects(byte[] data, string path)
-    {
-        var objects = new Dictionary<int, string>();
-        var pathBytes = Encoding.UTF8.GetBytes(path);
-        foreach (var field in GitInvocation.SplitOnNul(data))
-        {
-            var record = field.Span;
-            var tab = record.IndexOf((byte)'\t');
-            // Bytes: a directory pathspec also lists its files.
-            if (tab < 0 || !record[(tab + 1)..].SequenceEqual(pathBytes))
-            {
-                continue;
-            }
-
-            var fields = Encoding.UTF8.GetString(record[..tab]).Split(' ', StringSplitOptions.RemoveEmptyEntries);
-            if (fields.Length == 3 && int.TryParse(
-                    fields[2], System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture,
-                    out var stage))
-            {
-                objects[stage] = fields[1];
-            }
-        }
-
-        return objects;
-    }
 }

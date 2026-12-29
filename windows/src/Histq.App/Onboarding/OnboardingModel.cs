@@ -1036,7 +1036,7 @@ internal sealed class OnboardingModel
             Trace.WriteLine($"Histq: the onboarding demo's git runs outside the app's job: {error.Message}");
         }
 
-        var runner = new GitRunner(git.ExecutablePath, join);
+        var runner = new GitRunner(git, join);
         Dictionary<string, string> env = GitInvocation.Environment(
             null, GitInvocation.BaseEnvironment(gitExecutable: git.ExecutablePath), GitInvocation.Access.Write);
         try

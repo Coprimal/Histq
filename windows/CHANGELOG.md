@@ -6,6 +6,16 @@ All notable changes to Histq for Windows are listed here. Windows ships in the s
 
 ### Changed
 - The commit card gives a long message more room, and Show More grows the card over the file list to read more of it.
+- The graph, commit search, diffs, patches and conflicts now come from one core that both apps share.
+- A repository that names a network path (`\\server\share`) in its own files is not opened, or its changes are not read, and Histq says so. Fetching from and pushing to such a path works as before when it is your own remote.
+
+### Fixed
+- Security: opening a file, a conflict or a pull request template could run a program that a downloaded repository names. The same went for the preview of a patch, and for comparing a commit with the working tree when the repository has submodules.
+- Security: updating a submodule whose repository is damaged could change the repository around it.
+- Security: the preview or the apply of a patch file could contact a server that the patch names.
+- Security: the file editor checks that the file it opened is really the one inside the repository before it reads it.
+- When Windows fails halfway through a save in the file editor, the new content is no longer deleted with the old file.
+- The graph says when a commit search failed, and tries it again.
 
 ## [0.9.0] - 2026-12-21
 

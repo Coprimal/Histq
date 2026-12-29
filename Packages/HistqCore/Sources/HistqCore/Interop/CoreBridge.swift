@@ -232,6 +232,13 @@ struct CoreFailure: Error, CustomStringConvertible {
 
     var description: String { "CoreFailure(\(kind))" }
 
+    /// Its "fields"; nil when they are not what `type` wants.
+    func fields<T: Decodable>(_ type: T.Type) -> T? {
+        (try? JSONDecoder().decode(Reply<T>.self, from: json))?.fields
+    }
+
+    private struct Reply<Fields: Decodable>: Decodable { let fields: Fields }
+
     /// A cancel is Swift's own error.
     fileprivate static func error(_ view: CoreView) -> any Error {
         struct Kind: Decodable { let kind: String }

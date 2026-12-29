@@ -11,12 +11,14 @@ use histq_core::base::hosts;
 use histq_core::base::paths::PathRules;
 use histq_core::git_env::cache::DriverCache;
 use histq_core::git_env::gate::{self, Target};
+use histq_core::git_env::guard::Guard;
 use histq_core::git_env::listings::{self, Gits, ListingError};
 use histq_core::git_env::{
     self, Access, AskPassMissing, BaseRules, Credential, Platform, Variables, hooks, nullable,
 };
 use histq_core::ssh_key::{self, KeyError, NewKey};
 use histq_core::state::profile::Profile;
+use histq_core::toolchain::GitVersion;
 use serde::{Deserialize, Serialize};
 
 use crate::process::{Git, StopModeName, command_without_folder, no_handle};
@@ -231,6 +233,74 @@ impl List {
         Ok(Message::new(&RemoteGroups { groups }, Vec::new()))
     }
 }
+
+// MARK: - The guard
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NewGuard {
+    rules: PathRules,
+    git: Option<[i32; 3]>,
+}
+
+#[derive(Serialize)]
+struct GuardHandle {
+    guard: u64,
+}
+
+impl NewGuard {
+    pub fn run(&self) -> Message {
+        let git = self.git.map(|[major, minor, patch]| GitVersion {
+            major,
+            minor,
+            patch,
+        });
+        let guard = new_handle(Guard::new(self.rules, git));
+        Message::new(&GuardHandle { guard }, Vec::new())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WatchGuard {
+    guard: u64,
+    #[serde(deserialize_with = "nullable")]
+    root: Option<String>,
+}
+
+impl WatchGuard {
+    pub fn run(&self) -> Result<Message, Error> {
+        let root = self.root.as_deref();
+        if root.is_some_and(|root| !Path::new(root).is_absolute()) {
+            return Err(Error::invalid_field("root"));
+        }
+        let guard = from_handle::<Guard>(self.guard).ok_or_else(no_handle)?;
+        guard.watch(root);
+        Ok(Message::new(&Nothing {}, Vec::new()))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct GuardChanges<'a> {
+    guard: u64,
+    #[serde(borrow, deserialize_with = "nullable")]
+    paths: Option<Vec<Text<'a>>>,
+}
+
+impl GuardChanges<'_> {
+    pub fn run(&self) -> Result<Message, Error> {
+        let guard = from_handle::<Guard>(self.guard).ok_or_else(no_handle)?;
+        let paths = self.paths.as_ref();
+        let paths: Option<Vec<&str>> =
+            paths.map(|paths| paths.iter().map(|path| &**path).collect());
+        guard.changed(paths.as_deref());
+        Ok(Message::new(&Nothing {}, Vec::new()))
+    }
+}
+
+#[derive(Serialize)]
+struct Nothing {}
 
 // MARK: - The drivers that are remembered
 

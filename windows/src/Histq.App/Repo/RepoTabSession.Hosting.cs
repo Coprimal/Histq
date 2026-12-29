@@ -349,8 +349,9 @@ internal sealed partial class RepoTabSession
         string noun = Hosting.Kind.PullRequestNoun.ToLowerInvariant();
         try
         {
-            // Why the next step must not run, read on the status and refs handed out after the last write.
-            (string Reason, string Detail)? Refusal()
+            // Why the next step must not run, read on the status and refs handed out after the last write, whose refresh
+            // is `refresh`. Never on older ones: that refresh can fail, or take longer than ShownAfterAsync waits.
+            (string Reason, string Detail)? Refusal(int refresh)
             {
                 if (_running.Any(other => !ReferenceEquals(other, operation)))
                     return ("busy", "Another operation started meanwhile: resolve again once it has finished.");
@@ -360,8 +361,11 @@ internal sealed partial class RepoTabSession
                         + "finish or abort it, then resolve again.");
                 }
 
-                if (ShownStatus is not { } status || status.Conflicted.Count > 0 || status.Staged.Count > 0
-                    || status.Unstaged.Count > 0)
+                if (_shownSerial < refresh || ShownStatus is not { } status)
+                    return ("unreadable", "Histq couldn't read the changes in time: resolve again.");
+                if (status.Refusal is { } refused)
+                    return ("unreadable", "Histq couldn't read the changes: " + refused.StderrTail);
+                if (status.Conflicted.Count > 0 || status.Staged.Count > 0 || status.Unstaged.Count > 0)
                 {
                     return ("dirty", "The working tree has uncommitted changes: commit or stash them, then resolve again.");
                 }
@@ -369,11 +373,25 @@ internal sealed partial class RepoTabSession
                 return null;
             }
 
+            // A hidden tab holds a write's own refresh: asked for here, or nothing newer would come until it shows.
+            async Task ReadAfterAsync(int refresh)
+            {
+                bool hidden;
+                lock (_gate)
+                    hidden = _hidden;
+                if (hidden && !_disposed)
+                    RefreshRefs();
+                await ShownAfterAsync(refresh);
+            }
+
             void Refuse((string Reason, string Detail) refusal)
             {
                 QaPullRequestResolve($"{timing} refused {refusal.Reason}");
                 if (!_disposed)
                     WriteFailed?.Invoke(Warning(title + " not started", refusal.Detail));
+                // What the card shows follows a repair.
+                if (refusal.Reason == "unreadable")
+                    RefreshStatus();
             }
 
             OperationResult<bool> fetched = await RunAsync(
@@ -390,8 +408,8 @@ internal sealed partial class RepoTabSession
             }
 
             _ = RelistRemoteTagsAsync(null, null);
-            await ShownAfterAsync(fetched.Refresh);
-            if (Refusal() is { } afterFetch)
+            await ReadAfterAsync(fetched.Refresh);
+            if (Refusal(fetched.Refresh) is { } afterFetch)
             {
                 Refuse(afterFetch);
                 return;
@@ -447,9 +465,9 @@ internal sealed partial class RepoTabSession
                     return;
                 }
 
-                await ShownAfterAsync(forwarded.Refresh);
+                await ReadAfterAsync(forwarded.Refresh);
                 // An edit or another write started during that wait must not be carried onto the head.
-                if (Refusal() is { } afterForward)
+                if (Refusal(forwarded.Refresh) is { } afterForward)
                 {
                     Refuse(afterForward);
                     return;
@@ -473,8 +491,8 @@ internal sealed partial class RepoTabSession
                 return;
             }
 
-            await ShownAfterAsync(checkedOut.Refresh);
-            if (Refusal() is { } afterCheckout)
+            await ReadAfterAsync(checkedOut.Refresh);
+            if (Refusal(checkedOut.Refresh) is { } afterCheckout)
             {
                 Refuse(afterCheckout);
                 return;
@@ -510,7 +528,7 @@ internal sealed partial class RepoTabSession
             }
 
             // The status read after the merge: the conflicted paths are its own.
-            await ShownAfterAsync(merged.Refresh);
+            await ReadAfterAsync(merged.Refresh);
             IReadOnlyList<StatusEntry> paths = ShownStatus?.Conflicted ?? [];
             if (_disposed || paths.Count == 0)
             {

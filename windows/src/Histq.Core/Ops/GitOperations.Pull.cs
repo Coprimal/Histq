@@ -289,7 +289,7 @@ public sealed partial class GitOperations
         {
             var listed = await ops.NetworkExecAsync(
                 ["ls-remote", "--end-of-options", remote, "refs/heads/" + branch],
-                new GitInvocation.NetworkTarget.Fetch([remote])).ConfigureAwait(false);
+                new GitInvocation.NetworkTarget.Fetch([remote]), isAsked: false).ConfigureAwait(false);
             // `<oid> TAB refs/heads/<branch>`: only an exact match counts (a pattern would also match `x/<branch>`).
             var stillThere = listed.Text.Split('\n', StringSplitOptions.RemoveEmptyEntries)
                 .Any(line => line.EndsWith("\trefs/heads/" + branch, StringComparison.Ordinal));
@@ -345,7 +345,7 @@ public sealed partial class GitOperations
             await ops.NetworkExecAsync(
                 ["fetch", "--refmap=", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
                  "--end-of-options", remote, "refs/heads/" + sourceBranch, "refs/heads/" + targetBranch],
-                new GitInvocation.NetworkTarget.Fetch([remote])).ConfigureAwait(false);
+                new GitInvocation.NetworkTarget.Fetch([remote]), isAsked: false).ConfigureAwait(false);
             foreach (var sha in new[] { sourceCommit, targetCommit })
             {
                 // `^{commit}`: a bare full-length id passes `--verify` even when its object is missing.

@@ -474,6 +474,193 @@ fn the_submodule_messages_keep_their_shape() {
     assert_eq!(call_core(&request, b"").1, r#"{"is_checkout":true}"#);
 }
 
+/// The messages alone: what they find is tested in the core.
+#[test]
+fn the_guards_of_paths_answer_as_the_header_says() {
+    let folder = TempFolder::new("paths");
+    fs::create_dir_all(folder.0.join("src")).unwrap();
+    let cwd = folder.0.to_str().unwrap();
+    let rules = if cfg!(windows) { "windows" } else { "posix" };
+    let call = |request: Value, bytes: &[u8]| {
+        let (status, json, _) = call_core(&request, bytes);
+        (status, serde_json::from_str::<Value>(&json).unwrap())
+    };
+    let link = [
+        &[0x0C, 0, 0, 0xA0, 14, 0, 0, 0][..],
+        &[0, 0, 2, 0, 0, 0, 0, 0, 1, 0, 0, 0, b'a', 0],
+    ];
+    let new_file = folder.0.join("src").join("n").join("x");
+    let folders = |path: &str| {
+        json!({"paths.checked_folders": {
+            "cwd": cwd, "path": path, "create": false, "rules": rules,
+        }})
+    };
+    for (request, bytes, status, reply) in [
+        (
+            json!({"paths.kind": {"path": cwd}}),
+            vec![],
+            0,
+            json!({"kind": "folder"}),
+        ),
+        (
+            json!({"paths.kind": {"path": "src"}}),
+            vec![],
+            0,
+            json!({"kind": "other"}),
+        ),
+        (
+            json!({"paths.safe": {"path": "a/../b", "rules": rules}}),
+            vec![],
+            0,
+            json!({"safe": false}),
+        ),
+        (
+            json!({"paths.below_link": {
+                "cwd": cwd, "paths": ["../a", "src/a"], "leaf": true, "rules": rules,
+            }}),
+            vec![],
+            0,
+            json!({"below_link": [true, false]}),
+        ),
+        (folders("src/n/x"), vec![], 0, json!({"path": new_file})),
+        (
+            folders("../x"),
+            vec![],
+            1,
+            json!({"kind": "unsafe_path", "fields": {}}),
+        ),
+        (
+            json!({"paths.reparse": {}}),
+            link.concat(),
+            0,
+            json!({"kind": "link", "target": "a"}),
+        ),
+        (
+            json!({"paths.reparse": {}}),
+            vec![0x1A, 0, 0, 0x90, 0, 0, 0, 0],
+            0,
+            json!({"kind": "plain"}),
+        ),
+        (
+            json!({"paths.reparse": {}}),
+            vec![],
+            0,
+            json!({"kind": "refused"}),
+        ),
+    ] {
+        assert_eq!(call(request.clone(), &bytes), (status, reply), "{request}");
+    }
+
+    let first = json!({"paths.first_link_in": {"folder": cwd, "allow_true_symlinks": false}});
+    assert_eq!(run(&first).end(), (1, r#"{"link":null}"#.into()));
+    #[cfg(unix)]
+    {
+        let link = folder.0.join("src/link");
+        std::os::unix::fs::symlink("..", &link).unwrap();
+        let kind = json!({"kind": "link", "is_windows_symlink": false, "is_folder": true});
+        let request = json!({"paths.kind": {"path": link}});
+        assert_eq!(call(request, b""), (0, kind));
+        let found = json!({"link": link}).to_string();
+        assert_eq!(run(&first).end(), (1, found));
+    }
+}
+
+/// The messages alone: what is refused and how a save goes is tested in the core.
+#[test]
+fn editable_files_answer_as_the_header_says() {
+    let folder = TempFolder::new("editable");
+    let cwd = folder.0.to_str().unwrap();
+    let rules = if cfg!(windows) { "windows" } else { "posix" };
+    fs::write(folder.0.join("crlf"), "\u{FEFF}a\r\n").unwrap();
+    fs::write(folder.0.join("lf"), "\u{FEFF}a\n").unwrap();
+    let read = |path: &str, limit: u64| {
+        json!({"editable.read": {
+            "cwd": cwd, "path": path, "path_rules": rules, "limit": limit,
+        }})
+    };
+    let write = |path: &str, base: Value| {
+        json!({"editable.write": {
+            "cwd": cwd, "path": path, "path_rules": rules,
+            "has_bom": true, "line_ending": "crlf", "base": base,
+        }})
+    };
+    let encode = json!({"editable.encode": {"has_bom": false, "line_ending": "crlf"}});
+    let decode = json!({"editable.decode": {}});
+
+    for (request, bytes, reply, answer) in [
+        (
+            &decode,
+            &b"\xEF\xBB\xBFa\r\n"[..],
+            r#"{"text":[0,2],"has_bom":true,"line_ending":"crlf"}"#,
+            &b"a\n"[..],
+        ),
+        (
+            &decode,
+            b"\xFF",
+            r#"{"text":null,"has_bom":false,"line_ending":"verbatim"}"#,
+            b"",
+        ),
+        (&encode, b"a\nb", "", b"a\r\nb"),
+        // The changed text comes behind the data, the other one lies in it.
+        (
+            &read("crlf", 6),
+            b"",
+            r#"{"data":[0,6],"text":[6,2],"has_bom":true,"line_ending":"crlf"}"#,
+            b"\xEF\xBB\xBFa\r\na\n",
+        ),
+        (
+            &read("lf", 6),
+            b"",
+            r#"{"data":[0,5],"text":[3,2],"has_bom":true,"line_ending":"verbatim"}"#,
+            b"\xEF\xBB\xBFa\n",
+        ),
+        (
+            &write("crlf", json!(6)),
+            b"\xEF\xBB\xBFa\r\nb\n",
+            "",
+            b"\xEF\xBB\xBFb\r\n",
+        ),
+        (&write("crlf", json!(null)), b"c", "", b"\xEF\xBB\xBFc"),
+    ] {
+        let expected = (0, reply.into(), answer.to_vec());
+        assert_eq!(call_core(request, bytes), expected, "{request}");
+    }
+
+    for (request, bytes, kind, fields) in [
+        (&read("lf", 4), &b""[..], "too_large", json!({"size": 5})),
+        (&write("crlf", json!(1)), b"ab", "modified", json!({})),
+        (&write("gone", json!(null)), b"c", "deleted", json!({})),
+        (
+            &write("crlf", json!(3)),
+            b"ab",
+            "invalid_message",
+            json!({"field": "base"}),
+        ),
+        (
+            &write("crlf", json!(null)),
+            b"\xFF",
+            "invalid_message",
+            json!({"field": "bytes"}),
+        ),
+    ] {
+        let (status, json, _) = call_core(request, bytes);
+        let error: Value = serde_json::from_str(&json).unwrap();
+        let expected = json!({"kind": kind, "fields": fields});
+        assert_eq!((status, error), (1, expected), "{request}");
+    }
+
+    // A base that was forgotten must not overwrite what is there.
+    let mut forgotten = write("crlf", json!(null));
+    let fields = forgotten["editable.write"].as_object_mut().unwrap();
+    fields.remove("base");
+    for request in [forgotten, json!({"editable.decode": {"x": 1}})] {
+        let (status, json, _) = call_core(&request, b"x");
+        assert!(status == 1 && json.contains("invalid_message"), "{json}");
+    }
+    let saved = fs::read(folder.0.join("crlf")).unwrap();
+    assert_eq!(saved, b"\xEF\xBB\xBFc");
+}
+
 fn commit_empty(repo: &Path, message: &str) -> String {
     git(repo, &["commit", "-q", "--allow-empty", "-m", message]);
     git(repo, &["rev-parse", "HEAD"])

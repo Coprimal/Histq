@@ -6,10 +6,13 @@
 //! that hands `start` (or `call`) a closure. The closure gets the same `Op` and the same guarantees as the ops here, and
 //! can pass a request it does not know on to `run_op` (or `run_call`).
 
+mod diff;
 mod git_env;
 mod log;
 mod log_queries;
+mod merge;
 mod model;
+mod paths;
 mod process;
 mod read;
 mod search;
@@ -103,6 +106,21 @@ impl HcMessage {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Span(pub u64, pub u64);
 
+impl Span {
+    /// Its part of a byte section.
+    fn of(self, bytes: &[u8]) -> Result<&[u8], Error> {
+        let Self(offset, length) = self;
+        let bytes = usize::try_from(offset)
+            .ok()
+            .and_then(|offset| bytes.get(offset..));
+        let length = usize::try_from(length).ok();
+        bytes
+            .zip(length)
+            .and_then(|(bytes, length)| bytes.get(..length))
+            .ok_or_else(|| Error::invalid_field("bytes"))
+    }
+}
+
 /// A JSON object and the raw bytes its spans point into. It has no `Debug`: it can hold secrets.
 #[derive(Default)]
 pub struct Message {
@@ -123,15 +141,8 @@ impl Message {
         from_json(&self.json)
     }
 
-    pub fn span(&self, Span(offset, length): Span) -> Result<&[u8], Error> {
-        let bytes = usize::try_from(offset)
-            .ok()
-            .and_then(|offset| self.bytes.get(offset..));
-        let length = usize::try_from(length).ok();
-        bytes
-            .zip(length)
-            .and_then(|(bytes, length)| bytes.get(..length))
-            .ok_or_else(|| Error::invalid_field("bytes"))
+    pub fn span(&self, span: Span) -> Result<&[u8], Error> {
+        span.of(&self.bytes)
     }
 
     /// Copies a host's message.
@@ -232,10 +243,13 @@ fn guard<T>(body: impl FnOnce() -> T) -> Result<T, Error> {
                     .map(|at| *at = place.unwrap_or_default())
                     .is_some()
             });
-            // The threads of a log read and of several gits at once, which a guarded call waits for.
+            // The threads of a log read, of several gits at once and of the check before a git, which a guarded call
+            // waits for.
             let is_waited_for = matches!(
                 thread::current().name(),
-                Some("histq-log-git" | "histq-log-input" | "histq-git-together")
+                Some(
+                    "histq-log-git" | "histq-log-input" | "histq-git-together" | "histq-git-guard"
+                )
             );
             if !is_guarded && !is_waited_for {
                 default(info);
@@ -509,8 +523,32 @@ enum StartRequest<'a> {
     SubmodulesChange(read::SubmoduleChange),
     #[serde(rename = "submodules.commits")]
     SubmodulesCommits(read::SubmoduleCommits),
+    #[serde(rename = "diff.read")]
+    DiffRead(diff::ReadDiff),
+    #[serde(rename = "diff.patch_text")]
+    DiffPatchText(diff::ReadPatch),
+    #[serde(rename = "diff.compare_files")]
+    DiffCompareFiles(diff::ReadChangedFiles),
+    #[serde(rename = "diff.file")]
+    DiffFile(diff::ReadFile),
+    #[serde(rename = "patch.apply")]
+    PatchApply(diff::ApplyPatch),
+    #[serde(rename = "patch_file.commits")]
+    PatchFileCommits(diff::ExportCommits),
+    #[serde(rename = "patch_file.working_tree")]
+    PatchFileWorkingTree(diff::ExportWorkingTree),
+    #[serde(rename = "patch_file.file")]
+    PatchFileFile(diff::ExportFile),
+    #[serde(rename = "patch_file.paths")]
+    PatchFilePaths(diff::ListPaths),
+    #[serde(rename = "patch_file.preview")]
+    PatchFilePreview(diff::PreviewPatch),
+    #[serde(rename = "merge.source")]
+    MergeSource(merge::ReadSource),
     #[serde(rename = "search.add_log")]
     SearchAddLog(search::AddLog),
+    #[serde(rename = "paths.first_link_in")]
+    PathsFirstLinkIn(paths::FirstLinkIn),
     #[serde(rename = "git_env.read")]
     GitEnvRead(git_env::List),
     #[serde(rename = "git_env.credential_helpers")]
@@ -569,7 +607,19 @@ pub fn run_op(op: &Op, request: Message) -> Result<Message, Error> {
         StartRequest::SubmodulesRecorded(recorded) => recorded.run(op, &request),
         StartRequest::SubmodulesChange(change) => change.run(op, &request),
         StartRequest::SubmodulesCommits(commits) => commits.run(op, &request),
+        StartRequest::DiffRead(read) => read.run(op, &request),
+        StartRequest::DiffPatchText(read) => read.run(op, &request),
+        StartRequest::DiffCompareFiles(read) => read.run(op, &request),
+        StartRequest::DiffFile(read) => read.run(op, &request),
+        StartRequest::PatchApply(patch) => patch.run(op, &request),
+        StartRequest::PatchFileCommits(export) => export.run(op, &request),
+        StartRequest::PatchFileWorkingTree(export) => export.run(op, &request),
+        StartRequest::PatchFileFile(export) => export.run(op, &request),
+        StartRequest::PatchFilePaths(list) => list.run(op, &request),
+        StartRequest::PatchFilePreview(preview) => preview.run(op, &request),
+        StartRequest::MergeSource(read) => read.run(op, &request),
         StartRequest::SearchAddLog(add) => add.run(op.cancel()),
+        StartRequest::PathsFirstLinkIn(first) => first.run(op),
         StartRequest::GitEnvRead(list) => list.drivers(op, &request),
         StartRequest::GitEnvCredentialHelpers(list) => list.credential_helpers(op, &request),
         StartRequest::GitEnvRemotes(list) => list.remotes(op, &request),
@@ -634,8 +684,44 @@ enum CallRequest<'a> {
     CommitStatsParse {},
     #[serde(rename = "blame.parse")]
     BlameParse {},
+    #[serde(rename = "diff.parse")]
+    DiffParse(diff::ParseDiff),
+    #[serde(rename = "diff.parse_hunks")]
+    DiffParseHunks {},
+    #[serde(rename = "diff.unquote", borrow)]
+    DiffUnquote(diff::Unquote<'a>),
+    #[serde(rename = "diff.unquote_start")]
+    DiffUnquoteStart {},
+    #[serde(rename = "diff.header_names")]
+    DiffHeaderNames {},
+    #[serde(rename = "patch.build")]
+    PatchBuild(diff::BuildPatch),
+    #[serde(rename = "patch_file.validate")]
+    PatchFileValidate {},
+    #[serde(rename = "patch_file.mails")]
+    PatchFileMails {},
+    #[serde(rename = "merge.regions")]
+    MergeRegions(merge::Regions),
     #[serde(rename = "submodules.is_checkout", borrow)]
     SubmodulesIsCheckout(read::IsCheckout<'a>),
+    #[serde(rename = "paths.kind", borrow)]
+    PathsKind(paths::KindOf<'a>),
+    #[serde(rename = "paths.safe", borrow)]
+    PathsSafe(paths::IsSafe<'a>),
+    #[serde(rename = "paths.below_link", borrow)]
+    PathsBelowLink(paths::BelowLink<'a>),
+    #[serde(rename = "editable.decode")]
+    EditableDecode {},
+    #[serde(rename = "editable.encode")]
+    EditableEncode(paths::Encode),
+    #[serde(rename = "editable.read", borrow)]
+    EditableRead(paths::ReadEditable<'a>),
+    #[serde(rename = "editable.write", borrow)]
+    EditableWrite(paths::WriteEditable<'a>),
+    #[serde(rename = "paths.checked_folders", borrow)]
+    PathsCheckedFolders(paths::CheckedFolders<'a>),
+    #[serde(rename = "paths.reparse")]
+    PathsReparse {},
     #[serde(rename = "search.new")]
     SearchNew(search::NewSearch),
     #[serde(rename = "search.add")]
@@ -732,6 +818,12 @@ enum CallRequest<'a> {
     WorkspaceRebase(state::Rebase),
     #[serde(rename = "read_env.cache")]
     ReadEnvCache {},
+    #[serde(rename = "guard.new")]
+    GuardNew(git_env::NewGuard),
+    #[serde(rename = "guard.watch")]
+    GuardWatch(git_env::WatchGuard),
+    #[serde(rename = "guard.changed", borrow)]
+    GuardChanged(git_env::GuardChanges<'a>),
     #[serde(rename = "git_env.base")]
     GitEnvBase(histq_core::git_env::Base),
     #[serde(rename = "git_env.build", borrow)]
@@ -781,7 +873,25 @@ fn run_call_on(json: &[u8], bytes: &[u8]) -> Result<Message, Error> {
         CallRequest::WorktreesParse(request) => request.run(bytes),
         CallRequest::CommitStatsParse {} => read::pack_commit_stats(bytes),
         CallRequest::BlameParse {} => read::pack_blame(bytes),
+        CallRequest::DiffParse(request) => request.run(bytes),
+        CallRequest::DiffParseHunks {} => diff::pack_hunks(bytes),
+        CallRequest::DiffUnquote(request) => Ok(request.run(bytes)),
+        CallRequest::DiffUnquoteStart {} => Ok(diff::unquote_start(bytes)),
+        CallRequest::DiffHeaderNames {} => Ok(diff::header_names(bytes)),
+        CallRequest::PatchBuild(request) => request.run(bytes),
+        CallRequest::PatchFileValidate {} => diff::validate(bytes),
+        CallRequest::PatchFileMails {} => Ok(diff::mails(bytes)),
+        CallRequest::MergeRegions(request) => request.run(bytes),
         CallRequest::SubmodulesIsCheckout(request) => Ok(request.run()),
+        CallRequest::PathsKind(request) => Ok(request.run()),
+        CallRequest::PathsSafe(request) => Ok(request.run()),
+        CallRequest::PathsBelowLink(request) => Ok(request.run()),
+        CallRequest::PathsCheckedFolders(request) => request.run(),
+        CallRequest::EditableDecode {} => Ok(paths::decode(bytes)),
+        CallRequest::EditableEncode(request) => request.run(bytes),
+        CallRequest::EditableRead(request) => request.run(),
+        CallRequest::EditableWrite(request) => request.run(bytes),
+        CallRequest::PathsReparse {} => Ok(paths::reparse(bytes)),
         CallRequest::SearchNew(request) => Ok(request.run()),
         CallRequest::SearchAdd { handle } => search::add(handle, bytes),
         CallRequest::SearchAddLog(request) => request.run(&CancelToken::new()),
@@ -831,6 +941,9 @@ fn run_call_on(json: &[u8], bytes: &[u8]) -> Result<Message, Error> {
         CallRequest::WorkspaceBuild(request) => Ok(request.run()),
         CallRequest::WorkspaceRebase(request) => Ok(request.run()),
         CallRequest::ReadEnvCache {} => Ok(git_env::new_driver_cache()),
+        CallRequest::GuardNew(request) => Ok(request.run()),
+        CallRequest::GuardWatch(request) => request.run(),
+        CallRequest::GuardChanged(request) => request.run(),
         CallRequest::GitEnvBase(request) => Ok(git_env::base(request)),
         CallRequest::GitEnvBuild(request) => request.run(),
         CallRequest::GitEnvTerminal(request) => Ok(request.run()),

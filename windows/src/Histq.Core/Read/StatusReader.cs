@@ -20,6 +20,10 @@ public sealed record WorkingStatusBranch(string? Commit, string? Name, string? U
 /// <param name="Entries">In git's order.</param>
 public sealed record WorkingStatus(WorkingStatusBranch Branch, IReadOnlyList<StatusEntry> Entries)
 {
+    /// <summary>Why git was not asked (<see cref="GitErrorKind.RefusedPlace"/>): the changes are not known then, and
+    /// <see cref="Entries"/> is empty.</summary>
+    public GitError? Refusal { get; init; }
+
     public IReadOnlyList<StatusEntry> Conflicted => Entries.Where(entry => entry.Kind == StatusEntryKind.Unmerged).ToList();
 
     /// <summary>Entries with a change in the index (staged).</summary>
@@ -32,9 +36,33 @@ public sealed record WorkingStatus(WorkingStatusBranch Branch, IReadOnlyList<Sta
         Entries.Where(entry => entry.Kind == StatusEntryKind.Untracked).ToList();
 
     public bool Equals(WorkingStatus? other) =>
-        other is not null && Branch == other.Branch && Entries.SequenceEqual(other.Entries);
+        other is not null && Branch == other.Branch && Entries.SequenceEqual(other.Entries)
+        && Equals(Refusal, other.Refusal);
 
     public override int GetHashCode() => HashCode.Combine(Branch, Entries.Count);
+
+    /// <summary>
+    /// Whether an open <paramref name="file"/> of the working changes must follow the new status: its own entry (by its
+    /// path, or a rename's old path) is another one in <paramref name="after"/> than in <paramref name="before"/>. Never
+    /// for a <see cref="Refusal"/>, which says nothing about the file, so what is open stays; the next status that is
+    /// known counts as another one, whatever it says.
+    /// </summary>
+    public static bool HasOtherEntry(WorkingStatus? before, WorkingStatus? after, FileChange file) =>
+        after?.Refusal is null
+        && (before?.Refusal is not null || !SameEntry(EntryOf(before, file), EntryOf(after, file)));
+
+    private static StatusEntry? EntryOf(WorkingStatus? status, FileChange file) =>
+        status?.Entries.FirstOrDefault(entry => string.Equals(entry.Path, file.Path, StringComparison.Ordinal))
+        ?? (file.OriginalPath is { } original
+            ? status?.Entries.FirstOrDefault(entry => string.Equals(entry.Path, original, StringComparison.Ordinal))
+            : null);
+
+    /// <summary>The same kind, sides and original path (or no entry in both).</summary>
+    private static bool SameEntry(StatusEntry? a, StatusEntry? b) =>
+        a is null || b is null
+            ? a is null && b is null
+            : a.Kind == b.Kind && a.Index == b.Index && a.Worktree == b.Worktree && a.IsSubmodule == b.IsSubmodule
+              && string.Equals(a.OriginalPath, b.OriginalPath, StringComparison.Ordinal);
 }
 
 /// <summary>The kind of a <see cref="StatusEntry"/>.</summary>
@@ -141,18 +169,21 @@ public static class StatusReader
         uint Flags);
 }
 
-/// <summary>What the readers share whose git the Rust core runs (THE READERS of histq_core.h).</summary>
+/// <summary>What the readers and the patches share whose git the Rust core runs (THE READERS and DIFFS AND PATCHES of
+/// histq_core.h).</summary>
 internal static class CoreReads
 {
     /// <summary>
     /// Runs the op <paramref name="name"/> to its end and makes its value with <paramref name="unpack"/>.
     /// <paramref name="request"/> makes the request of its <c>GIT</c>, and <paramref name="onItem"/> gets the items with
-    /// data, on a thread of the core. Throws <see cref="GitError"/>, and <see cref="OperationCanceledException"/> when
-    /// <paramref name="ct"/> is cancelled, once git is gone.
+    /// data, on a thread of the core. <paramref name="bytes"/> is the byte section of the request. Throws what
+    /// <paramref name="mapError"/> makes of the core's error, else <see cref="GitError"/>, and
+    /// <see cref="OperationCanceledException"/> when <paramref name="ct"/> is cancelled, once git is gone.
     /// </summary>
     public static async Task<T> RunAsync<T>(
         string name, Func<GitRunner.GitRequest, object> request, Func<CoreView, T> unpack, GitRunner runner, string cwd,
-        IReadOnlyDictionary<string, string> env, CancellationToken ct, Action<CoreView>? onItem = null)
+        IReadOnlyDictionary<string, string> env, CancellationToken ct, Action<CoreView>? onItem = null,
+        byte[]? bytes = null, Func<CoreException, Exception?>? mapError = null)
     {
         ct.ThrowIfCancellationRequested();
         var observer = GitRunner.ProcessObserver;
@@ -160,12 +191,12 @@ internal static class CoreReads
         try
         {
             return await NativeCore.RunAsync(
-                CoreMessage.Request(name, request(git)), reply => unpack(reply.View), ct,
+                CoreMessage.Request(name, request(git), bytes), reply => unpack(reply.View), ct,
                 item => Take(item, observer, onItem), runner.Started).ConfigureAwait(false);
         }
         catch (CoreException error)
         {
-            throw GitError.From(error);
+            throw mapError?.Invoke(error) ?? GitError.From(error);
         }
     }
 

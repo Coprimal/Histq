@@ -1,7 +1,7 @@
 // Submodule writes: update (level by level), auto-update after a write, the submodule step of a clone, sync, add,
 // remove, set URL and set branch. Each public operation takes the runner's write lane exactly once and only calls
 // ExecAsync inside (and reads: the gate, the status of a submodule, its recorded commits); a nested level runs inside
-// the same lane through its own GitOperations (SubmoduleAt), never through a public operation. Nothing is journaled:
+// the same lane through its own GitOperations (SubmoduleAsync), never through a public operation. Nothing is journaled:
 // the undo journal skips gitlinks.
 //
 // Safety: a typed URL (add, set URL) and paths are checked first (ValidateSubmoduleUrl, ValidateSubmodulePath) and
@@ -76,6 +76,10 @@ public enum SubmoduleOperationErrorKind
 
     /// <summary><c>.gitmodules</c> has no (or more than one) submodule at this path.</summary>
     NotASubmodule,
+
+    /// <summary>The <c>.git</c> in the folder at this path, or its <c>modules/&lt;name&gt;</c> folder, is no repository of
+    /// its own, so git would work in the one around it.</summary>
+    NotItsOwnRepository,
 }
 
 /// <summary>A submodule write refused before git ran. Equal when the kind and value are equal. Ported from
@@ -102,6 +106,7 @@ public sealed class SubmoduleOperationError(SubmoduleOperationErrorKind kind, st
             $"\"{value}\" is not a submodule URL Histq accepts (https, ssh or a relative path).",
         SubmoduleOperationErrorKind.InvalidPath => $"\"{value}\" is not a valid submodule folder.",
         SubmoduleOperationErrorKind.InvalidName => $"The submodule name \"{value}\" is not safe to use.",
+        SubmoduleOperationErrorKind.NotItsOwnRepository => $"{value} has no usable repository of its own.",
         _ => $"{value} is not a submodule of this repository.",
     };
 }
@@ -364,7 +369,8 @@ public sealed partial class GitOperations
             string[] branchFlags = string.IsNullOrEmpty(branch) ? [] : ["-b", branch];
             await ops.ExecAsync(["submodule", "add", .. branchFlags, "--", url, path], network: true).ConfigureAwait(false);
             // Moves HEAD only: the same commit, no file written.
-            await ops.SubmoduleAt(ops.FolderOf(path)).ExecAsync(["checkout", "-q", "--detach"]).ConfigureAwait(false);
+            var added = await ops.SubmoduleAsync(path).ConfigureAwait(false);
+            await added.ExecAsync(["checkout", "-q", "--detach"]).ConfigureAwait(false);
             return await ops.UpdateLevelAsync([path], initialize: true, recursive, "").ConfigureAwait(false);
         }, ct).ConfigureAwait(false);
         if (report.Failures.Count > 0)
@@ -658,7 +664,7 @@ public sealed partial class GitOperations
 
             try
             {
-                var nested = await SubmoduleAt(folder)
+                var nested = await (await SubmoduleAsync(path).ConfigureAwait(false))
                     .UpdateLevelAsync([], initialize, recursive: true, prefix + path + "/").ConfigureAwait(false);
                 failures.AddRange(nested.Failures);
                 skipped.AddRange(nested.Skipped);
@@ -697,13 +703,18 @@ public sealed partial class GitOperations
                 WorkingStatus status;
                 try
                 {
+                    await SubmoduleAsync(target.Path).ConfigureAwait(false);
                     var readEnv = await GitInvocation.ReadEnvironmentAsync(
                         null, SubmoduleReader.OwnRepository(@base, folder), Runner, folder).ConfigureAwait(false);
                     status = await StatusReader.ReadAsync(Runner, folder, readEnv).ConfigureAwait(false);
                 }
-                catch (GitError error) when (error.Kind != GitErrorKind.Timeout)
+                catch (GitError error) when (error.Kind is not (GitErrorKind.Timeout or GitErrorKind.RefusedPlace))
                 {
                     // A `.git` git cannot read (as SubmoduleReader lists it): not checked out.
+                    continue;
+                }
+                catch (SubmoduleOperationError error) when (error.Kind == SubmoduleOperationErrorKind.NotItsOwnRepository)
+                {
                     continue;
                 }
 
@@ -746,7 +757,7 @@ public sealed partial class GitOperations
                 updated.Add(prefix + target.Path);
                 var nestedBefore = await SubmoduleReader.RecordedAsync(
                     Runner, folder, SubmoduleReader.OwnRepository(@base, folder), old).ConfigureAwait(false);
-                var nested = await SubmoduleAt(folder)
+                var nested = await (await SubmoduleAsync(target.Path).ConfigureAwait(false))
                     .AutoUpdateLevelAsync(nestedBefore, @base, prefix + target.Path + "/").ConfigureAwait(false);
                 updated.AddRange(nested.Updated);
                 skipped.AddRange(nested.Skipped);
@@ -779,13 +790,15 @@ public sealed partial class GitOperations
             ? attach.Credentials
             : null;
         var worktree = FolderOf(target.Path);
-        var repo = SubmoduleReader.IsCheckout(worktree, Cwd) ? worktree
-            : RepoPath.Lstat(modules) == RepoPath.EntryKind.Directory ? modules
+        // Nothing may be cloned over a `.git` or a git folder that is there already.
+        var sub = SubmoduleReader.IsCheckout(worktree, Cwd) ? await SubmoduleAsync(target.Path).ConfigureAwait(false)
+            : RepoPath.Lstat(Path.Combine(worktree, ".git")) != RepoPath.EntryKind.Missing
+                ? throw new SubmoduleOperationError(SubmoduleOperationErrorKind.NotItsOwnRepository, target.Path)
+            : RepoPath.Lstat(modules) == RepoPath.EntryKind.Directory
+                ? await SubmoduleAsync(target.Path, modules).ConfigureAwait(false)
             : null;
         string[] checkout = ["--literal-pathspecs", "submodule", "update", "--checkout"];
-        // As `git submodule update`: a submodule's URL is not the user's own choice.
-        var notFromUser = new Dictionary<string, string> { ["GIT_PROTOCOL_FROM_USER"] = "0" };
-        if (repo is null)
+        if (sub is null)
         {
             // Not cloned yet: the clone is the network step, so `submodule update` itself runs in the gated
             // environment. The new repo has no config of its own yet and a fetch environment runs no hook, so nothing
@@ -797,13 +810,12 @@ public sealed partial class GitOperations
                 ? null
                 : TokenEnvironment(new GitInvocation.NetworkKind.Fetch(), Credential!, matched);
             await WithheldExecAsync(decision, () => ExecAsync([.. checkout, "--", target.Path], network: true,
-                extraEnv: notFromUser, environment: cloneEnv)).ConfigureAwait(false);
+                extraEnv: NotFromUser, environment: cloneEnv)).ConfigureAwait(false);
             return;
         }
 
         // Already cloned: its own config (filters, hooks) would run on checkout, so only the fetch, inside it, gets the
         // token; the checkout then runs without it and without fetching.
-        var sub = SubmoduleAt(repo);
         if (!await sub.HasCommitAsync(target.Commit).ConfigureAwait(false))
         {
             // Every remote's: the fetch takes its branch's remote, the only one or `origin`; a sync may have set them.
@@ -813,7 +825,7 @@ public sealed partial class GitOperations
                 : TokenEnvironment(new GitInvocation.NetworkKind.Fetch(), sub.Credential!, matched);
             await WithheldExecAsync(decision, async () =>
             {
-                await sub.ExecAsync(["fetch", "--no-recurse-submodules"], network: true, extraEnv: notFromUser,
+                await sub.ExecAsync(["fetch", "--no-recurse-submodules"], network: true, extraEnv: NotFromUser,
                     environment: fetchEnv).ConfigureAwait(false);
                 if (!await sub.HasCommitAsync(target.Commit).ConfigureAwait(false))
                 {
@@ -822,7 +834,7 @@ public sealed partial class GitOperations
                     var remote = remotes.Count == 1 ? remotes[0] : "origin";
                     await sub.ExecAsync(
                         ["fetch", "--no-recurse-submodules", "--end-of-options", remote, target.Commit], network: true,
-                        extraEnv: notFromUser, environment: fetchEnv).ConfigureAwait(false);
+                        extraEnv: NotFromUser, environment: fetchEnv).ConfigureAwait(false);
                 }
 
                 return true;
@@ -872,17 +884,30 @@ public sealed partial class GitOperations
         }
     }
 
-    /// <summary>The operations run in a submodule's <paramref name="folder"/> (its worktree or its git folder), git kept
-    /// from walking up into this repo (<c>GIT_CEILING_DIRECTORIES</c>, <see cref="SubmoduleReader.OwnRepository"/>), in
-    /// every environment: the write, the network and the credential's base (so the gate's listings stop there too).
-    /// No journal.</summary>
-    private GitOperations SubmoduleAt(string folder) =>
-        new(Runner, folder, SubmoduleReader.OwnRepository(Env, folder), journal: null,
+    /// <summary>The operations run in the submodule at <paramref name="path"/> of this level: in its worktree, or in
+    /// <paramref name="gitFolder"/>. The ceiling (<c>GIT_CEILING_DIRECTORIES</c>,
+    /// <see cref="SubmoduleReader.OwnRepository"/>) is in every environment: the write, the network and the credential's
+    /// base (so the gate's listings stop there too). It keeps git from walking up into this repo when the <c>.git</c>
+    /// there is no repository, but not always: git splits it at <c>;</c> (<c>:</c> on the Mac). So git itself must first
+    /// say that the folder is the top of its own repository, else this throws
+    /// <see cref="SubmoduleOperationErrorKind.NotItsOwnRepository"/>, or git's <see cref="GitError"/>. No
+    /// journal.</summary>
+    private async Task<GitOperations> SubmoduleAsync(string path, string? gitFolder = null)
+    {
+        var folder = gitFolder ?? FolderOf(path);
+        var ops = new GitOperations(Runner, folder, SubmoduleReader.OwnRepository(Env, folder), journal: null,
             SubmoduleReader.OwnRepository(NetworkEnv, folder),
             Credential is { } credential
                 ? credential with { Base = SubmoduleReader.OwnRepository(credential.Base, folder) }
                 : null,
             NetworkTimeout);
+        // The way up to the top of the worktree; for a git folder, itself.
+        var (question, own) = gitFolder is null ? ("--show-cdup", "") : ("--git-dir", ".");
+        var answer = await ops.ExecAsync(["rev-parse", question]).ConfigureAwait(false);
+        return answer.Text.TrimEnd('\n', '\r') == own && answer.Text.Length > 0
+            ? ops
+            : throw new SubmoduleOperationError(SubmoduleOperationErrorKind.NotItsOwnRepository, path);
+    }
 
     /// <summary>The full path of the submodule at <paramref name="path"/> (<c>/</c>-separated) of this level.</summary>
     private string FolderOf(string path) => Path.Combine(Cwd, path.Replace('/', Path.DirectorySeparatorChar));
@@ -897,7 +922,8 @@ public sealed partial class GitOperations
             return null;
         }
 
-        var result = await SubmoduleAt(folder).ExecAsync(["rev-parse", "--verify", "-q", "HEAD"], allowedExitCodes: [0, 1])
+        var sub = await SubmoduleAsync(path).ConfigureAwait(false);
+        var result = await sub.ExecAsync(["rev-parse", "--verify", "-q", "HEAD"], allowedExitCodes: [0, 1])
             .ConfigureAwait(false);
         return result.ExitCode == 0 ? result.Text.Trim('\n', '\r') : null;
     }

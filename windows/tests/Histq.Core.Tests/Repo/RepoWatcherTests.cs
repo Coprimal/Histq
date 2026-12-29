@@ -110,6 +110,82 @@ public sealed class RepoWatcherTests
             RepoDirectories.Parse("C:/w\nC:/main/.git/worktrees/w\nC:/main/.git\n", 0, PathFlavor.Windows, path => path));
     }
 
+    // On a drive connected to a share git prints the share behind it. What is on that share is taken as on the drive the
+    // user connected, also when it stands for the repo itself or a folder below the top was opened.
+    [Theory]
+    [InlineData(@"Z:\repo", "//server/share/repo", "", @"Z:\repo")]
+    [InlineData(@"z:\Repo\", "//server/share/repo", "", @"Z:\Repo")]
+    [InlineData(@"Z:\repo\repo", "//server/share/repo", "repo/", @"Z:\repo")]
+    [InlineData(@"Z:\a\repo\b", "//server/share/folder/a/repo", "b/", @"Z:\a\repo")]
+    [InlineData(@"Z:\", "//server/share/repo", "", @"Z:\")]
+    [InlineData(@"Z:\b", "//server/share/repo", "b/", @"Z:\")]
+    public void ConnectedDriveStandsForItsShare(string cwd, string printed, string prefix, string worktree)
+    {
+        var probed = new List<string>();
+        string? RealPath(string path)
+        {
+            probed.Add(path);
+            return PathFlavor.Windows.Standardized(path);
+        }
+
+        var directories = RepoDirectories.Parse(
+            $"{printed}\n{printed}/.git\n{printed}/.git\n{prefix}\n", 0, PathFlavor.Windows, RealPath, cwd,
+            isLocalRoot: _ => false);
+        Assert.Equal(worktree, directories.Worktree, ignoreCase: true);
+        Assert.Equal(worktree, directories.Opened);
+        var gitDir = PathFlavor.Windows.Resolve(directories.Worktree, ".git");
+        Assert.Equal((gitDir, gitDir), (directories.GitDir, directories.CommonDir));
+        Assert.DoesNotContain(probed, path => PathFlavor.Windows.IsUncOrDevice(path));
+    }
+
+    // Only what is on the drive the user connected: a repo opened as a share, a git dir on another share or outside the
+    // connected folder, a folder that a link leads elsewhere, and a repo on a local drive whose own config names a share
+    // as its worktree are refused, and no share is touched.
+    [Theory]
+    [InlineData("//server/share/repo", "//server/share/repo", "//server/share/repo/.git", false)]
+    [InlineData(@"Z:\repo", "//server/share/repo", "//other/share/repo/.git", false)]
+    [InlineData(@"Z:\repo", "//server/share/repo", "//server/share2/repo/.git", false)]
+    [InlineData(@"Z:\repo", "//server/share/folder/repo", "//server/share/main/.git", false)]
+    [InlineData(@"Z:\repo", "//server/share/other", "//server/share/other/.git", false)]
+    [InlineData(@"Z:\repo", "//server/share/repo", "//server/share/repo/.git", true)]
+    [InlineData(@"C:\repo", "//server/share/repo", "//server/share/repo/.git", false)]
+    [InlineData(@"C:\repo", "//server/share/repo", "C:/repo/.git", false)]
+    public void OnlyTheConnectedShareIsTaken(string cwd, string printed, string gitDir, bool isLink)
+    {
+        var probed = new List<string>();
+        string? RealPath(string path)
+        {
+            probed.Add(path);
+            return isLink ? @"C:\elsewhere" : path;
+        }
+
+        Assert.Throws<GitError>(() => RepoDirectories.Parse(
+            $"{printed}\n{gitDir}\n{gitDir}\n\n", 0, PathFlavor.Windows, RealPath, cwd,
+            isLocalRoot: root => root == @"C:\"));
+        Assert.DoesNotContain(probed, path => PathFlavor.Windows.IsUncOrDevice(path));
+    }
+
+    // The guard needs the worktree as the folder that was opened names it: on a drive that stands for a folder (`subst`)
+    // that is not the folder git prints. When it is not certain, it is git's.
+    [Theory]
+    [InlineData(@"S:\repo\b", "C:/work/repo", "b/", null, @"S:\repo")]
+    [InlineData(@"S:\", "C:/work/repo", "", null, @"S:\")]
+    [InlineData(@"D:\repo\b", "C:/work/repo", "b/", @"D:\repo\b", null)] // The link is `b`, in another repo.
+    [InlineData(@"C:\WORK~1\repo", "C:/work/repo", "", null, null)]
+    [InlineData(@"D:\link\b", "C:/work/repo", "b/", @"D:\link", @"D:\link")]
+    public void OpenedNamesTheWorktreeAsItWasOpened(
+        string cwd, string printed, string prefix, string? link, string? opened)
+    {
+        string RealPath(string path) => link is not null && path.StartsWith(link, StringComparison.Ordinal)
+            ? PathFlavor.Windows.Resolve(printed, link.EndsWith('b') ? "b" : path[link.Length..].TrimStart('\\'))
+            : PathFlavor.Windows.Standardized(path);
+
+        var directories = RepoDirectories.Parse(
+            $"{printed}\n{printed}/.git\n{printed}/.git\n{prefix}\n", 0, PathFlavor.Windows, RealPath, cwd);
+        Assert.Equal(PathFlavor.Windows.Standardized(printed), directories.Worktree);
+        Assert.Equal(opened ?? directories.Worktree, directories.Opened);
+    }
+
     // A write bracketed as Histq's own change (a file and the index, the events delivered after its end included)
     // gives no watcher refresh, so the caller's own refresh is the only one; a change made afterwards still counts
     // (regression #22).

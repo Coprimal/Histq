@@ -38,8 +38,8 @@ struct GitToolchainTests {
         let read = GitInvocation.environment(
             profile: nil, base: base, access: .read(filterDrivers: ["lfs"], diffDrivers: ["img"]))
         let config: [(String, String)] = [
-            ("core.fsmonitor", "false"), ("log.showSignature", "false"), ("diff.submodule", "short"),
-            ("diff.autoRefreshIndex", "false"), ("core.hooksPath", "/dev/null"), ("diff.external", ""),
+            ("core.fsmonitor", "false"), ("log.showSignature", "false"), ("format.pretty", "medium"),
+            ("diff.submodule", "short"), ("diff.autoRefreshIndex", "false"), ("core.hooksPath", "/dev/null"), ("diff.external", ""),
             ("i18n.logOutputEncoding", "UTF-8"),
             ("filter.lfs.clean", ""), ("filter.lfs.smudge", ""), ("filter.lfs.process", ""),
             ("filter.lfs.required", "false"), ("diff.img.textconv", ""), ("diff.img.command", ""),

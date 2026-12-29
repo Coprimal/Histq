@@ -469,9 +469,27 @@ fn a_checkout_that_leads_to_a_server_is_refused_before_any_look() {
         "worktree = ../gone",
         "[extensions]\nworktreeConfig = true",
         "[branch \"worktree\"]\nremote = //histq.invalid/x",
+        "[include]\npath = gone",
     ] {
         assert!(write(named, None, &core(line)), "{line}");
     }
+    fs::write(
+        folder.at("git/more"),
+        "[include]\npath = //histq.invalid/x\n",
+    )
+    .unwrap();
+    for path in ["//histq.invalid/x", "more", "../git/more"] {
+        let include = core(&format!("[include]\npath = {path}"));
+        assert!(!write(named, None, &include), "{path}");
+        let include = core(&format!("[includeIf \"gitdir:/x\"]\npath = {path}"));
+        assert!(!write(named, None, &include), "{path}");
+    }
+    let alternates = folder.at("git/objects/info/alternates");
+    fs::create_dir_all(folder.at("git/objects/info")).unwrap();
+    fs::write(&alternates, "//histq.invalid/x\n").unwrap();
+    assert!(!write(named, None, &config));
+    fs::remove_file(alternates).unwrap();
+    assert!(write(named, None, &config));
     let several = |count| core(&"worktree = ../repo/sub\n".repeat(count));
     assert!(write(named, None, &several(4)));
     assert!(!write(named, None, &several(5)));

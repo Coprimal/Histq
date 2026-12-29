@@ -1166,14 +1166,14 @@ public struct UndoJournal: Sendable {
     /// absolute, no empty, `.` or `..` component, and no component that names `.git` on a case-insensitive file
     /// system (APFS and HFS+ fold case; HFS+ also ignores the invisible code points git's `is_hfs_dotgit` drops).
     static func isSafePath(_ path: String) -> Bool {
-        let ignorable: [ClosedRange<UInt32>] = [0x200C...0x200F, 0x202A...0x202E, 0x206A...0x206F, 0xFEFF...0xFEFF]
-        func isDotGit(_ part: Substring) -> Bool {
-            let visible = part.unicodeScalars.filter { scalar in !ignorable.contains { $0.contains(scalar.value) } }
-            return String(String.UnicodeScalarView(visible)).lowercased() == ".git"
+        struct Request: Encodable {
+            let path: String
+            let rules = "macos"
         }
-        let parts = path.split(separator: "/", omittingEmptySubsequences: false)
-        return !path.isEmpty && !path.hasPrefix("/")
-            && !parts.contains(where: { $0 == ".." || $0 == "." || $0.isEmpty || isDotGit($0) })
+        struct Reply: Decodable { let safe: Bool }
+        return RustCore.must {
+            try RustCore.call(CoreMessage("paths.safe", Request(path: path))) { try $0.decode(Reply.self).safe }
+        }
     }
 
     /// The URL of a recorded path, inside `cwd`: an `isSafePath` path without a symlinked folder (each parent is

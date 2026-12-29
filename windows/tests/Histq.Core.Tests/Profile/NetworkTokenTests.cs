@@ -1445,7 +1445,7 @@ public sealed class NetworkTokenTests
     /// <summary>Runs a setup git command in <paramref name="repo"/> with the naive environment (the fake transport and
     /// every token), as the Mac's setup fetches do.</summary>
     private static async Task NaiveGitAsync(TokenSandbox box, string repo, params string[] args) =>
-        await box.Sandbox.Runner.RunAsync(args, repo, box.NaiveEnvironment(), timeout: TimeSpan.FromSeconds(30), ct: Token);
+        await box.Sandbox.Unguarded.RunAsync(args, repo, box.NaiveEnvironment(), timeout: TimeSpan.FromSeconds(30), ct: Token);
 
     public static TheoryData<GitOperations.PullMode, bool> PullModesAndNaive => new()
     {

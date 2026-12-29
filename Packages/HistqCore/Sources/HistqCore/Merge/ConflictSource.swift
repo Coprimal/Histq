@@ -1,8 +1,9 @@
-// Loads one conflicted path for the conflict editor: which index stages exist (`git ls-files -u`), their
-// bytes (`:1` base, `:2` A, `:3` B) and the A/B labels the caller supplies (RepoState knows them, swapped
-// during a rebase). Both sides present gives a text merge (add/add has no base) unless a stage holds a NUL
-// byte (binary: a take A / take B chooser); a side missing gives the keep/delete chooser. With a size limit, a stage
-// over it is not read at all (its size comes from `git cat-file -s`): the chooser reads the kept stage when clicked.
+// One conflicted path for the conflict editor, loaded by the Rust core (core/histq-core/src/merge.rs): which index
+// stages exist (`git ls-files -u`), their bytes (`:1` base, `:2` A, `:3` B) and the A/B labels the caller supplies
+// (RepoState knows them, swapped during a rebase). Both sides present gives a text merge (add/add has no base) unless a
+// stage holds a NUL byte (binary: a take A / take B chooser); a side missing gives the keep/delete chooser. With a size
+// limit, a stage over it is not read at all (its size comes from `git cat-file -s`): the chooser reads the kept stage
+// when clicked.
 import Foundation
 
 /// The names shown on panes A and B (e.g. a branch name; during a rebase A = upstream, B = the commit
@@ -61,30 +62,48 @@ public struct ConflictSource: Sendable, Hashable {
     public static func load(
         path: String, labels: ConflictLabels, runner: GitRunner, cwd: URL, env: [String: String], sizeLimit: Int? = nil
     ) async throws -> ConflictSource {
-        let result = try await runner.run(stagesArguments(path: path), cwd: cwd, env: env)
-        let objects = parseStageObjects(result.stdout, path: path)
-        guard !objects.isEmpty else { throw ConflictSourceError.notConflicted(path: path) }
-        let stages = Set(objects.keys)
-        if let sizeLimit {
-            let size = try await largestSize(objects.values, runner: runner, cwd: cwd, env: env)
-            if size > sizeLimit {
-                return ConflictSource(path: path, labels: labels, content: .tooLarge(size, stages: stages))
+        struct Request: Encodable {
+            let path: String
+            let size_limit: Int?
+        }
+        do {
+            let request = Request(path: path, size_limit: sizeLimit)
+            let reply = try await runner.runOp("merge.source", request, cwd: cwd, env: env)
+            let content = try reply.decode(Reply.self).content(reply)
+            return ConflictSource(path: path, labels: labels, content: content)
+        } catch let failure as CoreFailure {
+            throw switch failure.kind {
+            case "not_conflicted": ConflictSourceError.notConflicted(path: path)
+            case "unreadable_size":
+                ConflictSourceError.unreadableSize(object: failure.fields([String: String].self)?["object"] ?? "")
+            default: DiffReader.error(failure)
             }
         }
-        func blob(_ stage: Int) async throws -> Data? {
-            guard stages.contains(stage) else { return nil }
-            try Task.checkCancellation()
-            return try await DiffReader.file(at: ":\(stage)", path: path, runner: runner, cwd: cwd, env: env)
+    }
+
+    /// CONTENT of histq_core.h: one of its fields.
+    private struct Reply: Decodable {
+        /// RANGEs of the byte section.
+        struct Stages: Decodable { let base, a, b: [Int]? }
+        struct TooLarge: Decodable {
+            let size: Int
+            let stages: Set<Int>
         }
-        let base = try await blob(1)
-        let a = try await blob(2)
-        let b = try await blob(3)
-        if let a, let b {
-            let isBinary = [base, a, b].contains { $0?.contains(0) == true }
-            let content: Content = isBinary ? .binary(base: base, a: a, b: b) : .text(base: base, a: a, b: b)
-            return ConflictSource(path: path, labels: labels, content: content)
+
+        let text, binary, modify_delete: Stages?
+        let too_large: TooLarge?
+
+        func content(_ reply: CoreMessage) -> Content {
+            if let too_large { return .tooLarge(too_large.size, stages: too_large.stages) }
+            return reply.withView { view in
+                let stages = (text ?? binary ?? modify_delete)!
+                let base = stages.base.map(view.data)
+                let a = stages.a.map(view.data)
+                let b = stages.b.map(view.data)
+                guard modify_delete == nil else { return .modifyDelete(base: base, a: a, b: b) }
+                return text == nil ? .binary(base: base, a: a!, b: b!) : .text(base: base, a: a!, b: b!)
+            }
         }
-        return ConflictSource(path: path, labels: labels, content: .modifyDelete(base: base, a: a, b: b))
     }
 
     /// The bytes of stage `stage` (1 base, 2 A, 3 B) of `path`: what a too-large conflict's chooser keeps. Throws when
@@ -93,42 +112,5 @@ public struct ConflictSource: Sendable, Hashable {
         _ stage: Int, path: String, runner: GitRunner, cwd: URL, env: [String: String]
     ) async throws -> Data {
         try await DiffReader.file(at: ":\(stage)", path: path, runner: runner, cwd: cwd, env: env)
-    }
-
-    /// The largest of the blobs' sizes (`git cat-file -s`, one per blob, run together). A failed read throws: a size
-    /// taken as 0 would let a huge file through the limit.
-    private static func largestSize(
-        _ objects: some Collection<String>, runner: GitRunner, cwd: URL, env: [String: String]
-    ) async throws -> Int {
-        try await withThrowingTaskGroup(of: Int.self) { group in
-            for object in objects {
-                group.addTask {
-                    let result = try await runner.run(["cat-file", "-s", object], cwd: cwd, env: env)
-                    guard let size = Int(result.text.trimmingCharacters(in: .whitespacesAndNewlines)) else {
-                        throw ConflictSourceError.unreadableSize(object: object)
-                    }
-                    return size
-                }
-            }
-            return try await group.reduce(0, max)
-        }
-    }
-
-    static func stagesArguments(path: String) -> [String] {
-        ["--literal-pathspecs", "ls-files", "-u", "-z", "--", path]
-    }
-
-    /// Each stage of `path` in `ls-files -u -z` output (`<mode> <object> <stage>\t<path>\0`) and its blob's object id.
-    static func parseStageObjects(_ data: Data, path: String) -> [Int: String] {
-        var objects: [Int: String] = [:]
-        for record in data.split(separator: 0) {
-            guard let tab = record.firstIndex(of: 0x09),
-                record[(tab + 1)...].elementsEqual(path.utf8) // bytes: a directory pathspec also lists its files
-            else { continue }
-            let fields = String(decoding: record[..<tab], as: UTF8.self).split(separator: " ")
-            guard fields.count == 3, let stage = Int(fields[2]) else { continue }
-            objects[stage] = String(fields[1])
-        }
-        return objects
     }
 }

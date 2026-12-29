@@ -745,7 +745,7 @@ public sealed partial class UndoJournal
         {
             current = await CaptureAsync(ops, names, new HashSet<string>()).ConfigureAwait(false);
         }
-        catch (GitError)
+        catch (GitError error) when (error.Kind != GitErrorKind.RefusedPlace)
         {
             // `write-tree` fails on an index with conflicts: not the recorded state.
             throw new UndoError(UndoErrorKind.RepositoryChanged);

@@ -12,7 +12,11 @@
  *   {"log.read": ...} and four more read a log or lay it out, and three ask about many commits, see THE LOG
  *   {"status.read": ...} and eight more read refs, worktrees, file histories, blames and so on, see THE READERS
  *   {"submodules.list": ...} and three more read submodules, see SUBMODULES in THE READERS
+ *   {"diff.read": ...} and three more read diffs, {"patch.apply": ...} applies some lines of one, and
+ *   {"patch_file.commits": ...} and four more write, list and preview patch files, see DIFFS AND PATCHES
+ *   {"merge.source": ...}           final: the versions of a file in conflict, see MERGES
  *   {"search.add_log": ...}         also for hc_call, see THE COMMIT SEARCH
+ *   {"paths.first_link_in": ...}    final: {"link":null}, see PATH GUARDS
  *   {"lane.wait": {"ticket": 9}}    final: {}, see THE WRITE LANE
  *   {"hostkey.scan": SCAN}          final: {"keys":[HOST_KEY]}, see HOST KEYS
  *   {"ssh_key.generate": KEYGEN}    final: {"exit_code":0,"stderr_tail":""}, see NEW SSH KEYS
@@ -25,6 +29,7 @@
  *          "stdin": [0, 5],                    optional
  *          "timeout_ms": 5000,                 optional
  *          "allowed_exit_codes": [0, 1],       optional, [0] when left out
+ *          "guard": 7,                         optional: checks the repository before each git, see THE GUARD
  *          "report_start": true,               optional: ask the host "process_started" first
  *          "report_finish": true,              optional: FINISHED is the last item
  *          "max_stdout_bytes": 1000000,        optional, only for "git.run": over it git is stopped, and the op fails
@@ -37,9 +42,9 @@
  *          "env" is also what keeps a downloaded repository from running its own programs. For a read, send the whole
  *          read environment ("git_env.build": core.fsmonitor=false, core.hooksPath=/dev/null, no external diff,
  *          no filter or diff driver, no transport): "git.run" and "git.stream" add nothing to it.
- *          For the ops of THE LOG, THE READERS and THE GIT ENVIRONMENT the args come before the verb, for -c options,
- *          "stdin" is refused like the options of "git.run" and "git.stream", and the rest counts for each git that the
- *          op runs.
+ *          For the ops of THE LOG, THE READERS, DIFFS AND PATCHES, MERGES and THE GIT ENVIRONMENT the args come before
+ *          the verb, for -c options, "stdin" is refused like the options of "git.run" and "git.stream", and the rest
+ *          counts for each git that the op runs.
  *          Without "stdin" git reads an empty one.
  *
  *   LINES = { u32 length | u8 source: 0 stdout, 1 stderr | u8 1 when cut, else 0 | u16 0 | the line }[...], as many as
@@ -54,10 +59,10 @@
  *
  *   FINISHED = {"finished":{"verb":"status","ms":12.3,"folder":"repo","exit_code":0,"signal":null}}
  *           Once for every git that ran, in the order they ended, right before the final event: also after a failure, a
- *           cancel or a timeout, but not with "launch_failed" or for a cancel before the start. "verb" is the first
- *           argument behind git's own options and the only one that is told; "ms" the time from the start to the end;
- *           "folder" the last part of "cwd", "-" for a root; "exit_code" 128 + "signal" when a signal ended git, else
- *           "signal" is null.
+ *           cancel or a timeout, but not with "launch_failed" or "refused_place", or for a cancel before the start.
+ *           "verb" is the first argument behind git's own options and the only one that is told; "ms" the time from the
+ *           start to the end; "folder" the last part of "cwd", "-" for a root; "exit_code" 128 + "signal" when a signal
+ *           ended git, else "signal" is null.
  *
  *   {"git.classify": {"stderr_tail": "...", "stdout_tail": "..."}}            only for hc_call
  *                           reply: {"class":"auth"}, a CLASS, for a git that did not run here
@@ -65,15 +70,18 @@
  *   The calls on text (syntax colours, fuzzy ranking, folding) stand further down, at TEXT CALLS, those on tabs,
  *   shortcuts, tab icons and co-authors at MODEL CALLS, those on workspace files at WORKSPACE FILES, those that build
  *   an "env" at THE GIT ENVIRONMENT, those on the log and its graph at THE LOG and THE GRAPH, those on other output of
- *   git at THE READERS, and those that find commits at THE COMMIT SEARCH.
+ *   git at THE READERS, those on diffs at DIFFS AND PATCHES, the one on merges at MERGES, those that find commits at
+ *   THE COMMIT SEARCH, those on the paths of a worktree at PATH GUARDS, and those on a file in the editor at EDITABLE
+ *   FILES.
  *
  * An unknown key is an error, so a misspelled option cannot go unnoticed.
  *
  * ERRORS. {"kind":"...","fields":{...}}. The kinds: "cancelled", "timeout", "launch_failed" {message},
- * "host_failed" {cause}, "git_failed" {class, exit_code, signal, stderr_tail}, "stdout_too_large" {limit, exit_code},
+ * "host_failed" {cause}, "refused_place" {file, place} (see THE GUARD),
+ * "git_failed" {class, exit_code, signal, stderr_tail}, "stdout_too_large" {limit, exit_code},
  * "invalid_message" {line, column} or {field}, "too_large", "no_handle", "no_host", "panic" {at}, those of
- * WORKSPACE FILES, THE GIT ENVIRONMENT, THE LOG, HOST KEYS, NEW SSH KEYS and FINDING GIT, and any kind the host itself
- * answers with.
+ * WORKSPACE FILES, THE GIT ENVIRONMENT, THE LOG, DIFFS AND PATCHES, MERGES, PATH GUARDS, EDITABLE FILES, HOST KEYS, NEW
+ * SSH KEYS and FINDING GIT, and any kind the host itself answers with.
  * The answer to "process_started" is different: "no_host" or the host's own kind is then the cause of a "host_failed".
  *
  *   CLASS = "host_key" | "index_lock" | "non_fast_forward" | "conflict" | "auth" | "other"
@@ -84,14 +92,15 @@
  *   quote its arguments, and tokens outside of URLs are the host's to redact.
  *
  * The core itself never puts an argument, an environment value or stdin into an error; a wrong path or option is named
- * by its field. Only "git.find" names the path of a git that does not run.
+ * by its field. Only "git.find" names the path of a git that does not run, "refused_place" a file of a repository with
+ * a path that it holds, and "path_inside_link" the path that it is about.
  *
  * THREADS. Every function may be called from any thread, also from inside a callback. The core holds no lock while a
  * callback runs. A callback must not throw, unwind or longjmp into the core. Never unload the library.
  *
  * MEMORY. What the host passes in is read only during the call. What a callback gets is valid only until it returns:
  * copy it. The host frees only what hc_call wrote (hc_free) and the handles it was given (hc_release): versions of a
- * log, graphs, first-parent lines, commit searches, driver caches, lanes and tickets.
+ * log, graphs, first-parent lines, commit searches, driver caches, guards, lanes and tickets.
  */
 #ifndef HISTQ_CORE_H
 #define HISTQ_CORE_H
@@ -389,6 +398,16 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *   {"git_env.is_lfs_stub": {}}     bytes: a pre-push hook
  *       reply: {"valid":true} for the one that "git lfs install" writes, never for over 4096 bytes.
  *       Look at the size of the file before reading it.
+ *   {"guard.new": {"rules": RULES, "git": [2,54,0]}}
+ *       reply: {"guard":7}, a handle for the "guard" of GIT, which many ops may use at once. It knows one watched
+ *       worktree, so make one for each that has a watcher. "git" is the "version" of "git.find"; without it, or with
+ *       null, it counts as an old one, which makes some commands slower. Make new ones when the user chooses another.
+ *   {"guard.watch": {"guard": 7, "root": "/repo"}}
+ *       reply: {}. A watcher now reports every change below "root", the top of a worktree; null when it stopped. Start
+ *       the watcher first. What the guard knew is forgotten, also for the same "root".
+ *   {"guard.changed": {"guard": 7, "paths": ["src/a.swift"]}}
+ *       reply: {}. What the watcher reported, relative to "root"; null when anything may have changed: after an
+ *       overflow, or for a name with half a character. Send it before the ops that read because of the change.
  *   {"read_env.cache": {}}
  *       reply: {"cache":7}, a handle for "read_env.drivers". It keeps the drivers of 32 folders. One is enough for all
  *       repositories, and many ops may use it at once.
@@ -434,7 +453,9 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *   {"git_env.pre_push": {"git": GIT, "credentials": 1, "platform": PLATFORM, "folder": "/tmp/HistqHooks-1"}}
  *       The hook of a push with tokens: the only one in its "hooks_path", named "pre-push", and executable. It runs the
  *       repository's own hook without the tokens, or the commands of git-lfs with them. "env" is the environment of a
- *       write, which the repository's hook gets back; "credentials" how many "git_env.build" gets for the push.
+ *       write, which the repository's hook gets back, but for GIT_CONFIG_PARAMETERS: there it keeps what the push has,
+ *       which is what the guard adds (SETTINGS below). Never put a credential in that variable or in a "-c" of the
+ *       push. "credentials": how many "git_env.build" gets for the push.
  *       "folder": where the op makes a new folder with the script in it, both for the user alone, or null for a host
  *       that does so itself, as on Windows. The host removes the folder after the push.
  *       final: {"script":"#!/bin/sh\n..."}
@@ -817,6 +838,457 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *                                            "path_rules": RULES}}    reply: {"is_checkout":true}
  *       Whether the ops would let git read "folder" as the checkout of a submodule of "parent". It looks at the disk
  *       and runs no git, so it does not tell a .git that is no repository, nor one with another work tree.
+ */
+
+/*
+ * DIFFS AND PATCHES. RANGE as in THE LOG, GIT as above, TEXTS as in THE READERS: git's own bytes, from a repository or
+ * a file that nobody trusts. The git arguments are the core's own, and so are the exit codes that git may end with,
+ * whatever "allowed_exit_codes" says. "cwd" is the root of the worktree, and every path is from there and never a
+ * pattern. In all replies here that have no JSON, the bytes are only what is named.
+ *
+ * For hc_start:
+ *
+ *   {"diff.read": {"git": GIT, "source": SOURCE, "paths": ["src/a.c"], "context": 3, "ignores_whitespace": false}}
+ *       final: DIFF
+ *       Optional: "paths", all when left out or empty, and a rename needs both of its paths; "context", git's 3 lines
+ *       when left out or null, and never less than 1; "ignores_whitespace", false when left out: git gets -w, and
+ *       "patch.build" refuses these files.
+ *   {"diff.patch_text": {"git": GIT, "source": TEXT_SOURCE}}
+ *       final: the bytes of the whole diff as git prints it
+ *   {"diff.compare_files": {"git": GIT, "base": "main", "head": "topic"}}
+ *       final: the bytes of git diff --name-status -z. "head" as in "compare".
+ *   {"diff.file": {"git": GIT, "revision": "HEAD", "path": "src/a.c"}}
+ *       final: the bytes of the file, without any filter. "revision" is a commit, "" for the index, or ":2" or ":3" for
+ *       a side of a conflict.
+ *   All four: "missing_objects" {stderr_tail} says that the repository is a partial clone and lacks an object, which no
+ *   read ever fetches. "stderr_tail" as in "git_failed".
+ *
+ *   SOURCE = "unstaged"      the index and the worktree, without untracked files
+ *            | "staged"      HEAD, or nothing on a branch without a commit, and the index
+ *            | {"commit": "<revision>"}    its first parent, or nothing without one, and the commit, also for a merge
+ *            | {"compare": {"base": "main", "head": "topic"}}    two commits; with "head" null "base" and the worktree,
+ *                      without untracked files and changes in submodules
+ *   TEXT_SOURCE = "unstaged" | "staged" | {"commit": "<revision>"}
+ *            | "staged_against_parent"    the first parent of HEAD, or nothing without one, and the index
+ *            | {"branch": {"base": "main", "head": "topic"}}    what "head" changed since it left "base"
+ *
+ *   {"patch.apply": {"git": GIT, "action": ACTION, "paths": ["src/a.c"], "links": "inside" | "refuse",
+ *                    "path_rules": RULES}}    bytes: the patch of "patch.build"
+ *       final: {}
+ *       It writes: hold the turn in THE WRITE LANE, and give git the environment of a write. "timeout_ms" of the GIT is
+ *       the only limit. With "links" "refuse" the core looks at each of "paths", the old and the new path of the file,
+ *       right before git starts, as "paths.below_link" does without "leaf": "path_inside_link" {path} is the first one
+ *       through which git could leave the worktree. "inside" leaves links to git.
+ *   {"patch_file.commits": {"git": GIT, "hashes": ["<hash>"]}}
+ *       final: the bytes of a mail for each commit, for git am. "hashes" are in the order of the log, the newest first,
+ *       and the mails the other way round. A merge gets none. "invalid_object_id" {index}: which one is no hash.
+ *   {"patch_file.working_tree": {"git": GIT, "part": "unstaged" | "staged" | "all", "untracked": ["new.c"]}}
+ *       final: the bytes of a patch. "all" is against HEAD, or nothing on a branch without a commit. The files in
+ *       "untracked" are added as new ones, but not for "staged".
+ *   {"patch_file.file": {"git": GIT, "path": "src/a.c", "original_path": null, "source": FILE_SOURCE}}
+ *       final: the bytes of a patch, or of a mail for a commit. "original_path" is the old path of a rename.
+ *       FILE_SOURCE = "unstaged" | "staged" | "untracked" | {"commit": "<hash>"}
+ *   These three: "nothing_to_export" instead of an empty patch.
+ *   {"patch_file.paths": {"git": GIT}}    bytes: a patch with its last line feed
+ *       final: the bytes of all its paths, each with a zero byte behind it: the new path of each file, then the old
+ *       ones, the last file first. The same path can come more than once, and one can be empty. This git reads no
+ *       repository, also not the one at "cwd", and looks at none of the paths. Nothing is checked, neither the patch
+ *       nor where a path leads, so check the paths before git applies the patch.
+ *   {"patch_file.preview": {"git": GIT, "links": "inside" | "refuse", "path_rules": RULES}}
+ *       bytes: a patch with its last line feed
+ *       What it would do to the worktree. It checks the patch as "patch_file.validate" does, with the same errors, but
+ *       adds no line feed. The worktree, the index and the refs stay as they are, but a three-way check can leave
+ *       objects that nothing uses in the object folder. "links" as in "patch.apply", for each path of the patch, but a
+ *       path that is refused makes the verdict "fails". Always "refuse" on Windows: there git would look at a path on a
+ *       server before it says no, which sends the user's credentials there. The paths come from a git that looks at
+ *       none of them, as in "patch_file.paths". No merge driver of the config runs: a file that has one counts as a
+ *       conflict. "listing_malformed" when git wrote something unexpected about them.
+ *       final: {"files":[{"path":"src/a.c","additions":1,"deletions":0,"is_binary":false}],"verdict":VERDICT,
+ *               "is_mailbox":false,"mail_count":0}
+ *       Each path comes once, with the sum over all mails, in the order of the patch; for a rename it is the new one.
+ *       "is_mailbox" and "mail_count" as in "patch_file.mails".
+ *       VERDICT = "clean" | "three_way" | {"fails":"error: ..."}
+ *                 "three_way": only with git apply --3way, which may still leave conflicts. "fails" is git's own text,
+ *                 or "error: invalid path '...'" for one that "links" refuses. It also fails when the name of a merge
+ *                 driver is not UTF-8: then nothing can turn it off, and nothing merges.
+ *
+ * For hc_call:
+ *
+ *   {"diff.parse": {"ignores_whitespace": false}}    bytes: the output of git diff
+ *       reply: DIFF. "ignores_whitespace", false when left out: git got -w.
+ *   {"diff.parse_hunks": {}}    bytes: a patch without the header of a file, as code hosts give it    reply: HUNKS
+ *   {"patch.build": {"action": ACTION, "selected": [900, 16]}}
+ *       bytes: a DIFF with exactly one file, then at "selected" { u32 hunk | u32 line }[...], the places of the lines
+ *       in the file and the hunk. Context is ignored. The texts can lie anywhere behind the records and share bytes,
+ *       but each LINE belongs to one hunk.
+ *       reply: the patch of these lines. With all lines that are added or removed it is that of the whole file, which
+ *       also adds, deletes or renames it or changes its mode, but never with "revert".
+ *       Errors, without fields and in this order: "whitespace_filtered", "combined_diff", "binary_file",
+ *       "hunk_out_of_range" for numbers that do not fit an i32, "empty_selection".
+ *   {"patch_file.validate": {}}    bytes: what may be a patch
+ *       reply: {"needs_newline":false}. When true, add a line feed at the end: without it git takes the patch for a
+ *       broken one. Errors: "patch_too_large" {limit} over 20 MB (20 << 20 bytes), "not_text" with a zero byte,
+ *       "no_diff".
+ *   {"patch_file.mails": {}}    bytes: any
+ *       reply: {"is_mailbox":true,"mail_count":2}. "is_mailbox": it starts as a mail of git format-patch, so git am can
+ *       apply it as commits. "mail_count": how many of them it has.
+ *   {"diff.unquote": {"prefix": "a/"}}    bytes: a path as it stands in the header of a diff, maybe quoted
+ *       reply: {"name":[0,7]} and the path. With "prefix" it is one behind --- or +++: that prefix and a tab at the
+ *       end go, and {"name":null} is /dev/null. Without "prefix" it is one behind "rename from " and the like. What is
+ *       not quoted from the start to the end comes back as it is.
+ *   {"diff.unquote_start": {}}    bytes: a text that starts with a quoted path
+ *       reply: {"name":[0,7],"end":9}, the path and where the text goes on; both null when no quotes close
+ *   {"diff.header_names": {}}    bytes: what stands behind "diff --git "
+ *       reply: {"names":[[0,7],[7,7]]}, the old and the new path without a/ and b/; or {"names":null} when that is not
+ *       certain, as for two different paths without quotes
+ *
+ *   ACTION = "stage"      lines of an unstaged diff go into the index
+ *          | "unstage"    lines of a staged diff go out of the index
+ *          | "discard"    lines of an unstaged diff go out of the worktree
+ *          | "revert"     lines of a commit go out of the worktree
+ *
+ *   DIFF    = u32 file count | u32 0 | FILE[file count] | HUNK of all files | LINE of all hunks | the texts
+ *   HUNKS   = u32 hunk count | u32 0 | HUNK[hunk count] | LINE of all hunks | the texts
+ *   FILE    = 60 bytes: 0 RANGE path before, none for an added file    8 RANGE path after, none for a deleted one
+ *                      16 RANGE mode before, such as 100644    24 RANGE mode after, both none when git shows none
+ *                      32 RANGE header: the lines from "diff " to "+++ ", each with its line feed
+ *                      40 RANGE hunks, count HUNKs    48 i32 similarity of a rename or copy in percent, 0 without
+ *                      52 u32 change: 0 added, 1 deleted, 2 modified, 3 renamed, 4 copied
+ *                      56 u32 flags: 1 "similarity" is known, 2 binary, 4 combined, 8 read with -w
+ *             A binary file has no hunks. A combined one is a merge against all its parents.
+ *   HUNK    = 36 bytes: 0 i32 old start    4 i32 old count    8 i32 new start    12 i32 new count
+ *                      16 RANGE section, what stands behind the second @@    24 RANGE lines, count LINEs
+ *                      32 u32 columns
+ *             In a combined diff the old range is that of the first parent, and "columns" says how many parents there
+ *             are. Then that many bytes stand right before each content, a " ", "+" or "-" for each parent; else it is
+ *             0.
+ *   LINE    = 20 bytes: 0 RANGE content without its prefix and its line feed, but with a carriage return
+ *                       8 i32 old line    12 i32 new line, 0 without
+ *                      16 u8 kind: 0 context, 1 added, 2 removed
+ *                      17 u8 flags: 1 it has an old line, 2 it has a new line, 4 the file ends here without a line feed
+ *                      18 u16 0
+ *             Start and count of a range together fit an i32. A header with larger numbers is none, so the file ends
+ *             before it.
+ */
+
+/*
+ * MERGES. Side A is ours (stage 2 of the index) and side B theirs (stage 3); the base is stage 1. GIT as above. RANGE
+ * is here a byte field of the JSON.
+ *
+ * For hc_start:
+ *
+ *   {"merge.source": {"git": GIT, "path": "src/a.c", "size_limit": 1000000}}
+ *       The versions of a file in conflict. "path" is from "cwd", the root of the worktree, and no pattern.
+ *       "size_limit" in bytes, no limit when left out or null.
+ *       final: CONTENT, and the bytes of the versions
+ *       CONTENT = {"text": STAGES}             both sides have the file
+ *               | {"binary": STAGES}           both have it, and a version has a zero byte
+ *               | {"modify_delete": STAGES}    a side is missing
+ *               | {"too_large": {"size":123,"stages":[1,2,3]}}    the largest version, larger than the limit, and which
+ *                                                                 stages there are. None was read.
+ *       STAGES  = {"base":RANGE,"a":RANGE,"b":RANGE}, null for each that does not exist. An empty file is a RANGE
+ *                 with length 0.
+ *       Errors: "not_conflicted"; "unreadable_size" {object} when git gives no number for one; "missing_objects" as in
+ *       DIFFS AND PATCHES.
+ *
+ * For hc_call:
+ *
+ *   {"merge.regions": {"base": 120, "a": 90}}
+ *       bytes: the base, side A and side B, one behind the other. "base" and "a" are the lengths of the first two, and
+ *       the rest is side B. Without a base its length is 0.
+ *       reply: REGION[...]
+ *       They follow each other without a gap in all three versions. The lines that both sides kept are unchanged, and
+ *       all between two runs of them is one region. A line ends behind each \n, which the last one may lack; a \r alone
+ *       ends none. Lines are the same when their bytes are. "too_large" over 2 GB.
+ *       On an M-series Mac 7 ms for 40,000 lines with 2,000 scattered changes on each side. The time grows with the
+ *       number of lines times that of the changed lines that the base has too: at worst, with 40,000 lines in another
+ *       order on each side, 12 s. It cannot be cancelled, so keep it away from the main thread.
+ *
+ *   REGION  = 28 bytes: 0 u32 kind: 0 unchanged, 1 changed in A, 2 changed in B, 3 the same change in both, 4 conflict
+ *                       4 u32 start and u32 end in the base    12 the same in A    20 the same in B: places of lines
+ *                       from 0, the end not included
+ */
+
+/*
+ * THE GUARD keeps git away from the servers that a repository names. On Windows even a look at \\server\share sends the
+ * user's credentials there, and git opens every place that the files of a downloaded repository name. So on Windows
+ * give each GIT a "guard" ("guard.new" with the rules of Windows; by any other rules it checks nothing). Right before
+ * the process starts, the core then checks the repository of "cwd" as git finds it, also from a folder in it, for a
+ * linked worktree, a submodule and a bare one:
+ *   - the places that the .git file, "commondir", "worktrees/<name>/gitdir" and the alternates name, each alternate
+ *     with its own,
+ *   - the config, "config.worktree" and every include, whatever its condition says. No value may be the path of a
+ *     server or a device but the URL or the name of a remote or a submodule, those of url.*, and safe.directory. Where
+ *     a key holds a path, that place is looked at too,
+ *   - the names in the index, also in the shared one of a split index and in the untracked cache, and those in
+ *     "MERGE_RR". Git looks at them as they are written there. One that leaves the worktree by the rules of Windows is
+ *     refused (a server, a drive, "..", also ".. " and "..:x", or ".git" in any spelling); others that Windows cannot
+ *     have, as git in WSL writes them, are fine. The index that GIT_INDEX_FILE in "env" names counts in place of the
+ *     repository's. An index is read again only when it looks different from when it passed,
+ *   - ".gitmodules", when it is a link,
+ *   - the links in the git folder and in its "objects", "refs", "reftable", "info", "logs", "objects/info" and
+ *     "objects/pack". DEEPER LINKS ARE NOT LOOKED FOR, such as one in "refs/heads". A "HEAD" that is itself a link is
+ *     refused wherever it leads.
+ * A place is fine on a drive of this computer, on the drive or share of "cwd" or of the user's home ("HOME", else
+ * "USERPROFILE" of "env"), on any other drive with a letter, and on the share behind such a letter, because git writes
+ * that instead of the letter; on the last three only without a link on the way.
+ *
+ * Else no git starts, there is no "process_started" and no FINISHED, and the op fails with
+ *   {"kind":"refused_place","fields":{"file":"C:\\repo\\.git\\config","place":"\\\\server\\share\\x"}}
+ *       "file" is the file or the link that names the place, "place" its text there, or null when it cannot be told or
+ *       when the file cannot be read for certain, as a config with a mistake. Both come from the repository, for one
+ *       line of a message: without the user part of a URL and control characters, and cut when they are very long.
+ *       "file" is the name of a variable when "env" leads git to another repository (GIT_DIR, GIT_WORK_TREE,
+ *       GIT_COMMON_DIR, GIT_OBJECT_DIRECTORY, GIT_ALTERNATE_OBJECT_DIRECTORIES).
+ *       It is "arguments" for a remote in "args", and then "place" is null.
+ * Not checked: a path in the middle of a command, "-C" and "--git-dir" in "args", and the user's own config.
+ *
+ * NESTED REPOSITORIES. Most commands also open those in the worktree: submodules, and any other folder with a .git. So
+ * they get the same check, with what is near for the opened one, and the git folders in its "modules" too, of
+ * submodules without a checkout. One that names a server refuses the command. Without this check run only commands that
+ * open none: log, show, blame, grep in a commit, cat-file, ls-tree, ls-files -s and -u, diff of two commits or with
+ * --cached, diff-tree, format-patch, for-each-ref, rev-parse, rev-list, merge-base, stash list, worktree list, config,
+ * remote and a few more, each only with the options that the core knows. Those that show a diff also need
+ * --submodule=short, or diff.submodule=short in "env" as in a read environment: else the repository's config decides.
+ * A git before 2.54 also opens the git folder of a submodule that somebody made by hand inside that of another one, as
+ * "modules/sub/hooks". So with an older git, or without "git" in "guard.new", "branches", "hooks", "info", "lfs",
+ * "logs", "objects", "refs", "rr-cache" and "worktrees" of each such git folder are searched too, which takes long with
+ * much LFS. Not for status, add -A, clean, stash push and a fetch with fetch.recurseSubmodules=false in "env" or
+ * --no-recurse-submodules, which open none: again only with the options that the core knows.
+ * A worktree that only the config of a submodule names (core.worktree), as one in a .git, is searched every time.
+ * To find them the core goes through all folders of the worktree, 4 at a time, also the ignored ones. After
+ * "guard.watch" it does so once, and then looks only at what "guard.changed" reports: each path, all below it and the
+ * .git of the folders above it. The nested repositories it knows are checked each time. For any other worktree, also
+ * that of a submodule, it goes through all folders each time. A refused command keeps its changes for the next one. Of
+ * several commands at once in a worktree one checks, and the others wait for it. With a watcher its result counts for
+ * them too; without one only that of a check that began after they came. The letter of a drive and the share behind it
+ * are two worktrees here: watch the one that is in "cwd".
+ *   - The watcher reports a change a bit later than it happens. Until then another program's new .git goes unseen. Git
+ *     itself writes none from a commit, so a checkout, a pull or a stash opens no such gap.
+ *   - No link of the worktree is followed, also no junction, which git takes for a plain folder: git makes none, so the
+ *     user or their tools did, and what it leads to is their own.
+ *
+ * REMOTES. Where a URL leads is not worked out, and only a path on a drive is looked at (see below). Two kinds:
+ *   - ASKED FOR: the remote that "args" of fetch, pull, push, ls-remote or clone name, the URL of "submodule add", and
+ *     without a name or with --all those that git takes. Any URL is fine, also a share. Not when an insteadOf of the
+ *     repository's own config makes something else of a URL of the network, because the user does not see that.
+ *   - NOT ASKED FOR: all else that git goes to. That is the promisor of a partial clone that "args" do not name, which
+ *     ANY COMMAND may ask for what is missing (a status, a commit, a checkout); the submodules that "submodule update"
+ *     clones, and a pull with --recurse-submodules or submodule.recurse in "env" or the repository's config; the
+ *     remotes of nested repositories; and every remote when GIT_ALLOW_PROTOCOL has no "file" or
+ *     GIT_PROTOCOL_FROM_USER=0, because git looks at the path before it says no. Here only these pass, as they are
+ *     written and as each insteadOf makes them: https://, http://, ssh://, git://, host:path with a host of two
+ *     characters or more, and ".". A PATH IS REFUSED, also one on a drive, and so is what a helper gets
+ *     (codecommit://). No part of the URL may start with "..", and the path behind "host:" may have no ":" and not
+ *     start with "$": git clone tries every URL as a path first.
+ * Put "--end-of-options" (for clone and submodule "--") in front of the name: else it is not clear which one is asked.
+ *   - A nested remote may also be a path when the remote asked for is one, with all its URLs: on the server that this
+ *     one names (//nas/x, file://nas/x), or on a drive (D:/x). The latter only as a full path (none that is relative
+ *     and no file:///D:/x) without "..", "~" and a second ":", when a plain folder stands there or nothing (a folder
+ *     that is missing passes too), no link and no file, and when neither it nor the same path with ".git" behind it is
+ *     in the opened repository, one of its worktrees or one that a nested repository names elsewhere. When both are
+ *     on connected drives or shares, a drive counts as the share behind it, and another share of the same server or a
+ *     drive whose share is not known is in doubt and refused. The remote asked for is the one that "args" name, or the
+ *     default one when they name none. With --all, or when remotes.<name> makes a group of that name, there is no such
+ *     one.
+ *   - A fetch or pull without a name goes to the default remote, and so does the fetch that git starts in a submodule:
+ *     that of the branch that is checked out, else "origin". When HEAD does not tell the branch, that of any branch
+ *     counts. Without an "origin" each remote counts, and so it does with fetch.all in the repository's config.
+ *   - The other remotes of a submodule count too for a push, for a "submodule update" and a pull that ends in one, when
+ *     the .gitmodules is missing or names a URL that may not lead to the network, and when a submodule has one of its
+ *     own.
+ *   - A push goes into submodules only with --recurse-submodules, with push.recurseSubmodules or submodule.recurse in
+ *     "env" or the repository's config, or with GIT_CONFIG_PARAMETERS in "env". It takes them from the commits that it
+ *     sends, so then every remote of every nested repository counts, also of one that is no submodule (an ignored
+ *     clone). For a fetch and a pull those count only with their promisors when the repository has no submodule: no
+ *     .gitmodules, none in the index, nothing in .git/modules, and no submodule.*.active, url or gitdir in its config.
+ *   - A remote is known, and an "origin" counts as one, only by config that git reads for certain: .git/config, what it
+ *     includes with a plain include.path (none that starts with ~, % or :), and in the opened repository
+ *     config.worktree when .git/config itself says extensions.worktreeConfig=true and has a repositoryformatversion of
+ *     0 or 1. When any other config, as behind an includeIf, says something about remotes, branches, submodules or
+ *     url.*.insteadOf, or when a file stands in .git/remotes or .git/branches, no remote is known: each URL is judged,
+ *     each name counts as a path, which is refused when it is not asked for, the remote asked for allows no paths, and
+ *     relative URLs of submodules are refused.
+ *   - What a submodule is cloned from must stand here before the command starts. So these are refused: clone with
+ *     --recurse-submodules, "submodule update" with --recursive and --init, and a pull that ends in a "submodule
+ *     update" (also with GIT_CONFIG_PARAMETERS in "env") when the config has submodule.active, as after a clone with
+ *     --recurse-submodules, or submodule.<name>.active without a URL beside it. Pull with --no-recurse-submodules, then
+ *     update one level at a time.
+ *   - fetch.all, submodule.active and the keys above are not seen in the config of the user or the system.
+ *   - A relative URL of a submodule is joined with that of the default remote, and the result must lead to the network.
+ *     It is refused when it leaves the path of the remote, when it has another "..", when the default remote has no URL
+ *     in the repository's config (as "."), and without a remote of the branch when none is called "origin". "submodule
+ *     update" (not a pull that ends in one) takes the URL of a submodule from the repository's config when one stands
+ *     there that git reads for certain. Then only that one counts, and not the one in .gitmodules.
+ *   - A submodule URL host:path is refused when a link with the name of all before the ":" stands in the worktree.
+ *   - "submodule update" without a .gitmodules is refused when the index may have a submodule: git takes that of the
+ *     index.
+ *   - A read with GIT_NO_LAZY_FETCH=1, as in a read environment, asks no promisor when "guard.new" got a git from
+ *     2.45.1 on. Older ones do not know the variable, or fetch in spite of it.
+ *   - remote add (without --fetch), remove, rename, set-url and get-url ask nobody, so a remote can always be repaired.
+ *
+ * SETTINGS. Some places only come while git runs, too late for a check. So the core adds these entries to the
+ * GIT_CONFIG_PARAMETERS of "env" for every git that passes the guard, behind those that are there: they beat those of
+ * GIT_CONFIG_COUNT, and a "-c" in "args" beats them. The host adds none:
+ *   - fetch.bundleURI="" and transfer.bundleURI=false. A list of bundles from any server can name \\server\share\x, and
+ *     git copies that. A repository that was cloned with --bundle-uri works, and fetches all from its remote.
+ *   - lfs.customtransfer.lfs-standalone-file.path=histq-refused, a program that does not exist. The .lfsconfig of a
+ *     commit may name a file:// URL, and now git-lfs copies nothing from there or to there, as if that place were
+ *     away. Submodules get this too.
+ *   - url.https://localhost:1/slash/.insteadOf=/ and url.https://localhost:1/backslash/.insteadOf=\, for
+ *     //server/share and \\server\share in a .lfsconfig: git-lfs then asks this computer, where nothing answers at
+ *     that port. Git takes them for its own URLs too, but only for one that starts with a separator: not for D:/x, a
+ *     relative one or file://. These two are left out only
+ *       - for the commands that start neither a filter nor a hook of git-lfs: fetch, ls-remote, remote, config, and
+ *         those that open no nested repository (see there), so each URL that is read is the one that stands there,
+ *       - for "add -A" and a commit that opens no editor, see below.
+ *   - url.//server/.insteadOf=//server/ and the same with \\server\, with those two, for the server of each URL that
+ *     starts with two separators and to which the user goes with this command: the longest start of a URL wins, so it
+ *     stays as it is. The name is spelled as in that URL, because git compares the case too. With one separator, as in
+ *     \x, the whole URL gets such an entry. For a push that is each pushurl, or each url without one, for the others
+ *     the first url. When it is not clear which those are, all that it could be must start with one. Also for a URL
+ *     in "args", for that of a new submodule or of the remote behind which a relative one stands, for the remote that
+ *     git-lfs takes (next entry), and for a server where a nested repository may have a remote, because the user goes
+ *     there. None when an insteadOf of the repository changes that URL, and none for \\?\ and \??\, behind which any
+ *     server can stand.
+ *     Any other URL that starts with a separator, as that of a remote in the user's own config, leads nowhere, and
+ *     git fails with "https://localhost:1/slash/" in its message. So does a clone of a relative path from a folder on a
+ *     share, because git makes a full one of it.
+ *   - For each URL of the remote that git-lfs takes, when all of them are paths, as LFS on a share needs, an agent of
+ *     its own, with <n> from 1: lfs.<file URL>.standalonetransferagent=histq-own-<n>, and
+ *     lfs.customtransfer.histq-own-<n>.path=git, .args=-c 'lfs.url=<file URL>' -c 'lfs.pushurl=<file URL>' lfs
+ *     standalone-file, and .concurrent=false. Git-lfs starts it for that URL and all below it, and it opens that URL
+ *     alone, also when git has written another .lfsconfig meanwhile. With them come remote.lfsdefault and
+ *     remote.lfspushdefault, both the name of that remote: up to git-lfs 3.8.0 a .lfsconfig may set them, and a name
+ *     that is a file:// URL is opened as it is.
+ *     That remote is for a clone the URL after "--" (named "origin"), for a push the one that "args" name after
+ *     --end-of-options, else that of the branch that is checked out, or "origin", or the only one. Its URLs are for a
+ *     push each pushurl, or each url without one, also as each insteadOf of the repository makes them. In doubt there
+ *     are no such entries: when the config cannot be read for certain (see REMOTES), says more about where git-lfs goes
+ *     (lfs.url, lfs.pushurl, remote.*.lfsurl, lfspushurl, lfsdefault, lfspushdefault, remote.pushDefault,
+ *     branch.*.pushRemote), or with "-C" in "args", and none for the root of a drive.
+ *   - A git that may not use files (GIT_ALLOW_PROTOCOL without "file") or that the user did not ask for
+ *     (GIT_PROTOCOL_FROM_USER other than 1) gets the first five and no more, but the first three for what goes to no
+ *     remote: config, the subcommands of remote that ask nobody, and the reads that open no nested repository.
+ *   - commit.verbose=false, only for a commit with --file=, -F, -m or --no-edit and else none but --amend, --gpg-sign
+ *     and --no-gpg-sign. Such a commit and "add -A" write no file of the worktree, so of git-lfs they start only what
+ *     asks for no URL. Both get no insteadOf, so a hook may push to any path. With commit.verbose=2 and nothing to
+ *     commit it would show a diff, for which git may write some. A commit that puts back what a merge had stashed
+ *     (MERGE_AUTOSTASH) gets what any other command does.
+ *   - THE COST: the hooks of the user get all this too. So in a post-checkout or post-merge a "git push backup" fails
+ *     when backup is //nas/x.git, but for the server of the remote that git-lfs takes. In a post-commit it works, but
+ *     for a commit with other options than those above. No hook can push new LFS objects to a path that is not the
+ *     remote that git-lfs takes. And a hook that then checks files out has less to keep git-lfs away.
+ *     No LFS objects come from or go to a path in these cases, only with a git that the user starts:
+ *       - "submodule add" and "submodule update" of a submodule whose own remote is a path, and any other command of
+ *         the superproject that checks it out: only a command in the submodule gets them,
+ *       - a remote in a short form of which only an insteadOf in the config of the user or the system makes a path,
+ *       - a submodule on no branch that a command of the superproject checks out, when the remote that git-lfs takes
+ *         there is a path with another name than any remote of the submodule: git-lfs then looks for that name, and
+ *         the objects of an https:// remote do not come either,
+ *       - a path with a "%" that is no file:// URL, and before git-lfs 3.8.1 one with a "=" behind one separator.
+ *     An insteadOf in the config of the user or the system counts as ever for a URL on a server, but for one that is
+ *     shorter than //server/. For a URL with one separator none does.
+ *   - NOT STOPPED: a .lfsconfig that names a symbolic link in the worktree, which leads to a server. Git only makes one
+ *     with core.symlinks, which Git for Windows leaves off.
+ *
+ * OTHER REPOSITORIES get the check of an opened one when the command starts a git there:
+ *   - those of the alternates, when a remote is asked,
+ *   - the worktree that "worktree remove" names with an absolute path, with all nested in it; for another path, or
+ *     another "worktree" command than add, list, lock, prune and unlock, every linked worktree.
+ */
+
+/*
+ * PATH GUARDS: whether something may read or write at a path of a worktree. The path comes from git, the undo journal
+ * or a patch, and nobody trusts it. These look at the disk, at each entry by itself from the worktree down, and never
+ * go through a link; an answer holds until somebody changes a folder. "cwd", "folder" and the "path" of "paths.kind"
+ * are absolute. RULES as in THE GIT ENVIRONMENT; where the disk of Windows is looked at, those of Windows always count.
+ * A name of Windows can hold half a character, which JSON cannot. Refuse such a path yourself: with U+FFFD in its place
+ * the core would look at another entry.
+ *
+ * For hc_call:
+ *
+ *   {"paths.kind": {"path": "/repo/src"}}
+ *       reply: {"kind":"missing"}, "file", "folder", "other": a device, a socket, something that cannot be read, or a
+ *       relative path; or {"kind":"link","is_windows_symlink":false,"is_folder":true}
+ *       A link is one also when it leads nowhere or cannot be read. On Windows it is every reparse point but that of a
+ *       cloud drive, a deduplicated and a compressed file, which are what they are without it.
+ *       "is_windows_symlink" is true for a true symlink of Windows, which git removes as a link, and false for a
+ *       junction, which git takes for a plain folder, and on every other system. "is_folder": whether it is the link of
+ *       a folder, which on Windows the link itself says and elsewhere its target; true in doubt.
+ *   {"paths.safe": {"path": "src/a.swift", "rules": RULES}}
+ *       reply: {"safe":true} when the relative path stays in the worktree and out of every .git: no empty name, "." or
+ *       "..", and none that a system may read as .git; by the rules of Windows also no drive, stream or device, and no
+ *       name that Windows changes. Looks at no disk, so the rules are those of the request.
+ *   {"paths.below_link": {"cwd": "/repo", "paths": ["src/a.swift"], "leaf": false, "rules": RULES}}
+ *       reply: {"below_link":[false]}, one for each path in their order: whether git could leave the worktree through
+ *       it. So it is when a folder on the way is a link or "other", and when the path is empty or not relative, or has
+ *       an empty name or a ".."; a "." and one separator at the end are fine. What is below a missing folder or a file
+ *       is not. With "leaf" also when the last name is "other" or the link of a folder, but for a true symlink of
+ *       Windows: for a write that replaces what is there. Each folder is looked at once, so ask for many paths at once.
+ *   {"paths.checked_folders": {"cwd": "/repo", "path": "src/new/a.swift", "create": true, "rules": RULES}}
+ *       reply: {"path":"/repo/src/new/a.swift"}, when "path" is safe and only plain folders stand on the way. "create"
+ *       makes the missing ones; without it one may be missing. The last name was not looked at: ask "paths.kind".
+ *       Error: "unsafe_path", without fields. Folders made before that stay.
+ *   {"paths.reparse": {}}      bytes: the REPARSE_DATA_BUFFER of Windows, on any system
+ *       reply: {"kind":"link","target":"..\\a"}, a relative path or one on a drive, as it is stored; {"kind":"plain"}
+ *       when it names no other place; {"kind":"refused"} for every other, also a broken one
+ *
+ * For hc_start, because it looks at every folder below:
+ *
+ *   {"paths.first_link_in": {"folder": "/repo/libs/a", "allow_true_symlinks": false}}
+ *       For a folder that git deletes or replaces as a whole.
+ *       final: {"link":"/repo/libs/a/x"}, the first link of a folder in "folder" or below, or a folder that cannot be
+ *       read; "folder" itself when it is no plain folder; null without one, also when "folder" is missing.
+ *       "allow_true_symlinks": a true symlink of Windows is then none, but for "folder" itself.
+ */
+
+/*
+ * EDITABLE FILES: a file of the worktree in the editor. All for hc_call; the read and the write wait for the disk, so
+ * keep them away from the main thread. RANGE is here a byte field of the JSON. RULES as in THE GIT ENVIRONMENT; on
+ * Windows its own always count.
+ *
+ *   CODEC = "has_bom": false, "line_ending": "crlf" | "verbatim"
+ *           How a file becomes the text that is edited, and that text the file again. "has_bom": it starts with the
+ *           byte order mark of UTF-8, which the text does not have. "crlf": every line break of the file is CRLF, and
+ *           there is one; the text has LF. "verbatim": the text has the line breaks of the file.
+ *
+ *   {"editable.decode": {}}    bytes: a file
+ *       reply: {"text":RANGE,CODEC} and the text. "text" is null when the file is not UTF-8; then CODEC says nothing.
+ *   {"editable.encode": {CODEC}}    bytes: the edited text in UTF-8
+ *       reply: the bytes of the file. A byte order mark at the start of the text is dropped, and with "crlf" each LF
+ *       and each CRLF becomes one CRLF. So a text that nobody edited gives the same file again, but for one that
+ *       starts with two marks: it loses one.
+ *   {"editable.read": {"cwd": "/repo", "path": "src/a.c", "path_rules": RULES, "limit": 20971520}}
+ *       reply: {"data":RANGE,"text":RANGE,CODEC}. "data" are the bytes of the file, the base of the next write. The two
+ *       can overlap.
+ *       Follows no link below "cwd" and makes nothing. The file is opened once, and what counts is what was opened: on
+ *       Windows it must be where "path" says, also when a folder is swapped for a link meanwhile. Only where Windows
+ *       cannot tell the place of "cwd", as on some network and virtual drives, nothing is checked behind the open.
+ *   {"editable.write": {"cwd": "/repo", "path": "src/a.c", "path_rules": RULES, CODEC, "base": 120}}
+ *       bytes: the base, then the edited text in UTF-8. "base" is the length of the first, or null without one: then
+ *       whatever is there is overwritten. It must be there.
+ *       reply: the bytes written, the base of the next write
+ *       Writes a new file beside the old one and then puts it in its place, with its mode, or on Windows its attributes
+ *       and access rights. Everything is checked before that and again right before the end. On Windows both files must
+ *       be where "path" says, and it is an error when Windows cannot tell. After an error the new file is deleted, but
+ *       for "unreadable" 1176 and 1177 of Windows, which stopped halfway: then the old one is gone or has a name that
+ *       nobody knows, and the new one, .NAME.NUMBER.tmp, stays. Before that the new one is moved to "path"; when that
+ *       works it is no error, but the file then has the access rights of its folder.
+ *       In the short time between the last check and the end a folder can still be swapped, and a change by somebody
+ *       else is lost.
+ *
+ *   Errors:
+ *       "unsafe_path"    as in PATH GUARDS, or something else than a plain folder is on the way
+ *       "missing"        the file or a folder on the way; only for the read
+ *       "symlink"        the file is a link, on Windows also a junction
+ *       "not_regular"    a folder, a device, a pipe
+ *       "too_large" {size}    more than "limit" bytes, as far as they were seen
+ *       "binary"         a zero byte in the first 8000 bytes, of what would be written for the write
+ *       "not_utf8"       only for the read
+ *       "unreadable" {code}    any other error of the system, errno or GetLastError(); 0 without a number
+ *       "modified"       only for the write: the file is not the base any more
+ *       "deleted"        only for the write: the file or a folder on the way is gone
  */
 
 /*

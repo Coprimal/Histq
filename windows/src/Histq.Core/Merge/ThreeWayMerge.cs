@@ -1,11 +1,10 @@
 // The model behind the conflict editor: a line-based 3-way merge of base, A (ours, stage 2) and B (theirs, stage 3) cut
 // into regions that tile all four panes (A, B, base and Output). One-sided changes are applied; each conflict's Output
 // comes from the ticked lines (A first, then B), a manual edit, or the base text marked unresolved. Lines are kept and
-// compared as bytes, so any encoding round-trips; strings are only a display view. Pure logic: no git, no I/O.
+// compared as bytes, so any encoding round-trips; strings are only a display view. The Rust core finds the regions
+// (core/histq-core/src/merge.rs). Pure logic: no git, no I/O.
 // Ported from ThreeWayMerge.swift at d4011a0. Windows: the Swift struct's value semantics are an explicit
-// Clone() and value equality (render stamps ignored); Swift's difference(from:) is a linear-space Myers diff here
-// (bisection, as diff-match-patch does) over the lines both files have, so where several minimal diffs exist (repeated
-// lines) the regions can be cut differently from the Mac's.
+// Clone() and value equality (render stamps ignored).
 using System.Text;
 
 namespace Histq.Core;
@@ -92,31 +91,27 @@ public sealed class ThreeWayMerge : IEquatable<ThreeWayMerge>
     /// <summary>A merge of the files' bytes. <paramref name="base"/> is null for an add/add conflict (no common
     /// ancestor): every line is then compared with an empty base.</summary>
     public ThreeWayMerge(byte[]? @base, byte[] a, byte[] b)
-        : this(ByteLines(@base ?? []), ByteLines(a), ByteLines(b))
     {
-    }
-
-    /// <summary>A merge of lines given as text (each keeps its terminator), as UTF-8.</summary>
-    public ThreeWayMerge(IEnumerable<string> baseLines, IEnumerable<string> aLines, IEnumerable<string> bLines)
-        : this(Utf8Lines(baseLines), Utf8Lines(aLines), Utf8Lines(bLines))
-    {
-    }
-
-    private ThreeWayMerge(byte[][] baseBytes, byte[][] aBytes, byte[][] bBytes)
-    {
-        _baseBytes = baseBytes;
-        _aBytes = aBytes;
-        _bBytes = bBytes;
-        BaseLines = Array.ConvertAll(baseBytes, Display);
-        ALines = Array.ConvertAll(aBytes, Display);
-        BLines = Array.ConvertAll(bBytes, Display);
-        _regions = FindRegions(baseBytes, aBytes, bBytes);
+        @base ??= [];
+        _baseBytes = ByteLines(@base);
+        _aBytes = ByteLines(a);
+        _bBytes = ByteLines(b);
+        BaseLines = Array.ConvertAll(_baseBytes, Display);
+        ALines = Array.ConvertAll(_aBytes, Display);
+        BLines = Array.ConvertAll(_bBytes, Display);
+        _regions = FindRegions(@base, a, b);
         ConflictRegions = Enumerable.Range(0, _regions.Length)
             .Where(index => _regions[index].Kind == MergeRegionKind.Conflict).ToArray();
         _tickedA = [];
         _tickedB = [];
         _manual = [];
         Render();
+    }
+
+    /// <summary>A merge of lines given as text, as UTF-8. Each line but the last ends with its <c>\n</c>.</summary>
+    public ThreeWayMerge(IEnumerable<string> baseLines, IEnumerable<string> aLines, IEnumerable<string> bLines)
+        : this(Utf8(baseLines), Utf8(aLines), Utf8(bLines))
+    {
     }
 
     private ThreeWayMerge(ThreeWayMerge other)
@@ -615,7 +610,7 @@ public sealed class ThreeWayMerge : IEquatable<ThreeWayMerge>
         return [.. lines];
     }
 
-    private static byte[][] Utf8Lines(IEnumerable<string> lines) => lines.Select(Encoding.UTF8.GetBytes).ToArray();
+    private static byte[] Utf8(IEnumerable<string> lines) => Encoding.UTF8.GetBytes(string.Concat(lines));
 
     private static string Display(byte[] line) => Encoding.UTF8.GetString(line);
 
@@ -714,234 +709,14 @@ public sealed class ThreeWayMerge : IEquatable<ThreeWayMerge>
         return stamp;
     }
 
-    /// <summary>
-    /// Cuts the files into regions: a run of base lines kept by both sides is <c>Unchanged</c>; everything between two
-    /// such runs is one chunk (so touching or same-point changes of A and B form one conflict). Lines are compared by
-    /// their bytes (as ids: equal ids, equal bytes), never as strings (string equality is lossy for invalid UTF-8).
-    /// </summary>
-    private static MergeRegion[] FindRegions(byte[][] @base, byte[][] a, byte[][] b)
-    {
-        var ids = new Dictionary<byte[], int>(LineComparer.Instance);
-        int[] Ids(byte[][] lines) =>
-            Array.ConvertAll(lines, line => ids.TryGetValue(line, out var id) ? id : ids[line] = ids.Count);
-        var baseIds = Ids(@base);
-        var aIds = Ids(a);
-        var bIds = Ids(b);
-        var inA = Matches(baseIds, aIds);
-        var inB = Matches(baseIds, bIds);
+    /// <summary>Cuts the files into regions (<c>merge.regions</c> in histq_core.h).</summary>
+    private static MergeRegion[] FindRegions(byte[] @base, byte[] a, byte[] b) =>
+        NativeCore.Call(
+            CoreMessage.Request("merge.regions", new { @base = @base.Length, a = a.Length }, [.. @base, .. a, .. b]),
+            static reply => Array.ConvertAll(
+                reply.Array<PackedRegion>(),
+                static region => new MergeRegion(region.Kind, region.Base, region.A, region.B, default, false, false)));
 
-        static bool Same(int[] x, LineRange xr, int[] y, LineRange yr) =>
-            x.AsSpan(xr.Start, xr.Count).SequenceEqual(y.AsSpan(yr.Start, yr.Count));
-
-        var regions = new List<MergeRegion>();
-        void Add(MergeRegionKind kind, LineRange baseRange, LineRange aRange, LineRange bRange) =>
-            regions.Add(new MergeRegion(kind, baseRange, aRange, bRange, default, false, false));
-
-        var (i, j, k) = (0, 0, 0);
-        while (i < baseIds.Length || j < aIds.Length || k < bIds.Length)
-        {
-            if (i < baseIds.Length && inA[i] == j && inB[i] == k)
-            {
-                // A stable run.
-                var start = (i, j, k);
-                while (i < baseIds.Length && inA[i] == j && inB[i] == k)
-                {
-                    (i, j, k) = (i + 1, j + 1, k + 1);
-                }
-
-                Add(MergeRegionKind.Unchanged, new(start.i, i), new(start.j, j), new(start.k, k));
-                continue;
-            }
-
-            // The chunk runs to the next base line kept by both sides (or to the end).
-            var next = i;
-            while (next < baseIds.Length && (inA[next] < 0 || inB[next] < 0))
-            {
-                next++;
-            }
-
-            var aEnd = next < baseIds.Length ? inA[next] : aIds.Length;
-            var bEnd = next < baseIds.Length ? inB[next] : bIds.Length;
-            LineRange chunkBase = new(i, next), chunkA = new(j, aEnd), chunkB = new(k, bEnd);
-            var kind = Same(aIds, chunkA, baseIds, chunkBase) ? MergeRegionKind.ChangedInB
-                : Same(bIds, chunkB, baseIds, chunkBase) ? MergeRegionKind.ChangedInA
-                : Same(aIds, chunkA, bIds, chunkB) ? MergeRegionKind.ChangedInBoth
-                : MergeRegionKind.Conflict;
-            Add(kind, chunkBase, chunkA, chunkB);
-            (i, j, k) = (next, aEnd, bEnd);
-        }
-
-        return [.. regions];
-    }
-
-    /// <summary>For each base line, the index of the same line in <paramref name="side"/> when a minimal diff keeps it,
-    /// else -1.</summary>
-    private static int[] Matches(int[] @base, int[] side)
-    {
-        // A line the other file lacks is never kept: the diff runs on the rest (a file whose every line changed, such
-        // as a line-break flip, costs nothing), mapped back after.
-        var inSide = side.ToHashSet();
-        var inBase = @base.ToHashSet();
-        var baseKept = Enumerable.Range(0, @base.Length).Where(i => inSide.Contains(@base[i])).ToArray();
-        var sideKept = Enumerable.Range(0, side.Length).Where(j => inBase.Contains(side[j])).ToArray();
-        var x = Array.ConvertAll(baseKept, i => @base[i]);
-        var y = Array.ConvertAll(sideKept, j => side[j]);
-        var kept = new int[x.Length];
-        Array.Fill(kept, -1);
-        Diff(x, 0, x.Length, y, 0, y.Length, kept);
-        var result = new int[@base.Length];
-        Array.Fill(result, -1);
-        for (var i = 0; i < kept.Length; i++)
-        {
-            if (kept[i] >= 0)
-            {
-                result[baseKept[i]] = sideKept[kept[i]];
-            }
-        }
-
-        return result;
-    }
-
-    /// <summary>Matches <c>x[xStart..xEnd]</c> with <c>y[yStart..yEnd]</c> into <paramref name="match"/>: the common
-    /// prefix and suffix, then a split at the middle snake of a minimal diff, each half in turn (O((N+M)D) time, linear
-    /// memory).</summary>
-    private static void Diff(int[] x, int xStart, int xEnd, int[] y, int yStart, int yEnd, int[] match)
-    {
-        while (true)
-        {
-            while (xStart < xEnd && yStart < yEnd && x[xStart] == y[yStart])
-            {
-                match[xStart++] = yStart++;
-            }
-
-            while (xStart < xEnd && yStart < yEnd && x[xEnd - 1] == y[yEnd - 1])
-            {
-                match[--xEnd] = --yEnd;
-            }
-
-            if (xStart == xEnd || yStart == yEnd || Bisect(x, xStart, xEnd, y, yStart, yEnd) is not var (splitX, splitY))
-            {
-                return;
-            }
-
-            // Never expected (no common prefix or suffix is left): a split that shrinks neither half would loop.
-            if (splitX < 0 || splitY < 0 || splitX > xEnd - xStart || splitY > yEnd - yStart
-                || (splitX == 0 && splitY == 0) || (splitX == xEnd - xStart && splitY == yEnd - yStart))
-            {
-                return;
-            }
-
-            Diff(x, xStart, xStart + splitX, y, yStart, yStart + splitY, match);
-            (xStart, yStart) = (xStart + splitX, yStart + splitY);
-        }
-    }
-
-    /// <summary>Where the forward and backward paths of a minimal diff of the two (non-empty, no common prefix or
-    /// suffix) ranges meet, relative to their starts; null when they have no line in common.</summary>
-    private static (int X, int Y)? Bisect(int[] x, int xStart, int xEnd, int[] y, int yStart, int yEnd)
-    {
-        var n = xEnd - xStart;
-        var m = yEnd - yStart;
-        var maxD = (n + m + 1) / 2;
-        var offset = maxD;
-        var length = 2 * maxD + 2;
-        var forward = new int[length];
-        var backward = new int[length];
-        Array.Fill(forward, -1);
-        Array.Fill(backward, -1);
-        forward[offset + 1] = 0;
-        backward[offset + 1] = 0;
-        var delta = n - m;
-        // An odd delta: the paths meet on a forward step, else on a backward one.
-        var front = delta % 2 != 0;
-        int k1Start = 0, k1End = 0, k2Start = 0, k2End = 0;
-        for (var d = 0; d < maxD; d++)
-        {
-            for (var k1 = -d + k1Start; k1 <= d - k1End; k1 += 2)
-            {
-                var k1Offset = offset + k1;
-                var x1 = k1 == -d || (k1 != d && forward[k1Offset - 1] < forward[k1Offset + 1])
-                    ? forward[k1Offset + 1]
-                    : forward[k1Offset - 1] + 1;
-                var y1 = x1 - k1;
-                while (x1 < n && y1 < m && x[xStart + x1] == y[yStart + y1])
-                {
-                    x1++;
-                    y1++;
-                }
-
-                forward[k1Offset] = x1;
-                if (x1 > n)
-                {
-                    k1End += 2; // Ran off the right.
-                }
-                else if (y1 > m)
-                {
-                    k1Start += 2; // Ran off the bottom.
-                }
-                else if (front)
-                {
-                    var k2Offset = offset + delta - k1;
-                    if (k2Offset >= 0 && k2Offset < length && backward[k2Offset] != -1 && x1 >= n - backward[k2Offset])
-                    {
-                        return (x1, y1);
-                    }
-                }
-            }
-
-            for (var k2 = -d + k2Start; k2 <= d - k2End; k2 += 2)
-            {
-                var k2Offset = offset + k2;
-                var x2 = k2 == -d || (k2 != d && backward[k2Offset - 1] < backward[k2Offset + 1])
-                    ? backward[k2Offset + 1]
-                    : backward[k2Offset - 1] + 1;
-                var y2 = x2 - k2;
-                while (x2 < n && y2 < m && x[xEnd - 1 - x2] == y[yEnd - 1 - y2])
-                {
-                    x2++;
-                    y2++;
-                }
-
-                backward[k2Offset] = x2;
-                if (x2 > n)
-                {
-                    k2End += 2;
-                }
-                else if (y2 > m)
-                {
-                    k2Start += 2;
-                }
-                else if (!front)
-                {
-                    var k1Offset = offset + delta - k2;
-                    if (k1Offset >= 0 && k1Offset < length && forward[k1Offset] != -1)
-                    {
-                        var x1 = forward[k1Offset];
-                        var y1 = x1 - (k1Offset - offset);
-                        if (x1 >= n - x2)
-                        {
-                            return (x1, y1);
-                        }
-                    }
-                }
-            }
-        }
-
-        return null;
-    }
-
-    /// <summary>Byte-for-byte line equality, for the ids.</summary>
-    private sealed class LineComparer : IEqualityComparer<byte[]>
-    {
-        public static readonly LineComparer Instance = new();
-
-        public bool Equals(byte[]? x, byte[]? y) => x.AsSpan().SequenceEqual(y);
-
-        public int GetHashCode(byte[] line)
-        {
-            var hash = new HashCode();
-            hash.AddBytes(line);
-            return hash.ToHashCode();
-        }
-    }
+    /// <summary>The <c>REGION</c> of histq_core.h. The kinds have the order of <see cref="MergeRegionKind"/>.</summary>
+    private readonly record struct PackedRegion(MergeRegionKind Kind, LineRange Base, LineRange A, LineRange B);
 }

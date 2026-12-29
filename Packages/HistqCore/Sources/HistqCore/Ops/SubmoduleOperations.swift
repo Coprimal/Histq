@@ -26,6 +26,9 @@ public enum SubmoduleOperationError: Error, Equatable, Sendable {
     case invalidName(String)
     /// `.gitmodules` has no (or more than one) submodule at this path.
     case notASubmodule(String)
+    /// The `.git` in the folder at this path, or its `modules/<name>` folder, is no repository of its own, so git would
+    /// work in the one around it; or a link leads out of the worktree there.
+    case notItsOwnRepository(String)
 }
 
 /// A submodule `updateSubmodules` left alone because its configured `update` mode is not `checkout`.
@@ -175,8 +178,7 @@ extension GitOperations {
         let report = try await lane { ops in
             let branchFlags = branch.flatMap { $0.isEmpty ? nil : ["-b", $0] } ?? []
             try await ops.exec(["submodule", "add"] + branchFlags + ["--", url, path], network: true)
-            try await ops.submodule(at: ops.cwd.appending(path: path, directoryHint: .isDirectory))
-                .exec(["checkout", "-q", "--detach"])
+            try await ops.submodule(path).exec(["checkout", "-q", "--detach"])
             return try await ops.updateLevel([path], initialize: true, recursive: recursive, prefix: "")
         }
         guard report.failures.isEmpty else { throw report }
@@ -341,9 +343,9 @@ extension GitOperations {
         for path in updated {
             let folder = cwd.appending(path: path, directoryHint: .isDirectory)
             // Without its own `.git`, git would walk up and read this repo again.
-            guard FileManager.default.fileExists(atPath: folder.appending(path: ".git").path) else { continue }
+            guard SubmoduleReader.isCheckout(folder, inside: cwd) else { continue }
             do {
-                let nested = try await submodule(at: folder)
+                let nested = try await submodule(path)
                     .updateLevel([], initialize: initialize, recursive: true, prefix: prefix + path + "/")
                 failures += nested.failures
                 skipped += nested.skipped
@@ -375,11 +377,14 @@ extension GitOperations {
                 else { continue }
                 let status: WorkingStatus
                 do {
+                    _ = try await submodule(target.path)
                     let readEnv = try await GitInvocation.readEnvironment(
                         profile: nil, base: SubmoduleReader.ownRepository(base, folder), runner: runner, cwd: folder)
                     status = try await StatusReader.read(runner: runner, cwd: folder, env: readEnv)
                 } catch let error as GitError where error != .timeout {
                     // A `.git` git cannot read (as `SubmoduleReader` lists it): not checked out.
+                    continue
+                } catch SubmoduleOperationError.notItsOwnRepository {
                     continue
                 }
                 guard let head = status.branch.commit, head != target.commit else { continue }
@@ -392,7 +397,7 @@ extension GitOperations {
                 result.updated.append(prefix + target.path)
                 let nestedBefore = try await SubmoduleReader.recorded(
                     runner: runner, cwd: folder, base: SubmoduleReader.ownRepository(base, folder), revision: old)
-                let nested = try await submodule(at: folder)
+                let nested = try await submodule(target.path)
                     .autoUpdateLevel(before: nestedBefore, base: base, prefix: prefix + target.path + "/")
                 result.updated += nested.updated
                 result.skipped += nested.skipped
@@ -411,7 +416,7 @@ extension GitOperations {
         let decision = await tokenDecision(for: .submodule(path: path))
         // The credentials the gate matched for this submodule's URLs; nil = no token.
         let matched: [GitCredential]? = if case .attach(let set) = decision, credential != nil { set } else { nil }
-        guard let repo = try await submoduleRepo(name: name, path: path) else {
+        guard let sub = try await submoduleRepo(name: name, path: path) else {
             // Not cloned yet: the clone is the network step, so `submodule update` itself runs in the gated
             // environment. The new repo has no config of its own yet and `.network` runs no hook, so nothing the
             // submodule could configure sees the token.
@@ -424,7 +429,6 @@ extension GitOperations {
         }
         // Already cloned: its own config (filters, hooks) would run on checkout, so only the fetch, inside it, gets
         // the token; the checkout then runs without it and without fetching.
-        let sub = submodule(at: repo)
         if await !sub.hasCommit(commit) {
             let fetchEnv = matched.flatMap { set in sub.credential.map { sub.tokenEnvironment(.fetch, $0, set) } }
             // As `git submodule update`: a submodule's URL is not the user's own choice.
@@ -448,17 +452,20 @@ extension GitOperations {
     /// The commit checked out in the submodule at `path` of this level; nil without a checkout or a commit.
     private func checkoutHead(_ path: String) async throws -> String? {
         let folder = cwd.appending(path: path, directoryHint: .isDirectory)
-        guard FileManager.default.fileExists(atPath: folder.appending(path: ".git").path) else { return nil }
-        let result = try await submodule(at: folder).exec(
+        guard SubmoduleReader.isCheckout(folder, inside: cwd) else { return nil }
+        let result = try await submodule(path).exec(
             ["rev-parse", "--verify", "-q", "HEAD"], allowedExitCodes: [0, 1])
         return result.exitCode == 0 ? result.text.trimmingCharacters(in: .newlines) : nil
     }
 
-    /// The operations run in a submodule's `folder` (its worktree or its git folder), git kept from walking up into
-    /// this repo (`GIT_CEILING_DIRECTORIES`).
-    private func submodule(at folder: URL) -> GitOperations {
+    /// The operations run in the submodule at `path` of this level: in its worktree, or in `gitFolder`. The ceiling
+    /// (`GIT_CEILING_DIRECTORIES`) keeps git from walking up into this repo when the `.git` there is no repository, but
+    /// not always: git splits it at `:`. So git itself must first say that the folder is the top of its own repository,
+    /// else this throws `notItsOwnRepository`, or git's `GitError`.
+    private func submodule(_ path: String, gitFolder: URL? = nil) async throws -> GitOperations {
+        let folder = gitFolder ?? cwd.appending(path: path, directoryHint: .isDirectory)
         let ceiling = ["GIT_CEILING_DIRECTORIES": folder.deletingLastPathComponent().path]
-        return GitOperations(
+        let ops = GitOperations(
             runner: runner, cwd: folder, env: env.merging(ceiling) { $1 },
             networkEnv: networkEnv.merging(ceiling) { $1 },
             credential: credential.map {
@@ -466,17 +473,27 @@ extension GitOperations {
                     profile: $0.profile, base: $0.base.merging(ceiling) { $1 }, credentials: $0.credentials)
             },
             networkTimeout: networkTimeout)
+        // The way up to the top of the worktree; for a git folder, itself.
+        let (question, own) = gitFolder == nil ? ("--show-cdup", "\n") : ("--git-dir", ".\n")
+        guard try await ops.exec(["rev-parse", question]).text == own else {
+            throw SubmoduleOperationError.notItsOwnRepository(path)
+        }
+        return ops
     }
 
     /// The submodule's repo when it has one: its worktree when checked out, else the git folder a deinit left in
-    /// `modules/<name>` (which `submodule update` reuses with its config). Nil when it was never cloned.
-    private func submoduleRepo(name: String, path: String) async throws -> URL? {
+    /// `modules/<name>` (which `submodule update` reuses with its config). Nil when it was never cloned. Throws as
+    /// `submodule` does, and for a checkout that `isCheckout` refuses: nothing may be cloned over either.
+    private func submoduleRepo(name: String, path: String) async throws -> GitOperations? {
         let worktree = cwd.appending(path: path, directoryHint: .isDirectory)
-        if FileManager.default.fileExists(atPath: worktree.appending(path: ".git").path) { return worktree }
+        if SubmoduleReader.isCheckout(worktree, inside: cwd) { return try await submodule(path) }
+        guard !FileManager.default.fileExists(atPath: worktree.appending(path: ".git").path) else {
+            throw SubmoduleOperationError.notItsOwnRepository(path)
+        }
         let folder = try Self.modulesFolder(name: name, gitDir: try await gitDir())
         var isFolder: ObjCBool = false
         return FileManager.default.fileExists(atPath: folder.path, isDirectory: &isFolder) && isFolder.boolValue
-            ? folder : nil
+            ? try await submodule(path, gitFolder: folder) : nil
     }
 
     /// Whether this repo has `commit`, without a lazy fetch.
@@ -555,6 +572,7 @@ extension GitOperations {
         case let error as GitError: error.stderrTail.isEmpty ? "git failed." : error.stderrTail
         case let error as NetworkTokenWithheld: message(error.error)
         case SubmoduleOperationError.invalidName(let name): "The submodule name \"\(name)\" is not safe to use."
+        case SubmoduleOperationError.notItsOwnRepository(let path): "\(path) has no usable repository of its own."
         default: String(describing: error)
         }
     }
