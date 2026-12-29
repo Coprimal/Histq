@@ -2,12 +2,9 @@
 // read side of applying one (input validation and a preview of what it touches and whether it applies).
 //
 // Every command is a read: `env` is the read environment of `cwd`, and `cwd` must be the worktree's top level
-// (`git apply` run from a subfolder silently skips the paths outside it). Exports pin the output format with
-// `DiffReader.formatOptions` (no external diff, no textconv, no color, `a/`/`b/` prefixes, no relative paths) and
-// pass `--binary`, so binary changes apply too; mail exports also override the user's `format.*` config (no cover
-// letter, base, sign-off, threading, attachment or signature). Revisions go after `--end-of-options`, paths after `--` with
-// `--literal-pathspecs`. A patch to preview is untrusted input: `validate` first, then it only ever goes to git on
-// stdin, never with `--unsafe-paths`, `--directory` or `--reject`.
+// (`git apply` run from a subfolder silently skips the paths outside it). The Rust core
+// (core/histq-core/src/diff/patch_file.rs) runs git and has the rules. A patch to preview is untrusted input:
+// `validate` first.
 import Foundation
 
 public enum PatchFile {
@@ -41,41 +38,47 @@ public enum PatchFile {
     /// followed by a `+++` line. Returned with a final newline added when it lacks one (git reads a patch without
     /// it as corrupt).
     public static func validate(_ data: Data) throws -> Data {
-        guard data.count <= maxBytes else { throw InputError.tooLarge }
-        guard !data.contains(0) else { throw InputError.notText }
-        guard hasDiffHeader(data) else { throw InputError.noDiff }
-        return data.last == newline ? data : data + [newline]
+        struct Reply: Decodable { let needs_newline: Bool }
+        do {
+            let needsNewline = try RustCore.call(
+                CoreMessage("patch_file.validate", [String: String](), bytes: data)
+            ) { try $0.decode(Reply.self).needs_newline }
+            return needsNewline ? data + [UInt8(ascii: "\n")] : data
+        } catch {
+            throw Self.error(from: error)
+        }
     }
 
     /// The patch is a mail series (`format-patch` output): its first line is `From <object id> `.
-    public static func isMailbox(_ data: Data) -> Bool {
-        isMailStart(lines(data).first ?? Data())
-    }
+    public static func isMailbox(_ data: Data) -> Bool { mails(data).is_mailbox }
 
     /// The number of mails in a series (lines `From <object id> `).
-    public static func mailCount(_ data: Data) -> Int {
-        lines(data).count(where: isMailStart)
+    public static func mailCount(_ data: Data) -> Int { mails(data).mail_count }
+
+    private struct Mails: Decodable {
+        let is_mailbox: Bool
+        let mail_count: Int
+    }
+
+    private static func mails(_ data: Data) -> Mails {
+        RustCore.must {
+            try RustCore.call(CoreMessage("patch_file.mails", [String: String](), bytes: data)) { try $0.decode() }
+        }
     }
 
     // MARK: Exports
 
-    /// `hashes` as a mail series. One commit is `format-patch -1`; several go in the order given (graph order,
-    /// newest first) with `--no-walk=unsorted`, which outputs them oldest first as `[PATCH i/N]`, whether or not
-    /// they follow each other. Merge commits are left out by git (the caller refuses them).
+    /// `hashes` as a mail series, for `git am`: given in graph order (newest first), written oldest first, whether or
+    /// not they follow each other. Merge commits are left out by git (the caller refuses them).
     public static func commits(
         _ hashes: [String], runner: GitRunner, cwd: URL, env: [String: String]
     ) async throws -> Data {
-        guard !hashes.isEmpty else { throw InputError.nothingToExport }
-        for hash in hashes where !GitOperations.isObjectID(hash) { throw GitOperationError.invalidObjectID(hash) }
-        // A single revision without `-1` would read as `<rev>..HEAD`.
-        let range = hashes.count == 1 ? ["-1"] : ["--no-walk=unsorted"]
-        let args = ["format-patch", "--stdout", "--binary"] + mailOptions + DiffReader.formatOptions + range
-            + ["--end-of-options"] + hashes
-        return try nonEmpty(try await runner.run(args, cwd: cwd, env: env).stdout)
+        try await run(
+            "patch_file.commits", ["hashes": hashes], hashes: hashes, runner: runner, cwd: cwd, env: env).bytes
     }
 
     /// Which working tree changes `workingTree` exports.
-    public enum WorkingTreePart: Sendable, Hashable {
+    public enum WorkingTreePart: String, Sendable, Hashable {
         /// The working tree against the index, plus the untracked files.
         case unstaged
         /// The index against HEAD.
@@ -89,16 +92,12 @@ public enum PatchFile {
     public static func workingTree(
         _ part: WorkingTreePart, untracked: [String], runner: GitRunner, cwd: URL, env: [String: String]
     ) async throws -> Data {
-        let side: [String] = switch part {
-        case .unstaged: []
-        case .staged: ["--cached"]
-        case .all: ["--end-of-options", try await headOrEmptyTree(runner: runner, cwd: cwd, env: env)]
+        struct Request: Encodable {
+            let part: String
+            let untracked: [String]
         }
-        var patch = try await runner.run(diffArguments + side + ["--"], cwd: cwd, env: env).stdout
-        if part != .staged {
-            for path in untracked { patch += try await untrackedDiff(path, runner: runner, cwd: cwd, env: env) }
-        }
-        return try nonEmpty(patch)
+        let request = Request(part: part.rawValue, untracked: untracked)
+        return try await run("patch_file.working_tree", request, runner: runner, cwd: cwd, env: env).bytes
     }
 
     /// Where `file` takes a file's change from.
@@ -112,19 +111,19 @@ public enum PatchFile {
     public static func file(
         path: String, originalPath: String?, source: FileSource, runner: GitRunner, cwd: URL, env: [String: String]
     ) async throws -> Data {
-        let paths = (originalPath.map { [$0] } ?? []) + [path]
-        let args: [String]
-        switch source {
-        case .unstaged: args = diffArguments + ["--"] + paths
-        case .staged: args = diffArguments + ["--cached", "--"] + paths
-        case .untracked: return try await untrackedDiff(path, runner: runner, cwd: cwd, env: env)
-        case .commit(let hash):
-            guard GitOperations.isObjectID(hash) else { throw GitOperationError.invalidObjectID(hash) }
-            // `--no-walk`: with a path, `-1` alone walks back to the last commit that touched it.
-            args = ["--literal-pathspecs", "format-patch", "-1", "--no-walk", "--stdout", "--binary"] + mailOptions
-                + DiffReader.formatOptions + ["--end-of-options", hash, "--"] + paths
+        struct Request: Encodable {
+            let path: String
+            let original_path: GitInvocation.OrNull<String>
+            let source: DiffSource
         }
-        return try nonEmpty(try await runner.run(args, cwd: cwd, env: env).stdout)
+        let (sent, hashes): (DiffSource, [String]) = switch source {
+        case .unstaged: (.named("unstaged"), [])
+        case .staged: (.named("staged"), [])
+        case .untracked: (.named("untracked"), [])
+        case .commit(let hash): (.commit(hash), [hash])
+        }
+        let request = Request(path: path, original_path: GitInvocation.OrNull(value: originalPath), source: sent)
+        return try await run("patch_file.file", request, hashes: hashes, runner: runner, cwd: cwd, env: env).bytes
     }
 
     // MARK: Preview
@@ -133,122 +132,60 @@ public enum PatchFile {
     public static func preview(
         _ data: Data, runner: GitRunner, cwd: URL, env: [String: String]
     ) async throws -> PatchPreview {
-        let numstat = try await runner.run(["apply", "--numstat", "-z"], cwd: cwd, env: env, stdin: data)
-        // `--whitespace=nowarn` as `GitOperations.applyPatchToWorkingTree`, so a repo's `apply.whitespace` gives
-        // the same verdict as the real apply. A plain check alone decides "clean": `--3way --check` passes even
-        // when the real apply conflicts.
-        let check = ["apply", "--check", "--whitespace=nowarn"]
-        let plain = try await runner.run(check, cwd: cwd, env: env, stdin: data, allowedExitCodes: [0, 1])
-        let verdict: PatchPreview.Verdict
-        if plain.exitCode == 0 {
-            verdict = .clean
-        } else {
-            let threeWay = try await runner.run(
-                check + ["--3way"], cwd: cwd, env: env, stdin: data, allowedExitCodes: [0, 1])
-            // The plain check's reason first: the 3-way one often starts with "lacks the necessary blob" and
-            // "Falling back to direct application" before the real error.
-            let tail = plain.stderrTail.trimmingCharacters(in: .whitespacesAndNewlines)
-            verdict = threeWay.exitCode == 0
-                ? .threeWay
-                : .fails(tail.isEmpty ? threeWay.stderrTail.trimmingCharacters(in: .whitespacesAndNewlines) : tail)
+        struct Request: Encodable {
+            let links = "inside"
+            let path_rules = GitInvocation.Platform().path_rules
         }
+        struct Reply: Decodable {
+            struct File: Decodable {
+                let path: String
+                let additions: Int
+                let deletions: Int
+                let is_binary: Bool
+            }
+            let files: [File]
+            let verdict: PatchPreview.Verdict.Reply
+            let is_mailbox: Bool
+            let mail_count: Int
+        }
+        let reply: Reply = try await run(
+            "patch_file.preview", Request(), bytes: data, runner: runner, cwd: cwd, env: env).decode()
         return PatchPreview(
-            files: files(numstat: numstat.stdout), verdict: verdict, isMailbox: isMailbox(data),
-            mailCount: mailCount(data))
+            files: reply.files.map {
+                PatchPreview.File(
+                    path: $0.path, additions: $0.additions, deletions: $0.deletions, isBinary: $0.is_binary)
+            },
+            verdict: reply.verdict.verdict, isMailbox: reply.is_mailbox, mailCount: reply.mail_count)
     }
 
-    // MARK: Helpers
+    // MARK: The core
 
-    private static let newline = UInt8(ascii: "\n")
-
-    /// Overrides `format.coverLetter`, `format.useAutoBase`, `format.signOff`, `format.thread`, `format.attach` and
-    /// `format.signature`: a cover letter would count as a mail and stop `am`, an auto base fails with no upstream.
-    private static let mailOptions =
-        ["--no-cover-letter", "--no-base", "--no-signoff", "--no-thread", "--no-attach", "--no-signature"]
-
-    private static let diffArguments =
-        ["--literal-pathspecs", "diff"] + DiffReader.formatOptions + ["--binary", "--ignore-submodules=dirty"]
-
-    private static func lines(_ data: Data) -> [Data] {
-        data.split(separator: newline, omittingEmptySubsequences: false)
-    }
-
-    private static func hasDiffHeader(_ data: Data) -> Bool {
-        var previous = Data()
-        for line in lines(data) {
-            if line.starts(with: Array("diff --git ".utf8)) { return true }
-            if line.starts(with: Array("+++ ".utf8)), previous.starts(with: Array("--- ".utf8)) { return true }
-            previous = line
+    /// `hashes`: those of the request, one of which an error can name.
+    private static func run(
+        _ name: String, _ fields: some Encodable, bytes: Data = Data(), hashes: [String] = [], runner: GitRunner,
+        cwd: URL, env: [String: String]
+    ) async throws -> CoreMessage {
+        do {
+            return try await runner.runOp(name, fields, bytes: bytes, cwd: cwd, env: env)
+        } catch {
+            throw Self.error(from: error, hashes: hashes)
         }
-        return false
     }
 
-    /// `From ` then 40 to 64 lowercase hex digits (an object id) then a space.
-    private static func isMailStart(_ line: Data) -> Bool {
-        guard line.starts(with: Array("From ".utf8)) else { return false }
-        let rest = line.dropFirst(5)
-        let hex = rest.prefix { (48...57).contains($0) || (97...102).contains($0) }
-        return (40...64).contains(hex.count) && rest.dropFirst(hex.count).first == UInt8(ascii: " ")
-    }
-
-    private static func nonEmpty(_ patch: Data) throws -> Data {
-        guard !patch.isEmpty else { throw InputError.nothingToExport }
-        return patch
-    }
-
-    /// HEAD's commit, or the empty tree on an unborn branch (hashed by git, so it fits a SHA-256 repo).
-    private static func headOrEmptyTree(runner: GitRunner, cwd: URL, env: [String: String]) async throws -> String {
-        let head = try await runner.run(
-            ["rev-parse", "-q", "--verify", "HEAD^{commit}"], cwd: cwd, env: env, allowedExitCodes: [0, 1])
-        let id = head.exitCode == 0 ? head.text : try await runner.run(
-            ["hash-object", "-t", "tree", "--stdin"], cwd: cwd, env: env).text
-        return id.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    /// An untracked file as a new-file patch (`diff --no-index` against `/dev/null`; run from the top level, its
-    /// headers carry the root-relative path). Exit 1 means "differs", and also "cannot read the path" with no
-    /// output, which throws.
-    private static func untrackedDiff(
-        _ path: String, runner: GitRunner, cwd: URL, env: [String: String]
-    ) async throws -> Data {
-        let result = try await runner.run(
-            ["diff", "--no-index"] + DiffReader.formatOptions + ["--binary", "--", "/dev/null", path], cwd: cwd,
-            env: env, allowedExitCodes: [0, 1])
-        guard !result.stdout.isEmpty else {
-            throw GitError.other(exit: result.exitCode, stderrTail: result.stderrTail)
+    private static func error(from error: any Error, hashes: [String] = []) -> any Error {
+        struct Invalid: Decodable { let index: Int }
+        guard let failure = error as? CoreFailure else { return error }
+        return switch failure.kind {
+        case "patch_too_large": InputError.tooLarge
+        case "not_text": InputError.notText
+        case "no_diff": InputError.noDiff
+        case "nothing_to_export": InputError.nothingToExport
+        // The merge drivers of the config, which a preview turns off.
+        case "listing_malformed": GitInvocation.ReadSafetyError.configListingMalformed
+        case "invalid_object_id":
+            GitOperationError.invalidObjectID(failure.fields(Invalid.self).map { hashes[$0.index] } ?? "")
+        default: GitError.from(failure)
         }
-        return result.stdout
-    }
-
-    /// `apply --numstat -z` records (`added\tdeleted\tpath\0`, `-\t-\t` for a binary file; a rename's empty path
-    /// field is followed by `old\0new\0`), one per file and patch, summed by path in first-seen order.
-    static func files(numstat: Data) -> [PatchPreview.File] {
-        var fields = numstat.split(separator: 0, omittingEmptySubsequences: false)[...]
-        var files: [PatchPreview.File] = []
-        var index: [String: Int] = [:]
-        while let record = fields.popFirst() {
-            let parts = record.split(separator: UInt8(ascii: "\t"), maxSplits: 2, omittingEmptySubsequences: false)
-            guard parts.count == 3 else { continue }
-            var name = parts[2]
-            if name.isEmpty {
-                _ = fields.popFirst()
-                name = fields.popFirst() ?? Data()
-            }
-            let path = String(decoding: name, as: UTF8.self)
-            let added = Int(String(decoding: parts[0], as: UTF8.self))
-            let deleted = Int(String(decoding: parts[1], as: UTF8.self))
-            let file = PatchPreview.File(
-                path: path, additions: added ?? 0, deletions: deleted ?? 0, isBinary: added == nil || deleted == nil)
-            if let at = index[path] {
-                files[at].additions += file.additions
-                files[at].deletions += file.deletions
-                files[at].isBinary = files[at].isBinary || file.isBinary
-            } else {
-                index[path] = files.count
-                files.append(file)
-            }
-        }
-        return files
     }
 }
 
@@ -285,4 +222,20 @@ public struct PatchPreview: Sendable, Equatable {
     public let isMailbox: Bool
     /// The number of mails (0 for a plain diff).
     public let mailCount: Int
+}
+
+extension PatchPreview.Verdict {
+    /// The VERDICT of histq_core.h.
+    fileprivate struct Reply: Decodable {
+        let verdict: PatchPreview.Verdict
+
+        init(from decoder: any Decoder) throws {
+            let container = try decoder.singleValueContainer()
+            if let name = try? container.decode(String.self) {
+                verdict = name == "clean" ? .clean : .threeWay
+            } else {
+                verdict = .fails(try container.decode([String: String].self)["fails"] ?? "")
+            }
+        }
+    }
 }

@@ -173,6 +173,10 @@ fn a_diff_goes_to_the_host_and_back_into_the_index() {
     assert_eq!(count(&mails), (0, expected, Vec::new()));
     let expected = r#"{"is_mailbox":false,"mail_count":0}"#.into();
     assert_eq!(count(b"\xff\0"), (0, expected, Vec::new()));
+    let list = json!({"patch_file.paths": {"git": ready}});
+    let rename = b"diff --git a/a b/b\nsimilarity index 100%\nrename from a\nrename to b\n";
+    let listed = finish(&list, &[&mails[..], rename].concat());
+    assert_eq!(listed, (1, String::new(), "é\0b\0a\0é\0".into()));
     let rules = json!({"git": ready, "links": "refuse", "path_rules": "posix"});
     let preview = json!({"patch_file.preview": rules});
     let (kind, json, _) = finish(&preview, &mails);

@@ -59,7 +59,7 @@ public sealed record HostedPullRequestFile(
             return new FileDiff(
                 change, change == FileDiffChange.Added ? null : oldPath, change == FileDiffChange.Deleted ? null : newPath,
                 oldMode: null, newMode: null, similarity: null, isBinary: false, isCombined: false,
-                ignoresWhitespace: false, DiffReader.ParseHunks(Encoding.UTF8.GetBytes(Patch)), headerLines: []);
+                ignoresWhitespace: false, DiffReader.ParseHunks(Encoding.UTF8.GetBytes(Patch)), header: []);
         }
     }
 

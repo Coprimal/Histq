@@ -9,6 +9,7 @@ mod script;
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::{env, fs, process};
 
 use histq_core::base::paths::PathRules;
@@ -17,12 +18,13 @@ use histq_core::diff::parse::parse;
 use histq_core::diff::patch::ApplyError;
 use histq_core::diff::patch::{Action, BuildError, apply, build};
 use histq_core::diff::patch_file::{
-    FileSource, MAX_BYTES, Part, PatchFileError, Verdict, commits, file, preview, validate,
-    working_tree,
+    FileSource, MAX_BYTES, Part, PatchFileError, Verdict, commits, file, listing, paths, preview,
+    validate, working_tree,
 };
 use histq_core::diff::read::{DiffError, Query, Source, read_changed_files, read_diff, read_file};
 #[cfg(unix)]
 use histq_core::diff::read::{PatchSource, read_patch};
+use histq_core::git_env::guard::Guard;
 use histq_core::process::{CancelToken, GitCommand, GitError, StopMode};
 use histq_core::repo_paths::LinkGuard;
 
@@ -314,14 +316,21 @@ fn a_partial_clone_says_what_it_lacks() {
     run(&folder.0, &args);
 
     let never = &CancelToken::new();
-    let file = |repo: &Path, path| read_file(&mut || git(repo), "HEAD", path, never);
+    // As the apps read: a git before 2.45 does not know GIT_NO_LAZY_FETCH.
+    let offline = |repo: &Path| {
+        let mut git = git(repo);
+        git.env.push(("GIT_ALLOW_PROTOCOL".into(), "".into()));
+        git
+    };
+    let file = |repo: &Path, path| read_file(&mut || offline(repo), "HEAD", path, never);
     let is_missing = |result: Result<_, DiffError>| match result {
         Err(DiffError::MissingObjects { stderr_tail }) => !stderr_tail.is_empty(),
         _ => false,
     };
     assert!(is_missing(file(clone, "file")));
     let source = query(Source::Commit("HEAD".into()));
-    assert!(is_missing(read_diff(&mut || git(clone), &source, never)));
+    let diff = read_diff(&mut || offline(clone), &source, never);
+    assert!(is_missing(diff));
     assert_eq!(file(repo, "file").unwrap(), b"text\n");
 
     // Without an object a whole repository is asked whether it is a partial clone. `second` changes that git.
@@ -433,6 +442,9 @@ fn a_preview_does_not_look_outside() {
     };
     let server = r"\\\\server.invalid\\share\\x";
     assert_eq!(ask(&change(server)), refused(&format!("\"{server}\"")));
+    let behind_share = r"\\\\server.invalid\\share/x";
+    let quoted = format!("\"{behind_share}\"");
+    assert_eq!(ask(&change(behind_share)), refused(&quoted));
     assert_eq!(ask(&change("C:/x")), refused("C:/x"));
     assert_eq!(ask(&change("../x")), refused("../x"));
     // Only the old path leads away, and only in the second file.
@@ -441,6 +453,76 @@ fn a_preview_does_not_look_outside() {
     let both = change("file") + &rename;
     assert_eq!(ask(&both), refused(&format!("\"{server}\"")));
     assert_eq!(ask(&change("file")), (Verdict::Clean, 3));
+}
+
+/// For the whitespace rules git opens the `.gitattributes` beside each path, and says that this one is wrong.
+#[test]
+fn a_listing_looks_at_no_path() {
+    let folder = TempFolder::new("listing");
+    let repo = &new_repository(&folder, "repo");
+    fs::create_dir(folder.0.join("outside")).unwrap();
+    fs::write(folder.0.join("outside/.gitattributes"), "[attr]foo text\n").unwrap();
+    let old_and_new = "--- a/../outside/old\n+++ b/../outside/new\n@@ -1 +1 @@\n-a\n+b\n";
+    let names = "rename from ../outside/old\nrename to ../outside/new\n";
+    let patch = format!("diff --git a/../outside/old b/../outside/new\n{names}{old_and_new}");
+    let patch = patch.as_bytes();
+    let never = &CancelToken::new();
+    // The guard would refuse the first two, and with them git finds the repository. The last is a user's own config.
+    let gits = &mut || {
+        let mut git = git(repo);
+        for name in ["GIT_DIR", "GIT_COMMON_DIR"] {
+            git.env.push((name.into(), repo.join(".git").into()));
+        }
+        let not_bare = "'core.bare'='false'";
+        git.env
+            .push(("GIT_CONFIG_PARAMETERS".into(), not_bare.into()));
+        git.guard = Some(Arc::new(Guard::new(PathRules::Windows, None)));
+        git
+    };
+    for (is_reversed, path) in [(false, "../outside/new"), (true, "../outside/old")] {
+        let listed = listing(gits, patch, is_reversed, never).unwrap();
+        assert_eq!(listed.stderr_tail, "", "{is_reversed}");
+        assert_eq!(listed.stdout, format!("1\t1\t{path}\0").as_bytes());
+
+        // Git alone does look.
+        let mut git = git(repo);
+        let options = ["apply", "--numstat", if is_reversed { "-R" } else { "-z" }];
+        git.args = options.map(Into::into).into();
+        git.stdin = Some(patch.into());
+        let looked = git.run(never).unwrap().stderr_tail;
+        assert!(looked.contains("outside/.gitattributes"), "{looked}");
+    }
+    let listed = paths(gits, patch, never).unwrap();
+    assert_eq!(listed, b"../outside/new\0../outside/old\0");
+}
+
+/// The listing knows no repository, so also not how long its ids are.
+#[test]
+fn a_preview_works_with_sha256() {
+    let folder = TempFolder::new("sha256");
+    let repo = &folder.0.join("repo");
+    fs::create_dir(repo).unwrap();
+    run(
+        repo,
+        &["init", "-q", "-b", "main", "--object-format=sha256"],
+    );
+    run(repo, &["config", "core.autocrlf", "false"]);
+    fs::write(repo.join("binary"), b"\0a\n").unwrap();
+    fs::write(repo.join("text"), "a\n").unwrap();
+    commit(repo, "Add");
+    fs::write(repo.join("binary"), b"\0b\n").unwrap();
+    fs::write(repo.join("text"), "b\n").unwrap();
+    let never = &CancelToken::new();
+    let patch = working_tree(&mut || git(repo), Part::Unstaged, &[], never).unwrap();
+    run(repo, &["checkout", "-q", "--", "."]);
+
+    let links = LinkGuard::new(repo.to_str().unwrap(), false, PathRules::HOST);
+    let shown = preview(&mut || git(repo), &patch, Some(links), never).unwrap();
+    assert_eq!(shown.verdict, Verdict::Clean);
+    let files = shown.files.iter();
+    let files = files.map(|file| (&file.path[..], file.additions, file.is_binary));
+    let expected = [("binary", 0, true), ("text", 1, false)];
+    assert_eq!(files.collect::<Vec<_>>(), expected);
 }
 
 /// `git apply --3way` runs them even for a check, but a preview is a read.
@@ -758,5 +840,6 @@ fn each_command_is_as_it_was() {
 
     // A patch that applies costs no listing of the merge drivers.
     preview(gits, b"diff --git a/a b/a\n", None, never).unwrap();
-    check(&["apply|--numstat|-z|", "apply|--check|--whitespace=nowarn|"]);
+    let listing = "-c|core.bare=true|apply|--numstat|-z|";
+    check(&[listing, "apply|--check|--whitespace=nowarn|"]);
 }

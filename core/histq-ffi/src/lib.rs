@@ -538,6 +538,8 @@ enum StartRequest<'a> {
     PatchFileWorkingTree(diff::ExportWorkingTree),
     #[serde(rename = "patch_file.file")]
     PatchFileFile(diff::ExportFile),
+    #[serde(rename = "patch_file.paths")]
+    PatchFilePaths(diff::ListPaths),
     #[serde(rename = "patch_file.preview")]
     PatchFilePreview(diff::PreviewPatch),
     #[serde(rename = "search.add_log")]
@@ -610,6 +612,7 @@ pub fn run_op(op: &Op, request: Message) -> Result<Message, Error> {
         StartRequest::PatchFileCommits(export) => export.run(op, &request),
         StartRequest::PatchFileWorkingTree(export) => export.run(op, &request),
         StartRequest::PatchFileFile(export) => export.run(op, &request),
+        StartRequest::PatchFilePaths(list) => list.run(op, &request),
         StartRequest::PatchFilePreview(preview) => preview.run(op, &request),
         StartRequest::SearchAddLog(add) => add.run(op.cancel()),
         StartRequest::PathsFirstLinkIn(first) => first.run(op),

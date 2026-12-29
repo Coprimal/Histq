@@ -13,7 +13,7 @@
  *   {"status.read": ...} and eight more read refs, worktrees, file histories, blames and so on, see THE READERS
  *   {"submodules.list": ...} and three more read submodules, see SUBMODULES in THE READERS
  *   {"diff.read": ...} and three more read diffs, {"patch.apply": ...} applies some lines of one, and
- *   {"patch_file.commits": ...} and three more write and preview patch files, see DIFFS AND PATCHES
+ *   {"patch_file.commits": ...} and four more write, list and preview patch files, see DIFFS AND PATCHES
  *   {"search.add_log": ...}         also for hc_call, see THE COMMIT SEARCH
  *   {"paths.first_link_in": ...}    final: {"link":null}, see PATH GUARDS
  *   {"lane.wait": {"ticket": 9}}    final: {}, see THE WRITE LANE
@@ -887,14 +887,20 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *       final: the bytes of a patch, or of a mail for a commit. "original_path" is the old path of a rename.
  *       FILE_SOURCE = "unstaged" | "staged" | "untracked" | {"commit": "<hash>"}
  *   These three: "nothing_to_export" instead of an empty patch.
+ *   {"patch_file.paths": {"git": GIT}}    bytes: a patch with its last line feed
+ *       final: the bytes of all its paths, each with a zero byte behind it: the new path of each file, then the old
+ *       ones, the last file first. The same path can come more than once, and one can be empty. This git reads no
+ *       repository, also not the one at "cwd", and looks at none of the paths. Nothing is checked, neither the patch
+ *       nor where a path leads, so check the paths before git applies the patch.
  *   {"patch_file.preview": {"git": GIT, "links": "inside" | "refuse", "path_rules": RULES}}
  *       bytes: a patch with its last line feed
  *       What it would do to the worktree. It checks the patch as "patch_file.validate" does, with the same errors, but
  *       adds no line feed. The worktree, the index and the refs stay as they are, but a three-way check can leave
  *       objects that nothing uses in the object folder. "links" as in "patch.apply", for each path of the patch, but a
  *       path that is refused makes the verdict "fails". Always "refuse" on Windows: there git would look at a path on a
- *       server before it says no, which sends the user's credentials there. No merge driver of the config runs: a file
- *       that has one counts as a conflict. "listing_malformed" when git wrote something unexpected about them.
+ *       server before it says no, which sends the user's credentials there. The paths come from a git that looks at
+ *       none of them, as in "patch_file.paths". No merge driver of the config runs: a file that has one counts as a
+ *       conflict. "listing_malformed" when git wrote something unexpected about them.
  *       final: {"files":[{"path":"src/a.c","additions":1,"deletions":0,"is_binary":false}],"verdict":VERDICT,
  *               "is_mailbox":false,"mail_count":0}
  *       Each path comes once, with the sum over all mails, in the order of the patch; for a rename it is the new one.

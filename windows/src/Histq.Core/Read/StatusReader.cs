@@ -169,18 +169,21 @@ public static class StatusReader
         uint Flags);
 }
 
-/// <summary>What the readers share whose git the Rust core runs (THE READERS of histq_core.h).</summary>
+/// <summary>What the readers and the patches share whose git the Rust core runs (THE READERS and DIFFS AND PATCHES of
+/// histq_core.h).</summary>
 internal static class CoreReads
 {
     /// <summary>
     /// Runs the op <paramref name="name"/> to its end and makes its value with <paramref name="unpack"/>.
     /// <paramref name="request"/> makes the request of its <c>GIT</c>, and <paramref name="onItem"/> gets the items with
-    /// data, on a thread of the core. Throws <see cref="GitError"/>, and <see cref="OperationCanceledException"/> when
-    /// <paramref name="ct"/> is cancelled, once git is gone.
+    /// data, on a thread of the core. <paramref name="bytes"/> is the byte section of the request. Throws what
+    /// <paramref name="mapError"/> makes of the core's error, else <see cref="GitError"/>, and
+    /// <see cref="OperationCanceledException"/> when <paramref name="ct"/> is cancelled, once git is gone.
     /// </summary>
     public static async Task<T> RunAsync<T>(
         string name, Func<GitRunner.GitRequest, object> request, Func<CoreView, T> unpack, GitRunner runner, string cwd,
-        IReadOnlyDictionary<string, string> env, CancellationToken ct, Action<CoreView>? onItem = null)
+        IReadOnlyDictionary<string, string> env, CancellationToken ct, Action<CoreView>? onItem = null,
+        byte[]? bytes = null, Func<CoreException, Exception?>? mapError = null)
     {
         ct.ThrowIfCancellationRequested();
         var observer = GitRunner.ProcessObserver;
@@ -188,12 +191,12 @@ internal static class CoreReads
         try
         {
             return await NativeCore.RunAsync(
-                CoreMessage.Request(name, request(git)), reply => unpack(reply.View), ct,
+                CoreMessage.Request(name, request(git), bytes), reply => unpack(reply.View), ct,
                 item => Take(item, observer, onItem), runner.Started).ConfigureAwait(false);
         }
         catch (CoreException error)
         {
-            throw GitError.From(error);
+            throw mapError?.Invoke(error) ?? GitError.From(error);
         }
     }
 

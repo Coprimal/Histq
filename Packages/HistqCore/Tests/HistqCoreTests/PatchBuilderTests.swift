@@ -219,6 +219,38 @@ struct PatchBuilderTests {
         }
     }
 
+    @Test("with core.autocrlf the diff has no CR, and staging or discarding a line changes only that line")
+    func crlfFileStagesAndDiscardsLinesWithAutocrlf() async throws {
+        let fx = try await Repo()
+        defer { fx.copy.remove() }
+        // Before the file is added, so its blob gets LF.
+        try await fx.copy.git(["config", "core.autocrlf", "true"], in: fx.repo)
+        let path = "crlf.txt"
+        let url = fx.repo.appending(path: path)
+        let text = { (lines: [String], end: String) in Data(lines.map { $0 + end }.joined().utf8) }
+        let lines = (1...9).map { "line \($0)" }
+        try text(lines, "\r\n").write(to: url)
+        try await fx.copy.git(["add", "--", path], in: fx.repo)
+        try await fx.copy.git(["commit", "-q", "-m", "add", "--", path], in: fx.repo)
+        try #require(try await fx.blob(":\(path)") == text(lines, "\n"))
+        var edited = lines
+        edited[1] = "line 2 edited"
+        let staged = edited
+        edited[6] = "line 7 edited"
+        try text(edited, "\r\n").write(to: url)
+
+        let file = try await fx.unstaged(path)
+        let changed = file.changedLineIDs.map { file.hunks[$0.hunk].lines[$0.line].text }
+        #expect(changed == ["line 2", "line 2 edited", "line 7", "line 7 edited"])
+        #expect(file.hunks.flatMap(\.lines).allSatisfy { !$0.content.contains(UInt8(ascii: "\r")) })
+        try await fx.apply(file, file.changedLineIDs.prefix(2), .stage)
+        #expect(try await fx.blob(":\(path)") == text(staged, "\n"))
+
+        let rest = try await fx.unstaged(path)
+        try await fx.apply(rest, rest.changedLineIDs, .discard)
+        #expect(try Data(contentsOf: url) == text(staged, "\r\n"))
+    }
+
     @Test(
         "benchmark: stage and unstage one file 20 times through journaled operations",
         .enabled(if: ProcessInfo.processInfo.environment["HISTQ_STAGE_BENCH"] == "1"))

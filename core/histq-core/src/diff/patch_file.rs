@@ -10,9 +10,10 @@ use serde::{Deserialize, Serialize};
 
 use super::{FORMAT, NO_DIRTY_SUBMODULES, command, commit_or_empty_tree, quoting};
 use crate::base::ids::is_object_id;
+use crate::git_env::cache::is_variable;
 use crate::git_env::guard::add_config;
 use crate::git_env::listings::{Gits, ListingError, NO_MATCH, records};
-use crate::process::{CancelToken, FailureClass, GitCommand, GitError};
+use crate::process::{CancelToken, FailureClass, GitCommand, GitError, GitOutput};
 use crate::repo_paths::LinkGuard;
 
 /// Of a patch to read. A host looks at the size of a file before it reads it.
@@ -148,10 +149,9 @@ pub fn preview(
         git.stdin = Some(patch.into());
         git.run(cancel)
     };
-    let numstat = run(command(new_git, &["apply", "--numstat", "-z"], &[0]))?.stdout;
+    let numstat = listing(new_git, patch, false, cancel)?.stdout;
     if let Some(mut links) = links {
-        // In reverse it names the old paths. Neither looks at a file.
-        let old = run(command(new_git, &["apply", "-R", "--numstat", "-z"], &[0]))?.stdout;
+        let old = listing(new_git, patch, true, cancel)?.stdout;
         let mut paths = [&numstat, &old]
             .into_iter()
             .flat_map(|listing| patched_paths(listing));
@@ -201,6 +201,47 @@ pub fn preview(
         verdict,
         mails: mails(patch),
     })
+}
+
+/// All paths of a patch, which may be anything, each with a zero byte behind it: the new one of each file, then the old
+/// ones, the last file first. Git looks at none of them.
+pub fn paths(
+    new_git: &mut dyn FnMut() -> GitCommand,
+    patch: &[u8],
+    cancel: &CancelToken,
+) -> Result<Vec<u8>, GitError> {
+    let mut paths = Vec::new();
+    for is_reversed in [false, true] {
+        let numstat = listing(new_git, patch, is_reversed, cancel)?.stdout;
+        for (_, _, path) in patched_paths(&numstat) {
+            paths.extend_from_slice(path);
+            paths.push(0);
+        }
+    }
+    Ok(paths)
+}
+
+/// `git apply --numstat -z`, which names the new path of each file, and reversed the old one.
+///
+/// In a repository git opens the `.gitattributes` in each folder of these paths, wherever they lead, so this git gets a
+/// `GIT_DIR` where nothing can be, because the program is a file. It must also call itself bare, or it still opens them
+/// for a user whose own config says `core.bare=false`. The guard refuses every `GIT_DIR`, but a git without a
+/// repository has nothing to check.
+pub fn listing(
+    new_git: &mut dyn FnMut() -> GitCommand,
+    patch: &[u8],
+    is_reversed: bool,
+    cancel: &CancelToken,
+) -> Result<GitOutput, GitError> {
+    let args = ["-c", "core.bare=true", "apply", "--numstat", "-z", "-R"];
+    let args = if is_reversed { &args[..] } else { &args[..5] };
+    let mut git = command(new_git, args, &[0]);
+    let nowhere = git.program.join("none");
+    git.env.retain(|(name, _)| !is_variable(name, "GIT_DIR"));
+    git.env.push(("GIT_DIR".into(), nowhere.into()));
+    git.guard = None;
+    git.stdin = Some(patch.into());
+    git.run(cancel)
 }
 
 /// Config with which each merge driver of the repository only says that there is a conflict: `git apply --3way` runs

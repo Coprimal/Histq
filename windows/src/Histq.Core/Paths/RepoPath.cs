@@ -106,7 +106,7 @@ public static class RepoPath
     /// which git would fold before looking (a <c>..</c> or an empty component, a trailing separator aside; a rooted or
     /// drive-relative path; a colon on Windows). <c>.</c> components are skipped. The folders are walked from
     /// <paramref name="cwd"/> down; the walk stops at the first missing folder or file (git then finds no such path).
-    /// For many paths ask <see cref="AreBelowLink"/>. The session checks the files of a hunk or line apply with it too.
+    /// For many paths ask <see cref="AreBelowLink"/>.
     /// <paramref name="leaf"/>: the leaf counts too when it is a folder link or an entry that cannot be read, for a
     /// write that replaces whatever is at the path (a forced checkout of a file removes a folder there, and Git for
     /// Windows walks a junction as a plain folder); a file link, and on Windows a true symlink

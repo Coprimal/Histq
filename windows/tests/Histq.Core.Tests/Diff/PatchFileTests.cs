@@ -374,6 +374,27 @@ public sealed class PatchFileTests
         await AssertRefusedAsync(fx, "j/x", outside, () => fx.Ops.ApplyMailboxAsync(series, 1, Token));
     }
 
+    // Preview: a new file below a link, or on Windows on a server, fails before git looks at the place (there a look
+    // sends the user's credentials). The server is a name that nobody can have.
+    [Theory]
+    [InlineData("j/new")]
+    [InlineData(@"\\\\server.invalid\\share\\x")]
+    [InlineData(@"\\\\server.invalid\\share/x")]
+    public async Task PreviewFailsForAPathThatLeavesTheWorktree(string quoted)
+    {
+        Assert.SkipUnless(
+            OperatingSystem.IsWindows() || !quoted.StartsWith('\\'), "Only on Windows this name is that of a server.");
+        using var fx = await Repo.CreateAsync();
+        LinkOutside(fx, "j", "x");
+        var patch = Encoding.UTF8.GetBytes(
+            $"diff --git \"a/{quoted}\" \"b/{quoted}\"\nnew file mode 100644\n--- /dev/null\n+++ \"b/{quoted}\"\n"
+            + "@@ -0,0 +1 @@\n+new\n");
+
+        var preview = await PatchFile.PreviewAsync(patch, fx.Runner, fx.Path, await fx.ReadEnvAsync(), Token);
+        var fails = Assert.IsType<PatchPreview.Verdict.Fails>(preview.Result);
+        Assert.Contains("invalid path", fails.Message, StringComparison.Ordinal);
+    }
+
     // Am: a mail whose plain part holds a harmless diff and whose base64 part adds j/y (j an untracked link): only
     // `mailinfo` decodes that part (as am does), a listing of the raw mailbox sees ok.txt alone. Refused.
     [Fact]

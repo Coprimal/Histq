@@ -271,7 +271,8 @@ public sealed class RepoReadTests
         Assert.Equal(numstat, $"{file.Additions}\t{file.Deletions}\tsrc/config.swift");
     }
 
-    // Compare arguments keep revisions after --end-of-options and paths after --; a null head is one revision.
+    // Compare arguments keep revisions after --end-of-options and paths after --; a null head is one revision, and then
+    // git stays out of the submodules' working trees.
     [Fact]
     public void CompareArguments()
     {
@@ -281,19 +282,9 @@ public sealed class RepoReadTests
         Assert.True(end >= 0);
         Assert.Equal(["--output=x", "main", "--", "-rf"], args[(end + 1)..]);
         var worktree = DiffReader.CompareArguments("HEAD", null, ["docs/*.md"], context: 3);
-        Assert.Equal(["--end-of-options", "HEAD", "--", "docs/*.md"], worktree[^4..]);
+        Assert.Equal(["--ignore-submodules=dirty", "--end-of-options", "HEAD", "--", "docs/*.md"], worktree[^5..]);
+        Assert.DoesNotContain("--ignore-submodules=dirty", args);
         Assert.True(worktree.Contains("-U3") && worktree.Contains("--no-ext-diff") && worktree.Contains("--no-textconv"));
-
-        var files = DiffReader.CompareFilesArguments("--output=x", "main");
-        Assert.Equal("diff", files[0]);
-        Assert.Equal(["--end-of-options", "--output=x", "main", "--"], files[^4..]);
-        foreach (var flag in new[] { "--no-relative", "--no-color", "-z", "-M", "--name-status", "--no-ext-diff", "--no-textconv" })
-        {
-            var index = files.IndexOf(flag);
-            Assert.True(index >= 0 && index < files.Count - 4, flag);
-        }
-
-        Assert.Equal(["--end-of-options", "HEAD", "--"], DiffReader.CompareFilesArguments("HEAD", null)[^3..]);
     }
 
     // -w is passed only when asked, and never to the patch text: a whitespace-only edit still shows there.

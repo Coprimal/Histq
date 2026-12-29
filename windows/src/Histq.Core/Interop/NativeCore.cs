@@ -643,6 +643,9 @@ internal sealed class CoreException(string kind, string json = "") : Exception($
     /// <summary><c>{"kind":...,"fields":...}</c> as it came. May quote git's output, so it is not in the message.</summary>
     public string Json { get; } = json;
 
+    /// <summary>Its fields, for a kind that has them.</summary>
+    public T Fields<T>() => CoreMessage.Decode<Reply<T>>(Encoding.UTF8.GetBytes(Json)).Fields;
+
     /// <summary>A cancel is .NET's own error.</summary>
     internal static Exception From(ReadOnlySpan<byte> json)
     {
@@ -661,4 +664,6 @@ internal sealed class CoreException(string kind, string json = "") : Exception($
     }
 
     private sealed record ErrorKind(string? Kind);
+
+    private sealed record Reply<T>(T Fields);
 }
