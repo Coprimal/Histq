@@ -506,6 +506,10 @@ impl BuildPatch {
     }
 }
 
+fn link_guard(links: Links, folder: &str, rules: PathRules) -> Option<LinkGuard<'_>> {
+    (links == Links::Refuse).then(|| LinkGuard::new(folder, false, rules))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ApplyPatch {
@@ -520,8 +524,7 @@ impl ApplyPatch {
     /// The caller has the turn in the lane.
     pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
         let folder = self.git.cwd.clone();
-        let links =
-            (self.links == Links::Refuse).then(|| LinkGuard::new(&folder, false, self.path_rules));
+        let links = link_guard(self.links, &folder, self.path_rules);
         let patch = request.bytes.clone();
         run(self.git, op, request, |git, cancel| {
             patch::apply(git, self.action, patch, &self.paths, links, cancel)
@@ -603,12 +606,16 @@ impl ExportFile {
 #[serde(deny_unknown_fields)]
 pub(crate) struct PreviewPatch {
     git: Git,
+    links: Links,
+    path_rules: PathRules,
 }
 
 impl PreviewPatch {
     pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        let folder = self.git.cwd.clone();
+        let links = link_guard(self.links, &folder, self.path_rules);
         let preview = run(self.git, op, request, |git, cancel| {
-            patch_file::preview(git, &request.bytes, cancel)
+            patch_file::preview(git, &request.bytes, links, cancel)
         })?;
         Ok(Message::new(&preview, Vec::new()))
     }

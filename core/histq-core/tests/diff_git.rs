@@ -11,7 +11,6 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::{env, fs, process};
 
-#[cfg(unix)]
 use histq_core::base::paths::PathRules;
 use histq_core::diff::parse::parse;
 #[cfg(unix)]
@@ -25,7 +24,6 @@ use histq_core::diff::read::{DiffError, Query, Source, read_changed_files, read_
 #[cfg(unix)]
 use histq_core::diff::read::{PatchSource, read_patch};
 use histq_core::process::{CancelToken, GitCommand, GitError, StopMode};
-#[cfg(unix)]
 use histq_core::repo_paths::LinkGuard;
 
 /// A folder of this test, removed at its end.
@@ -362,7 +360,7 @@ fn a_preview_says_whether_a_patch_applies() {
     fs::write(repo.join("file"), "1\n2\nx\n4\n5\n").unwrap();
     let never = &CancelToken::new();
     let patch = working_tree(&mut || git(repo), Part::Unstaged, &[], never).unwrap();
-    let ask = |patch: &[u8]| preview(&mut || git(repo), patch, never).unwrap();
+    let ask = |patch: &[u8]| preview(&mut || git(repo), patch, None, never).unwrap();
     run(repo, &["checkout", "-q", "--", "file"]);
 
     // One path comes once, with the sum.
@@ -403,8 +401,46 @@ fn a_preview_says_whether_a_patch_applies() {
     assert_eq!(validate(&zero), Err(PatchFileError::NotText));
     let long = vec![0; MAX_BYTES + 1];
     assert_eq!(validate(&long), Err(PatchFileError::TooLarge));
-    let refused = preview(&mut || git(repo), b"text\n", never).unwrap_err();
+    let refused = preview(&mut || git(repo), b"text\n", None, never).unwrap_err();
     assert_eq!(refused, PatchFileError::NoDiff);
+}
+
+/// Git looks at the place before it refuses the path. Here a look does no harm, so the test counts the gits.
+#[test]
+fn a_preview_does_not_look_outside() {
+    let folder = TempFolder::new("outside");
+    let repo = &new_repository(&folder, "repo");
+    fs::write(repo.join("file"), "a\n").unwrap();
+    commit(repo, "Add");
+    let cwd = repo.to_str().unwrap();
+    let never = &CancelToken::new();
+    let ask = |patch: &str| {
+        let mut gits = 0;
+        let mut new_git = || {
+            gits += 1;
+            git(repo)
+        };
+        let links = LinkGuard::new(cwd, false, PathRules::Windows);
+        let shown = preview(&mut new_git, patch.as_bytes(), Some(links), never).unwrap();
+        (shown.verdict, gits)
+    };
+    let refused = |path: &str| (Verdict::Fails(format!("error: invalid path '{path}'")), 2);
+    let hunk = "@@ -1 +1 @@\n-a\n+b\n";
+    let change = |path: &str| {
+        let names =
+            format!("diff --git \"a/{path}\" \"b/{path}\"\n--- \"a/{path}\"\n+++ \"b/{path}\"\n");
+        names + hunk
+    };
+    let server = r"\\\\server.invalid\\share\\x";
+    assert_eq!(ask(&change(server)), refused(&format!("\"{server}\"")));
+    assert_eq!(ask(&change("C:/x")), refused("C:/x"));
+    assert_eq!(ask(&change("../x")), refused("../x"));
+    // Only the old path leads away, and only in the second file.
+    let from = format!("rename from \"{server}\"\nrename to new\n");
+    let rename = format!("diff --git \"a/{server}\" b/new\nsimilarity index 100%\n{from}");
+    let both = change("file") + &rename;
+    assert_eq!(ask(&both), refused(&format!("\"{server}\"")));
+    assert_eq!(ask(&change("file")), (Verdict::Clean, 3));
 }
 
 /// `git apply --3way` runs them even for a check, but a preview is a read.
@@ -444,7 +480,7 @@ fn a_preview_runs_no_merge_driver() {
         git
     };
     let ran = || ["ran-one", "ran-two"].map(|name| repo.join(name).exists());
-    let shown = preview(gits, &patch, never).unwrap();
+    let shown = preview(gits, &patch, None, never).unwrap();
     assert_eq!((shown.verdict, ran()), (Verdict::ThreeWay, [false; 2]));
 
     // No variable can hold this name, so nothing merges.
@@ -452,7 +488,7 @@ fn a_preview_runs_no_merge_driver() {
     let before = fs::read(&config).unwrap();
     let odd = b"[merge \"\xff\"]\n\tdriver = false\n";
     fs::write(&config, [&before[..], odd].concat()).unwrap();
-    let Verdict::Fails(reason) = preview(gits, &patch, never).unwrap().verdict else {
+    let Verdict::Fails(reason) = preview(gits, &patch, None, never).unwrap().verdict else {
         panic!("it merged");
     };
     assert!(reason.starts_with("error: "), "{reason}");
@@ -533,7 +569,7 @@ fn exports_apply_again() {
     }
     let am = |patch: &[u8]| run_with(copy, &["am", "-q", "--no-gpg-sign"], patch);
     let series = commits(gits, &[rename.clone(), edit.clone()], never).unwrap();
-    let shown = preview(&mut || git(copy), &series, never).unwrap();
+    let shown = preview(&mut || git(copy), &series, None, never).unwrap();
     assert_eq!((shown.mails.is_mailbox, shown.mails.mail_count), (true, 2));
     let is_binary = |path| {
         shown
@@ -721,6 +757,6 @@ fn each_command_is_as_it_was() {
     )]);
 
     // A patch that applies costs no listing of the merge drivers.
-    preview(gits, b"diff --git a/a b/a\n", never).unwrap();
+    preview(gits, b"diff --git a/a b/a\n", None, never).unwrap();
     check(&["apply|--numstat|-z|", "apply|--check|--whitespace=nowarn|"]);
 }

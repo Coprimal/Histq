@@ -887,18 +887,22 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *       final: the bytes of a patch, or of a mail for a commit. "original_path" is the old path of a rename.
  *       FILE_SOURCE = "unstaged" | "staged" | "untracked" | {"commit": "<hash>"}
  *   These three: "nothing_to_export" instead of an empty patch.
- *   {"patch_file.preview": {"git": GIT}}    bytes: a patch with its last line feed
+ *   {"patch_file.preview": {"git": GIT, "links": "inside" | "refuse", "path_rules": RULES}}
+ *       bytes: a patch with its last line feed
  *       What it would do to the worktree. It checks the patch as "patch_file.validate" does, with the same errors, but
  *       adds no line feed. The worktree, the index and the refs stay as they are, but a three-way check can leave
- *       objects that nothing uses in the object folder. No merge driver of the config runs: a file that has one counts
- *       as a conflict. "listing_malformed" when git wrote something unexpected about them.
+ *       objects that nothing uses in the object folder. "links" as in "patch.apply", for each path of the patch, but a
+ *       path that is refused makes the verdict "fails". Always "refuse" on Windows: there git would look at a path on a
+ *       server before it says no, which sends the user's credentials there. No merge driver of the config runs: a file
+ *       that has one counts as a conflict. "listing_malformed" when git wrote something unexpected about them.
  *       final: {"files":[{"path":"src/a.c","additions":1,"deletions":0,"is_binary":false}],"verdict":VERDICT,
  *               "is_mailbox":false,"mail_count":0}
  *       Each path comes once, with the sum over all mails, in the order of the patch; for a rename it is the new one.
  *       "is_mailbox" and "mail_count" as in "patch_file.mails".
  *       VERDICT = "clean" | "three_way" | {"fails":"error: ..."}
  *                 "three_way": only with git apply --3way, which may still leave conflicts. "fails" is git's own text,
- *                 also when the name of a merge driver is not UTF-8: then nothing can turn it off, and nothing merges.
+ *                 or "error: invalid path '...'" for one that "links" refuses. It also fails when the name of a merge
+ *                 driver is not UTF-8: then nothing can turn it off, and nothing merges.
  *
  * For hc_call:
  *

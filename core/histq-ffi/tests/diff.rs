@@ -173,7 +173,8 @@ fn a_diff_goes_to_the_host_and_back_into_the_index() {
     assert_eq!(count(&mails), (0, expected, Vec::new()));
     let expected = r#"{"is_mailbox":false,"mail_count":0}"#.into();
     assert_eq!(count(b"\xff\0"), (0, expected, Vec::new()));
-    let preview = json!({"patch_file.preview": {"git": ready}});
+    let rules = json!({"git": ready, "links": "refuse", "path_rules": "posix"});
+    let preview = json!({"patch_file.preview": rules});
     let (kind, json, _) = finish(&preview, &mails);
     let preview: Value = serde_json::from_str(&json).unwrap();
     assert_eq!(

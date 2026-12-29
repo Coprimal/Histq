@@ -8,11 +8,12 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::{FORMAT, NO_DIRTY_SUBMODULES, command, commit_or_empty_tree};
+use super::{FORMAT, NO_DIRTY_SUBMODULES, command, commit_or_empty_tree, quoting};
 use crate::base::ids::is_object_id;
 use crate::git_env::guard::add_config;
 use crate::git_env::listings::{Gits, ListingError, NO_MATCH, records};
 use crate::process::{CancelToken, FailureClass, GitCommand, GitError};
+use crate::repo_paths::LinkGuard;
 
 /// Of a patch to read. A host looks at the size of a file before it reads it.
 pub const MAX_BYTES: usize = 20 << 20;
@@ -133,10 +134,13 @@ pub enum Verdict {
     Fails(String),
 }
 
-/// Asks git about a patch, which must have its last line feed.
+/// Asks git about a patch, which must have its last line feed. With `links` every path of the patch is checked first:
+/// git looks whether a file is there before it refuses a path that leaves the worktree, and on Windows a look at one on
+/// a server sends the user's credentials there.
 pub fn preview(
     new_git: &mut dyn FnMut() -> GitCommand,
     patch: &[u8],
+    links: Option<LinkGuard<'_>>,
     cancel: &CancelToken,
 ) -> Result<Preview, PatchFileError> {
     validate(patch)?;
@@ -145,6 +149,25 @@ pub fn preview(
         git.run(cancel)
     };
     let numstat = run(command(new_git, &["apply", "--numstat", "-z"], &[0]))?.stdout;
+    if let Some(mut links) = links {
+        // In reverse it names the old paths. Neither looks at a file.
+        let old = run(command(new_git, &["apply", "-R", "--numstat", "-z"], &[0]))?.stdout;
+        let mut paths = [&numstat, &old]
+            .into_iter()
+            .flat_map(|listing| patched_paths(listing));
+        if let Some((_, _, path)) = paths.find(|(_, _, path)| match str::from_utf8(path) {
+            Ok(path) => links.is_below_link(path),
+            Err(_) => true,
+        }) {
+            let path = quoting::quoted(path, b"");
+            let reason = format!("error: invalid path '{}'", String::from_utf8_lossy(&path));
+            return Ok(Preview {
+                files: patched_files(&numstat),
+                verdict: Verdict::Fails(reason),
+                mails: mails(patch),
+            });
+        }
+    }
     // Without `--whitespace` a repository with `apply.whitespace` would get another answer than from the real apply.
     let check = ["apply", "--check", "--whitespace=nowarn", "--3way"];
     let plain = run(command(new_git, &check[..3], &[0, 1]))?;
@@ -194,14 +217,18 @@ fn merge_drivers_off(gits: &mut Gits) -> Result<Option<Vec<(String, String)>>, P
 
 /// Reads `git apply --numstat -z`: `<added>\t<deleted>\t<path>`, with the new path of a rename. A file of several mails
 /// comes several times.
+fn patched_paths(numstat: &[u8]) -> impl Iterator<Item = (&[u8], &[u8], &[u8])> {
+    numstat.split(|&byte| byte == 0).filter_map(|record| {
+        let mut fields = record.splitn(3, |&byte| byte == b'\t');
+        Some((fields.next()?, fields.next()?, fields.next()?))
+    })
+}
+
+/// Each path once, with the sum.
 fn patched_files(numstat: &[u8]) -> Vec<PatchedFile> {
     let mut files: Vec<PatchedFile> = Vec::new();
     let mut places = HashMap::new();
-    for record in numstat.split(|&byte| byte == 0) {
-        let fields: Vec<_> = record.splitn(3, |&byte| byte == b'\t').collect();
-        let [added, deleted, path] = fields[..] else {
-            continue;
-        };
+    for (added, deleted, path) in patched_paths(numstat) {
         let path = String::from_utf8_lossy(path).into_owned();
         let (added, deleted) = (count(added), count(deleted));
         let place = *places.entry(path.clone()).or_insert(files.len());
