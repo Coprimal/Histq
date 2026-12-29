@@ -209,9 +209,12 @@ impl error::Error for AskPassMissing {}
 /// The variables that carry a credential.
 const CREDENTIAL_PREFIXES: [&str; 2] = ["HISTQ_GIT_TOKEN", "HISTQ_GIT_USER_"];
 
-const READ_CONFIG: [(&str, &str); 4] = [
+/// Git runs the `gpg.program` of a repository for `log.showSignature`, and for a `%G?` in `format.pretty`, which
+/// `git show` and `git log` use when they get no format.
+const READ_CONFIG: [(&str, &str); 5] = [
     ("core.fsmonitor", "false"),
     ("log.showSignature", "false"),
+    ("format.pretty", "medium"),
     ("diff.submodule", "short"),
     ("diff.autoRefreshIndex", "false"),
 ];

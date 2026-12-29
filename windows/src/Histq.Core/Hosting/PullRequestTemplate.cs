@@ -88,9 +88,9 @@ public static class PullRequestTemplate
             GitResult blob;
             try
             {
+                // Not `git show`: a tree can name a commit as a file, which `show` prints as the repo's config says.
                 blob = await runner.RunAsync(
-                    ["show", "--no-ext-diff", "--no-textconv", "--end-of-options", oid], cwd, env, timeout: Timeout,
-                    ct: ct).ConfigureAwait(false);
+                    ["cat-file", "blob", "--end-of-options", oid], cwd, env, timeout: Timeout, ct: ct).ConfigureAwait(false);
             }
             catch (GitError)
             {

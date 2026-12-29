@@ -165,13 +165,8 @@ pub fn read_file(
     // With `:<path>` a file `2:notes` of the index would be read as a side of `notes`.
     let revision = if revision.is_empty() { ":0" } else { revision };
     let object = format!("{revision}:{path}");
-    let args = [
-        "show",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--end-of-options",
-        &object,
-    ];
+    // Not `git show`: an index or a tree can name a commit there, which `show` prints as the repository's config says.
+    let args = ["cat-file", "blob", "--end-of-options", &object];
     run(new_git, &args, cancel)
 }
 
@@ -236,9 +231,9 @@ fn run(
     };
     let text = stderr_tail.to_lowercase();
     let has = |needles: &[&str]| needles.iter().any(|needle| text.contains(needle));
-    // `git show` only says `bad object`, as it also does in a broken repository, where no fetch would help.
+    // `cat-file` only says `bad file`, as it also does in a broken repository, where no fetch would help.
     if has(&["lazy fetching disabled", "promisor remote"])
-        || (has(&["bad object", "missing blob", "unable to read"])
+        || (has(&["bad object", "bad file", "missing blob", "unable to read"])
             && is_partial_clone(new_git, cancel)?)
     {
         let stderr_tail = stderr_tail.clone();

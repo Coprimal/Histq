@@ -10,6 +10,7 @@ mod diff;
 mod git_env;
 mod log;
 mod log_queries;
+mod merge;
 mod model;
 mod paths;
 mod process;
@@ -542,6 +543,8 @@ enum StartRequest<'a> {
     PatchFilePaths(diff::ListPaths),
     #[serde(rename = "patch_file.preview")]
     PatchFilePreview(diff::PreviewPatch),
+    #[serde(rename = "merge.source")]
+    MergeSource(merge::ReadSource),
     #[serde(rename = "search.add_log")]
     SearchAddLog(search::AddLog),
     #[serde(rename = "paths.first_link_in")]
@@ -614,6 +617,7 @@ pub fn run_op(op: &Op, request: Message) -> Result<Message, Error> {
         StartRequest::PatchFileFile(export) => export.run(op, &request),
         StartRequest::PatchFilePaths(list) => list.run(op, &request),
         StartRequest::PatchFilePreview(preview) => preview.run(op, &request),
+        StartRequest::MergeSource(read) => read.run(op, &request),
         StartRequest::SearchAddLog(add) => add.run(op.cancel()),
         StartRequest::PathsFirstLinkIn(first) => first.run(op),
         StartRequest::GitEnvRead(list) => list.drivers(op, &request),
@@ -696,6 +700,8 @@ enum CallRequest<'a> {
     PatchFileValidate {},
     #[serde(rename = "patch_file.mails")]
     PatchFileMails {},
+    #[serde(rename = "merge.regions")]
+    MergeRegions(merge::Regions),
     #[serde(rename = "submodules.is_checkout", borrow)]
     SubmodulesIsCheckout(read::IsCheckout<'a>),
     #[serde(rename = "paths.kind", borrow)]
@@ -867,6 +873,7 @@ fn run_call_on(json: &[u8], bytes: &[u8]) -> Result<Message, Error> {
         CallRequest::PatchBuild(request) => request.run(bytes),
         CallRequest::PatchFileValidate {} => diff::validate(bytes),
         CallRequest::PatchFileMails {} => Ok(diff::mails(bytes)),
+        CallRequest::MergeRegions(request) => request.run(bytes),
         CallRequest::SubmodulesIsCheckout(request) => Ok(request.run()),
         CallRequest::PathsKind(request) => Ok(request.run()),
         CallRequest::PathsSafe(request) => Ok(request.run()),

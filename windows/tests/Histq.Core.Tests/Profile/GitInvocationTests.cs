@@ -432,7 +432,7 @@ public sealed class GitInvocationTests
                 return new Built(repo);
             });
 
-    // A repo's gpg.program does not run for a signed stash commit with log.showSignature set.
+    // A repo's gpg.program does not run for a signed stash commit with log.showSignature and format.pretty set.
     [Fact]
     public Task SignatureProgramDoesNotRun()
     {
@@ -443,6 +443,7 @@ public sealed class GitInvocationTests
             {
                 var repo = await sandbox.MakeRepoAsync("repo");
                 await sandbox.GitAsync(["config", "log.showSignature", "true"], repo);
+                await sandbox.GitAsync(["config", "format.pretty", "format:%G?"], repo);
                 await sandbox.GitAsync(["config", "gpg.program", sandbox.EvilCommand], repo);
                 var tree = await sandbox.GitAsync(["rev-parse", "HEAD^{tree}"], repo);
                 var parent = await sandbox.GitAsync(["rev-parse", "HEAD"], repo);

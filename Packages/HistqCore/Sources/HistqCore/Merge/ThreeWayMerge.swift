@@ -2,7 +2,7 @@
 // (theirs, stage 3) cut into regions that tile all four panes (A, B, base and Output). One-sided changes
 // are applied; each conflict's Output comes from the ticked lines (A first, then B), a manual edit, or the
 // base text marked unresolved. Lines are kept and compared as bytes, so any encoding round-trips; Strings
-// are only a display view. Pure logic: no git, no I/O.
+// are only a display view. The Rust core finds the regions (core/histq-core/src/merge.rs). Pure logic: no git, no I/O.
 import Foundation
 
 /// One region of a 3-way merge. Ranges are 0-based line indices; the regions tile every pane in order.
@@ -62,26 +62,23 @@ public struct ThreeWayMerge: Sendable, Hashable {
     /// `base` is nil for an add/add conflict (no common ancestor): every line is then compared with an
     /// empty base.
     public init(base: Data?, a: Data, b: Data) {
-        self.init(baseBytes: Self.byteLines(base ?? Data()), aBytes: Self.byteLines(a), bBytes: Self.byteLines(b))
-    }
-
-    public init(baseLines: [String], aLines: [String], bLines: [String]) {
-        self.init(
-            baseBytes: baseLines.map { Array($0.utf8) }, aBytes: aLines.map { Array($0.utf8) },
-            bBytes: bLines.map { Array($0.utf8) })
-    }
-
-    private init(baseBytes: [[UInt8]], aBytes: [[UInt8]], bBytes: [[UInt8]]) {
-        self.baseBytes = baseBytes
-        self.aBytes = aBytes
-        self.bBytes = bBytes
+        let base = base ?? Data()
+        baseBytes = Self.byteLines(base)
+        aBytes = Self.byteLines(a)
+        bBytes = Self.byteLines(b)
         baseLines = baseBytes.map(Self.display)
         aLines = aBytes.map(Self.display)
         bLines = bBytes.map(Self.display)
-        let regions = Self.regions(base: baseBytes, a: aBytes, b: bBytes)
+        let regions = Self.regions(base: base, a: a, b: b)
         self.regions = regions
         conflictRegions = regions.indices.filter { regions[$0].kind == .conflict }
         render()
+    }
+
+    /// Each line but the last ends with its `\n`.
+    public init(baseLines: [String], aLines: [String], bLines: [String]) {
+        func file(_ lines: [String]) -> Data { Data(lines.joined().utf8) }
+        self.init(base: file(baseLines), a: file(aLines), b: file(bLines))
     }
 
     // MARK: State
@@ -366,63 +363,23 @@ public struct ThreeWayMerge: Sendable, Hashable {
         String(decoding: line, as: UTF8.self)
     }
 
-    /// For each base line, the index of the same line in `side` when `difference(from:)` keeps it.
-    /// Bytes, not Strings: String equality is canonical (é == e + U+0301) and lossy for invalid UTF-8.
-    private static func matches(base: [[UInt8]], side: [[UInt8]]) -> [Int?] {
-        let difference = side.difference(from: base)
-        var removed = Set<Int>()
-        var inserted = Set<Int>()
-        for change in difference {
-            switch change {
-            case .remove(let offset, _, _): removed.insert(offset)
-            case .insert(let offset, _, _): inserted.insert(offset)
+    /// Cuts the files into regions ("merge.regions" in histq_core.h).
+    private static func regions(base: Data, a: Data, b: Data) -> [MergeRegion] {
+        let kinds: [MergeRegion.Kind] = [.unchanged, .changedInA, .changedInB, .changedInBoth, .conflict]
+        return RustCore.must {
+            let request = try CoreMessage(
+                "merge.regions", ["base": base.count, "a": a.count], bytes: base + a + b)
+            return try RustCore.call(request) { reply in
+                stride(from: 0, to: reply.bytes.count, by: 28).map { region in
+                    func lines(_ offset: Int) -> Range<Int> {
+                        reply.u32(at: region + offset)..<reply.u32(at: region + offset + 4)
+                    }
+                    return MergeRegion(
+                        kind: kinds[reply.u32(at: region)], base: lines(4), a: lines(12), b: lines(20), output: 0..<0,
+                        isUnresolved: false, isManual: false)
+                }
             }
         }
-        let kept = side.indices.filter { !inserted.contains($0) }
-        var result = [Int?](repeating: nil, count: base.count)
-        var next = kept.makeIterator()
-        for i in base.indices where !removed.contains(i) { result[i] = next.next() }
-        return result
-    }
-
-    /// Cuts the files into regions: a run of base lines kept by both sides is `unchanged`; everything
-    /// between two such runs is one chunk (so touching or same-point changes of A and B form one conflict).
-    private static func regions(base: [[UInt8]], a: [[UInt8]], b: [[UInt8]]) -> [MergeRegion] {
-        let inA = matches(base: base, side: a)
-        let inB = matches(base: base, side: b)
-        var regions: [MergeRegion] = []
-        func add(_ kind: MergeRegion.Kind, _ base: Range<Int>, _ a: Range<Int>, _ b: Range<Int>) {
-            regions.append(MergeRegion(kind: kind, base: base, a: a, b: b, output: 0..<0, isUnresolved: false, isManual: false))
-        }
-        func same(_ x: ArraySlice<[UInt8]>, _ y: ArraySlice<[UInt8]>) -> Bool { x.elementsEqual(y) }
-        var (i, j, k) = (0, 0, 0)
-        while i < base.count || j < a.count || k < b.count {
-            if i < base.count, inA[i] == j, inB[i] == k { // stable run
-                let start = (i, j, k)
-                while i < base.count, inA[i] == j, inB[i] == k { (i, j, k) = (i + 1, j + 1, k + 1) }
-                add(.unchanged, start.0..<i, start.1..<j, start.2..<k)
-                continue
-            }
-            // The chunk runs to the next base line kept by both sides (or to the end).
-            var next = i
-            while next < base.count, inA[next] == nil || inB[next] == nil { next += 1 }
-            let aEnd = next < base.count ? inA[next]! : a.count
-            let bEnd = next < base.count ? inB[next]! : b.count
-            let chunk = (base: i..<next, a: j..<aEnd, b: k..<bEnd)
-            let kind: MergeRegion.Kind
-            if same(a[chunk.a], base[chunk.base]) {
-                kind = .changedInB
-            } else if same(b[chunk.b], base[chunk.base]) {
-                kind = .changedInA
-            } else if same(a[chunk.a], b[chunk.b]) {
-                kind = .changedInBoth
-            } else {
-                kind = .conflict
-            }
-            add(kind, chunk.base, chunk.a, chunk.b)
-            (i, j, k) = (next, aEnd, bEnd)
-        }
-        return regions
     }
 }
 

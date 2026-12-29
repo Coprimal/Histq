@@ -14,6 +14,7 @@
  *   {"submodules.list": ...} and three more read submodules, see SUBMODULES in THE READERS
  *   {"diff.read": ...} and three more read diffs, {"patch.apply": ...} applies some lines of one, and
  *   {"patch_file.commits": ...} and four more write, list and preview patch files, see DIFFS AND PATCHES
+ *   {"merge.source": ...}           final: the versions of a file in conflict, see MERGES
  *   {"search.add_log": ...}         also for hc_call, see THE COMMIT SEARCH
  *   {"paths.first_link_in": ...}    final: {"link":null}, see PATH GUARDS
  *   {"lane.wait": {"ticket": 9}}    final: {}, see THE WRITE LANE
@@ -41,9 +42,9 @@
  *          "env" is also what keeps a downloaded repository from running its own programs. For a read, send the whole
  *          read environment ("git_env.build": core.fsmonitor=false, core.hooksPath=/dev/null, no external diff,
  *          no filter or diff driver, no transport): "git.run" and "git.stream" add nothing to it.
- *          For the ops of THE LOG, THE READERS, DIFFS AND PATCHES and THE GIT ENVIRONMENT the args come before the
- *          verb, for -c options, "stdin" is refused like the options of "git.run" and "git.stream", and the rest counts
- *          for each git that the op runs.
+ *          For the ops of THE LOG, THE READERS, DIFFS AND PATCHES, MERGES and THE GIT ENVIRONMENT the args come before
+ *          the verb, for -c options, "stdin" is refused like the options of "git.run" and "git.stream", and the rest
+ *          counts for each git that the op runs.
  *          Without "stdin" git reads an empty one.
  *
  *   LINES = { u32 length | u8 source: 0 stdout, 1 stderr | u8 1 when cut, else 0 | u16 0 | the line }[...], as many as
@@ -69,8 +70,8 @@
  *   The calls on text (syntax colours, fuzzy ranking, folding) stand further down, at TEXT CALLS, those on tabs,
  *   shortcuts, tab icons and co-authors at MODEL CALLS, those on workspace files at WORKSPACE FILES, those that build
  *   an "env" at THE GIT ENVIRONMENT, those on the log and its graph at THE LOG and THE GRAPH, those on other output of
- *   git at THE READERS, those on diffs at DIFFS AND PATCHES, those that find commits at THE COMMIT SEARCH, and those on
- *   the paths of a worktree at PATH GUARDS.
+ *   git at THE READERS, those on diffs at DIFFS AND PATCHES, the one on merges at MERGES, those that find commits at
+ *   THE COMMIT SEARCH, and those on the paths of a worktree at PATH GUARDS.
  *
  * An unknown key is an error, so a misspelled option cannot go unnoticed.
  *
@@ -78,8 +79,8 @@
  * "host_failed" {cause}, "refused_place" {file, place} (see THE GUARD),
  * "git_failed" {class, exit_code, signal, stderr_tail}, "stdout_too_large" {limit, exit_code},
  * "invalid_message" {line, column} or {field}, "too_large", "no_handle", "no_host", "panic" {at}, those of
- * WORKSPACE FILES, THE GIT ENVIRONMENT, THE LOG, DIFFS AND PATCHES, PATH GUARDS, HOST KEYS, NEW SSH KEYS and FINDING
- * GIT, and any kind the host itself answers with.
+ * WORKSPACE FILES, THE GIT ENVIRONMENT, THE LOG, DIFFS AND PATCHES, MERGES, PATH GUARDS, HOST KEYS, NEW SSH KEYS and
+ * FINDING GIT, and any kind the host itself answers with.
  * The answer to "process_started" is different: "no_host" or the host's own kind is then the cause of a "host_failed".
  *
  *   CLASS = "host_key" | "index_lock" | "non_fast_forward" | "conflict" | "auth" | "other"
@@ -967,6 +968,44 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *                      18 u16 0
  *             Start and count of a range together fit an i32. A header with larger numbers is none, so the file ends
  *             before it.
+ */
+
+/*
+ * MERGES. Side A is ours (stage 2 of the index) and side B theirs (stage 3); the base is stage 1. GIT as above. RANGE
+ * is here a byte field of the JSON.
+ *
+ * For hc_start:
+ *
+ *   {"merge.source": {"git": GIT, "path": "src/a.c", "size_limit": 1000000}}
+ *       The versions of a file in conflict. "path" is from "cwd", the root of the worktree, and no pattern.
+ *       "size_limit" in bytes, no limit when left out or null.
+ *       final: CONTENT, and the bytes of the versions
+ *       CONTENT = {"text": STAGES}             both sides have the file
+ *               | {"binary": STAGES}           both have it, and a version has a zero byte
+ *               | {"modify_delete": STAGES}    a side is missing
+ *               | {"too_large": {"size":123,"stages":[1,2,3]}}    the largest version, larger than the limit, and which
+ *                                                                 stages there are. None was read.
+ *       STAGES  = {"base":RANGE,"a":RANGE,"b":RANGE}, null for each that does not exist. An empty file is a RANGE
+ *                 with length 0.
+ *       Errors: "not_conflicted"; "unreadable_size" {object} when git gives no number for one; "missing_objects" as in
+ *       DIFFS AND PATCHES.
+ *
+ * For hc_call:
+ *
+ *   {"merge.regions": {"base": 120, "a": 90}}
+ *       bytes: the base, side A and side B, one behind the other. "base" and "a" are the lengths of the first two, and
+ *       the rest is side B. Without a base its length is 0.
+ *       reply: REGION[...]
+ *       They follow each other without a gap in all three versions. The lines that both sides kept are unchanged, and
+ *       all between two runs of them is one region. A line ends behind each \n, which the last one may lack; a \r alone
+ *       ends none. Lines are the same when their bytes are. "too_large" over 2 GB.
+ *       On an M-series Mac 7 ms for 40,000 lines with 2,000 scattered changes on each side. The time grows with the
+ *       number of lines times that of the changed lines that the base has too: at worst, with 40,000 lines in another
+ *       order on each side, 12 s. It cannot be cancelled, so keep it away from the main thread.
+ *
+ *   REGION  = 28 bytes: 0 u32 kind: 0 unchanged, 1 changed in A, 2 changed in B, 3 the same change in both, 4 conflict
+ *                       4 u32 start and u32 end in the base    12 the same in A    20 the same in B: places of lines
+ *                       from 0, the end not included
  */
 
 /*

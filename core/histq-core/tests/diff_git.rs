@@ -360,6 +360,39 @@ fn a_partial_clone_says_what_it_lacks() {
     assert_eq!(error, DiffError::Git(GitError::Cancelled));
 }
 
+/// The index and a tree of a downloaded repository can name a commit as a file. Git would check its signature with the
+/// repository's own program when it prints one.
+#[test]
+#[cfg(unix)]
+fn a_commit_in_place_of_a_file_runs_nothing() {
+    let folder = TempFolder::new("signed");
+    let repo = &new_repository(&folder, "repo");
+    fs::write(repo.join("file"), "text\n").unwrap();
+    commit(repo, "Add");
+    let (program, ran) = (folder.0.join("gpg"), folder.0.join("ran"));
+    script::write(&program, &format!("echo x > '{}'", ran.display()));
+    run(repo, &["config", "gpg.program", program.to_str().unwrap()]);
+    run(repo, &["config", "format.pretty", "format:%G?"]);
+    let tree = run(repo, &["rev-parse", "HEAD^{tree}"]);
+    let who = "A <a@histq.invalid> 1700000000 +0000";
+    let signature = "gpgsig -----BEGIN PGP SIGNATURE-----\n \n =x\n -----END PGP SIGNATURE-----";
+    let signed = format!("tree {tree}\nauthor {who}\ncommitter {who}\n{signature}\n\nSigned\n");
+    let args = ["hash-object", "-t", "commit", "-w", "--stdin"];
+    let signed = &run_with(repo, &args, signed.as_bytes());
+    let entries = format!("100644 {signed} 2\tfile\n100644 {signed} 0\tother\n");
+    run(repo, &["update-index", "--force-remove", "file"]);
+    run_with(repo, &["update-index", "--index-info"], entries.as_bytes());
+
+    run(repo, &["show", signed]);
+    assert!(ran.exists(), "git does not run it any more");
+    fs::remove_file(&ran).unwrap();
+    for (revision, path) in [(":2", "file"), ("", "other")] {
+        let read = read_file(&mut || git(repo), revision, path, &CancelToken::new());
+        assert!(read.is_err(), "{read:?}");
+    }
+    assert!(!ran.exists());
+}
+
 #[test]
 fn a_preview_says_whether_a_patch_applies() {
     let folder = TempFolder::new("preview");
@@ -786,9 +819,7 @@ fn each_command_is_as_it_was() {
     check(&[&format!("{names}|{clean}|--end-of-options|-a|--|")]);
     for (revision, object) in [("", ":0:2:a"), (":2", ":2:2:a"), ("-x", "-x:2:a")] {
         read_file(gits, revision, "2:a", never).unwrap();
-        check(&[&format!(
-            "show|--no-ext-diff|--no-textconv|--end-of-options|{object}|"
-        )]);
+        check(&[&format!("cat-file|blob|--end-of-options|{object}|")]);
     }
 
     for (action, options) in [

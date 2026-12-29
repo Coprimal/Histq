@@ -232,7 +232,7 @@ struct GitInvocationTests {
         }
     }
 
-    @Test("a repo's gpg.program does not run for a signed stash commit with log.showSignature set")
+    @Test("a repo's gpg.program does not run for a signed stash commit with log.showSignature and format.pretty set")
     func signatureProgramDoesNotRun() async throws {
         let show: Command = { ["show", "--no-ext-diff", "--no-textconv", $0.revs[0]] }
         try await expectReadsRunNothing(
@@ -240,6 +240,7 @@ struct GitInvocationTests {
         ) { sandbox in
             let repo = try await sandbox.makeRepo("repo")
             try await sandbox.git(["config", "log.showSignature", "true"], in: repo)
+            try await sandbox.git(["config", "format.pretty", "format:%G?"], in: repo)
             try await sandbox.git(["config", "gpg.program", sandbox.evil.path], in: repo)
             let tree = try await sandbox.git(["rev-parse", "HEAD^{tree}"], in: repo)
             let parent = try await sandbox.git(["rev-parse", "HEAD"], in: repo)

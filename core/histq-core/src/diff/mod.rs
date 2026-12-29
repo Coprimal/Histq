@@ -102,7 +102,7 @@ const FORMAT: [&str; 7] = [
 const NO_DIRTY_SUBMODULES: &str = "--ignore-submodules=dirty";
 
 /// A git with `args` behind those it has. The codes are never the host's: a failure would look like an empty diff.
-fn command(
+pub(crate) fn command(
     new_git: &mut dyn FnMut() -> GitCommand,
     args: &[impl AsRef<str>],
     allowed_exit_codes: &[i32],

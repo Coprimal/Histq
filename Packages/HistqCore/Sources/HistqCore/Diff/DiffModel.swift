@@ -292,11 +292,16 @@ public enum DiffReader {
     ) async throws -> CoreMessage {
         do {
             return try await runner.runOp(name, fields, cwd: cwd, env: env)
-        } catch let failure as CoreFailure where failure.kind == "missing_objects" {
-            throw DiffReadError.missingObjects(stderrTail: failure.fields(Missing.self)?.stderr_tail ?? "")
-        } catch {
-            throw GitError.from(error)
+        } catch let failure as CoreFailure {
+            throw error(failure)
         }
+    }
+
+    /// What the readers throw for an error of the core.
+    static func error(_ failure: CoreFailure) -> any Error {
+        failure.kind == "missing_objects"
+            ? DiffReadError.missingObjects(stderrTail: failure.fields(Missing.self)?.stderr_tail ?? "")
+            : GitError.from(failure)
     }
 
     /// Parses `git diff`/`git diff-tree -p`/`--cc` output.

@@ -200,6 +200,7 @@ fn a_read_runs_nothing() {
             "commit.gpgSign=true",
             "core.fsmonitor=false",
             "log.showSignature=false",
+            "format.pretty=medium",
             "diff.submodule=short",
             "diff.autoRefreshIndex=false",
             "core.hooksPath=/dev/null",

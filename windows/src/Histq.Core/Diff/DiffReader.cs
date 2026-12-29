@@ -169,11 +169,11 @@ public static class DiffReader
     private static Task<T> RunAsync<T>(
         string name, Func<GitRunner.GitRequest, object> request, Func<CoreView, T> unpack, GitRunner runner, string cwd,
         IReadOnlyDictionary<string, string> env, CancellationToken ct) =>
-        CoreReads.RunAsync(
-            name, request, unpack, runner, cwd, env, ct,
-            mapError: static error => error.Kind == "missing_objects"
-                ? DiffReadError.MissingObjects(error.Fields<MissingFields>().StderrTail)
-                : null);
+        CoreReads.RunAsync(name, request, unpack, runner, cwd, env, ct, mapError: MapError);
+
+    /// <summary>What the readers throw for an error of the core; null for one of git.</summary>
+    internal static Exception? MapError(CoreException error) =>
+        error.Kind == "missing_objects" ? DiffReadError.MissingObjects(error.Fields<MissingFields>().StderrTail) : null;
 
     private sealed record MissingFields(string StderrTail);
 

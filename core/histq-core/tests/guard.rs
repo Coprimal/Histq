@@ -1111,7 +1111,7 @@ const READS: [&str; 34] = [
     "worktree list --porcelain -z",
     "--literal-pathspecs blame --porcelain --no-textconv --no-color-lines --no-color-by-age -L1,9 HEAD -- a",
     "cat-file --batch-check=%(objecttype)",
-    "--literal-pathspecs cat-file blob HEAD:a",
+    "cat-file blob --end-of-options HEAD:a",
     "--literal-pathspecs ls-tree -r -z --full-name --end-of-options HEAD -- a",
     "ls-files -s -z --full-name -- a",
     "ls-files -u -z",

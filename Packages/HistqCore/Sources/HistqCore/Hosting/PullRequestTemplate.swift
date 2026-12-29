@@ -47,9 +47,9 @@ public enum PullRequestTemplate {
             cwd: cwd, env: env, timeout: .seconds(30))
         else { return nil }
         for oid in candidates(in: listing.stdout, ignore: ignore, kind: kind, defaultOnly: defaultOnly) {
+            // Not `git show`: a tree can name a commit as a file, which `show` prints as the repo's config says.
             guard let blob = try? await runner.run(
-                ["show", "--no-ext-diff", "--no-textconv", "--end-of-options", oid], cwd: cwd, env: env,
-                timeout: .seconds(30))
+                ["cat-file", "blob", "--end-of-options", oid], cwd: cwd, env: env, timeout: .seconds(30))
             else { continue }
             return text(of: blob.stdout)
         }
