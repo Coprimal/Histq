@@ -14,6 +14,7 @@ pub mod log_store;
 pub mod login_shell;
 pub mod process;
 pub mod read;
+pub mod repo_paths;
 pub mod shortcuts;
 pub mod ssh_key;
 pub mod state;

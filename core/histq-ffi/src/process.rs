@@ -8,6 +8,7 @@ use std::sync::{Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
+use histq_core::git_env::guard::Guard;
 use histq_core::hostkey::{self, HostKeyError};
 use histq_core::process::{
     FailureClass, GitCommand, GitError, GitOutput, Lane, Line, LineSplitter, NoTurn, Source,
@@ -32,6 +33,7 @@ pub(crate) struct Git {
     stdin: Option<Span>,
     timeout_ms: Option<u64>,
     allowed_exit_codes: Option<Vec<i32>>,
+    guard: Option<u64>,
     #[serde(default)]
     report_start: bool,
     #[serde(default)]
@@ -108,6 +110,9 @@ impl From<GitError> for Error {
             GitError::Cancelled => Self::cancelled(),
             GitError::Timeout => Self::new("timeout"),
             GitError::LaunchFailed(message) => Self::new("launch_failed").with("message", message),
+            GitError::RefusedPlace { file, place } => Self::new("refused_place")
+                .with("file", file)
+                .with("place", place),
             GitError::HostFailed(cause) => Self::new("host_failed").with("cause", cause),
             GitError::TooMuchOutput { limit, exit_code } => Self::new("stdout_too_large")
                 .with("limit", limit)
@@ -194,6 +199,11 @@ impl Git {
             Some(span) => Some(request.span(span)?.to_vec()),
             None => None,
         };
+        // Never without the check that was asked for.
+        let guard = match self.guard {
+            Some(guard) => Some(from_handle::<Guard>(guard).ok_or_else(no_handle)?),
+            None => None,
+        };
         let (sender, finished) = channel();
         let mut new_git = || {
             let mut command = GitCommand::new(&options.program, &options.cwd, options.stop_mode);
@@ -205,6 +215,7 @@ impl Git {
                 command.allowed_exit_codes.clone_from(allowed);
             }
             command.max_stdout_bytes = self.max_stdout_bytes;
+            command.guard.clone_from(&guard);
             if self.report_start {
                 let host = op.host().clone();
                 command.on_started = Some(Box::new(move |pid| {

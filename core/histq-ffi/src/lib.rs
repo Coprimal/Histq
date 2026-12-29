@@ -10,6 +10,7 @@ mod git_env;
 mod log;
 mod log_queries;
 mod model;
+mod paths;
 mod process;
 mod read;
 mod search;
@@ -232,10 +233,13 @@ fn guard<T>(body: impl FnOnce() -> T) -> Result<T, Error> {
                     .map(|at| *at = place.unwrap_or_default())
                     .is_some()
             });
-            // The threads of a log read and of several gits at once, which a guarded call waits for.
+            // The threads of a log read, of several gits at once and of the check before a git, which a guarded call
+            // waits for.
             let is_waited_for = matches!(
                 thread::current().name(),
-                Some("histq-log-git" | "histq-log-input" | "histq-git-together")
+                Some(
+                    "histq-log-git" | "histq-log-input" | "histq-git-together" | "histq-git-guard"
+                )
             );
             if !is_guarded && !is_waited_for {
                 default(info);
@@ -511,6 +515,8 @@ enum StartRequest<'a> {
     SubmodulesCommits(read::SubmoduleCommits),
     #[serde(rename = "search.add_log")]
     SearchAddLog(search::AddLog),
+    #[serde(rename = "paths.first_link_in")]
+    PathsFirstLinkIn(paths::FirstLinkIn),
     #[serde(rename = "git_env.read")]
     GitEnvRead(git_env::List),
     #[serde(rename = "git_env.credential_helpers")]
@@ -570,6 +576,7 @@ pub fn run_op(op: &Op, request: Message) -> Result<Message, Error> {
         StartRequest::SubmodulesChange(change) => change.run(op, &request),
         StartRequest::SubmodulesCommits(commits) => commits.run(op, &request),
         StartRequest::SearchAddLog(add) => add.run(op.cancel()),
+        StartRequest::PathsFirstLinkIn(first) => first.run(op),
         StartRequest::GitEnvRead(list) => list.drivers(op, &request),
         StartRequest::GitEnvCredentialHelpers(list) => list.credential_helpers(op, &request),
         StartRequest::GitEnvRemotes(list) => list.remotes(op, &request),
@@ -636,6 +643,16 @@ enum CallRequest<'a> {
     BlameParse {},
     #[serde(rename = "submodules.is_checkout", borrow)]
     SubmodulesIsCheckout(read::IsCheckout<'a>),
+    #[serde(rename = "paths.kind", borrow)]
+    PathsKind(paths::KindOf<'a>),
+    #[serde(rename = "paths.safe", borrow)]
+    PathsSafe(paths::IsSafe<'a>),
+    #[serde(rename = "paths.below_link", borrow)]
+    PathsBelowLink(paths::BelowLink<'a>),
+    #[serde(rename = "paths.checked_folders", borrow)]
+    PathsCheckedFolders(paths::CheckedFolders<'a>),
+    #[serde(rename = "paths.reparse")]
+    PathsReparse {},
     #[serde(rename = "search.new")]
     SearchNew(search::NewSearch),
     #[serde(rename = "search.add")]
@@ -732,6 +749,12 @@ enum CallRequest<'a> {
     WorkspaceRebase(state::Rebase),
     #[serde(rename = "read_env.cache")]
     ReadEnvCache {},
+    #[serde(rename = "guard.new")]
+    GuardNew(git_env::NewGuard),
+    #[serde(rename = "guard.watch")]
+    GuardWatch(git_env::WatchGuard),
+    #[serde(rename = "guard.changed", borrow)]
+    GuardChanged(git_env::GuardChanges<'a>),
     #[serde(rename = "git_env.base")]
     GitEnvBase(histq_core::git_env::Base),
     #[serde(rename = "git_env.build", borrow)]
@@ -782,6 +805,11 @@ fn run_call_on(json: &[u8], bytes: &[u8]) -> Result<Message, Error> {
         CallRequest::CommitStatsParse {} => read::pack_commit_stats(bytes),
         CallRequest::BlameParse {} => read::pack_blame(bytes),
         CallRequest::SubmodulesIsCheckout(request) => Ok(request.run()),
+        CallRequest::PathsKind(request) => Ok(request.run()),
+        CallRequest::PathsSafe(request) => Ok(request.run()),
+        CallRequest::PathsBelowLink(request) => Ok(request.run()),
+        CallRequest::PathsCheckedFolders(request) => request.run(),
+        CallRequest::PathsReparse {} => Ok(paths::reparse(bytes)),
         CallRequest::SearchNew(request) => Ok(request.run()),
         CallRequest::SearchAdd { handle } => search::add(handle, bytes),
         CallRequest::SearchAddLog(request) => request.run(&CancelToken::new()),
@@ -831,6 +859,9 @@ fn run_call_on(json: &[u8], bytes: &[u8]) -> Result<Message, Error> {
         CallRequest::WorkspaceBuild(request) => Ok(request.run()),
         CallRequest::WorkspaceRebase(request) => Ok(request.run()),
         CallRequest::ReadEnvCache {} => Ok(git_env::new_driver_cache()),
+        CallRequest::GuardNew(request) => Ok(request.run()),
+        CallRequest::GuardWatch(request) => request.run(),
+        CallRequest::GuardChanged(request) => request.run(),
         CallRequest::GitEnvBase(request) => Ok(git_env::base(request)),
         CallRequest::GitEnvBuild(request) => request.run(),
         CallRequest::GitEnvTerminal(request) => Ok(request.run()),

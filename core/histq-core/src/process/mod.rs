@@ -27,6 +27,7 @@ use std::thread::{self, JoinHandle, Scope, ScopedJoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::base::redact;
+use crate::git_env::guard::Guard;
 
 #[cfg(unix)]
 #[path = "unix.rs"]
@@ -145,6 +146,13 @@ pub enum GitError {
     Timeout,
     /// The executable could not be started.
     LaunchFailed(String),
+    /// The repository of the folder names a place that git must not open, so no git was started (`git_env::guard`).
+    RefusedPlace {
+        /// What names it: a file or a link, a variable of the environment, or `arguments`.
+        file: String,
+        /// As it is written there. `None` when it cannot be told, or the file cannot be read for certain.
+        place: Option<String>,
+    },
     /// The `on_started` hook failed, so the command was killed.
     HostFailed(String),
     /// Git wrote more than `max_stdout_bytes`, the limit here, so it was stopped.
@@ -216,11 +224,13 @@ pub struct GitCommand {
     /// Git is stopped once it wrote more than this to stdout, and the command fails.
     pub max_stdout_bytes: Option<usize>,
     pub stop_mode: StopMode,
+    /// Checks the repository of `cwd` and those nested in it, right before git starts.
+    pub guard: Option<Arc<Guard>>,
     /// Called on the running thread once git has started, before its stdin is written and its output read. The pid
     /// stays git's until the hook returns, also when git has already exited.
     pub on_started: Option<StartedHook>,
     /// Called once on the running thread when git was started and has ended, however that came: before the command
-    /// returns, also after a cancel, a timeout or a failure. Not for a command that fails to launch.
+    /// returns, also after a cancel, a timeout or a failure. Not for one that fails to launch or that `guard` refuses.
     pub on_finished: Option<FinishedHook>,
     /// Stderr goes to the null device. Unlike a pipe that nobody reads any more, that never ends a process that writes
     /// to it later.
@@ -239,6 +249,7 @@ impl GitCommand {
             allowed_exit_codes: vec![0],
             max_stdout_bytes: None,
             stop_mode,
+            guard: None,
             on_started: None,
             on_finished: None,
             discards_stderr: false,
@@ -269,6 +280,9 @@ impl GitCommand {
     ) -> Result<GitOutput, GitError> {
         if cancel.is_cancelled() {
             return Err(GitError::Cancelled);
+        }
+        if let Some(guard) = &self.guard {
+            guard.check(&self.cwd, &self.args, &self.env, cancel)?;
         }
         let launched = Instant::now();
         let launch_failed = |error: io::Error| GitError::LaunchFailed(error.to_string());
@@ -450,7 +464,7 @@ struct TokenState {
 }
 
 /// What a token can reach while it runs. The token calls it without its lock.
-trait Cancel: Send + Sync {
+pub(crate) trait Cancel: Send + Sync {
     /// Must not wait, and may come more than once.
     fn cancel(self: Arc<Self>);
 }
@@ -487,7 +501,7 @@ impl CancelToken {
     }
 
     /// A cancel that came earlier, while git was starting, takes effect here.
-    fn attach(&self, running: Arc<dyn Cancel>) {
+    pub(crate) fn attach(&self, running: Arc<dyn Cancel>) {
         let cancelled = {
             let mut state = lock(&self.0);
             state.running.push(running.clone());
@@ -499,7 +513,7 @@ impl CancelToken {
     }
 
     /// Takes back one `attach` of `ended`; what else runs stays.
-    fn detach<T: Cancel>(&self, ended: &Arc<T>) {
+    pub(crate) fn detach<T: Cancel>(&self, ended: &Arc<T>) {
         let running = &mut lock(&self.0).running;
         let is_ended =
             |child: &Arc<dyn Cancel>| ptr::addr_eq(Arc::as_ptr(child), Arc::as_ptr(ended));
@@ -574,7 +588,7 @@ impl Drop for CancelOnDrop<'_> {
 }
 
 /// No lock here guards anything a panic can leave half done.
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 

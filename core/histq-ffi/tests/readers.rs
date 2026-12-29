@@ -474,6 +474,97 @@ fn the_submodule_messages_keep_their_shape() {
     assert_eq!(call_core(&request, b"").1, r#"{"is_checkout":true}"#);
 }
 
+/// The messages alone: what they find is tested in the core.
+#[test]
+fn the_guards_of_paths_answer_as_the_header_says() {
+    let folder = TempFolder::new("paths");
+    fs::create_dir_all(folder.0.join("src")).unwrap();
+    let cwd = folder.0.to_str().unwrap();
+    let rules = if cfg!(windows) { "windows" } else { "posix" };
+    let call = |request: Value, bytes: &[u8]| {
+        let (status, json, _) = call_core(&request, bytes);
+        (status, serde_json::from_str::<Value>(&json).unwrap())
+    };
+    let link = [
+        &[0x0C, 0, 0, 0xA0, 14, 0, 0, 0][..],
+        &[0, 0, 2, 0, 0, 0, 0, 0, 1, 0, 0, 0, b'a', 0],
+    ];
+    let new_file = folder.0.join("src").join("n").join("x");
+    let folders = |path: &str| {
+        json!({"paths.checked_folders": {
+            "cwd": cwd, "path": path, "create": false, "rules": rules,
+        }})
+    };
+    for (request, bytes, status, reply) in [
+        (
+            json!({"paths.kind": {"path": cwd}}),
+            vec![],
+            0,
+            json!({"kind": "folder"}),
+        ),
+        (
+            json!({"paths.kind": {"path": "src"}}),
+            vec![],
+            0,
+            json!({"kind": "other"}),
+        ),
+        (
+            json!({"paths.safe": {"path": "a/../b", "rules": rules}}),
+            vec![],
+            0,
+            json!({"safe": false}),
+        ),
+        (
+            json!({"paths.below_link": {
+                "cwd": cwd, "paths": ["../a", "src/a"], "leaf": true, "rules": rules,
+            }}),
+            vec![],
+            0,
+            json!({"below_link": [true, false]}),
+        ),
+        (folders("src/n/x"), vec![], 0, json!({"path": new_file})),
+        (
+            folders("../x"),
+            vec![],
+            1,
+            json!({"kind": "unsafe_path", "fields": {}}),
+        ),
+        (
+            json!({"paths.reparse": {}}),
+            link.concat(),
+            0,
+            json!({"kind": "link", "target": "a"}),
+        ),
+        (
+            json!({"paths.reparse": {}}),
+            vec![0x1A, 0, 0, 0x90, 0, 0, 0, 0],
+            0,
+            json!({"kind": "plain"}),
+        ),
+        (
+            json!({"paths.reparse": {}}),
+            vec![],
+            0,
+            json!({"kind": "refused"}),
+        ),
+    ] {
+        assert_eq!(call(request.clone(), &bytes), (status, reply), "{request}");
+    }
+
+    let first = json!({"paths.first_link_in": {"folder": cwd, "allow_true_symlinks": false}});
+    assert_eq!(run(&first).end(), (1, r#"{"link":null}"#.into()));
+    #[cfg(unix)]
+    {
+        let link = folder.0.join("src/link");
+        std::os::unix::fs::symlink("..", &link).unwrap();
+        let kind = json!({"kind": "link", "is_windows_symlink": false, "is_folder": true});
+        let request = json!({"paths.kind": {"path": link}});
+        assert_eq!(call(request, b""), (0, kind));
+        let found = json!({"link": link}).to_string();
+        assert_eq!(run(&first).end(), (1, found));
+    }
+}
+
 fn commit_empty(repo: &Path, message: &str) -> String {
     git(repo, &["commit", "-q", "--allow-empty", "-m", message]);
     git(repo, &["rev-parse", "HEAD"])

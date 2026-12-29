@@ -13,6 +13,8 @@
 use std::io::{self, ErrorKind};
 use std::time::SystemTime;
 
+use serde::Serialize;
+
 use crate::base::paths::{self, PathRules, is_unc_or_device, is_windows_name};
 
 /// As `realpath`: more are a loop.
@@ -129,15 +131,47 @@ pub fn real_path(path: &str) -> Option<String> {
 
 /// What stands at `path` itself, on any volume. `None` for a link, a device and what cannot be read.
 pub(crate) fn kind_at(path: &str) -> Option<Kind> {
-    match system::entry_at(path) {
-        Entry::Missing => Some(Kind::Missing),
-        Entry::Plain => {
-            let found = std::fs::symlink_metadata(path).ok()?;
-            let kind = found.is_dir().then_some(Kind::Folder);
-            kind.or(found.is_file().then_some(Kind::File))
-        }
-        Entry::Link(_) | Entry::InDoubt => None,
+    match system::entry_kind(path) {
+        EntryKind::Missing => Some(Kind::Missing),
+        EntryKind::File => Some(Kind::File),
+        EntryKind::Folder => Some(Kind::Folder),
+        EntryKind::Link { .. } | EntryKind::Other => None,
     }
+}
+
+/// `kind_at` for a guard, which has to tell a link from what cannot be read.
+pub(crate) fn entry_kind(path: &str) -> EntryKind {
+    let mut kind = system::entry_kind(path);
+    if cfg!(unix)
+        && let EntryKind::Link { is_folder, .. } = &mut kind
+    {
+        // In doubt it stays one.
+        *is_folder = std::fs::metadata(path)
+            .map_or_else(|error| !is_missing(&error), |target| target.is_dir());
+    }
+    kind
+}
+
+/// Whether `root` is a drive with a letter that the user connected to a server. Asks no server.
+pub(crate) fn is_remote_drive(root: &str) -> bool {
+    system::is_remote_drive(root)
+}
+
+/// The letters of those drives, each with the share behind it, or the folder in one. One whose share Windows does not
+/// tell is left out. Asks no server.
+pub(crate) fn connected_shares() -> Vec<(char, String)> {
+    system::connected_shares()
+}
+
+/// The names in `folder`, each with whether a link may stand there: the listing says it, so no entry is looked at.
+/// `None` when the folder cannot be read or a name is no text.
+pub(crate) fn entries(folder: &str) -> Option<Vec<(String, bool)>> {
+    let entries = std::fs::read_dir(folder).ok()?.map(|entry| {
+        let entry = entry.ok()?;
+        let may_be_link = system::may_be_link(&entry)?;
+        Some((entry.file_name().into_string().ok()?, may_be_link))
+    });
+    entries.collect()
 }
 
 pub fn is_null_device(path: &str, rules: PathRules) -> bool {
@@ -165,6 +199,30 @@ pub enum Entry {
     /// Something that cannot be read, or that may lead anywhere.
     InDoubt,
 }
+
+/// What stands at a path itself, without a word on where a link leads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum EntryKind {
+    Missing,
+    File,
+    Folder,
+    /// Also one that leads nowhere, or whose target cannot be read. On Windows every reparse point but those that name
+    /// no other place.
+    Link {
+        /// Only on Windows: a true symlink and no junction. Git removes such a link itself, but takes any other for a
+        /// plain folder and goes in.
+        is_windows_symlink: bool,
+        /// Whether it is that of a folder. On Windows the link says so, elsewhere its target does.
+        is_folder: bool,
+    },
+    /// A device, a socket or something that cannot be read.
+    Other,
+}
+
+/// The tags of the reparse points that are links.
+const SYMLINK: u32 = 0xA000_000C;
+const JUNCTION: u32 = 0xA000_0003;
 
 /// `path` without links, and whether nothing is there. `None` for a loop of links, a link that cannot be read, a link
 /// or a missing file on a volume that is not local, and on Windows for every path that leaves the local drives: that is
@@ -298,9 +356,9 @@ pub fn reparse_target(data: &[u8]) -> Entry {
 }
 
 fn read_reparse_point(data: &[u8]) -> Option<Entry> {
-    const SYMLINK: u32 = 0xA000_000C;
-    const JUNCTION: u32 = 0xA000_0003;
-    let tag = u32::from_le_bytes(*data.first_chunk()?);
+    // The tag, the length of the rest and two bytes without a meaning.
+    let header: &[u8; 8] = data.first_chunk()?;
+    let tag = u32::from_le_bytes(*header.first_chunk()?);
     // The path itself is opened: a file of a cloud drive, a deduplicated one and a compressed one.
     if tag & 0xFFFF_0FFF == 0x9000_001A || matches!(tag, 0x8000_0013 | 0x8000_0017) {
         return Some(Entry::Plain);
@@ -347,7 +405,7 @@ mod system {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use super::{Entry, Kind, Signature, is_missing};
+    use super::{Entry, EntryKind, Kind, Signature, is_missing};
 
     /// In nanoseconds.
     pub fn time(time: SystemTime) -> Option<i64> {
@@ -363,6 +421,31 @@ mod system {
             Err(error) if is_missing(&error) => Entry::Missing,
             Err(_) => Entry::InDoubt,
         }
+    }
+
+    pub fn entry_kind(path: &str) -> EntryKind {
+        let found = match fs::symlink_metadata(path) {
+            Ok(found) => found,
+            Err(error) if is_missing(&error) => return EntryKind::Missing,
+            Err(_) => return EntryKind::Other,
+        };
+        if found.is_symlink() {
+            EntryKind::Link {
+                is_windows_symlink: false,
+                // Only its target says it, and this looks at no other place.
+                is_folder: true,
+            }
+        } else if found.is_dir() {
+            EntryKind::Folder
+        } else if found.is_file() {
+            EntryKind::File
+        } else {
+            EntryKind::Other
+        }
+    }
+
+    pub fn may_be_link(entry: &fs::DirEntry) -> Option<bool> {
+        Some(entry.file_type().ok()?.is_symlink())
     }
 
     pub fn link_changed(path: &str) -> Option<i64> {
@@ -408,6 +491,14 @@ mod system {
         LOCAL.contains(&(volume.f_type as libc::c_long))
     }
 
+    pub fn is_remote_drive(_root: &str) -> bool {
+        false
+    }
+
+    pub fn connected_shares() -> Vec<(char, String)> {
+        Vec::new()
+    }
+
     pub fn file_or_folder(path: String) -> Option<Signature> {
         let found = fs::symlink_metadata(&path).ok()?;
         let mut signature = Signature::new(path, Kind::Folder);
@@ -451,6 +542,7 @@ mod system {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, FILETIME};
+    use windows_sys::Win32::NetworkManagement::WNet::WNetGetConnectionW;
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_DIRECTORY,
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
@@ -459,7 +551,7 @@ mod system {
     };
     use windows_sys::Win32::System::IO::DeviceIoControl;
 
-    use super::{Entry, Kind, Signature, reparse_target};
+    use super::{Entry, EntryKind, Kind, SYMLINK, Signature, reparse_target};
 
     const FSCTL_GET_REPARSE_POINT: u32 = 0x0009_00A8;
     const MAX_REPARSE_DATA: usize = 16 * 1024;
@@ -476,12 +568,37 @@ mod system {
         const FIXED: u32 = 3;
         const CD: u32 = 5;
         const RAM: u32 = 6;
+        matches!(drive_type(root), REMOVABLE | FIXED | CD | RAM)
+    }
+
+    fn drive_type(root: &str) -> u32 {
         let root: Vec<_> = root.encode_utf16().chain([0]).collect();
         // SAFETY: the text ends with a NUL.
-        matches!(
-            unsafe { GetDriveTypeW(root.as_ptr()) },
-            REMOVABLE | FIXED | CD | RAM
-        )
+        unsafe { GetDriveTypeW(root.as_ptr()) }
+    }
+
+    pub fn is_remote_drive(root: &str) -> bool {
+        const REMOTE: u32 = 4;
+        matches!(root.as_bytes(), [_, b':', b'\\']) && drive_type(root) == REMOTE
+    }
+
+    pub fn connected_shares() -> Vec<(char, String)> {
+        let drives = ('A'..='Z').filter(|drive| is_remote_drive(&format!(r"{drive}:\")));
+        drives
+            .filter_map(|drive| Some((drive, connected_share(drive)?)))
+            .collect()
+    }
+
+    /// What Windows remembers of the connection. After any error, also for a longer name, there is none.
+    fn connected_share(drive: char) -> Option<String> {
+        let drive: Vec<_> = format!("{drive}:\0").encode_utf16().collect();
+        let mut share = [0; 1024];
+        let mut length = share.len() as u32;
+        // SAFETY: the name ends with a NUL, and `share` has room for `length` units.
+        let error =
+            unsafe { WNetGetConnectionW(drive.as_ptr(), share.as_mut_ptr(), &raw mut length) };
+        let share = share.split(|unit| *unit == 0).next()?;
+        (error == 0).then(|| String::from_utf16(share).ok())?
     }
 
     pub fn entry_at(path: &str) -> Entry {
@@ -490,14 +607,46 @@ mod system {
                 Entry::Plain
             }
             Ok(_) => reparse_data(path).map_or(Entry::InDoubt, |data| reparse_target(&data)),
-            Err(error) => {
-                let code = error.raw_os_error().unwrap_or_default() as u32;
-                match code {
-                    ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Entry::Missing,
-                    _ => Entry::InDoubt,
-                }
+            Err(error) if is_missing(&error) => Entry::Missing,
+            Err(_) => Entry::InDoubt,
+        }
+    }
+
+    pub fn entry_kind(path: &str) -> EntryKind {
+        let found = match fs::symlink_metadata(path) {
+            Ok(found) => found.file_attributes(),
+            Err(error) if is_missing(&error) => return EntryKind::Missing,
+            Err(_) => return EntryKind::Other,
+        };
+        let is_folder = found & FILE_ATTRIBUTE_DIRECTORY != 0;
+        if found & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            // Without its data nobody knows where it leads.
+            let data = reparse_data(path).unwrap_or_default();
+            if reparse_target(&data) != Entry::Plain {
+                return EntryKind::Link {
+                    is_windows_symlink: data.starts_with(&SYMLINK.to_le_bytes()),
+                    is_folder,
+                };
             }
         }
+        if is_folder {
+            EntryKind::Folder
+        } else if found & FILE_ATTRIBUTE_DEVICE != 0 {
+            EntryKind::Other
+        } else {
+            EntryKind::File
+        }
+    }
+
+    pub fn may_be_link(entry: &fs::DirEntry) -> Option<bool> {
+        let attributes = entry.metadata().ok()?.file_attributes();
+        Some(attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+    }
+
+    /// Not by the kind of the error, which is the same for a server that is not there.
+    fn is_missing(error: &io::Error) -> bool {
+        let code = error.raw_os_error().unwrap_or_default() as u32;
+        matches!(code, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND)
     }
 
     /// Opens the entry itself, never what it leads to, in a way that disturbs nobody.

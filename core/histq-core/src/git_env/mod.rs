@@ -34,6 +34,7 @@
 
 pub mod cache;
 pub mod gate;
+pub mod guard;
 pub mod hooks;
 pub mod listings;
 pub mod signature;
