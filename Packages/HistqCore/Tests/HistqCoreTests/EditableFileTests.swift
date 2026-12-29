@@ -73,5 +73,14 @@ struct EditableFileTests {
             try EditableFile.read(path: "gone/deeper/file.txt", cwd: root, limit: 1 << 20)
         }
         #expect(!FileManager.default.fileExists(atPath: root.appending(path: "gone").path))
+
+        // The disk of a Mac ignores case, so .GIT is git's own folder too.
+        try FileManager.default.createDirectory(at: root.appending(path: ".git"), withIntermediateDirectories: false)
+        try Self.bytes("x\n").write(to: root.appending(path: ".git/config"))
+        for path in [".git/config", ".GIT/config"] {
+            #expect(throws: EditableFile.Refusal.unsafePath) {
+                try EditableFile.read(path: path, cwd: root, limit: 1 << 20)
+            }
+        }
     }
 }
