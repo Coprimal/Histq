@@ -710,6 +710,14 @@ enum CallRequest<'a> {
     PathsSafe(paths::IsSafe<'a>),
     #[serde(rename = "paths.below_link", borrow)]
     PathsBelowLink(paths::BelowLink<'a>),
+    #[serde(rename = "editable.decode")]
+    EditableDecode {},
+    #[serde(rename = "editable.encode")]
+    EditableEncode(paths::Encode),
+    #[serde(rename = "editable.read", borrow)]
+    EditableRead(paths::ReadEditable<'a>),
+    #[serde(rename = "editable.write", borrow)]
+    EditableWrite(paths::WriteEditable<'a>),
     #[serde(rename = "paths.checked_folders", borrow)]
     PathsCheckedFolders(paths::CheckedFolders<'a>),
     #[serde(rename = "paths.reparse")]
@@ -879,6 +887,10 @@ fn run_call_on(json: &[u8], bytes: &[u8]) -> Result<Message, Error> {
         CallRequest::PathsSafe(request) => Ok(request.run()),
         CallRequest::PathsBelowLink(request) => Ok(request.run()),
         CallRequest::PathsCheckedFolders(request) => request.run(),
+        CallRequest::EditableDecode {} => Ok(paths::decode(bytes)),
+        CallRequest::EditableEncode(request) => request.run(bytes),
+        CallRequest::EditableRead(request) => request.run(),
+        CallRequest::EditableWrite(request) => request.run(bytes),
         CallRequest::PathsReparse {} => Ok(paths::reparse(bytes)),
         CallRequest::SearchNew(request) => Ok(request.run()),
         CallRequest::SearchAdd { handle } => search::add(handle, bytes),

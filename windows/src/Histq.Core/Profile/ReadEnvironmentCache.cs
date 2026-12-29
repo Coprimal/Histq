@@ -1,9 +1,6 @@
 // Remembers the filter and diff driver names `GitInvocation.ReadEnvironmentAsync` lists in a folder, so a repeated read
 // there runs no `git config` process. Those names are a security guard (a read must never run a filter or textconv the
 // repo configures), so every doubt is a miss. The core decides that: see histq_core.h ("read_env.drivers").
-using System.Runtime.InteropServices;
-using System.Runtime.Versioning;
-using Microsoft.Win32.SafeHandles;
 
 namespace Histq.Core;
 
@@ -50,24 +47,4 @@ public sealed class ReadEnvironmentCache
             return false;
         }
     }
-}
-
-/// <summary>What opens a file or folder for its attributes only (<see cref="EditableFile"/>).</summary>
-[SupportedOSPlatform("windows")]
-internal static class WindowsFileIdentity
-{
-    public const uint FileReadAttributes = 0x80;
-
-    /// <summary>FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE.</summary>
-    public const uint ShareAll = 0x7;
-
-    public const uint OpenExisting = 3;
-
-    /// <summary>FILE_FLAG_BACKUP_SEMANTICS: needed to open a folder.</summary>
-    public const uint BackupSemantics = 0x02000000;
-
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    public static extern SafeFileHandle CreateFileW(
-        string fileName, uint desiredAccess, uint shareMode, IntPtr securityAttributes, uint creationDisposition,
-        uint flagsAndAttributes, IntPtr templateFile);
 }

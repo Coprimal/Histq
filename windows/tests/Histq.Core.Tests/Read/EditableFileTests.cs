@@ -240,7 +240,7 @@ public sealed class EditableFileTests
                 Assert.Throws<EditableFileRefusal>(() => EditableFile.Write(root, "file.txt", "a\0b", text, null)).Kind);
             Assert.Equal(Bytes("mine\n"), File.ReadAllBytes(file));
             // Past the probe Read reopens it, so it saves.
-            var late = new string('a', EditableFile.BinaryProbe) + "\0";
+            var late = new string('a', 8000) + "\0";
             EditableFile.Write(root, "file.txt", late, text, baseBytes: null);
             Assert.Equal(Bytes(late), File.ReadAllBytes(file));
 

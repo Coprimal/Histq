@@ -71,7 +71,8 @@
  *   shortcuts, tab icons and co-authors at MODEL CALLS, those on workspace files at WORKSPACE FILES, those that build
  *   an "env" at THE GIT ENVIRONMENT, those on the log and its graph at THE LOG and THE GRAPH, those on other output of
  *   git at THE READERS, those on diffs at DIFFS AND PATCHES, the one on merges at MERGES, those that find commits at
- *   THE COMMIT SEARCH, and those on the paths of a worktree at PATH GUARDS.
+ *   THE COMMIT SEARCH, those on the paths of a worktree at PATH GUARDS, and those on a file in the editor at EDITABLE
+ *   FILES.
  *
  * An unknown key is an error, so a misspelled option cannot go unnoticed.
  *
@@ -79,8 +80,8 @@
  * "host_failed" {cause}, "refused_place" {file, place} (see THE GUARD),
  * "git_failed" {class, exit_code, signal, stderr_tail}, "stdout_too_large" {limit, exit_code},
  * "invalid_message" {line, column} or {field}, "too_large", "no_handle", "no_host", "panic" {at}, those of
- * WORKSPACE FILES, THE GIT ENVIRONMENT, THE LOG, DIFFS AND PATCHES, MERGES, PATH GUARDS, HOST KEYS, NEW SSH KEYS and
- * FINDING GIT, and any kind the host itself answers with.
+ * WORKSPACE FILES, THE GIT ENVIRONMENT, THE LOG, DIFFS AND PATCHES, MERGES, PATH GUARDS, EDITABLE FILES, HOST KEYS, NEW
+ * SSH KEYS and FINDING GIT, and any kind the host itself answers with.
  * The answer to "process_started" is different: "no_host" or the host's own kind is then the cause of a "host_failed".
  *
  *   CLASS = "host_key" | "index_lock" | "non_fast_forward" | "conflict" | "auth" | "other"
@@ -1240,6 +1241,54 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *       final: {"link":"/repo/libs/a/x"}, the first link of a folder in "folder" or below, or a folder that cannot be
  *       read; "folder" itself when it is no plain folder; null without one, also when "folder" is missing.
  *       "allow_true_symlinks": a true symlink of Windows is then none, but for "folder" itself.
+ */
+
+/*
+ * EDITABLE FILES: a file of the worktree in the editor. All for hc_call; the read and the write wait for the disk, so
+ * keep them away from the main thread. RANGE is here a byte field of the JSON. RULES as in THE GIT ENVIRONMENT; on
+ * Windows its own always count.
+ *
+ *   CODEC = "has_bom": false, "line_ending": "crlf" | "verbatim"
+ *           How a file becomes the text that is edited, and that text the file again. "has_bom": it starts with the
+ *           byte order mark of UTF-8, which the text does not have. "crlf": every line break of the file is CRLF, and
+ *           there is one; the text has LF. "verbatim": the text has the line breaks of the file.
+ *
+ *   {"editable.decode": {}}    bytes: a file
+ *       reply: {"text":RANGE,CODEC} and the text. "text" is null when the file is not UTF-8; then CODEC says nothing.
+ *   {"editable.encode": {CODEC}}    bytes: the edited text in UTF-8
+ *       reply: the bytes of the file. A byte order mark at the start of the text is dropped, and with "crlf" each LF
+ *       and each CRLF becomes one CRLF. So a text that nobody edited gives the same file again, but for one that
+ *       starts with two marks: it loses one.
+ *   {"editable.read": {"cwd": "/repo", "path": "src/a.c", "path_rules": RULES, "limit": 20971520}}
+ *       reply: {"data":RANGE,"text":RANGE,CODEC}. "data" are the bytes of the file, the base of the next write. The two
+ *       can overlap.
+ *       Follows no link below "cwd" and makes nothing. The file is opened once, and what counts is what was opened: on
+ *       Windows it must be where "path" says, also when a folder is swapped for a link meanwhile. Only where Windows
+ *       cannot tell the place of "cwd", as on some network and virtual drives, nothing is checked behind the open.
+ *   {"editable.write": {"cwd": "/repo", "path": "src/a.c", "path_rules": RULES, CODEC, "base": 120}}
+ *       bytes: the base, then the edited text in UTF-8. "base" is the length of the first, or null without one: then
+ *       whatever is there is overwritten. It must be there.
+ *       reply: the bytes written, the base of the next write
+ *       Writes a new file beside the old one and then puts it in its place, with its mode, or on Windows its attributes
+ *       and access rights. Everything is checked before that and again right before the end. On Windows both files must
+ *       be where "path" says, and it is an error when Windows cannot tell. After an error the new file is deleted, but
+ *       for "unreadable" 1176 and 1177 of Windows, which stopped halfway: then the old one is gone or has a name that
+ *       nobody knows, and the new one, .NAME.NUMBER.tmp, stays. Before that the new one is moved to "path"; when that
+ *       works it is no error, but the file then has the access rights of its folder.
+ *       In the short time between the last check and the end a folder can still be swapped, and a change by somebody
+ *       else is lost.
+ *
+ *   Errors:
+ *       "unsafe_path"    as in PATH GUARDS, or something else than a plain folder is on the way
+ *       "missing"        the file or a folder on the way; only for the read
+ *       "symlink"        the file is a link, on Windows also a junction
+ *       "not_regular"    a folder, a device, a pipe
+ *       "too_large" {size}    more than "limit" bytes, as far as they were seen
+ *       "binary"         a zero byte in the first 8000 bytes, of what would be written for the write
+ *       "not_utf8"       only for the read
+ *       "unreadable" {code}    any other error of the system, errno or GetLastError(); 0 without a number
+ *       "modified"       only for the write: the file is not the base any more
+ *       "deleted"        only for the write: the file or a folder on the way is gone
  */
 
 /*

@@ -4,6 +4,7 @@ pub mod authors;
 pub mod base;
 pub mod commit_search;
 pub mod diff;
+pub mod editable;
 pub mod fuzzy;
 pub mod git_env;
 pub mod graph;
