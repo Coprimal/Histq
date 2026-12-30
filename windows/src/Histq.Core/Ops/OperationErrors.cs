@@ -42,7 +42,8 @@ internal static class OperationErrors
             "pull_would_conflict" => GitOperationError.PullWouldConflict(fields.Branch ?? "", fields.Paths ?? []),
             "pull_needs_checkout" => GitOperationError.PullNeedsCheckout(fields.Branch ?? "", reason),
             "head_moved" => Refused(GitOperationErrorKind.HeadMoved, fields.Expected),
-            "git_dir_on_share" => Refused(GitOperationErrorKind.GitDirOnShare, path),
+            // Without its path, as the operations here throw it.
+            "git_dir_on_share" => Refused(GitOperationErrorKind.GitDirOnShare),
             "unreadable_path" => Refused(GitOperationErrorKind.UnreadablePath, path),
             "path_inside_link" => Refused(GitOperationErrorKind.PathInsideLink, path),
             // The one of EDITABLE FILES has no path.

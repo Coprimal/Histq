@@ -9,6 +9,11 @@ All notable changes to Histq are listed here. `scripts/publish-release.sh` uses 
 - Undo and redo of a discard also work when a file had become a folder, or a folder a file, and when a file was removed from the index but kept.
 - Redo refuses when the branch it goes to has moved since, instead of going to another commit.
 - A tab opened on a folder inside a repository now also knows of the conflicts outside that folder.
+- Stopping a checkout with stashed changes puts them back, or names the stash that holds them.
+- When a checkout with stashed changes stops halfway, for example because a large file cannot be downloaded, the changes stay in the stash, and the error names it. They were mixed into the half-done checkout.
+- Staging or unstaging a very large number of files at once no longer fails because the list is too long.
+- Commit messages and the author's name keep their letters when git's `i18n.commitEncoding` or `i18n.logOutputEncoding` is not UTF-8.
+- With git's `tag.gpgSign` on, creating a tag without a message shows git's error instead of opening an editor.
 
 ## [0.9.1] - 2026-12-29
 

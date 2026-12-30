@@ -42,7 +42,7 @@ public sealed class OperationErrorsTests
         ("pull_would_conflict", """{"branch":"b","paths":["a"]}""", GitOperationError.PullWouldConflict("b", ["a"])),
         ("pull_needs_checkout", """{"branch":"b","reason":"why"}""", GitOperationError.PullNeedsCheckout("b", "why")),
         ("head_moved", """{"expected":"abcd"}""", Refused(GitOperationErrorKind.HeadMoved, "abcd")),
-        ("git_dir_on_share", """{"path":"//s/g"}""", Refused(GitOperationErrorKind.GitDirOnShare, "//s/g")),
+        ("git_dir_on_share", """{"path":"//s/g"}""", Refused(GitOperationErrorKind.GitDirOnShare)),
         ("unreadable_path", """{"path":"a"}""", Refused(GitOperationErrorKind.UnreadablePath, "a")),
         ("path_inside_link", """{"path":"d/a"}""", Refused(GitOperationErrorKind.PathInsideLink, "d/a")),
         ("disk", """{"path":"/f","error":"full"}""", new IOException("/f could not be written or deleted: full.")),

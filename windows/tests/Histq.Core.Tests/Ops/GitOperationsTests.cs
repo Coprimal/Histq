@@ -540,6 +540,86 @@ public sealed class GitOperationsTests
         Assert.Equal(Encoding.UTF8.GetBytes(message + "\n"), body);
     }
 
+    // A commit is signed as the config says, or as the caller does: a program that is not there stands in for GPG, so one
+    // that asks for a signature fails. An amend keeps the message or takes another one.
+    [Fact]
+    public async Task CommitsAreSignedAndAmendedAsTheCallerSays()
+    {
+        using var fx = await Repo.CreateAsync();
+        await fx.GitAsync("config", "gpg.program", fx.PathOf("missing-gpg"));
+        await fx.GitAsync("config", "user.signingKey", "x");
+        await Assert.ThrowsAsync<GitError>(
+            () => fx.Ops.CommitAsync("Signed", GitOperations.CommitSigning.Sign, Token));
+        await fx.Ops.CommitAsync("Not signed", ct: Token);
+
+        // The environment of the tests turns signing off, over the repository's config.
+        var env = new Dictionary<string, string>(fx.Ops.Env, GitRunner.EnvironmentKeyComparer);
+        var key = env.Single(pair => pair.Value == "commit.gpgSign").Key;
+        env[key.Replace("_KEY_", "_VALUE_", StringComparison.Ordinal)] = "true";
+        var signing = new GitOperations(fx.Copy.Runner, fx.Folder, env);
+        await Assert.ThrowsAsync<GitError>(() => signing.AmendAsync(null, ct: Token));
+        await signing.AmendAsync(null, GitOperations.CommitSigning.NoSign, Token);
+        Assert.Equal("Not signed", await fx.GitAsync("log", "-1", "--format=%s"));
+        await signing.AmendAsync("Amended", GitOperations.CommitSigning.NoSign, Token);
+        Assert.Equal("Amended", await fx.GitAsync("log", "-1", "--format=%s"));
+    }
+
+    // All changes are staged and unstaged, and a branch that is not merged is only deleted when the caller insists.
+    [Fact]
+    public async Task StageAllUnstageAllAndDeleteBranch()
+    {
+        using var fx = await Repo.CreateAsync();
+        await fx.Ops.StageAllAsync(Token);
+        Assert.Empty(await fx.GitAsync("diff", "--name-only"));
+        Assert.Empty(await fx.GitAsync("ls-files", "--others", "--exclude-standard"));
+        await fx.Ops.UnstageAllAsync(Token);
+        Assert.Empty(await fx.GitAsync("diff", "--cached", "--name-only"));
+
+        await BranchAddingAsync(fx, "unmerged", "new.txt");
+        await Assert.ThrowsAsync<GitError>(() => fx.Ops.DeleteBranchAsync("unmerged", ct: Token));
+        await fx.Ops.DeleteBranchAsync("unmerged", force: true, Token);
+        Assert.False(await fx.ResolvesAsync("refs/heads/unmerged"));
+    }
+
+    // The name checks of the dialogs: they start no git, and throw the name they refuse.
+    [Fact]
+    public async Task NamesAreCheckedWithoutGit()
+    {
+        using var fx = await Repo.CreateAsync();
+        var started = 0;
+        var ops = new GitOperations(
+            new GitRunner(fx.Copy.Runner.Executable, _ => started++), fx.Folder, fx.Ops.Env);
+        await ops.ValidateBranchNameAsync("feature/caf\u00E9");
+        await ops.ValidateTagNameAsync("v1.0");
+        foreach (var name in new[] { "", "-x", "a..b", "a b", "x.lock", "a\nb" })
+        {
+            Assert.Equal(
+                new GitOperationError(GitOperationErrorKind.InvalidBranchName, name),
+                await Assert.ThrowsAsync<GitOperationError>(() => ops.ValidateBranchNameAsync(name)));
+            Assert.Equal(
+                new GitOperationError(GitOperationErrorKind.InvalidTagName, name),
+                await Assert.ThrowsAsync<GitOperationError>(() => ops.ValidateTagNameAsync(name)));
+        }
+
+        await Assert.ThrowsAsync<GitOperationError>(() => ops.ValidateBranchNameAsync("HEAD"));
+        Assert.Equal(0, started);
+    }
+
+    // JSON would turn half a character into U+FFFD, and so a path into that of another file: refused.
+    [Fact]
+    public async Task APathWithHalfACharacterIsRefused()
+    {
+        using var fx = await Repo.CreateAsync();
+        const string path = "a\uD800";
+        await File.WriteAllTextAsync(fx.PathOf("a\uFFFD"), "other\n", Token);
+        var refused = new GitOperationError(GitOperationErrorKind.PathInsideLink, path);
+        Assert.Equal(refused, await Assert.ThrowsAsync<GitOperationError>(() => fx.Ops.StageAsync([path], Token)));
+        Assert.Equal(refused, await Assert.ThrowsAsync<GitOperationError>(() => fx.Ops.UnstageAsync([path], Token)));
+        Assert.Equal(
+            refused, await Assert.ThrowsAsync<GitOperationError>(() => fx.Ops.CheckoutFilesAsync([path], "HEAD", Token)));
+        Assert.Empty(await fx.GitAsync("diff", "--cached", "--name-only", "--", "a\uFFFD"));
+    }
+
     // `stash push -u` is refused before git runs when an untracked junction lists a file outside the worktree (security:
     // the push would stash it and `clean` would delete it there), also from a subfolder the junction is not in; the
     // file, the junction and the stash list stay. Windows only: elsewhere git lists a folder symlink as one file and

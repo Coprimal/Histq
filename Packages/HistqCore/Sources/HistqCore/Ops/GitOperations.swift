@@ -2,7 +2,8 @@
 // pull, push, branches, remotes, worktrees, merge/rebase/cherry-pick/revert/reset, stashes, tags, continue/abort/skip,
 // clone and init. Each public operation (but `optimizeRepository`, which git locks itself) takes the runner's `mutate`
 // lane exactly once (compound operations run their steps inside that one lane; never call another public operation or
-// `PatchBuilder.apply` from inside it: a nested `mutate` deadlocks).
+// `PatchBuilder.apply` from inside it: a nested `mutate` deadlocks). The Rust core runs those that go through `change`
+// and `runOp`, with checks and an undo record of its own by the same rules.
 //
 // Safety: a user string never becomes an option. Paths go after `--` with `--literal-pathspecs` (no
 // pathspec magic), revisions after `--end-of-options`, messages through stdin or `--message=`, new
@@ -303,6 +304,15 @@ public struct GitOperations: Sendable {
     /// Per-commit signing on top of the profile's `commit.gpgSign` default.
     public enum CommitSigning: Sendable {
         case profileDefault, sign, noSign
+
+        /// The SIGNING of histq_core.h.
+        fileprivate var request: String {
+            switch self {
+            case .profileDefault: "default"
+            case .sign: "sign"
+            case .noSign: "no_sign"
+            }
+        }
     }
 
     /// The profile's account tokens and what the token gate needs to decide, command by command, which git gets.
@@ -364,119 +374,81 @@ public struct GitOperations: Sendable {
     // MARK: - Checkout
 
     /// Switches to the local branch `name`. `autostash`: the local changes are stashed first and put back on the
-    /// branch (see `restoreAutostash`); throws `GitError.autostashKept` when they stay in the stash.
+    /// branch; throws `GitError.autostashKept` when they stay in the stash, also after a cancel.
     public func checkout(branch name: String, autostash: Bool = false) async throws {
-        try await journaled(
-            .checkout, "Checkout \(name)", mode: .carry, before: autostash ? Self.saveAutostash : nil,
-            after: autostash ? Self.restoreAutostash : nil
-        ) { ops in
-            try await ops.exec(["checkout", "--end-of-options", name, "--"])
-        }
+        try await checkout(["branch": name], autostash: autostash)
     }
 
     /// Creates the local branch `localName` tracking `remoteBranch` (e.g. `origin/feature`) and switches to it.
     /// `autostash` as for `checkout(branch:autostash:)`.
     public func checkoutTracking(remoteBranch: String, as localName: String, autostash: Bool = false) async throws {
-        try await validateBranchName(localName)
-        try await journaled(
-            .checkout, "Checkout \(localName)", mode: .carry, refs: ["refs/heads/\(localName)"],
-            before: autostash ? Self.saveAutostash : nil,
-            after: autostash ? Self.restoreAutostash : nil
-        ) { ops in
-            try await ops.exec(["checkout", "--track", "-b", localName, "--end-of-options", remoteBranch, "--"])
-        }
+        try await checkout(["tracking": ["branch": remoteBranch, "name": localName]], autostash: autostash)
     }
 
     /// Detaches HEAD at `revision`.
     public func checkout(commit revision: String) async throws {
-        try await journaled(.checkout, "Checkout \(Self.shortRevision(revision))", mode: .carry) { ops in
-            try await ops.exec(["checkout", "--detach", "--end-of-options", revision, "--"])
-        }
+        try await checkout(["commit": revision], autostash: false)
     }
 
-    /// Replaces `paths` in the index and working tree with their content at `revision`.
+    /// `target`: the TARGET of histq_core.h.
+    private func checkout(_ target: some Encodable & Sendable, autostash: Bool) async throws {
+        try await change("ops.checkout", CheckoutFields(target: target, autostash: autostash ? "stash" : "carry"))
+    }
+
+    /// Replaces `paths` in the index and working tree with their content at `revision`. Not undoable.
     public func checkoutFiles(_ paths: [String], from revision: String) async throws {
-        try requirePaths(paths)
-        try await write(["--literal-pathspecs", "checkout", "--end-of-options", revision, "--"] + paths)
+        struct Fields: Encodable {
+            let paths: [String]
+            let revision: String
+        }
+        try await change("ops.checkout_files", Fields(paths: paths, revision: revision))
     }
 
     // MARK: - Commit
 
-    /// Commits the index with `message` (passed on stdin, kept as written).
+    /// Commits the index with `message`, kept as written.
     public func commit(message: String, signing: CommitSigning = .profileDefault) async throws {
-        try await journaled(.commit, "Commit \"\(Self.subject(message))\"", mode: .index, completesOperation: true) { ops in
-            try await ops.exec(["commit", "--file=-"] + Self.signingFlags(signing), stdin: Data(message.utf8))
-        }
+        try await change("ops.commit", ["signing": signing.request], message: message)
     }
 
     /// Amends HEAD with the index; `message` nil keeps the current message.
     public func amend(message: String?, signing: CommitSigning = .profileDefault) async throws {
-        let flags = ["commit", "--amend"] + Self.signingFlags(signing)
-        try await journaled(.amend, "Amend last commit", mode: .index) { ops in
-            if let message {
-                try await ops.exec(flags + ["--file=-"], stdin: Data(message.utf8))
-            } else {
-                try await ops.exec(flags + ["--no-edit"])
-            }
+        struct Fields: Encodable {
+            let has_message: Bool
+            let signing: String
         }
+        try await change(
+            "ops.amend", Fields(has_message: message != nil, signing: signing.request), message: message)
     }
 
     /// Replaces the message of `commit`, which must still be HEAD (else git refuses), keeping its tree, parents and
     /// author. Only the message changes: the index and working tree are left as they are. Git hooks do not run.
-    /// `commit-tree` ignores `commit.gpgSign`, so with `.profileDefault` it is read here (the profile's config
-    /// included) and the new commit is signed when it is true.
     public func editHeadMessage(_ commit: String, message: String, signing: CommitSigning = .profileDefault) async throws {
-        guard Self.isObjectID(commit) else { throw GitOperationError.invalidObjectID(commit) }
-        guard !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw GitOperationError.unsupported("an empty commit message")
-        }
-        let text = message.hasSuffix("\n") ? message : message + "\n"
-        try await journaled(.amend, "Edit message of \"\(Self.subject(message))\"", mode: .index) { ops in
-            let info = try await ops.exec(
-                ["log", "-1", "--no-show-signature", "--format=%P%x00%an%x00%ae%x00%ad", "--date=raw",
-                 "--end-of-options", commit, "--"]
-            ).text.trimmingCharacters(in: .newlines)
-            let fields = info.split(separator: "\0", omittingEmptySubsequences: false).map(String.init)
-            guard fields.count == 4 else { throw GitOperationError.invalidObjectID(commit) }
-            let parents = fields[0].split(separator: " ").flatMap { ["-p", String($0)] }
-            let author = ["GIT_AUTHOR_NAME": fields[1], "GIT_AUTHOR_EMAIL": fields[2], "GIT_AUTHOR_DATE": "@" + fields[3]]
-            let new = try await ops.exec(
-                ["commit-tree"] + (try await ops.profileSigningFlags(signing)) + parents + ["-F", "-", "\(commit)^{tree}"],
-                stdin: Data(text.utf8), extraEnv: author
-            ).text.trimmingCharacters(in: .whitespacesAndNewlines)
-            try await ops.exec(["update-ref", "-m", "commit (amend): \(Self.subject(message))", "HEAD", new, commit])
-        }
+        try await change("ops.edit_message", ["commit": commit, "signing": signing.request], message: message)
     }
 
     // MARK: - Stage, unstage, discard
 
     /// Stages `paths` (new, modified and deleted files). Undo puts the index back as it was.
     public func stage(_ paths: [String]) async throws {
-        try requirePaths(paths)
-        try await journaled(.stage, "Stage changes", mode: .index) { ops in
-            try await ops.exec(["--literal-pathspecs", "add", "-A", "--"] + paths)
-        }
+        try await change("ops.stage", ["paths": paths])
     }
 
     public func stageAll() async throws {
-        try await journaled(.stage, "Stage all changes", mode: .index) { ops in
-            try await ops.exec(["add", "-A"])
-        }
+        try await change("ops.stage", Self.allPaths)
     }
 
     /// Resets the index entries of `paths` to HEAD (works on an unborn branch too).
     public func unstage(_ paths: [String]) async throws {
-        try requirePaths(paths)
-        try await journaled(.unstage, "Unstage changes", mode: .index) { ops in
-            try await ops.exec(["--literal-pathspecs", "reset", "-q", "--"] + paths)
-        }
+        try await change("ops.unstage", ["paths": paths])
     }
 
     public func unstageAll() async throws {
-        try await journaled(.unstage, "Unstage all changes", mode: .index) { ops in
-            try await ops.exec(["reset", "-q"])
-        }
+        try await change("ops.unstage", Self.allPaths)
     }
+
+    /// The core wants the key with a null, which a struct would leave out.
+    private static let allPaths: [String: [String]?] = ["paths": nil as [String]?]
 
     /// Discards the unstaged changes of tracked `paths` (the working tree takes the index version). A gitlink (a moved
     /// submodule) goes back to its recorded commit by a submodule update in the same lane, after the files' journaled
@@ -1139,33 +1111,25 @@ public struct GitOperations: Sendable {
 
     /// Creates `name` at `revision` (a commit or branch); `checkout` also switches to it.
     public func createBranch(_ name: String, from revision: String, checkout: Bool = false) async throws {
-        try await validateBranchName(name)
-        try await journaled(
-            .createBranch, "Create branch \(name)", mode: checkout ? .carry : .index, refs: ["refs/heads/\(name)"]
-        ) { ops in
-            if checkout {
-                try await ops.exec(["checkout", "-b", name, "--end-of-options", revision, "--"])
-            } else {
-                try await ops.exec(["branch", "--end-of-options", name, revision])
-            }
+        struct Fields: Encodable {
+            let name: String
+            let from: String
+            let checkout: Bool
         }
+        try await change("ops.create_branch", Fields(name: name, from: revision, checkout: checkout))
     }
 
     public func renameBranch(_ name: String, to newName: String) async throws {
-        try await validateBranchName(newName)
-        try await journaled(
-            .renameBranch, "Rename branch \(name) to \(newName)", mode: .index,
-            refs: ["refs/heads/\(name)", "refs/heads/\(newName)"]
-        ) { ops in
-            try await ops.exec(["branch", "-m", "--end-of-options", name, newName])
-        }
+        try await change("ops.rename_branch", ["name": name, "new_name": newName])
     }
 
-    /// `-d` (refuses an unmerged branch) or `-D` with `force`.
+    /// Git refuses an unmerged branch without `force`.
     public func deleteBranch(_ name: String, force: Bool = false) async throws {
-        try await journaled(.deleteBranch, "Delete branch \(name)", mode: .index, refs: ["refs/heads/\(name)"]) { ops in
-            try await ops.exec(["branch", force ? "-D" : "-d", "--end-of-options", name])
+        struct Fields: Encodable {
+            let name: String
+            let force: Bool
         }
+        try await change("ops.delete_branch", Fields(name: name, force: force))
     }
 
     /// Renames a branch on `remote`: pushes `<remote>/<name>` as `newName`, then deletes `name` there.
@@ -1443,7 +1407,7 @@ public struct GitOperations: Sendable {
     public func rebase(onto upstream: String, autostash: Bool = false) async throws {
         let saved = StashHash()
         let save: @Sendable (GitOperations) async throws -> String? = { ops in
-            let hash = try await ops.saveAutostash(includeUntracked: false)
+            let hash = try await ops.saveAutostash()
             saved.value.withLock { $0 = hash }
             return hash
         }
@@ -1771,18 +1735,16 @@ public struct GitOperations: Sendable {
         return result.exitCode == 0 ? result.text.trimmingCharacters(in: .newlines) : nil
     }
 
-    /// `journaled`'s hooks for an auto-stash.
-    private static let saveAutostash: @Sendable (GitOperations) async throws -> String? = { try await $0.saveAutostash() }
+    /// `journaled`'s `after:` for an auto-stash.
     private static let restoreAutostash: @Sendable (GitOperations, String?, (any Error)?) async throws -> Void = {
         try await $0.restoreAutostash($1, failure: $2)
     }
 
-    /// `journaled`'s `before:` for an auto-stash: `stash push -u` (`-u` only with `includeUntracked`). Returns the new
-    /// stash's hash; nil when there was nothing to save (an empty push leaves `refs/stash` as it was, so nothing is
-    /// put back later).
-    private func saveAutostash(includeUntracked: Bool = true) async throws -> String? {
+    /// `journaled`'s `before:` for an auto-stash: `stash push` (untracked files stay). Returns the new stash's hash;
+    /// nil when there was nothing to save (an empty push leaves `refs/stash` as it was, so nothing is put back later).
+    private func saveAutostash() async throws -> String? {
         let top = try await stashTop()
-        try await exec(["stash", "push"] + (includeUntracked ? ["-u"] : []))
+        try await exec(["stash", "push"])
         let saved = try await stashTop()
         return saved == top ? nil : saved
     }
@@ -1835,23 +1797,20 @@ public struct GitOperations: Sendable {
 
     // MARK: - Tags
 
-    /// A lightweight tag, or an annotated one when `message` is given (passed on stdin).
+    /// A lightweight tag, or an annotated one when `message` is given.
     /// Undo deletes it; undo of a delete puts back the same ref value (an annotated tag's own object).
     public func createTag(_ name: String, at revision: String, message: String? = nil) async throws {
-        try await validateTagName(name)
-        try await journaled(.createTag, "Create tag \(name)", mode: .index, refs: ["refs/tags/\(name)"]) { ops in
-            if let message {
-                try await ops.exec(["tag", "-a", "--file=-", "--end-of-options", name, revision], stdin: Data(message.utf8))
-            } else {
-                try await ops.exec(["tag", "--end-of-options", name, revision])
-            }
+        struct Fields: Encodable {
+            let name: String
+            let at: String
+            let has_message: Bool
         }
+        try await change(
+            "ops.create_tag", Fields(name: name, at: revision, has_message: message != nil), message: message)
     }
 
     public func deleteTag(_ name: String) async throws {
-        try await journaled(.deleteTag, "Delete tag \(name)", mode: .index, refs: ["refs/tags/\(name)"]) { ops in
-            try await ops.exec(["tag", "-d", "--end-of-options", name])
-        }
+        try await change("ops.delete_tag", ["name": name])
     }
 
     public func pushTag(_ name: String, to remote: String) async throws {
@@ -1932,30 +1891,26 @@ public struct GitOperations: Sendable {
 
     // MARK: - Validation
 
-    /// A new local branch name: not empty, no leading `-`, not `HEAD`, and `refs/heads/<name>` passes
-    /// `git check-ref-format`.
+    /// A new local branch name: not empty, no leading `-`, not `HEAD`, and one that git takes.
     public func validateBranchName(_ name: String) async throws {
-        guard Self.isSafeName(name), name != "HEAD", await checkRefFormat("refs/heads/\(name)") else {
-            throw GitOperationError.invalidBranchName(name)
-        }
+        guard try await isValidName(name, kind: "branch") else { throw GitOperationError.invalidBranchName(name) }
     }
 
-    /// A new tag name: not empty, no leading `-`, and `refs/tags/<name>` passes `git check-ref-format`.
+    /// A new tag name: not empty, no leading `-`, and one that git takes.
     public func validateTagName(_ name: String) async throws {
-        guard Self.isSafeName(name), await checkRefFormat("refs/tags/\(name)") else {
-            throw GitOperationError.invalidTagName(name)
-        }
+        guard try await isValidName(name, kind: "tag") else { throw GitOperationError.invalidTagName(name) }
     }
 
-    /// A new remote name: `[A-Za-z0-9._-]+`, no leading `-`, and `refs/remotes/<name>/x` passes
-    /// `git check-ref-format` (no `..`, no leading `.`, no `.lock` suffix).
+    /// A new remote name: `[A-Za-z0-9._-]+`, no leading `-`, and one that git takes (no `..`, no leading `.`, no
+    /// `.lock` suffix).
     public func validateRemoteName(_ name: String) async throws {
-        let allowed = name.unicodeScalars.allSatisfy {
-            $0.isASCII && (CharacterSet.alphanumerics.contains($0) || "._-".unicodeScalars.contains($0))
-        }
-        guard Self.isSafeName(name), allowed, await checkRefFormat("refs/remotes/\(name)/x") else {
-            throw GitOperationError.invalidRemoteName(name)
-        }
+        guard try await isValidName(name, kind: "remote") else { throw GitOperationError.invalidRemoteName(name) }
+    }
+
+    /// Runs no git, so it needs no lane.
+    private func isValidName(_ name: String, kind: String) async throws -> Bool {
+        struct Reply: Decodable { let valid: Bool }
+        return try await runOp("ops.check_name", ["kind": kind, "name": name]).decode(Reply.self).valid
     }
 
     /// A remote URL or path: not empty, no leading `-` (ssh/transport option injection), no control characters.
@@ -2108,26 +2063,27 @@ public struct GitOperations: Sendable {
         }
     }
 
-    /// The first line of a commit message, cut for a menu title.
-    static func subject(_ message: String) -> String {
-        let line = message.split(separator: "\n", omittingEmptySubsequences: true).first.map(String.init) ?? ""
-        return line.count > 50 ? String(line.prefix(49)) + "…" : line
-    }
-
     /// An object id cut to 7 digits for a title; names stay as they are.
     static func shortRevision(_ revision: String) -> String {
         isObjectID(revision) && revision.count > 7 ? String(revision.prefix(7)) : revision
     }
 
+    /// Runs the op `name` of OPERATIONS in histq_core.h, which writes, in the lane. `message`: its byte section.
+    private func change(_ name: String, _ fields: some Encodable & Sendable, message: String? = nil) async throws {
+        let bytes = Data((message ?? "").utf8)
+        try await lane { ops in _ = try await ops.runOp(name, fields, bytes: bytes, writes: true) }
+    }
+
     /// Runs the op `name` of OPERATIONS or UNDO in histq_core.h, its gits in `cwd` with `env`. `fields`: what its
-    /// request has besides the REPO. `journal`: another one than that of these operations. `writes`: only call it from
-    /// inside `lane` then, and what it did counts more than a cancel (`RustCore.write`).
+    /// request has besides the REPO; `bytes`: its byte section. `journal`: another one than that of these operations.
+    /// `writes`: only call it from inside `lane` then, and what it did counts more than a cancel (`RustCore.write`).
     func runOp(
-        _ name: String, _ fields: some Encodable, journal: UndoJournal? = nil, writes: Bool = false
+        _ name: String, _ fields: some Encodable, bytes: Data = Data(), journal: UndoJournal? = nil,
+        writes: Bool = false
     ) async throws -> CoreMessage {
         let request = RepoRequest(journal: journal ?? self.journal, fields: fields)
         do {
-            return try await runner.runOp(name, request, cwd: cwd, env: env, writes: writes)
+            return try await runner.runOp(name, request, bytes: bytes, cwd: cwd, env: env, writes: writes)
         } catch {
             throw GitError.from(error)
         }
@@ -2265,6 +2221,11 @@ public struct GitOperations: Sendable {
         }
         return nil
     }
+}
+
+private struct CheckoutFields<Target: Encodable & Sendable>: Encodable {
+    let target: Target
+    let autostash: String
 }
 
 /// The REPO of histq_core.h but for its GIT, with the rules of the Mac, beside the `fields` of the op itself.

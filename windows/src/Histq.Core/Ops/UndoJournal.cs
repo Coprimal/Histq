@@ -1,9 +1,9 @@
 // The journal of local operations, which undo and redo step through. Before and after each undoable operation
 // GitOperations takes a snapshot of HEAD (its branch or detached commit), the local branches the operation touches, the
 // index (as a tree from `write-tree`) and, for a discard, the content it throws away (`stash create` for tracked files,
-// `hash-object -w` for untracked ones). Recording is here; the Rust core reads the history, undoes and redoes (UNDO in
-// histq_core.h; core/histq-core/src/ops/journal): only while the repository still is in the state an entry left it in,
-// else it refuses instead of overwriting work.
+// `hash-object -w` for untracked ones). The Rust core records its own operations; for the others recording is here. The
+// core also reads the history, undoes and redoes (UNDO in histq_core.h; core/histq-core/src/ops/journal): only while the
+// repository still is in the state an entry left it in, else it refuses instead of overwriting work.
 //
 // Storage: one JSON file per worktree (Swift's JSONEncoder shapes, dates as ISO 8601), at `Root\undo\<stateKey>.json`
 // (FileFor). It holds object ids only: content lives as git objects. Nothing is written inside `.git` except through

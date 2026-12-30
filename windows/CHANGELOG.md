@@ -9,6 +9,9 @@ All notable changes to Histq for Windows are listed here. Windows ships in the s
 - Undo and redo of a discard also work when a file had become a folder, or a folder a file, and when a file was removed from the index but kept.
 - Redo refuses when the branch it goes to has moved since, instead of going to another commit.
 - An undo history file larger than 8 MB is read again instead of being lost.
+- When a checkout with stashed changes stops halfway, for example because a large file cannot be downloaded, the changes stay in the stash, and the error names it. They were mixed into the half-done checkout.
+- Staging or unstaging a very large number of files at once no longer fails because the list is too long.
+- Commit messages and the author's name keep their letters when git's `i18n.commitEncoding` or `i18n.logOutputEncoding` is not UTF-8.
 
 ## [0.9.1] - 2026-12-29
 

@@ -109,6 +109,28 @@ public sealed class AutoStashTests
         Assert.Equal(older, await fx.StashesAsync());
     }
 
+    // (a) A cancel that comes while a Stash & Checkout runs does not stop it, and does not hide which stash has the
+    // changes when they do not come back cleanly.
+    [Fact]
+    public async Task CancelledCheckoutNamesTheKeptStash()
+    {
+        using var fx = await Repo.CreateAsync();
+        await fx.CleanAsync();
+        await fx.WriteAsync("CHANGELOG.md", await fx.ReadAsync("CHANGELOG.md") + "- local edit\n");
+        using var cancel = new CancellationTokenSource();
+        // Cancelled by the first git of the checkout, so not while it still waits in the lane.
+        var runner = new GitRunner(fx.Copy.Runner.Executable, _ => cancel.Cancel());
+        var ops = new GitOperations(runner, fx.Folder, fx.Ops.Env, fx.Journal);
+
+        var hash = await Repo.KeptAsync(
+            () => ops.CheckoutAsync("develop", GitOperations.AutostashMode.Stash, cancel.Token));
+        Assert.True(cancel.IsCancellationRequested);
+        Assert.Equal(hash, await fx.GitAsync("rev-parse", "refs/stash"));
+        Assert.Contains("- local edit", await fx.GitAsync("show", $"{hash}:CHANGELOG.md"), StringComparison.Ordinal);
+        Assert.Equal("refs/heads/develop", await fx.GitAsync("symbolic-ref", "HEAD"));
+        Assert.Equal(UndoJournal.Kind.Checkout, fx.Journal.Load().NextUndo?.Kind);
+    }
+
     // (b) A Stash & Checkout on a clean tree never pops an older, unrelated stash.
     [Fact]
     public async Task CleanCheckoutLeavesOlderStash()

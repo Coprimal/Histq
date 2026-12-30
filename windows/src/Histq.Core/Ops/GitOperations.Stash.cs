@@ -8,9 +8,9 @@
 // holds and the paths the index changed since its base (renames), Apply This File the path and the files below it that
 // it writes or removes.
 //
-// The auto-stash of a checkout (GitOperations.Refs.cs) is saved and put back here too, inside the checkout's lane: it is
-// not journaled as a stash entry (the checkout's entry covers the operation), and a stash that did not come back
-// cleanly is never dropped (GitError.AutostashKept names it).
+// The auto-stash of a Stash & Rebase (GitOperations.History.cs) is saved and put back here too, inside the rebase's lane:
+// it is not journaled as a stash entry (the rebase's entry covers the operation), and a stash that did not come back
+// cleanly is never dropped (GitError.AutostashKept names it). That of a checkout is the core's.
 //
 // Ported from GitOperations.swift at 52c12c9 (stashPush 1398-1406, StashApplyOutcome 1408-1414, stashPop and stashApply
 // 1416-1426, stashDrop 1428-1440, stashRestoreFile 1442-1448, stashRef 1471-1478; stashList 1480-1486 is
