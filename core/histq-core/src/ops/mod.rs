@@ -1,7 +1,8 @@
 //! What Histq does to a repository.
 //!
-//! An operation runs some gits, one after the other, while its caller has the turn in the lane. A cancel stops them,
-//! but not what puts changes back or records what was done: those gits run by themselves, each with a time limit.
+//! An operation runs some gits while its caller has the turn in the lane, those that write one after the other. A cancel
+//! stops them, but not what puts changes back or records what was done: those gits run by themselves, each with a time
+//! limit.
 
 mod autostash;
 pub mod frame;
@@ -12,9 +13,12 @@ pub mod repo_state;
 use std::path::Path;
 use std::time::Duration;
 
+use serde::Deserialize;
+
 use crate::base::ids::Oid;
 use crate::base::paths::PathRules;
 use crate::diff;
+use crate::git_env::guard::add_config;
 use crate::git_env::listings::{Gits, ListingError};
 use crate::ops::journal::file::Limits;
 use crate::ops::journal::step::UndoError;
@@ -27,7 +31,8 @@ const READ_TIMEOUT: Duration = Duration::from_secs(30);
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Where the two apps differ. The host chooses.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Rules {
     pub path: PathRules,
     /// Whether what git is about to write is checked for links, or git is trusted to stay in the worktree.
@@ -35,6 +40,12 @@ pub struct Rules {
     /// Whether a merge may move a file along with its folder, as the user's git does. That can lead it into a folder
     /// that nobody looked at before.
     pub directory_renames: bool,
+    /// Whether the user's `merge.autoStash` and `rebase.autoStash` count in a pull, or only what the host asks for.
+    pub autostash_config: bool,
+    /// Whether a remote must be one that git lists, or may be written as git takes it.
+    pub listed_remotes: bool,
+    /// Whether git may use the protocols that it allows only to a user, such as that of a plain path.
+    pub protocol_from_user: bool,
 }
 
 /// What an operation works with.
@@ -126,6 +137,12 @@ fn write_command(gits: &mut Gits, args: &[&str]) -> GitCommand {
     git
 }
 
+/// Keeps a git that reads the index from running the program that a repository can name for it. For what runs with
+/// every refresh. Not with `-c`: the guard would no longer know the git, and look into each nested repository.
+fn without_fsmonitor(git: &mut GitCommand) {
+    add_config(&mut git.env, &[("core.fsmonitor".into(), "false".into())]);
+}
+
 /// What git writes to stdout for `args`.
 fn run(gits: &mut Gits, args: &[&str]) -> Result<Vec<u8>, GitError> {
     run_allowing(gits, args, &[0])
@@ -156,10 +173,4 @@ fn only_id(output: &[u8]) -> Result<Option<String>, OpsError> {
         return Err(MALFORMED);
     }
     Ok(id)
-}
-
-/// Whether git takes `name` for the full name of a ref.
-fn is_ref_name(gits: &mut Gits, name: &str) -> Result<bool, GitError> {
-    let git = command(gits, &["check-ref-format", name], &[0, 1]);
-    Ok(git.run(gits.cancel)?.exit_code == 0)
 }

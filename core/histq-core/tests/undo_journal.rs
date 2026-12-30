@@ -156,12 +156,22 @@ fn a_journal_comes_back_as_it_was() {
 /// a save makes of them, hold the same entries. None of the four is ever made again.
 #[test]
 fn journals_of_0_9_1_come_back() {
-    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/undo");
     let folder = TempFolder::new("0.9.1");
-    for app in ["swift", "cs"] {
-        let journal = read(&fixtures.join(format!("{app}-0.9.1.json")));
-        let expected = read(&fixtures.join(format!("{app}-0.9.1.rust.json")));
-        assert!(saved(&journal, &folder) == expected, "{app}");
+    // Inside of the program, which also runs on a machine without these files.
+    let fixtures = [
+        [
+            include_str!("fixtures/undo/swift-0.9.1.json"),
+            include_str!("fixtures/undo/swift-0.9.1.rust.json"),
+        ],
+        [
+            include_str!("fixtures/undo/cs-0.9.1.json"),
+            include_str!("fixtures/undo/cs-0.9.1.rust.json"),
+        ],
+    ];
+    for fixture in fixtures {
+        let [journal, expected] = fixture.map(|text| serde_json::from_str(text).unwrap());
+        let is_same = saved(&journal, &folder) == expected;
+        assert!(is_same, "{}", journal["undo"][0]["title"]);
     }
 }
 

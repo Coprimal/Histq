@@ -1,0 +1,653 @@
+//! The ops on what Histq does to a repository, with a real git and a journal as the apps write it.
+//!
+//! Each request here has a token in its environment and in an argument, and no event may ever hold it.
+
+mod host;
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use histq_core::git_env::listings::ListingError;
+use histq_core::ops::OpsError;
+use histq_core::ops::journal::step::UndoError;
+use histq_core::process::GitError;
+use histq_ffi::{Error, hc_cancel};
+use serde_json::{Value, json};
+
+use host::{
+    Probe, TempFolder, call_core, commit, environment, git, git_program, ready, reply, set_host,
+    start_op,
+};
+
+const TOKEN: &str = "planted-0123456789";
+const COMMIT: &str = "2A6E0C0F-6B1D-4C57-9E0B-2D7F5C0E9A11";
+const STAGE: &str = "7C1B7F62-2F0E-4B57-8E0D-9A4B6D3C5E22";
+
+struct Fixture {
+    /// Removes it at the end.
+    _folder: TempFolder,
+    repo: PathBuf,
+    journal: PathBuf,
+}
+
+impl Fixture {
+    /// `main` has two commits, and the journal the one entry that says so.
+    fn new(name: &str) -> Self {
+        let folder = TempFolder::new(&format!("ops-{name}"));
+        let repo = folder.0.join("repo");
+        fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        fs::write(repo.join("file"), "1\n").unwrap();
+        let before = commit(&repo, "Add");
+        fs::write(repo.join("file"), "2\n").unwrap();
+        fs::write(repo.join("new"), "x\n").unwrap();
+        let after = commit(&repo, "Edit");
+        let fixture = Self {
+            journal: folder.0.join("undo.json"),
+            repo,
+            _folder: folder,
+        };
+        let (before, after) = (fixture.snapshot(&before), fixture.snapshot(&after));
+        // Such as the one of a merge: with the files.
+        fixture.write_journal(&[entry(COMMIT, "commit", "carry", &before, &after)]);
+        fixture
+    }
+
+    fn snapshot(&self, commit: &str) -> Value {
+        let tree = git(&self.repo, &["rev-parse", &format!("{commit}^{{tree}}")]);
+        let branch = "refs/heads/main";
+        json!({"head": {"ref": branch, "commit": commit}, "refs": [{"name": branch, "oid": commit}],
+            "index": tree})
+    }
+
+    fn write_journal(&self, undo: &[Value]) {
+        let state = json!({"version": 1, "undo": undo, "redo": []});
+        fs::write(&self.journal, state.to_string()).unwrap();
+    }
+
+    fn change_entry(&self, pointer: &str, value: Value) {
+        let mut state: Value = serde_json::from_slice(&fs::read(&self.journal).unwrap()).unwrap();
+        *state.pointer_mut(&format!("/undo/0/{pointer}")).unwrap() = value;
+        fs::write(&self.journal, state.to_string()).unwrap();
+    }
+
+    /// A conflict in `file` with `side`.
+    fn stop_merge(&self) {
+        git(&self.repo, &["checkout", "-q", "-b", "side", "HEAD~1"]);
+        fs::write(self.repo.join("file"), "side\n").unwrap();
+        commit(&self.repo, "Side");
+        git(&self.repo, &["checkout", "-q", "main"]);
+        let merge = Command::new(git_program())
+            .args(["merge", "-q", "side"])
+            .current_dir(&self.repo)
+            .env_clear()
+            .envs(environment(&self.repo))
+            .output();
+        assert_eq!(merge.unwrap().status.code(), Some(1));
+    }
+
+    fn request(&self, name: &str, fields: &Value) -> Value {
+        let mut git = ready(&self.repo);
+        git["args"] = json!(["-c", format!("http.extraHeader=Authorization: {TOKEN}")]);
+        git["env"]["HISTQ_GIT_TOKEN_0"] = TOKEN.into();
+        let mut all = json!({
+            "git": git,
+            "journal": self.journal,
+            "limits": {"file": null, "entry": null, "content_paths": null, "entries": 50},
+            "rules": {"path": if cfg!(windows) { "windows" } else { "posix" }, "links": "inside",
+                "directory_renames": true, "autostash_config": true, "listed_remotes": false,
+                "protocol_from_user": true},
+        });
+        let fields = fields.as_object().unwrap().clone();
+        all.as_object_mut().unwrap().extend(fields);
+        json!({ name: all })
+    }
+
+    fn step(&self, direction: &str) -> Value {
+        self.request("undo.step", &json!({"direction": direction}))
+    }
+
+    /// All that a step changes.
+    fn everything(&self) -> (String, String, String, Vec<u8>, Vec<u8>) {
+        let refs = ["for-each-ref", "--format=%(refname) %(objectname) %(HEAD)"];
+        (
+            git(&self.repo, &refs),
+            git(&self.repo, &["ls-files", "-s"]),
+            git(&self.repo, &["status", "--porcelain", "-uall"]),
+            fs::read(self.repo.join("file")).unwrap(),
+            fs::read(&self.journal).unwrap(),
+        )
+    }
+}
+
+fn entry(id: &str, kind: &str, mode: &str, before: &Value, after: &Value) -> Value {
+    json!({"id": id, "kind": kind, "title": "Commit \"Edit\"", "date": "2026-12-29T10:11:12Z",
+        "mode": mode, "before": before, "after": after})
+}
+
+/// The final event: its kind, its JSON and its bytes. No event has the token.
+fn end(probe: &Probe) -> (i32, Value, Vec<u8>) {
+    let (kind, json) = probe.end();
+    let events = probe.events.lock().unwrap();
+    for event in events.iter() {
+        let bytes = String::from_utf8_lossy(&event.bytes);
+        assert!(!event.json.contains(TOKEN) && !bytes.contains(TOKEN));
+    }
+    let json = serde_json::from_str(&json).unwrap_or_default();
+    (kind, json, events.last().unwrap().bytes.clone())
+}
+
+fn run(request: &Value) -> (i32, Value, Vec<u8>) {
+    let probe = Probe::default().leak();
+    start_op(&request.to_string(), &[], probe);
+    end(probe)
+}
+
+/// The JSON of an op that ends well and gives no bytes.
+fn done(request: &Value) -> Value {
+    let (kind, json, bytes) = run(request);
+    assert_eq!((kind, bytes.len()), (1, 0), "{json}");
+    json
+}
+
+/// The error of an op that fails.
+fn failure(request: &Value) -> Value {
+    let (kind, json, bytes) = run(request);
+    assert_eq!((kind, bytes.len()), (2, 0), "{json}");
+    json
+}
+
+fn error(kind: &str, fields: &Value) -> Value {
+    json!({"kind": kind, "fields": fields})
+}
+
+fn undo_failed(reason: &str, path: Option<&str>) -> Value {
+    error("undo_failed", &json!({"reason": reason, "path": path}))
+}
+
+// MARK: - The state of a repository
+
+#[test]
+fn the_state_of_a_repository_is_told() {
+    let fixture = Fixture::new("state");
+    let request =
+        |all: bool| fixture.request("repo_state.read", &json!({"conflicts": all, "labels": all}));
+    let read = |all: bool| done(&request(all));
+    assert_eq!(
+        read(false),
+        json!({"operation": null, "conflicted_paths": [], "labels": null})
+    );
+    let labels = json!({"a": "main", "b": "Incoming"});
+    assert_eq!(read(true)["labels"], labels);
+    fixture.stop_merge();
+    let labels = json!({"a": "main", "b": "side"});
+    assert_eq!(
+        read(true),
+        json!({"operation": "merge", "conflicted_paths": ["file"], "labels": labels})
+    );
+    // What nobody asks for costs no git.
+    let mut operation = request(false);
+    operation["repo_state.read"]["git"]["report_finish"] = true.into();
+    let probe = Probe::default().leak();
+    start_op(&operation.to_string(), &[], probe);
+    assert_eq!(
+        end(probe).1,
+        json!({"operation": "merge", "conflicted_paths": [], "labels": null})
+    );
+    let events = probe.events.lock().unwrap();
+    let finished = |event: &&host::Event| event.json.starts_with(r#"{"finished":"#);
+    assert_eq!(events.iter().filter(finished).count(), 1);
+    // The name that the journal has for it.
+    git(&fixture.repo, &["reset", "-q", "--hard"]);
+    let head = git(&fixture.repo, &["rev-parse", "side"]);
+    fs::write(fixture.repo.join(".git/CHERRY_PICK_HEAD"), head).unwrap();
+    assert_eq!(read(false)["operation"], "cherryPick");
+}
+
+// MARK: - The history
+
+/// The history that a reply has as its bytes.
+fn state(bytes: &[u8]) -> Value {
+    serde_json::from_slice(bytes).unwrap()
+}
+
+fn ids(state: &Value) -> Vec<&str> {
+    let undo = state["undo"].as_array().unwrap();
+    undo.iter()
+        .map(|entry| entry["id"].as_str().unwrap())
+        .collect()
+}
+
+#[test]
+fn a_load_leaves_out_what_a_step_would_skip() {
+    let fixture = Fixture::new("load");
+    let recorded: Value = serde_json::from_slice(&fs::read(&fixture.journal).unwrap()).unwrap();
+    let commit = &recorded["undo"][0];
+    // The index is not as this one left it.
+    let stage = entry(STAGE, "stage", "index", &commit["after"], &commit["before"]);
+    fixture.write_journal(&[commit.clone(), stage]);
+    let load = |skip_stale: bool| {
+        let request = fixture.request("undo.load", &json!({"skip_stale": skip_stale}));
+        let (kind, json, bytes) = run(&request);
+        assert_eq!((kind, json), (1, Value::Null));
+        state(&bytes)
+    };
+    assert_eq!(load(true), recorded);
+    let all = load(false);
+    assert_eq!(ids(&all), [COMMIT, STAGE]);
+    // As the file has it.
+    assert_eq!(all, state(&fs::read(&fixture.journal).unwrap()));
+
+    let nothing = json!({"version": 1, "undo": [], "redo": []});
+    for skip_stale in [true, false] {
+        let fields = json!({"skip_stale": skip_stale, "journal": null});
+        let (_, _, bytes) = run(&fixture.request("undo.load", &fields));
+        assert_eq!(state(&bytes), nothing);
+    }
+}
+
+#[test]
+fn a_journal_is_read_without_git() {
+    let fixture = Fixture::new("read");
+    let read = |journal: Value, limits: Value| {
+        let request = json!({"undo.read": {"journal": journal, "limits": limits}});
+        call_core(&request, &[])
+    };
+    let limits = |entries| json!({"file": 10, "entry": 10, "content_paths": 0, "entries": entries});
+    // The limits are for what is recorded, so a larger file is read all the same.
+    let (status, json, bytes) = read(json!(fixture.journal), limits(50));
+    assert_eq!((status, json), (0, String::new()));
+    assert_eq!(state(&bytes), state(&fs::read(&fixture.journal).unwrap()));
+    let (_, _, bytes) = read(json!(fixture.journal), limits(0));
+    assert!(ids(&state(&bytes)).is_empty());
+
+    let missing = fixture.journal.with_file_name("missing.json");
+    let (status, _, bytes) = read(json!(missing), limits(50));
+    let nothing = json!({"version": 1, "undo": [], "redo": []});
+    assert_eq!((status, state(&bytes)), (0, nothing));
+
+    let refused = |journal: Value, expected: &Value, why: &str| {
+        let (status, json, bytes) = read(journal, limits(50));
+        let json: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!((status, &json, bytes.len()), (1, expected, 0), "{why}");
+    };
+    let unreadable = undo_failed("unreadable_journal", None);
+    refused(json!(fixture.repo), &unreadable, "a folder");
+    for (text, why) in [
+        ("no JSON", "no JSON"),
+        (r#"{"version":2,"undo":[],"redo":[]}"#, "another version"),
+        (r#"{"version":1}"#, "without its lists"),
+    ] {
+        fs::write(&fixture.journal, text).unwrap();
+        refused(json!(fixture.journal), &unreadable, why);
+        // The same for the ops.
+        assert_eq!(failure(&fixture.step("undo")), unreadable, "{why}");
+        for skip_stale in [true, false] {
+            let load = fixture.request("undo.load", &json!({"skip_stale": skip_stale}));
+            assert_eq!(failure(&load), unreadable, "{why}");
+        }
+    }
+    let file = fs::File::create(&fixture.journal).unwrap();
+    file.set_len(256 * 1024 * 1024 + 1).unwrap();
+    refused(json!(fixture.journal), &unreadable, "too big");
+    let relative = error("invalid_message", &json!({"field": "journal"}));
+    refused(json!("undo.json"), &relative, "a relative path");
+}
+
+// MARK: - Steps
+
+#[test]
+fn a_step_tells_what_it_undid() {
+    let fixture = Fixture::new("step");
+    let after = fixture.everything();
+    let undone = json!({"id": COMMIT, "kind": "commit", "title": "Commit \"Edit\"",
+        "date": "2026-12-29T10:11:12Z"});
+    assert_eq!(done(&fixture.step("undo")), undone);
+    let before = fixture.everything();
+    assert_eq!((&*before.2, &*before.3), ("", &b"1\n"[..]));
+    assert!(!fixture.repo.join("new").exists());
+    assert_eq!(git(&fixture.repo, &["log", "--format=%s"]), "Add");
+    assert_eq!(done(&fixture.step("redo")), undone);
+    let again = fixture.everything();
+    assert_eq!((again.0, again.1, again.3), (after.0, after.1, after.3));
+}
+
+/// A cancel before anything moves stops the step, and a later one does not. Tried at each git that it starts.
+#[test]
+fn a_cancelled_step_is_done_or_did_nothing() {
+    set_host();
+    let fixture = Fixture::new("cancel");
+    let mut request = fixture.step("undo");
+    request["undo.step"]["git"]["report_start"] = true.into();
+    let (mut stopped, mut finished) = (0, 0);
+    for last in 1.. {
+        let before = fixture.everything();
+        let gits: &'static AtomicUsize = Box::leak(Box::default());
+        let on_request = move |request, op, _: &str| {
+            if gits.fetch_add(1, Ordering::Relaxed) + 1 == last {
+                hc_cancel(op);
+            }
+            reply(request, 0, "{}");
+        };
+        let probe = Probe {
+            on_request: Some(Box::new(on_request)),
+            ..Probe::default()
+        };
+        let probe = probe.leak();
+        start_op(&request.to_string(), &[], probe);
+        let (kind, json, _) = end(probe);
+        if kind == 2 {
+            assert_eq!(json, error("cancelled", &json!({})), "{last}");
+            assert_eq!(fixture.everything(), before, "{last}");
+            // Nothing is cancelled any more once the first one has moved something.
+            assert_eq!(finished, 0, "{last}");
+            stopped += 1;
+            continue;
+        }
+        assert_eq!(json["id"], COMMIT, "{last}");
+        let now = fixture.everything();
+        assert_eq!((&*now.2, &*now.3), ("", &b"1\n"[..]), "{last}");
+        assert_eq!(git(&fixture.repo, &["log", "--format=%s"]), "Add", "{last}");
+        done(&fixture.step("redo"));
+        if gits.load(Ordering::Relaxed) < last {
+            break;
+        }
+        finished += 1;
+    }
+    // `read-tree` and `update-ref`.
+    assert!(stopped > 3 && finished >= 2, "{stopped} {finished}");
+}
+
+// MARK: - Refusals
+
+#[test]
+fn a_request_with_something_else_is_refused() {
+    let fixture = Fixture::new("invalid");
+    let before = fixture.everything();
+    let step = fixture.step("undo");
+    let with = |pointer: &str, name: &str, value: Value| {
+        let mut request = step.clone();
+        let place = request["undo.step"].pointer_mut(pointer).unwrap();
+        place[name] = value;
+        request
+    };
+    let without = |pointer: &str, name: &str| {
+        let mut request = step.clone();
+        let place = request["undo.step"].pointer_mut(pointer).unwrap();
+        place.as_object_mut().unwrap().remove(name).unwrap();
+        request
+    };
+    let mut invalid = vec![
+        with("", "other", json!(1)),
+        with("", "labels", json!(true)),
+        with("/git", "other", json!(1)),
+        with("/limits", "other", json!(1)),
+        with("/limits", "entries", json!(-1)),
+        with("/rules", "other", json!(true)),
+        with("/rules", "path", json!("other")),
+        with("/rules", "links", json!("follow")),
+        with("", "direction", json!("back")),
+    ];
+    let fields = ["git", "journal", "limits", "rules", "direction"];
+    invalid.extend(fields.map(|name| without("", name)));
+    invalid
+        .extend(["file", "entry", "content_paths", "entries"].map(|name| without("/limits", name)));
+    let rules = step["undo.step"]["rules"].as_object().unwrap();
+    invalid.extend(rules.keys().map(|name| without("/rules", name)));
+    for request in invalid {
+        let error = failure(&request);
+        assert_eq!(error["kind"], "invalid_message", "{error}");
+        assert!(error["fields"]["line"].is_u64(), "{error}");
+    }
+    for (request, field) in [
+        (with("", "journal", json!("undo.json")), "journal"),
+        (with("/git", "cwd", json!("repo")), "cwd"),
+        (with("/git", "program", json!("git")), "program"),
+        (with("/git", "stdin", json!([0, 0])), "stdin"),
+        (with("/git", "delimiter", json!(0)), "delimiter"),
+        (
+            with("/git", "max_stdout_bytes", json!(1)),
+            "max_stdout_bytes",
+        ),
+    ] {
+        let expected = error("invalid_message", &json!({"field": field}));
+        assert_eq!(failure(&request), expected);
+    }
+    let limits = json!({"file": null, "entry": null, "content_paths": null, "entries": 50});
+    for read in [
+        json!({"journal": fixture.journal, "limits": limits, "other": 1}),
+        json!({"journal": null, "limits": limits}),
+        json!({"journal": fixture.journal}),
+    ] {
+        let (status, json, _) = call_core(&json!({ "undo.read": read }), &[]);
+        assert!(status == 1 && json.contains("invalid_message"), "{json}");
+    }
+    assert_eq!(fixture.everything(), before);
+}
+
+/// Each reason why a step is refused that a repository or its journal can cause. Nothing has changed then.
+#[test]
+fn a_step_that_is_refused_says_why() {
+    let gone = "0123456789012345678901234567890123456789";
+    type Row<'a> = (&'a str, Option<&'a str>, &'a str, &'a dyn Fn(&Fixture));
+    let rows: [Row; 8] = [
+        ("nothing_to_undo", None, "undo", &|fixture| {
+            fixture.write_journal(&[]);
+        }),
+        ("nothing_to_redo", None, "redo", &|_| ()),
+        ("repository_changed", None, "undo", &|fixture| {
+            git(&fixture.repo, &["reset", "-q", "--soft", "HEAD~1"]);
+        }),
+        ("operation_in_progress", None, "undo", &|fixture| {
+            fixture.stop_merge();
+        }),
+        ("objects_missing", None, "undo", &|fixture| {
+            fixture.change_entry("before/index", json!(gone));
+        }),
+        ("unreadable_journal", None, "undo", &|fixture| {
+            fixture.change_entry("before/index", json!("HEAD"));
+        }),
+        ("unsafe_path", Some("../x"), "undo", &|fixture| {
+            let content = json!({"paths": ["."], "removesUntracked": true,
+                "untracked": [{"path": "../x", "blob": gone, "kind": "regular"}]});
+            let mut state = state(&fs::read(&fixture.journal).unwrap());
+            state["undo"][0]["mode"] = "discard".into();
+            state["undo"][0]["content"] = content;
+            fs::write(&fixture.journal, state.to_string()).unwrap();
+        }),
+        // Git forgets a conflict that was resolved once the index is made anew.
+        ("conflict_gone", None, "undo", &|fixture| {
+            fixture.stop_merge();
+            fs::write(fixture.repo.join("file"), "both\n").unwrap();
+            git(&fixture.repo, &["add", "file"]);
+            let id = |name: &str| git(&fixture.repo, &["rev-parse", name]);
+            let tree = git(&fixture.repo, &["write-tree"]);
+            git(&fixture.repo, &["read-tree", &tree]);
+            let unused = json!({"head": {}, "refs": [], "index": "0".repeat(40)});
+            let mut resolve = entry(STAGE, "resolve", "index", &unused, &unused);
+            let blob = id(":file");
+            let after = json!({"index": {"mode": "100644", "blob": blob},
+                "file": {"blob": blob, "kind": "regular"}});
+            resolve["paths"] = json!([{"path": "file", "before": {}, "after": after}]);
+            let key = json!({"operation": "merge", "stop": id("MERGE_HEAD"), "head": id("HEAD")});
+            let mut state = state(&fs::read(&fixture.journal).unwrap());
+            state["resolves"] = json!({"operation": key, "undo": [resolve], "redo": []});
+            fs::write(&fixture.journal, state.to_string()).unwrap();
+        }),
+    ];
+    for (reason, path, direction, change) in rows {
+        let fixture = Fixture::new("refused");
+        change(&fixture);
+        let before = fixture.everything();
+        let expected = undo_failed(reason, path);
+        assert_eq!(failure(&fixture.step(direction)), expected, "{reason}");
+        assert_eq!(fixture.everything(), before, "{reason}");
+    }
+}
+
+#[test]
+fn a_git_that_does_not_run_or_fails_is_told() {
+    let fixture = Fixture::new("git");
+    let state = |name: &str, value: Value| {
+        let mut request = fixture.request(
+            "repo_state.read",
+            &json!({"conflicts": false, "labels": false}),
+        );
+        request["repo_state.read"]["git"][name] = value;
+        failure(&request)
+    };
+    let missing = fixture.journal.with_file_name("no-git");
+    assert_eq!(state("program", json!(missing))["kind"], "launch_failed");
+    let folder = fixture.journal.parent().unwrap();
+    let error = state("cwd", json!(folder));
+    let fields = &error["fields"];
+    assert_eq!(
+        (&error["kind"], &fields["class"], &fields["exit_code"]),
+        (&json!("git_failed"), &json!("other"), &json!(128))
+    );
+
+    set_host();
+    let mut request = fixture.step("undo");
+    request["undo.step"]["git"]["report_start"] = true.into();
+    let on_request = |request, _, _: &str| reply(request, 1, r#"{"kind":"locked","fields":{}}"#);
+    let probe = Probe {
+        on_request: Some(Box::new(on_request)),
+        ..Probe::default()
+    };
+    let probe = probe.leak();
+    start_op(&request.to_string(), &[], probe);
+    let expected = json!({"kind": "host_failed", "fields": {"cause": "locked"}});
+    assert_eq!(end(probe).1, expected);
+}
+
+/// The errors that only a git of our own, or a file that is locked away, can cause.
+#[cfg(unix)]
+#[test]
+fn what_git_says_and_the_disk_is_told_without_a_token() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new("fake");
+    let state = |script: &str, timeout: Option<u64>| {
+        let mut request = fixture.request(
+            "repo_state.read",
+            &json!({"conflicts": false, "labels": false}),
+        );
+        let git = &mut request["repo_state.read"]["git"];
+        git["program"] = "/bin/sh".into();
+        git["args"] = json!(["-c", script, "sh", TOKEN]);
+        if let Some(timeout) = timeout {
+            git["timeout_ms"] = timeout.into();
+        }
+        failure(&request)
+    };
+    // The user part of a URL is where a token stands.
+    let url = "echo \"fatal: https://ada:$HISTQ_GIT_TOKEN_0@histq.invalid/x\" >&2; exit 128";
+    let failed = json!({"class": "other", "exit_code": 128, "signal": null,
+        "stderr_tail": "fatal: https://histq.invalid/x\n"});
+    assert_eq!(state(url, None), error("git_failed", &failed));
+    assert_eq!(
+        state("echo x", None),
+        error("listing_malformed", &json!({}))
+    );
+    let path = json!({"path": r"/\377"});
+    assert_eq!(
+        state(r"printf '/\377\n'", None),
+        error("unreadable_path", &path)
+    );
+    assert_eq!(
+        state("exec sleep 60", Some(100)),
+        error("timeout", &json!({}))
+    );
+
+    // The step works, and then its journal cannot be saved.
+    let folder = fixture.journal.parent().unwrap();
+    let set = |mode| fs::set_permissions(folder, PermissionsExt::from_mode(mode)).unwrap();
+    set(0o555);
+    let result = failure(&fixture.step("undo"));
+    set(0o755);
+    let fields = json!({"path": fixture.journal, "error": "Permission denied (os error 13)"});
+    assert_eq!(result, error("disk", &fields));
+    assert_eq!(git(&fixture.repo, &["log", "--format=%s"]), "Add");
+}
+
+/// Every kind has one row here: the matches below do not compile without the new ones.
+#[test]
+fn every_error_has_its_kind() {
+    fn kind_of(error: &OpsError) -> &'static str {
+        match error {
+            OpsError::Git(_) => "git_failed",
+            OpsError::Listing(_) => "listing_malformed",
+            OpsError::PathInsideLink(_) => "path_inside_link",
+            OpsError::UnreadablePath(_) => "unreadable_path",
+            OpsError::UnsafePath(_) => "unsafe_path",
+            OpsError::AutostashKept(_) => "autostash_kept",
+            OpsError::UndoFailed(_) => "undo_failed",
+            OpsError::Disk { .. } => "disk",
+        }
+    }
+    fn reason_of(error: &UndoError) -> &'static str {
+        match error {
+            UndoError::NothingToUndo => "nothing_to_undo",
+            UndoError::NothingToRedo => "nothing_to_redo",
+            UndoError::RepositoryChanged => "repository_changed",
+            UndoError::OperationInProgress => "operation_in_progress",
+            UndoError::ObjectsMissing => "objects_missing",
+            UndoError::UnsafePath(_) => "unsafe_path",
+            UndoError::UnreadableJournal => "unreadable_journal",
+            UndoError::SymlinkNotAllowed(_) => "symlink_not_allowed",
+            UndoError::ConflictGone => "conflict_gone",
+        }
+    }
+    let path = || "a/b".to_owned();
+    let failed = GitError::Failed {
+        class: histq_core::process::FailureClass::Conflict,
+        exit_code: 1,
+        signal: None,
+        stderr_tail: "x".into(),
+    };
+    let fields_of_git =
+        json!({"class": "conflict", "exit_code": 1, "signal": null, "stderr_tail": "x"});
+    let rows = [
+        (OpsError::Git(failed), fields_of_git),
+        (OpsError::Listing(ListingError::Malformed), json!({})),
+        (OpsError::PathInsideLink(path()), json!({"path": "a/b"})),
+        (OpsError::UnreadablePath(path()), json!({"path": "a/b"})),
+        (OpsError::UnsafePath(path()), json!({"path": "a/b"})),
+        (
+            OpsError::AutostashKept(Some("ab".into())),
+            json!({"hash": "ab"}),
+        ),
+        (OpsError::AutostashKept(None), json!({"hash": null})),
+        (
+            OpsError::Disk {
+                path: path(),
+                error: "x".into(),
+            },
+            json!({"path": "a/b", "error": "x"}),
+        ),
+    ];
+    for (row, fields) in rows {
+        let expected = error(kind_of(&row), &fields);
+        assert_eq!(json!(Error::from(row)), expected);
+    }
+    for row in [
+        UndoError::NothingToUndo,
+        UndoError::NothingToRedo,
+        UndoError::RepositoryChanged,
+        UndoError::OperationInProgress,
+        UndoError::ObjectsMissing,
+        UndoError::UnsafePath(path()),
+        UndoError::UnreadableJournal,
+        UndoError::SymlinkNotAllowed(path()),
+        UndoError::ConflictGone,
+    ] {
+        let has_path = matches!(
+            row,
+            UndoError::UnsafePath(_) | UndoError::SymlinkNotAllowed(_)
+        );
+        let expected = undo_failed(reason_of(&row), has_path.then_some("a/b"));
+        assert_eq!(json!(Error::from(OpsError::from(row))), expected);
+    }
+}

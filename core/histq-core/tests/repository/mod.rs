@@ -22,6 +22,9 @@ pub const RULES: Rules = Rules {
     path: PathRules::HOST,
     links: Links::Inside,
     directory_renames: true,
+    autostash_config: true,
+    listed_remotes: false,
+    protocol_from_user: true,
 };
 
 /// A repository on `main`, its journal beside it. Both are removed at the end.
@@ -123,17 +126,21 @@ impl Fixture {
         git
     }
 
-    /// `None` when git fails.
-    pub fn try_run(&self, args: &[&str]) -> Option<String> {
+    fn result(&self, args: &[&str]) -> Result<String, GitError> {
         let mut git = self.git();
         git.args = args.iter().map(Into::into).collect();
-        let output = git.run(&CancelToken::new()).ok()?;
-        Some(String::from_utf8(output.stdout).unwrap().trim_end().into())
+        let output = git.run(&CancelToken::new())?;
+        Ok(String::from_utf8(output.stdout).unwrap().trim_end().into())
+    }
+
+    /// `None` when git fails.
+    pub fn try_run(&self, args: &[&str]) -> Option<String> {
+        self.result(args).ok()
     }
 
     pub fn run(&self, args: &[&str]) -> String {
-        self.try_run(args)
-            .unwrap_or_else(|| panic!("git {args:?} failed"))
+        self.result(args)
+            .unwrap_or_else(|error| panic!("git {args:?} failed: {error:?}"))
     }
 
     pub fn write(&self, path: &str, text: &str) {

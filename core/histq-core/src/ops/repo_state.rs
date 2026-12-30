@@ -6,8 +6,10 @@ use std::fs;
 use std::io::Read;
 use std::path::Path;
 
+use serde::Serialize;
+
 use super::guards::{listed_path, local_path};
-use super::{MALFORMED, OpsError, command, run, run_allowing};
+use super::{MALFORMED, OpsError, command, run, run_allowing, without_fsmonitor};
 use crate::base::ids::is_object_id;
 use crate::git_env::listings::{Gits, lines};
 
@@ -22,7 +24,8 @@ pub const MARKERS: [&str; 5] = [
 /// How much of such a file is read for its first line.
 const MAX_LINE: u64 = 64 << 10;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Operation {
     Merge,
     Rebase,
@@ -45,7 +48,7 @@ impl Operation {
 }
 
 /// Untrusted texts: names of refs and subjects of commits.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Labels {
     /// Of stage 2 of the index. In a rebase that is what the commits are put on, not the branch they come from.
     pub a: String,
@@ -53,7 +56,7 @@ pub struct Labels {
     pub b: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct RepoState {
     pub operation: Option<Operation>,
     /// From the top of the worktree, in the order of the index, with U+FFFD for what is not UTF-8. A stash can leave
@@ -62,13 +65,25 @@ pub struct RepoState {
     pub labels: Option<Labels>,
 }
 
-/// The state of the worktree that has `folder`, where `gits` run.
-pub fn read(gits: &mut Gits, folder: &str, with_labels: bool) -> Result<RepoState, OpsError> {
+/// The state of the worktree that has `folder`, where `gits` run. The conflicted paths and the labels take gits of
+/// their own, and stay empty without them.
+pub fn read(
+    gits: &mut Gits,
+    folder: &str,
+    with_conflicts: bool,
+    with_labels: bool,
+) -> Result<RepoState, OpsError> {
     let markers = Markers::read(gits, folder)?;
     let operation = markers.operation();
-    // `:/` is the whole worktree, also in a folder of it.
-    let args = ["ls-files", "-u", "-z", "--full-name", "--", ":/"];
-    let conflicted_paths = conflicted_paths(&run(gits, &args)?);
+    let conflicted_paths = if with_conflicts {
+        // `:/` is the whole worktree, also in a folder of it.
+        let args = ["ls-files", "-u", "-z", "--full-name", "--", ":/"];
+        let mut git = command(gits, &args, &[0]);
+        without_fsmonitor(&mut git);
+        conflicted_paths(&git.run(gits.cancel)?.stdout)
+    } else {
+        Vec::new()
+    };
     let labels = with_labels.then(|| markers.labels(operation, gits));
     Ok(RepoState {
         operation,
@@ -270,7 +285,16 @@ fn commit_label(
         return Ok(None);
     };
     let format = format!("--format={format}");
-    let args = ["log", "-1", "--no-walk", &format, "--end-of-options", &hash];
+    let args = [
+        "log",
+        "-1",
+        "--no-walk",
+        // Else a repository can name a program that checks signatures.
+        "--no-show-signature",
+        &format,
+        "--end-of-options",
+        &hash,
+    ];
     let output = command(gits, &args, &[0, 128]).run(gits.cancel)?;
     if output.exit_code != 0 {
         return Ok(Some(hash.get(..7).unwrap_or(&hash).into()));

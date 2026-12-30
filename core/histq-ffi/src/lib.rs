@@ -12,6 +12,7 @@ mod log;
 mod log_queries;
 mod merge;
 mod model;
+mod ops;
 mod paths;
 mod process;
 mod read;
@@ -585,6 +586,12 @@ enum StartRequest<'a> {
     ReadEnvDrivers(git_env::CachedDrivers),
     #[serde(rename = "ssh_key.generate")]
     SshKeyGenerate(git_env::GenerateKey),
+    #[serde(rename = "repo_state.read")]
+    RepoStateRead(ops::InRepo<ops::ReadState>),
+    #[serde(rename = "undo.load")]
+    UndoLoad(ops::InRepo<ops::LoadHistory>),
+    #[serde(rename = "undo.step")]
+    UndoStep(ops::InRepo<ops::Step>),
     #[serde(rename = "lane.wait")]
     LaneWait(process::WaitInLane),
     #[serde(rename = "hostkey.scan")]
@@ -648,6 +655,9 @@ pub fn run_op(op: &Op, request: Message) -> Result<Message, Error> {
         StartRequest::GitEnvPrePush(hook) => hook.run(op, &request),
         StartRequest::ReadEnvDrivers(list) => list.run(op, &request),
         StartRequest::SshKeyGenerate(key) => key.run(op),
+        StartRequest::RepoStateRead(read) => read.run(op, &request),
+        StartRequest::UndoLoad(load) => load.run(op, &request),
+        StartRequest::UndoStep(step) => step.run(op, &request),
     }
 }
 
@@ -836,6 +846,8 @@ enum CallRequest<'a> {
     WorkspaceBuild(state::Build),
     #[serde(rename = "workspace.rebase")]
     WorkspaceRebase(state::Rebase),
+    #[serde(rename = "undo.read")]
+    UndoRead(ops::ReadJournal),
     #[serde(rename = "read_env.cache")]
     ReadEnvCache {},
     #[serde(rename = "guard.new")]
@@ -960,6 +972,7 @@ fn run_call_on(json: &[u8], bytes: &[u8]) -> Result<Message, Error> {
         CallRequest::WorkspaceResolve(request) => Ok(request.run()),
         CallRequest::WorkspaceBuild(request) => Ok(request.run()),
         CallRequest::WorkspaceRebase(request) => Ok(request.run()),
+        CallRequest::UndoRead(request) => request.run(),
         CallRequest::ReadEnvCache {} => Ok(git_env::new_driver_cache()),
         CallRequest::GuardNew(request) => Ok(request.run()),
         CallRequest::GuardWatch(request) => request.run(),

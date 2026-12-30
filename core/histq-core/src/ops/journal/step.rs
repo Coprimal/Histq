@@ -14,8 +14,12 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::slice;
 
-use super::file::{self, Change, update};
-use super::record::{Look, capture, hashes, head, is_over, is_plain_remote, is_same, look};
+use serde::Deserialize;
+
+use super::file::{self, Change, Limits, update};
+use super::record::{
+    Look, capture, hashes, head, head_and_top, is_over, is_plain_remote, is_same, look,
+};
 use super::stash::{MODES, is_one_line, operation_key, path_states, stashes};
 use super::{
     Content, Entry, File, FileKind, Head, Kind, Mode, OperationKey, PathState, Snapshot,
@@ -29,9 +33,10 @@ use crate::ops::guards::{
     listed_paths, require_no_links, require_safe, require_writes_inside, top_level,
 };
 use crate::ops::{
-    MALFORMED, OpsError, Repo, Rules, command, is_full_id, is_ref_name, run, write_command,
+    MALFORMED, OpsError, Repo, Rules, command, is_full_id, run, without_fsmonitor, write_command,
 };
-use crate::process::GitError;
+use crate::process::{GitCommand, GitError, run_together};
+use crate::read::log::is_ref_name;
 use crate::read::submodules;
 use crate::repo_paths::{checked_folders, kind};
 use crate::state::{Uuid, rename};
@@ -39,7 +44,8 @@ use crate::state::{Uuid, rename};
 const BRANCHES: &str = "refs/heads/";
 const TAGS: &str = "refs/tags/";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Direction {
     Undo,
     Redo,
@@ -71,7 +77,7 @@ pub enum UndoError {
 /// The history as undo and redo see it. Reads only, so it may run outside of the lane. Without the entries that a step
 /// would skip, the last ones are what undo and redo do next.
 pub fn load(repo: &mut Repo) -> Result<State, OpsError> {
-    let mut state = read(repo)?;
+    let mut state = read(repo.journal, repo.limits)?;
     // The history is read after each status, so git is asked only when there is something to ask for.
     if let Some(resolves) = &state.resolves {
         let operation = operation_key(&mut repo.gits, repo.folder);
@@ -84,11 +90,12 @@ pub fn load(repo: &mut Repo) -> Result<State, OpsError> {
     Ok(state)
 }
 
-fn read(repo: &Repo) -> Result<State, OpsError> {
-    let Some(file) = repo.journal else {
+/// All that the file holds, also what a step would skip.
+pub fn read(journal: Option<&Path>, limits: Limits) -> Result<State, OpsError> {
+    let Some(file) = journal else {
         return Ok(State::default());
     };
-    file::load(file, repo.limits).map_err(|_| UndoError::UnreadableJournal.into())
+    file::load(file, limits).map_err(|_| UndoError::UnreadableJournal.into())
 }
 
 /// Drops the last entries that staged or unstaged something when the index has changed since, for example in a
@@ -123,7 +130,9 @@ fn index_differs(gits: &mut Gits, tree: &str) -> Result<bool, OpsError> {
         tree,
         "--",
     ];
-    match command(gits, &args, &[0, 1]).run(gits.cancel) {
+    let mut git = command(gits, &args, &[0, 1]);
+    without_fsmonitor(&mut git);
+    match git.run(gits.cancel) {
         Ok(output) => Ok(output.exit_code != 0),
         Err(GitError::Failed { .. }) => Ok(true),
         Err(error) => Err(error.into()),
@@ -151,7 +160,7 @@ pub fn step(repo: &mut Repo, direction: Direction) -> Result<Entry, OpsError> {
 }
 
 fn checked_step(repo: &mut Repo, direction: Direction) -> Result<Entry, OpsError> {
-    let mut state = read(repo)?;
+    let mut state = read(repo.journal, repo.limits)?;
     let operation = operation_key(&mut repo.gits, repo.folder)?;
     let (undo, redo) = if operation.is_some() {
         let resolves = state.resolves.take();
@@ -228,7 +237,7 @@ fn disk_error(path: &str, error: &io::Error) -> OpsError {
 // MARK: - Is it one of ours?
 
 /// Every name, id and path of `entry` must be as a recording writes it, before git or the disk gets any of them.
-fn validate(repo: &mut Repo, entry: &Entry) -> Result<(), OpsError> {
+fn validate(repo: &Repo, entry: &Entry) -> Result<(), OpsError> {
     let snapshots = [&entry.before, &entry.after];
     let refs = || snapshots.iter().flat_map(|snapshot| &snapshot.refs);
     let heads = || snapshots.iter().map(|snapshot| &snapshot.head);
@@ -259,11 +268,20 @@ fn validate(repo: &mut Repo, entry: &Entry) -> Result<(), OpsError> {
     }
     // With another mode git would leave the files alone when it moves the index.
     let has_own_content = entry.content.is_some() == (entry.mode == Mode::Discard);
+    // Both were read at once.
+    let is_on_its_branch = |snapshot: &&Snapshot| {
+        let head = &snapshot.head;
+        let mut refs = snapshot.refs.iter();
+        let branch = refs.find(|value| Some(&value.name) == head.reference.as_ref());
+        branch.is_none_or(|branch| branch.oid == head.commit)
+    };
+    let has_own_heads = snapshots.iter().all(is_on_its_branch);
     let has_few_paths = !counts.iter().any(|&count| is_over(count, repo.limits));
     if !(has_own_ids
         && has_own_modes
         && has_own_message
         && has_own_content
+        && has_own_heads
         && is_each_path_once
         && is_each_ref_once
         && has_few_paths)
@@ -278,6 +296,13 @@ fn validate(repo: &mut Repo, entry: &Entry) -> Result<(), OpsError> {
         written.extend(content.untracked.iter().map(|file| file.path.clone()));
     }
     require_safe(&written, repo.rules.path)?;
+
+    // A discard that moves the index takes all files.
+    let is_whole = |content: &Content| content.paths.iter().any(|path| path == ".");
+    let moves_index = entry.before.index != entry.after.index;
+    if moves_index && !entry.content.as_ref().is_none_or(is_whole) {
+        return refused(UndoError::UnreadableJournal);
+    }
 
     // No worktree has a file and something below it, but as long as both are missing nothing shows it, and a step would
     // fail halfway.
@@ -298,16 +323,13 @@ fn validate(repo: &mut Repo, entry: &Entry) -> Result<(), OpsError> {
         return refused(UndoError::UnreadableJournal);
     }
     names.extend(branches);
-    let gits = &mut repo.gits;
-    for name in names {
-        if !is_branch_or_tag(gits, name)? {
-            return refused(UndoError::UnreadableJournal);
-        }
+    if !names.into_iter().all(|name| is_branch_or_tag(name)) {
+        return refused(UndoError::UnreadableJournal);
     }
     for upstream in refs().filter_map(|value| value.upstream.as_ref()) {
         let is_ours = is_plain_remote(&upstream.remote)
             && upstream.merge.starts_with(BRANCHES)
-            && is_ref_name(gits, &upstream.merge)?;
+            && is_ref_name(&upstream.merge);
         if !is_ours {
             return refused(UndoError::UnreadableJournal);
         }
@@ -341,13 +363,12 @@ fn blobs(state: &PathState) -> impl Iterator<Item = &String> {
 
 /// Whether `name` is the full name of a branch or a tag that git would make. No such name has a space or a line feed,
 /// which would end it in the input of `update-ref`.
-fn is_branch_or_tag(gits: &mut Gits, name: &str) -> Result<bool, GitError> {
+fn is_branch_or_tag(name: &str) -> bool {
     let branch = name.strip_prefix(BRANCHES).filter(|name| *name != "HEAD");
     let Some(short) = branch.or_else(|| name.strip_prefix(TAGS)) else {
-        return Ok(false);
+        return false;
     };
-    let is_plain = !short.starts_with('-') && !name.contains(|c: char| c <= ' ' || c == '\x7F');
-    Ok(is_plain && is_ref_name(gits, name)?)
+    !short.starts_with('-') && is_ref_name(name)
 }
 
 /// Whether git still has all `objects`, each with its type if that is known.
@@ -380,18 +401,34 @@ fn step_snapshot(repo: &mut Repo, direction: Direction, entry: &Entry) -> Result
     let unlisted = to.head.reference.clone();
     let unlisted = unlisted.filter(|name| !names.contains(name));
     names.extend(unlisted.clone());
-    let now = head(gits).and_then(|head| capture(gits, &names, &[], head));
-    let mut now = match now {
+    let content = entry.content.as_ref();
+    let lists_moved = from.index != to.index
+        && match entry.mode {
+            Mode::Index => false,
+            Mode::Carry => rules.links == submodules::Links::Refuse,
+            Mode::Discard => true,
+        };
+    let found = if content.is_some() || lists_moved {
+        head_and_top(gits, folder)
+    } else {
+        head(gits).map(|head| (head, folder.into()))
+    };
+    let found = found.and_then(|(head, top)| {
+        // The branch that HEAD is on was read with it.
+        let of_head = head.reference.clone().zip(head.commit.clone());
+        let ids = of_head.into_iter().collect();
+        Ok((capture(gits, &names, &[], head, ids)?, top))
+    });
+    let (mut now, top) = match found {
         // The index has conflicts.
         Err(OpsError::Git(GitError::Failed { .. })) => {
             return refused(UndoError::RepositoryChanged);
         }
-        now => now?,
+        found => found?,
     };
     let unlisted = unlisted.and_then(|_| now.refs.pop());
     // A commit leaves the index alone, so what was staged since stays staged. The files of a discard are compared with
     // the index, so that one has to be the same.
-    let content = entry.content.as_ref();
     if entry.before.index == entry.after.index && content.is_none() {
         now.index.clone_from(&from.index);
     }
@@ -404,17 +441,6 @@ fn step_snapshot(repo: &mut Repo, direction: Direction, entry: &Entry) -> Result
         return refused(UndoError::RepositoryChanged);
     }
 
-    let lists_moved = from.index != to.index
-        && match entry.mode {
-            Mode::Index => false,
-            Mode::Carry => rules.links == submodules::Links::Refuse,
-            Mode::Discard => true,
-        };
-    let top = if content.is_some() || lists_moved {
-        top_level(gits, folder)?.0
-    } else {
-        folder.into()
-    };
     let restored = content.filter(|_| direction == Direction::Undo);
     // Before the listings below, which read them.
     let trees = [&from.index, &to.index];
@@ -434,7 +460,7 @@ fn step_snapshot(repo: &mut Repo, direction: Direction, entry: &Entry) -> Result
         let mut moved = Vec::new();
         if lists_moved {
             let listing = ["--no-relative", &from.index, &to.index];
-            moved = changes(gits, &["diff-tree", "-r"], &listing)?;
+            moved = changes(&run(gits, &[&["diff-tree", "-r"], RAW, &listing].concat())?)?;
             refuse_links(&top, moved.iter().map(|file| &*file.path), rules)?;
         }
         let work = match content {
@@ -477,7 +503,7 @@ fn step_snapshot(repo: &mut Repo, direction: Direction, entry: &Entry) -> Result
             gits.inside(&top, |gits| {
                 let mut work = work;
                 if moves_index && let Some(stash) = &content.stash {
-                    work.changed = changed_files(gits, &top, Some(stash), content, rules)?;
+                    work.changed = changed_files(gits, &top, stash, content, rules)?;
                 }
                 restore(gits, &top, content, &work, &links, rules.path)
             })?;
@@ -582,15 +608,16 @@ struct Changed {
     old_blob: String,
 }
 
-/// What `command` lists: `:<mode> <mode> <id> <id> <letter>`, then the path.
-fn changes(gits: &mut Gits, command: &[&str], args: &[&str]) -> Result<Vec<Changed>, OpsError> {
-    let raw = &["--raw", "--no-abbrev", "-z", "--no-renames"][..];
+const RAW: &[&str] = &["--raw", "--no-abbrev", "-z", "--no-renames"];
+
+/// What a listing with `RAW` has: `:<mode> <mode> <id> <id> <letter>`, then the path.
+fn changes(output: &[u8]) -> Result<Vec<Changed>, OpsError> {
     let side = |mode| match mode {
         "000000" => Side::Missing,
         "160000" => Side::Submodule,
         _ => Side::File,
     };
-    let records = listed_paths(&run(gits, &[command, raw, args].concat())?)?;
+    let records = listed_paths(output)?;
     let changes = records.chunks(2).map(|change| {
         let [fields, path] = change else {
             return Err(MALFORMED);
@@ -620,13 +647,11 @@ fn refuse_links<'a>(
     }
 }
 
-/// The files of `content.paths` in the worktree that are not as `source` has them: a stash, or else the index. The
-/// paths come from the journal and, below them, from the index and the stash: a repository made by hand can have some
-/// there that git would write outside of the worktree.
+/// The files of `content.paths` in the worktree that are not as `stash` has them.
 fn changed_files(
     gits: &mut Gits,
     top: &str,
-    source: Option<&str>,
+    stash: &str,
     content: &Content,
     rules: Rules,
 ) -> Result<Vec<Changed>, OpsError> {
@@ -634,11 +659,29 @@ fn changed_files(
     if content.paths.is_empty() {
         return Ok(Vec::new());
     }
-    let mut args = vec!["--no-ext-diff", "--no-relative"];
+    let output = diff_command(gits, Some(stash), content).run(gits.cancel)?;
+    listed_changes(&output.stdout, top, content, rules)
+}
+
+/// Lists the files of `content.paths` in the worktree that are not as `source` has them: a stash, or else the index.
+fn diff_command(gits: &mut Gits, source: Option<&str>, content: &Content) -> GitCommand {
+    let mut args = [&["--literal-pathspecs", "diff"], RAW].concat();
+    args.extend(["--no-ext-diff", "--no-relative"]);
     args.extend(source);
     args.push("--");
     args.extend(content.paths.iter().map(|path| &**path));
-    let mut changed = changes(gits, &["--literal-pathspecs", "diff"], &args)?;
+    command(gits, &args, &[0])
+}
+
+/// The files in the `output` of a `diff_command`. The paths come from the journal and, below them, from the index and the
+/// stash: a repository made by hand can have some there that git would write outside of the worktree.
+fn listed_changes(
+    output: &[u8],
+    top: &str,
+    content: &Content,
+    rules: Rules,
+) -> Result<Vec<Changed>, OpsError> {
+    let mut changed = changes(output)?;
     let names: Vec<_> = changed.iter().map(|file| file.path.clone()).collect();
     require_safe(&names, rules.path)?;
     let paths = content.paths.iter().filter(|path| *path != ".");
@@ -648,20 +691,42 @@ fn changed_files(
     Ok(changed)
 }
 
-/// The tracked files of `content.paths`, each with the letter that says whether a listing compares it.
-fn tracked_files(gits: &mut Gits, content: &Content) -> Result<HashMap<String, String>, OpsError> {
+/// The letter of a file says whether a listing compares it.
+type Letters = HashMap<String, String>;
+
+/// The tracked files of `content.paths`, then those in the worktree that are not as the index has them, then those that
+/// are not as the stash has them. In a large worktree each takes a while, so the gits run at once.
+fn tracked_and_changed(
+    gits: &mut Gits,
+    top: &str,
+    content: &Content,
+    rules: Rules,
+) -> Result<(Letters, Vec<Changed>, Vec<Changed>), OpsError> {
     if content.paths.is_empty() {
-        return Ok(HashMap::new());
+        return Ok((Letters::new(), Vec::new(), Vec::new()));
     }
     let mut listing = vec!["--literal-pathspecs", "ls-files", "-v", "-z", "--"];
     listing.extend(content.paths.iter().map(|path| &**path));
-    let listing = run(gits, &listing)?;
-    let files = records(&listing)?.into_iter().filter_map(|file| {
+    let listing = command(gits, &listing, &[0]);
+    let index = diff_command(gits, None, content);
+    let stash = (content.stash.as_deref()).map(|stash| diff_command(gits, Some(stash), content));
+    let (listing, index, stash) = run_together(
+        gits.cancel,
+        |cancel| listing.run(cancel),
+        |cancel| index.run(cancel),
+        |cancel| stash.map(|git| git.run(cancel)).transpose(),
+    )?;
+    let tracked = records(&listing.stdout)?.into_iter().filter_map(|file| {
         // One that is not UTF-8 is in no entry.
         let (letter, path) = str::from_utf8(file).ok()?.split_once(' ')?;
         Some((path.into(), letter.into()))
     });
-    Ok(files.collect())
+    let index = listed_changes(&index.stdout, top, content, rules)?;
+    let stash = match stash {
+        Some(output) => listed_changes(&output.stdout, top, content, rules)?,
+        None => Vec::new(),
+    };
+    Ok((tracked.collect(), index, stash))
 }
 
 /// What is left to do for the files of a discard.
@@ -688,12 +753,7 @@ fn check_files(
     rules: Rules,
 ) -> Result<Work, OpsError> {
     let is_undo = direction == Direction::Undo;
-    let from_index = changed_files(gits, top, None, content, rules)?;
-    let from_stash = match &content.stash {
-        Some(stash) => changed_files(gits, top, Some(stash), content, rules)?,
-        None => Vec::new(),
-    };
-    let tracked = tracked_files(gits, content)?;
+    let (tracked, from_index, from_stash) = tracked_and_changed(gits, top, content, rules)?;
     let rules = rules.path;
     // Git can have been told to overlook a file. One that a sparse checkout leaves away is not there to lose.
     let is_compared = |path: &str| match tracked.get(path).map(|letter| &**letter) {
@@ -794,12 +854,19 @@ fn check_files(
         }
     }
     // Only once a redo has discarded the files does it move the index, which takes the files away that it loses. When the
-    // user moved it instead, they are still there, and the next step would find them in its way.
+    // user moved it instead, they are still there, and the next step would find them in its way. But a folder that it
+    // wrote files into is its own.
+    let written = moved.iter().filter(|file| file.new != Side::Missing);
+    let written: HashSet<_> = written
+        .flat_map(|file| folders_of(&file.path, rules))
+        .collect();
     let is_left = |file: &Changed| match look(top, &file.path, rules) {
         // An undo that stopped later can have put it back from the stash.
         Some(Look::File(_)) => !(is_undo && unlike_stash.contains(&*file.path)),
         // The folder of a submodule stays.
-        Some(Look::Other) => !is_undo && file.old != Side::Submodule,
+        Some(Look::Other) => {
+            !is_undo && file.old != Side::Submodule && !written.contains(&*file.path)
+        }
         _ => false,
     };
     let mut lost = moved.iter().filter(|file| taken_out.contains(&file.path));
@@ -1359,18 +1426,17 @@ fn replace(full: &Path, data: &[u8], is_executable: bool) -> io::Result<()> {
 }
 
 fn write_new(file: &Path, data: &[u8], is_executable: bool) -> io::Result<()> {
-    let mut writer = OpenOptions::new().write(true).create_new(true).open(file)?;
-    writer.write_all(data)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    // The user's umask takes the rights away that others should not have, as with git.
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-
-        let mode = if is_executable { 0o755 } else { 0o644 };
-        writer.set_permissions(PermissionsExt::from_mode(mode))?;
-    }
+    std::os::unix::fs::OpenOptionsExt::mode(
+        &mut options,
+        if is_executable { 0o777 } else { 0o666 },
+    );
     #[cfg(windows)]
     let _ = is_executable;
-    Ok(())
+    options.open(file)?.write_all(data)
 }
 
 fn random_number() -> u64 {

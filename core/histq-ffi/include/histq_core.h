@@ -15,6 +15,8 @@
  *   {"diff.read": ...} and three more read diffs, {"patch.apply": ...} applies some lines of one, and
  *   {"patch_file.commits": ...} and four more write, list and preview patch files, see DIFFS AND PATCHES
  *   {"merge.source": ...}           final: the versions of a file in conflict, see MERGES
+ *   {"repo_state.read": ...}        final: what the repository is in the middle of, see OPERATIONS
+ *   {"undo.load": ...}              final: the history, and {"undo.step": ...} undoes or redoes, see UNDO
  *   {"search.add_log": ...}         also for hc_call, see THE COMMIT SEARCH
  *   {"paths.first_link_in": ...}    final: {"link":null}, see PATH GUARDS
  *   {"lane.wait": {"ticket": 9}}    final: {}, see THE WRITE LANE
@@ -42,9 +44,9 @@
  *          "env" is also what keeps a downloaded repository from running its own programs. For a read, send the whole
  *          read environment ("git_env.build": core.fsmonitor=false, core.hooksPath=/dev/null, no external diff,
  *          no filter or diff driver, no transport): "git.run" and "git.stream" add nothing to it.
- *          For the ops of THE LOG, THE READERS, DIFFS AND PATCHES, MERGES and THE GIT ENVIRONMENT the args come before
- *          the verb, for -c options, "stdin" is refused like the options of "git.run" and "git.stream", and the rest
- *          counts for each git that the op runs.
+ *          For the ops of THE LOG, THE READERS, DIFFS AND PATCHES, MERGES, OPERATIONS, UNDO and THE GIT ENVIRONMENT the
+ *          args come before the verb, for -c options, "stdin" is refused like the options of "git.run" and
+ *          "git.stream", and the rest counts for each git that the op runs.
  *          Without "stdin" git reads an empty one.
  *
  *   LINES = { u32 length | u8 source: 0 stdout, 1 stderr | u8 1 when cut, else 0 | u16 0 | the line }[...], as many as
@@ -71,8 +73,8 @@
  *   shortcuts, tab icons and co-authors at MODEL CALLS, those on workspace files at WORKSPACE FILES, those that build
  *   an "env" at THE GIT ENVIRONMENT, those on the log and its graph at THE LOG and THE GRAPH, those on other output of
  *   git at THE READERS, those on diffs at DIFFS AND PATCHES, the one on merges at MERGES, those that find commits at
- *   THE COMMIT SEARCH, those on the paths of a worktree at PATH GUARDS, and those on a file in the editor at EDITABLE
- *   FILES.
+ *   THE COMMIT SEARCH, those on the paths of a worktree at PATH GUARDS, those on a file in the editor at EDITABLE
+ *   FILES, and the one on the undo history at UNDO.
  *
  * An unknown key is an error, so a misspelled option cannot go unnoticed.
  *
@@ -80,8 +82,8 @@
  * "host_failed" {cause}, "refused_place" {file, place} (see THE GUARD),
  * "git_failed" {class, exit_code, signal, stderr_tail}, "stdout_too_large" {limit, exit_code},
  * "invalid_message" {line, column} or {field}, "too_large", "no_handle", "no_host", "panic" {at}, those of
- * WORKSPACE FILES, THE GIT ENVIRONMENT, THE LOG, DIFFS AND PATCHES, MERGES, PATH GUARDS, EDITABLE FILES, HOST KEYS, NEW
- * SSH KEYS and FINDING GIT, and any kind the host itself answers with.
+ * WORKSPACE FILES, THE GIT ENVIRONMENT, THE LOG, DIFFS AND PATCHES, MERGES, PATH GUARDS, EDITABLE FILES, OPERATIONS,
+ * HOST KEYS, NEW SSH KEYS and FINDING GIT, and any kind the host itself answers with.
  * The answer to "process_started" is different: "no_host" or the host's own kind is then the cause of a "host_failed".
  *
  *   CLASS = "host_key" | "index_lock" | "non_fast_forward" | "conflict" | "auth" | "other"
@@ -93,7 +95,7 @@
  *
  * The core itself never puts an argument, an environment value or stdin into an error; a wrong path or option is named
  * by its field. Only "git.find" names the path of a git that does not run, "refused_place" a file of a repository with
- * a path that it holds, and "path_inside_link" the path that it is about.
+ * a path that it holds, and "path_inside_link" and the errors of OPERATIONS the path that they are about.
  *
  * THREADS. Every function may be called from any thread, also from inside a callback. The core holds no lock while a
  * callback runs. A callback must not throw, unwind or longjmp into the core. Never unload the library.
@@ -1336,6 +1338,80 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  * ticket that waits leaves the lane, one that has its turn ends it, and the next one gets its turn. A ticket that is
  * never released blocks the lane for good. Release it when the write has ended (after its final event), once and on
  * every path. A lane can be released while it has tickets: they keep their order.
+ */
+
+/*
+ * OPERATIONS: what the app does to a repository. Each is one request for hc_start that runs several gits.
+ *
+ *   REPO = "git": GIT,                      "cwd" is the worktree or a folder in it
+ *          "journal": "/data/undo/a.json",  the file of its undo history, absolute; null when nothing is recorded
+ *          "limits": LIMITS,
+ *          "rules": {"path": "posix" | "macos" | "windows",     as in THE GIT ENVIRONMENT
+ *                    "links": "inside" | "refuse",      "refuse": git writes nothing below a link; "inside": git is
+ *                                                       trusted to stay in the worktree
+ *                    "directory_renames": true,         whether a merge may move a file along with its folder
+ *                    "autostash_config": true,          whether merge.autoStash and rebase.autoStash count in a pull
+ *                    "listed_remotes": false,           whether a remote must be one that git lists
+ *                    "protocol_from_user": true}        whether git may use the protocols that it allows only a user
+ *          These four stand beside the keys of the op itself. Every key must be there, also one that is null.
+ *   LIMITS = {"file": 8388608, "entry": 2097152, "content_paths": 20000, "entries": 50}
+ *          What a save of the history keeps: the bytes of the file and of a new entry, the paths of a discard or a
+ *          stash, and the entries. The first three are null without a limit, and mean nothing to a read, which takes
+ *          up to 256 MB. "entries" also counts for a read: it gives the last ones to undo and the last ones to redo.
+ *
+ * THE LANE. An op that writes needs the turn in THE WRITE LANE: enter before hc_start, and release after the final
+ * event. One that only reads needs none.
+ *
+ * TIME. "timeout_ms" is for each git that only reads; one that writes gets 600 s when it says less.
+ *
+ * AFTER A CANCEL the op still puts back what it had moved and records what it did. The gits for that are not stopped:
+ * each has 30 s when it reads and 600 s when it writes, whatever "timeout_ms" says. So the final event can come late,
+ * and be the reply of an op that was done already, or an error of its own instead of "cancelled". Believe it.
+ *
+ *   {"repo_state.read": {REPO, "conflicts": true, "labels": true}}
+ *       final: {"operation":"merge","conflicted_paths":["src/a.c"],"labels":{"a":"main","b":"topic"}}
+ *       "operation" is what git is in the middle of: "merge", "rebase", "cherryPick", "revert", "am" or null. The paths
+ *       are from the top of the worktree, each once; a stash can leave some without an operation. "labels" is what the
+ *       two sides of a conflict are called, names of branches and subjects of commits of the repository. Both take gits
+ *       of their own: when not asked for, the paths are [] and the labels null. Only reads.
+ *
+ * The errors of all ops with a REPO, beside those of a git and "listing_malformed":
+ *   "path_inside_link" {path}    git could leave the worktree through this path
+ *   "unreadable_path" {path}     not UTF-8, as git quotes it
+ *   "unsafe_path" {path}         leads out of the worktree or into a .git, or is below a link
+ *   "autostash_kept" {hash}      the user's changes could not be put back, and are in the stash of this commit; null
+ *                                when git did not say which: unless they are in the worktree, it is the newest one
+ *   "undo_failed" {reason, path}    see UNDO
+ *   "disk" {path, error}         the system did not let the core write or delete this file, and why
+ * A journal that is not absolute is an "invalid_message" with the field "journal".
+ */
+
+/*
+ * UNDO. The history of a repository is a file that the core writes. HISTORY is its content, JSON in the byte section,
+ * as the apps have always written it: {"version":1,"undo":[...],"redo":[...]}, the next one of each list last, and
+ * "pending" and "resolves" when there are any. A missing file, or none, is an empty history.
+ *
+ *   {"undo.read": {"journal": "/data/undo/a.json", "limits": LIMITS}}    for hc_call
+ *       bytes of the reply: HISTORY, as the file has it but for older entries (LIMITS). Starts no git.
+ *   {"undo.load": {REPO, "skip_stale": true}}    for hc_start, only reads
+ *       bytes of the final: HISTORY. With "skip_stale" without what "undo.step" would skip: the last entries that
+ *       staged or unstaged something when the index is another one by now, and resolved files of another operation. So
+ *       the last ones left are what comes next. Else as "undo.read".
+ *   {"undo.step": {REPO, "direction": "undo" | "redo"}}    for hc_start, in the lane
+ *       final: {"id":"6F9619FF-8B86-D011-B42D-00C04FC964FF","kind":"commit","title":"Commit \"Fix\"",
+ *               "date":"2026-12-29T10:11:12Z"}, the entry that was undone or redone; "kind" as in HISTORY
+ *       While git is in the middle of something, only the files resolved in it are undone and redone. When it fails the
+ *       entry stays where it was, and the same step again finishes what stopped halfway.
+ *
+ *   The "reason" of an "undo_failed"; "path" is null but for two:
+ *       "nothing_to_undo", "nothing_to_redo"
+ *       "repository_changed"       something else has changed what the step would change
+ *       "operation_in_progress"    end or abort that first
+ *       "objects_missing"          git has deleted what the step needs
+ *       "unsafe_path" {path}       the step would write below a link, or outside of the worktree
+ *       "unreadable_journal"       no history of version 1, too big, or with something that no app writes
+ *       "symlink_not_allowed" {path}    Windows does not let this user make the link
+ *       "conflict_gone"            git does not know the conflict of a resolved file any more
  */
 
 /*

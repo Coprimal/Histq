@@ -36,7 +36,7 @@ fn operation(fixture: &Fixture, plan: &Plan, body: &[&[&str]]) -> bool {
 
 fn read(fixture: &Fixture) -> RepoState {
     let folder = fixture.repo.to_str().unwrap();
-    fixture.with(|repo| repo_state::read(&mut repo.gits, folder, true).unwrap())
+    fixture.with(|repo| repo_state::read(&mut repo.gits, folder, true, true).unwrap())
 }
 
 const MERGE: &[&[&str]] = &[&["merge", "-q", "other"]];

@@ -15,12 +15,12 @@ use super::{UntrackedFile, Upstream};
 use crate::base::paths::{PathRules, is_safe_path};
 use crate::git_env::listings::{Gits, lines};
 use crate::git_env::signature::EntryKind;
-use crate::ops::guards::{listed_paths, top_level};
+use crate::ops::guards::{listed_paths, local_top, top_level};
 use crate::ops::repo_state::{Operation, operation};
 use crate::ops::{
-    MALFORMED, OpsError, Repo, is_full_id, is_ref_name, only_id, only_text, run, run_allowing,
-    write_command,
+    MALFORMED, OpsError, Repo, is_full_id, only_id, only_text, run, run_allowing, write_command,
 };
+use crate::read::log::is_ref_name;
 use crate::repo_paths::{self, checked_folders};
 
 /// For one `hash-object`: a command line has an end.
@@ -80,7 +80,7 @@ pub fn begin(repo: &mut Repo, plan: &Plan, no_operation: bool) -> Option<Start> 
     {
         names.push(name.clone());
     }
-    let before = capture(gits, &names, plan.refs, head).ok()?;
+    let before = capture(gits, &names, plan.refs, head, HashMap::new()).ok()?;
     let content = match &plan.discards {
         Some(scope) => Some(content(
             gits,
@@ -137,7 +137,7 @@ pub fn finish(repo: &mut Repo, plan: &Plan, start: Start, succeeded: bool) {
                 });
             } else if succeeded {
                 let head = head(gits)?;
-                let after = capture(gits, &names, plan.refs, head)?;
+                let after = capture(gits, &names, plan.refs, head, HashMap::new())?;
                 add(file, limits, &before, entry(after));
             }
             Ok(())
@@ -194,7 +194,7 @@ fn complete(
         let with_upstream = refs.iter().filter(|value| value.upstream.is_some());
         let with_upstream: Vec<_> = with_upstream.map(|value| &*value.name).collect();
         let head = head(gits)?;
-        let after = capture(gits, &names, &with_upstream, head)?;
+        let after = capture(gits, &names, &with_upstream, head, HashMap::new())?;
         let before = pending.before.clone();
         Some(Entry::new(
             pending.kind,
@@ -247,16 +247,10 @@ pub(super) fn head(gits: &mut Gits) -> Result<Head, OpsError> {
     // Fails on a branch without a commit.
     let both = ["rev-parse", "HEAD", "--symbolic-full-name", "HEAD"];
     let both = run_allowing(gits, &both, &[0, 128])?;
-    if let [commit, name] = lines(&both)?[..] {
-        let texts = [commit, name].map(|line| str::from_utf8(line).map_err(|_| MALFORMED));
-        let [commit, name] = texts;
-        let (commit, name) = (commit?, name?);
-        if is_full_id(commit) && (name == "HEAD" || name.starts_with("refs/")) {
-            return Ok(Head {
-                reference: (name != "HEAD").then(|| name.into()),
-                commit: Some(commit.into()),
-            });
-        }
+    if let [commit, name] = lines(&both)?[..]
+        && let Some(head) = parsed_head(commit, name)?
+    {
+        return Ok(head);
     }
     let commit = ["rev-parse", "-q", "--verify", "HEAD"];
     let commit = only_id(&run_allowing(gits, &commit, &[0, 1])?)?;
@@ -267,22 +261,54 @@ pub(super) fn head(gits: &mut Gits) -> Result<Head, OpsError> {
     })
 }
 
-/// `head`, the refs `names` and the index. Those `with_upstream` are recorded with it. Fails while the index has
-/// conflicts.
+/// `head` and the top of the worktree that has `folder`, from one git when HEAD has a commit.
+pub(super) fn head_and_top(gits: &mut Gits, folder: &str) -> Result<(Head, String), OpsError> {
+    let args = [
+        "rev-parse",
+        "HEAD",
+        "--symbolic-full-name",
+        "HEAD",
+        "--show-toplevel",
+    ];
+    let all = run_allowing(gits, &args, &[0, 128])?;
+    if let [commit, name, top] = lines(&all)?[..]
+        && let Some(head) = parsed_head(commit, name)?
+    {
+        return Ok((head, local_top(top, folder)?));
+    }
+    Ok((head(gits)?, top_level(gits, folder)?.0))
+}
+
+/// `None` for what git prints of a HEAD that is not plain.
+fn parsed_head(commit: &[u8], name: &[u8]) -> Result<Option<Head>, OpsError> {
+    let texts = [commit, name].map(|line| str::from_utf8(line).map_err(|_| MALFORMED));
+    let [commit, name] = texts;
+    let (commit, name) = (commit?, name?);
+    let is_plain = is_full_id(commit) && (name == "HEAD" || name.starts_with("refs/"));
+    Ok(is_plain.then(|| Head {
+        reference: (name != "HEAD").then(|| name.into()),
+        commit: Some(commit.into()),
+    }))
+}
+
+/// `head`, the refs `names` and the index. Those `with_upstream` are recorded with it. Git is not asked for the refs whose
+/// `ids` are known. Fails while the index has conflicts.
 pub(super) fn capture(
     gits: &mut Gits,
     names: &[String],
     with_upstream: &[&str],
     head: Head,
+    mut ids: HashMap<String, String>,
 ) -> Result<Snapshot, OpsError> {
-    let mut ids = HashMap::new();
-    if !names.is_empty() {
+    let others = names.iter().filter(|name| !ids.contains_key(*name));
+    let others: Vec<_> = others.map(|name| &**name).collect();
+    if !others.is_empty() {
         let mut args = vec![
             "for-each-ref",
             "--format=%(objectname) %(refname)",
             "--end-of-options",
         ];
-        args.extend(names.iter().map(|name| &**name));
+        args.extend(others);
         // A name also lists what is below it, so only the same one counts.
         for line in lines(&run(gits, &args)?)? {
             let line = str::from_utf8(line).map_err(|_| MALFORMED)?;
@@ -330,7 +356,7 @@ fn upstream(gits: &mut Gits, name: &str) -> Result<Option<Upstream>, OpsError> {
         return Ok(None);
     };
     let is_valid =
-        is_plain_remote(&remote) && merge.starts_with("refs/heads/") && is_ref_name(gits, &merge)?;
+        is_plain_remote(&remote) && merge.starts_with("refs/heads/") && is_ref_name(&merge);
     Ok(is_valid.then_some(Upstream { remote, merge }))
 }
 

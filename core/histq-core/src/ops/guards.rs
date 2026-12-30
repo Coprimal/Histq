@@ -72,8 +72,12 @@ pub fn top_level(gits: &mut Gits, folder: &str) -> Result<(String, String), OpsE
     let [top, prefix] = lines(&output)?[..] else {
         return Err(MALFORMED);
     };
-    let top = local_path(&listed_path(top)?, folder).ok_or(MALFORMED)?;
-    Ok((top, listed_path(prefix)?))
+    Ok((local_top(top, folder)?, listed_path(prefix)?))
+}
+
+/// The top that git `printed` for the worktree that has `folder`.
+pub(super) fn local_top(printed: &[u8], folder: &str) -> Result<String, OpsError> {
+    local_path(&listed_path(printed)?, folder).ok_or(MALFORMED)
 }
 
 /// The absolute path that git `printed` for the worktree at `folder`, to open it. `None` for one on a server when

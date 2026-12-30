@@ -9,7 +9,7 @@ pub mod workspace;
 
 use std::error;
 use std::fmt;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::hash::{BuildHasher, RandomState};
 use std::io::{self, Write};
 use std::path::Path;
@@ -89,13 +89,29 @@ pub fn save_bytes(data: &[u8], file: &Path, on_link: OnLink) -> io::Result<()> {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let mut writer = options.open(&temp)?;
-    let written = writer.write_all(data).and_then(|()| writer.sync_all());
+    let written = writer.write_all(data).and_then(|()| flush(&writer));
     drop(writer);
     let saved = written.and_then(|()| rename(&temp, file));
     if saved.is_err() {
         let _ = fs::remove_file(&temp);
     }
     saved
+}
+
+/// After a power failure, a file that is then renamed is the old one or the new one, never an empty one.
+fn flush(file: &File) -> io::Result<()> {
+    // `sync_all` also waits until the drive has written its whole cache, which takes 4 to 25 ms on a Mac. That the
+    // rename does not come first is enough. Some volumes, such as those of a server, do not know this one.
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+
+        // SAFETY: the descriptor is open, and this command takes no argument.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_BARRIERFSYNC) } == 0 {
+            return Ok(());
+        }
+    }
+    file.sync_all()
 }
 
 /// Puts `from` in the place of `to`. On Windows either may be in use for a moment, for example by a virus scanner.

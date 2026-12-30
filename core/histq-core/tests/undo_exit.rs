@@ -17,6 +17,7 @@ use histq_core::ops::journal::{Entry, Kind, Mode, StashRef};
 use histq_core::ops::{OpsError, Rules};
 #[cfg(unix)]
 use histq_core::process::{CancelToken, GitCommand, GitError};
+use histq_core::read::log::is_ref_name;
 use histq_core::read::submodules::Links;
 use serde_json::{Value, json};
 
@@ -514,6 +515,46 @@ fn an_edit_that_git_was_told_to_overlook_stays() {
     fixture.run(&["update-index", "--assume-unchanged", "file"]);
     fixture.write("file", "mine\n");
     assert_steps_keep(&fixture, "file", &before, &after);
+}
+
+/// After `git add -N`, git shows it in no comparison with the index, so one of the stash with the index is not enough.
+#[test]
+fn an_edit_of_an_announced_file_that_git_was_told_to_overlook_stays() {
+    for option in ["--assume-unchanged", "--skip-worktree"] {
+        let fixture = with_history("exit-announced");
+        fixture.commit("new", "1\n", "New");
+        fixture.run(&["rm", "-q", "--cached", "new"]);
+        discard_all(&fixture, &[&["reset", "-q", "--hard", "HEAD~1"]], false);
+        fixture.write("new", "mine\n");
+        fixture.run(&["add", "-N", "new"]);
+        fixture.run(&["update-index", option, "new"]);
+        assert_refused(
+            &fixture,
+            Direction::Undo,
+            &UndoError::RepositoryChanged,
+            option,
+        );
+    }
+}
+
+/// The same, but it is git's config that hides it.
+#[test]
+fn an_announced_repository_that_git_was_told_to_ignore_stays() {
+    let fixture = with_history("exit-announced");
+    fixture.commit("new", "1\n", "New");
+    fixture.run(&["rm", "-q", "--cached", "new"]);
+    discard_all(&fixture, &[&["reset", "-q", "--hard", "HEAD~1"]], false);
+    put_away(&fixture, "new");
+    make_repository(&fixture, "new");
+    fixture.run(&["add", "-N", "new"]);
+    fixture.run(&["config", "diff.ignoreSubmodules", "all"]);
+    let why = "an ignored repository";
+    assert_refused(
+        &fixture,
+        Direction::Undo,
+        &UndoError::RepositoryChanged,
+        why,
+    );
 }
 
 /// What is outside of it is not on the disk, and stays so.
@@ -1361,6 +1402,67 @@ fn tamper(fixture: &Fixture, pointer: &str, value: &Value) {
     fs::write(fixture.journal(), journal.to_string()).unwrap();
 }
 
+/// The journal can hold any text, and git would read some of them as something else.
+#[test]
+fn a_ref_name_is_one_exactly_when_git_says_so() {
+    let fixture = Fixture::new("ref-names");
+    let names = [
+        "main",
+        "@",
+        "refs",
+        "refs/@",
+        "@/a",
+        "refs/heads",
+        "refs/heads/",
+        "refs//a",
+        "/refs/a",
+        "refs/a/",
+        "/",
+        "//",
+        "refs/heads/main",
+        "refs/heads/a/b/c",
+        "refs/heads/-x",
+        "refs/heads/HEAD",
+        "refs/tags/v1.0",
+        "refs/heads/é",
+        "refs/heads/\u{85}",
+        "refs/heads/\u{A0}",
+        "refs/heads/\u{202E}x",
+        "refs/heads/😀",
+        "refs/heads/.x",
+        "refs/heads/x.",
+        "refs/heads/x./y",
+        "refs/./x",
+        "refs/heads/..",
+        "refs/heads/a..b",
+        "refs/heads/a.b",
+        ".refs/x",
+        "refs/heads/x.lock",
+        "refs/x.lock/y",
+        "refs/heads/.lock",
+        "refs/heads/x.LOCK",
+        "refs/heads/x.lock.y",
+        "refs/heads/xlock",
+        "refs/heads/x.lock ",
+        "refs/heads/@",
+        "refs/heads/@{",
+        "refs/heads/a@{1}",
+        "refs/heads/@a{",
+        "refs/heads/a{b",
+        "refs/heads/a@@{b",
+        "refs/heads/a@",
+        "refs/heads/a@/{b",
+        "a/b",
+    ];
+    let names = names.into_iter().map(String::from);
+    let with_each_character = ('\u{1}'..='\u{7F}').map(|c| format!("refs/heads/a{c}b"));
+    for name in names.chain(with_each_character) {
+        let is_fine = fixture.try_run(&["check-ref-format", &name]).is_some();
+        assert_eq!(is_ref_name(&name), is_fine, "{name:?}");
+    }
+    assert!(!is_ref_name("") && !is_ref_name("refs/heads/a\0b"));
+}
+
 #[test]
 fn refuses_an_entry_that_nobody_recorded() {
     let unsafe_path = |path: &str| UndoError::UnsafePath(path.into());
@@ -1369,12 +1471,17 @@ fn refuses_an_entry_that_nobody_recorded() {
         path: PathRules::Windows,
         links: Links::Refuse,
         directory_renames: false,
+        ..RULES
     };
 
     let mut fixture = with_discard("refuse-discard");
     let blob = fixture.run(&["rev-parse", "HEAD:file"]);
+    let side = fixture.run(&["rev-parse", "side"]);
     let recorded = fs::read(fixture.journal()).unwrap();
     let mut rows = vec![
+        // A branch and the HEAD on it, on two commits.
+        ("before/refs/0/oid", json!(side), unreadable.clone(), RULES),
+        ("after/head/commit", json!(side), unreadable.clone(), RULES),
         ("content/stash", json!("HEAD"), unreadable.clone(), RULES),
         ("content/stash", json!(blob), unreadable.clone(), RULES),
         (
@@ -1446,7 +1553,8 @@ fn refuses_an_entry_that_nobody_recorded() {
         assert_refused(&fixture, Direction::Undo, &unreadable, "a file as a folder");
     }
 
-    // Only a discard has content. With another mode git would take a new file for one of its own.
+    // Only a discard has content. With another mode git would take a new file for one of its own. And a discard of some
+    // files leaves the index alone.
     let fixture = with_history("refuse-mode");
     fixture.write("new", "x");
     fixture.run(&["add", "new"]);
@@ -1457,6 +1565,8 @@ fn refuses_an_entry_that_nobody_recorded() {
         ("mode", json!("index")),
         ("mode", json!("carry")),
         ("content", json!(null)),
+        ("content/paths", json!(["file"])),
+        ("content/paths", json!([])),
     ] {
         fs::write(fixture.journal(), &recorded).unwrap();
         tamper(&fixture, place, &value);
@@ -1574,11 +1684,130 @@ fn refuses_an_entry_that_nobody_recorded() {
 #[cfg(unix)]
 mod links {
     use std::cell::Cell;
+    use std::env;
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::PathBuf;
+    use std::process::Command;
+
+    use histq_core::ops::Repo;
+    use histq_core::ops::journal::stash::stashes;
+    use histq_core::ops::repo_state;
 
     use super::*;
     use crate::repository::{git_program, has_failed};
+
+    /// A copy of `commit` with a signature that nobody made.
+    fn signed(fixture: &Fixture, commit: &str) -> String {
+        let text = fixture.run(&["cat-file", "commit", commit]);
+        let (fields, message) = text.split_once("\n\n").unwrap();
+        let signature = "gpgsig -----BEGIN PGP SIGNATURE-----\n \n x\n -----END PGP SIGNATURE-----";
+        let mut git = fixture.git();
+        let args = ["hash-object", "-t", "commit", "-w", "--stdin"];
+        git.args = args.map(Into::into).into();
+        git.stdin = Some(format!("{fields}\n{signature}\n\n{message}\n").into());
+        let output = git.run(&CancelToken::new()).unwrap().stdout;
+        String::from_utf8(output).unwrap().trim_end().into()
+    }
+
+    /// The history and the state are read with every refresh, also in a repository that somebody else made.
+    #[test]
+    fn what_only_reads_runs_no_program_of_the_repository() {
+        let fixture = with_history("links-programs");
+        fixture.write("staged", "2\n");
+        let stage = plan(Kind::Stage, "Stage", Mode::Index);
+        assert_eq!(operation(&fixture, &stage, &[&["add", "staged"]]), Ok(()));
+        let stash = signed(&fixture, &fixture.run(&["stash", "create"]));
+        fixture.run(&["stash", "store", "-m", "signed", &stash]);
+        let commit = signed(&fixture, "HEAD");
+        fs::write(fixture.repo.join(".git/CHERRY_PICK_HEAD"), &commit).unwrap();
+
+        let marker = fixture.folder.join("marker");
+        let program = fixture.folder.join("program");
+        script::write(&program, &format!(": >> '{}'; exit 1", marker.display()));
+        let program = program.to_str().unwrap();
+        let config = [
+            ("log.showSignature", "true"),
+            ("gpg.program", program),
+            ("core.fsmonitor", program),
+        ];
+        for (key, value) in config {
+            fixture.run(&["config", key, value]);
+        }
+        // The config of the environment beats that of the repository.
+        let mut variables = vec![("GIT_CONFIG_COUNT".to_owned(), config.len().to_string())];
+        for (number, (key, value)) in config.into_iter().enumerate() {
+            variables.push((format!("GIT_CONFIG_KEY_{number}"), key.into()));
+            variables.push((format!("GIT_CONFIG_VALUE_{number}"), value.into()));
+        }
+        for variables in [&[][..], &variables] {
+            let has_run = |work: &dyn Fn(&mut Repo)| {
+                let _ = fs::remove_file(&marker);
+                let mut prepare = |git: &mut GitCommand| {
+                    let variables = variables.iter();
+                    let variables = variables.map(|(name, value)| (name.into(), value.into()));
+                    git.env.extend(variables);
+                };
+                fixture.with_prepared(&mut prepare, |repo| work(repo));
+                marker.exists()
+            };
+            let why = variables.len();
+
+            let plain: [&[&str]; 3] = [
+                &["log", "-1", &commit],
+                &["stash", "list"],
+                &["diff-index", "--cached", "HEAD"],
+            ];
+            for args in plain {
+                let has_run = has_run(&|repo| run_all(repo, &[args]).unwrap());
+                assert!(has_run, "{args:?} {why}");
+            }
+            let has_run_for_state = has_run(&|repo| {
+                let state = repo_state::read(&mut repo.gits, repo.folder, true, true).unwrap();
+                assert!(state.labels.unwrap().b.starts_with(&commit[..7]));
+            });
+            let has_run_for_history = has_run(&|repo| {
+                let last = load(repo).unwrap().undo.pop();
+                assert_eq!(last.unwrap().kind, Kind::Stage);
+            });
+            let has_run_for_stashes = has_run(&|repo| {
+                assert_eq!(stashes(&mut repo.gits).unwrap()[0].hash, stash);
+            });
+            let runs = [has_run_for_state, has_run_for_history, has_run_for_stashes];
+            assert_eq!(runs, [false; 3], "{why}");
+        }
+    }
+
+    /// Only the umask of the user says who else may read it, as with every file that git writes.
+    #[test]
+    fn a_file_that_comes_back_is_not_open_to_others() {
+        const NAME: &str = "links::a_file_that_comes_back_is_not_open_to_others";
+        const IS_CHILD: &str = "HISTQ_TEST_UMASK";
+        // All tests of a process share its umask, so this one runs again in a process of its own.
+        if env::var_os(IS_CHILD).is_none() {
+            let output = Command::new("/bin/sh")
+                .args(["-c", r#"umask 077; exec "$0" "$@""#])
+                .arg(env::current_exe().unwrap())
+                .args(["--exact", NAME])
+                .env(IS_CHILD, "1")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&output.stdout);
+            let has_passed = output.status.success() && text.contains("1 passed");
+            assert!(has_passed, "{text}");
+            return;
+        }
+        let fixture = with_history("links-umask");
+        fixture.write("secret", "1\n");
+        fixture.write("program", "1\n");
+        let program = fixture.repo.join("program");
+        fs::set_permissions(program, PermissionsExt::from_mode(0o700)).unwrap();
+        let before = fixture.everything();
+        let modes = ["secret", "program"].map(|path| before.files[path].0);
+        assert_eq!(modes, [0o600, 0o700]);
+        discard_all(&fixture, ALL, true);
+        go(&fixture, Direction::Undo).unwrap();
+        assert_eq!(fixture.everything(), before);
+    }
 
     /// Puts a link to a folder outside, which has the same names, in the place of `folder`.
     fn swap(fixture: &Fixture, folder: &str) -> PathBuf {
@@ -1886,7 +2115,21 @@ mod links {
     /// The branch has moved by then, or HEAD has not.
     #[test]
     fn a_reset_that_stopped_is_finished_by_the_next_step() {
+        for swap in [None, Some((FOLDER, FILE)), Some((FILE, FOLDER))] {
+            assert_reset_is_finished(swap);
+        }
+    }
+
+    /// With `swap`, `d` is the first one in the older commit and the second one in the newer.
+    fn assert_reset_is_finished(swap: Option<(&[&str], &[&str])>) {
         let mut fixture = with_history("links-reset");
+        if let Some((older, newer)) = swap {
+            older.iter().for_each(|path| put(&fixture, path));
+            fixture.commit("other", "1\n", "Older");
+            put_away(&fixture, "d");
+            newer.iter().for_each(|path| put(&fixture, path));
+            fixture.commit("other", "2\n", "Newer");
+        }
         // The folder of this one stays when the index moves.
         make_repository(&fixture, "sub");
         change_files(&fixture);
@@ -1910,12 +2153,13 @@ mod links {
                 fixture.late_program = Some(stand_in(&fixture, pattern, "exit 1"));
                 assert!(
                     has_failed(&go(&fixture, direction)),
-                    "{direction:?} {pattern}"
+                    "{direction:?} {pattern} {swap:?}"
                 );
             }
             fixture.late_program = None;
-            go(&fixture, direction).unwrap();
-            assert_eq!(fixture.everything(), *expected, "{direction:?}");
+            let result = go(&fixture, direction).map(|entry| entry.kind);
+            assert_eq!(result, Ok(Kind::Reset), "{direction:?} {swap:?}");
+            assert_eq!(fixture.everything(), *expected, "{direction:?} {swap:?}");
         }
     }
 

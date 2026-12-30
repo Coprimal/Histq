@@ -205,7 +205,9 @@ pub(super) fn is_one_line(text: &str) -> bool {
 
 /// The stashes, the newest first: the place of each is the number that git knows it by.
 pub fn stashes(gits: &mut Gits) -> Result<Vec<StashRef>, OpsError> {
-    let output = run(gits, &["stash", "list", "--format=%H %gs"])?;
+    // Without it a repository can name a program that checks signatures.
+    let list = ["stash", "list", "--no-show-signature", "--format=%H %gs"];
+    let output = run(gits, &list)?;
     let stashes = lines(&output)?.into_iter().map(|line| {
         let line = String::from_utf8_lossy(line);
         let (hash, message) = line.split_once(' ').ok_or(MALFORMED)?;

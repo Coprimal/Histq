@@ -7,22 +7,27 @@ use std::io::{self, Read};
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::{Entry, OperationKey, Resolves, State};
+use crate::git_env::nullable;
 use crate::state::{OnLink, rename, retried, save_bytes};
 
 /// Larger files are not read, whatever the limits say.
 const MAX_BYTES: u64 = 256 * 1024 * 1024;
 
 /// How much history is kept. The host chooses; `None` is without a limit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Limits {
     /// The bytes of the file. It holds for a save: a larger file is still read.
+    #[serde(deserialize_with = "nullable")]
     pub file: Option<u64>,
     /// The bytes of a new entry.
+    #[serde(deserialize_with = "nullable")]
     pub entry: Option<u64>,
     /// The paths of a discard or a stash. Who collects them must stop there: nothing in this module counts them.
+    #[serde(deserialize_with = "nullable")]
     pub content_paths: Option<usize>,
     /// The entries to undo, and those to undo of the resolved files.
     pub entries: usize,
