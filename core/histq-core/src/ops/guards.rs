@@ -1,16 +1,25 @@
 //! Guards between what git lists and what an operation then reads or writes there.
 
-use std::path::Path;
+use std::collections::HashSet;
+use std::fs::{self, DirBuilder};
+use std::io;
+use std::path::{Path, PathBuf};
 
 use super::frame::AUTOSTASHES;
+use super::journal::random_id;
 use super::refs::Changes;
-use super::repo_state::{first_line, git_paths};
-use super::{MALFORMED, NameKind, OpsError, Repo, Rules, batches, command, run, run_allowing};
+use super::repo_state::{Operation, first_line, git_paths};
+use super::{
+    MALFORMED, NameKind, OpsError, Repo, Rules, batches, command, only_id, require_name, run,
+    run_allowing,
+};
 use crate::base::ids::is_object_id;
 use crate::base::paths::{self, PathRules, is_safe_path, is_unc_or_device};
+use crate::diff::patch_file;
 use crate::git_env::listings::{Gits, lines, records};
 use crate::git_env::signature::{EntryKind, connected_shares};
-use crate::process::GitError;
+use crate::process::{CancelToken, GitError};
+use crate::read::log::is_ref_name;
 use crate::read::submodules::Links;
 use crate::repo_paths::{LinkGuard, first_link_in, kind};
 
@@ -96,6 +105,64 @@ const FILES: [&str; 7] = [
     "--end-of-options",
 ];
 
+/// Lists what each commit changes that is named behind it, against all of its parents, or what the changes in a stash
+/// were made to: what git had, and what was staged.
+const CHANGED_IN: [&str; 10] = [
+    "diff-tree",
+    "-r",
+    "-m",
+    "--root",
+    "--no-commit-id",
+    "--name-only",
+    "-z",
+    "--no-renames",
+    "--no-ext-diff",
+    "--no-relative",
+];
+
+/// Runs `check` from the top of the worktree, which it gets too, unless git looks for links itself.
+fn at_top(
+    repo: &mut Repo,
+    check: impl FnOnce(&mut Gits, &str, Rules) -> Result<(), OpsError>,
+) -> Result<(), OpsError> {
+    let rules = repo.rules;
+    if rules.links == Links::Inside {
+        return Ok(());
+    }
+    let (top, _) = top_level(&mut repo.gits, repo.folder)?;
+    repo.gits.inside(&top, |gits| check(gits, &top, rules))
+}
+
+/// For what git writes to get from the commit `from` to `to`: where the two differ, or all of `to` when `from` is no
+/// commit, such as an unborn HEAD. Gives whether it is one.
+fn require_diff_inside(
+    gits: &mut Gits,
+    top: &str,
+    from: &str,
+    to: &str,
+    rules: Rules,
+) -> Result<bool, OpsError> {
+    let has_from = is_commit(gits, from)?;
+    let differing = [
+        "--literal-pathspecs",
+        "diff-tree",
+        "-r",
+        "--name-only",
+        "-z",
+        "--no-renames",
+        "--no-ext-diff",
+        "--no-relative",
+        "--end-of-options",
+        from,
+        to,
+        "--",
+    ];
+    let all = [&FILES[..], &[to]].concat();
+    let listing = if has_from { &differing[..] } else { &all };
+    require_writes_inside(gits, top, listing, rules)?;
+    Ok(has_from)
+}
+
 /// There must be some `paths`, from the folder of the gits, and none below a link unless git looks for links itself.
 pub(super) fn require_paths(repo: &Repo, paths: &[String]) -> Result<(), OpsError> {
     if paths.is_empty() {
@@ -123,29 +190,8 @@ pub(super) fn require_autostash_inside(repo: &mut Repo) -> Result<(), OpsError> 
     let (top, _) = top_level(&mut repo.gits, repo.folder)?;
     repo.gits.inside(&top, |gits| {
         for file in files {
-            let stash = first_line(&file).unwrap_or_default();
-            if !is_object_id(&stash) {
-                let name = file.rsplit(['/', '\\']).next();
-                return Err(OpsError::InvalidName {
-                    what: NameKind::ObjectId,
-                    value: name.unwrap_or_default().into(),
-                });
-            }
-            let of_stash = [
-                "diff-tree",
-                "-r",
-                // Against each parent: what was changed, and what was not staged.
-                "-m",
-                "--root",
-                "--no-commit-id",
-                "--name-only",
-                "-z",
-                "--no-renames",
-                "--no-ext-diff",
-                "--no-relative",
-                "--end-of-options",
-                &stash,
-            ];
+            let stash = id_in(Path::new(&file))?;
+            let of_stash = [&CHANGED_IN[..], &["--end-of-options", &stash]].concat();
             require_writes_inside(gits, &top, &of_stash, rules)?;
             let untracked = format!("{stash}^3");
             if is_commit(gits, &untracked)? {
@@ -163,12 +209,7 @@ pub(super) fn require_checkout_inside(
     target: &str,
     changes: Changes,
 ) -> Result<(), OpsError> {
-    if repo.rules.links == Links::Inside {
-        return Ok(());
-    }
-    let rules = repo.rules;
-    let (top, _) = top_level(&mut repo.gits, repo.folder)?;
-    repo.gits.inside(&top, |gits| {
+    at_top(repo, |gits, top, rules| {
         if changes == Changes::Stash {
             let untracked = [
                 "ls-files",
@@ -179,37 +220,17 @@ pub(super) fn require_checkout_inside(
                 "--",
                 ":/",
             ];
-            require_writes_inside(gits, &top, &untracked, rules)?;
-            require_writes_inside(gits, &top, &CHANGED, rules)?;
+            require_writes_inside(gits, top, &untracked, rules)?;
+            require_writes_inside(gits, top, &CHANGED, rules)?;
         }
         let target = as_checkout_reads(gits, target)?;
-        let has_commit = is_commit(gits, "HEAD")?;
-        if has_commit {
-            let differing = [
-                "--literal-pathspecs",
-                "diff-tree",
-                "-r",
-                "--name-only",
-                "-z",
-                "--no-renames",
-                "--no-ext-diff",
-                "--no-relative",
-                "--end-of-options",
-                "HEAD",
-                &target,
-                "--",
-            ];
-            require_writes_inside(gits, &top, &differing, rules)?;
-        } else {
-            let all = [&FILES[..], &[&target]].concat();
-            require_writes_inside(gits, &top, &all, rules)?;
-        }
+        let has_commit = require_diff_inside(gits, top, "HEAD", &target, rules)?;
         if changes != Changes::Carry {
             return Ok(());
         }
         let staged = ["ls-files", "-z", "--full-name", "--", ":/"];
         let changed = if has_commit { &CHANGED[..] } else { &staged };
-        require_writes_inside(gits, &top, changed, rules)
+        require_writes_inside(gits, top, changed, rules)
     })
 }
 
@@ -223,12 +244,10 @@ pub(super) fn require_replaces_inside(
     if repo.rules.links == Links::Inside {
         return Ok(());
     }
-    let rules = repo.rules.path;
     let gits = &mut repo.gits;
     let revision = as_checkout_reads(gits, revision)?;
     let (top, _) = top_level(gits, repo.folder)?;
-    let mut on_the_way = LinkGuard::new(&top, false, rules);
-    let mut or_there = LinkGuard::new(&top, true, rules);
+    let mut replaced = Replaced::new(&top, repo.rules.path);
     for paths in batches(paths) {
         let mut args = vec![
             "--literal-pathspecs",
@@ -240,34 +259,57 @@ pub(super) fn require_replaces_inside(
             &revision,
         ];
         args.extend(paths.iter().map(|path| &**path));
-        for record in records(&run(gits, &args)?)? {
+        replaced.require_inside(&run(gits, &args)?, gits.cancel)?;
+    }
+    Ok(())
+}
+
+/// Before git puts files in the place of whatever stands there.
+struct Replaced<'a> {
+    top: &'a str,
+    on_the_way: LinkGuard<'a>,
+    or_there: LinkGuard<'a>,
+}
+
+impl<'a> Replaced<'a> {
+    fn new(top: &'a str, rules: PathRules) -> Self {
+        Self {
+            top,
+            on_the_way: LinkGuard::new(top, false, rules),
+            or_there: LinkGuard::new(top, true, rules),
+        }
+    }
+
+    /// For the files that an `ls-tree` or an `ls-files -s` lists with `-z`, from the top of the worktree.
+    fn require_inside(&mut self, listing: &[u8], cancel: &CancelToken) -> Result<(), OpsError> {
+        for record in records(listing)? {
             let tab = record.iter().position(|&byte| byte == b'\t');
             let (entry, path) = record.split_at(tab.ok_or(MALFORMED)?);
             let path = listed_path(&path[1..])?;
             // Git never puts a file in the place of a submodule.
             let is_submodule = entry.starts_with(b"160000 ");
             let guard = if is_submodule {
-                &mut on_the_way
+                &mut self.on_the_way
             } else {
-                &mut or_there
+                &mut self.or_there
             };
             if guard.is_below_link(&path) {
                 return Err(OpsError::PathInsideLink(path));
             }
-            let full = Path::new(&top).join(&path);
+            let full = Path::new(self.top).join(&path);
             let full = full.to_str().ok_or(MALFORMED)?;
             if is_submodule || kind(full) != EntryKind::Folder {
                 continue;
             }
-            let link = first_link_in(full, true, gits.cancel).map_err(|_| GitError::Cancelled)?;
+            let link = first_link_in(full, true, cancel).map_err(|_| GitError::Cancelled)?;
             if let Some(link) = link {
-                let from_top = paths::relative(&top, &link, PathRules::HOST);
+                let from_top = paths::relative(self.top, &link, PathRules::HOST);
                 let path = from_top.map_or(link, |(path, _)| path);
                 return Err(OpsError::PathInsideLink(path));
             }
         }
+        Ok(())
     }
-    Ok(())
 }
 
 /// `revision` as `checkout` reads it: a branch comes before a tag of the same name there.
@@ -289,6 +331,640 @@ fn is_commit(gits: &mut Gits, revision: &str) -> Result<bool, OpsError> {
     let commit = format!("{revision}^{{commit}}");
     let args = ["rev-parse", "-q", "--verify", "--end-of-options", &commit];
     Ok(!run_allowing(gits, &args, &[0, 1])?.is_empty())
+}
+
+// MARK: - Before a merge, a rebase and the like
+
+/// Before a merge of `target`. Both sides of a rename are in the listing, and `Rules::merge_config` keeps git from a
+/// place that is not.
+pub(super) fn require_target_inside(repo: &mut Repo, target: &str) -> Result<(), OpsError> {
+    at_top(repo, |gits, top, rules| {
+        require_diff_inside(gits, top, "HEAD", target, rules).map(drop)
+    })
+}
+
+/// Before a hard reset to `target`, which throws the changes away.
+pub(super) fn require_reset_inside(repo: &mut Repo, target: &str) -> Result<(), OpsError> {
+    at_top(repo, |gits, top, rules| {
+        require_diff_inside(gits, top, "HEAD", target, rules)?;
+        require_changes_inside(gits, top, rules)
+    })
+}
+
+/// Before each of `commits` is picked or reverted, `mainline` being the parent that a merge is compared with.
+pub(super) fn require_picks_inside(
+    repo: &mut Repo,
+    commits: &[String],
+    mainline: Option<&str>,
+) -> Result<(), OpsError> {
+    at_top(repo, |gits, top, rules| {
+        require_plain_default(gits)?;
+        for commit in commits {
+            let parent = format!("{commit}^{}", mainline.unwrap_or("1"));
+            require_diff_inside(gits, top, &parent, commit, rules)?;
+            // A file that HEAD has under another name is written there, and only this one lists that name.
+            require_diff_inside(gits, top, "HEAD", commit, rules)?;
+        }
+        Ok(())
+    })
+}
+
+/// Before a rebase onto `onto`, and before the changes are stashed for it with `stashes_changes`.
+pub(super) fn require_rebase_inside(
+    repo: &mut Repo,
+    onto: &str,
+    stashes_changes: bool,
+) -> Result<(), OpsError> {
+    at_top(repo, |gits, top, rules| {
+        require_plain_default(gits)?;
+        let commit = format!("{onto}^{{commit}}");
+        let target = ["rev-parse", "--verify", "--end-of-options", &commit];
+        let target = only_id(&run(gits, &target)?)?.ok_or(MALFORMED)?;
+        let base = run_allowing(gits, &["merge-base", "HEAD", &target], &[0, 1])?;
+        let base = only_id(&base)?;
+        let commits = commits_between(gits, base.as_deref(), "HEAD")?;
+        require_commits_inside(gits, top, commits, rules)?;
+        require_diff_inside(gits, top, "HEAD", &target, rules)?;
+        if stashes_changes {
+            require_writes_inside(gits, top, &CHANGED, rules)?;
+        }
+        Ok(())
+    })
+}
+
+/// The ids of the commits after `from` up to `to`, a line each. All of them without a `from`.
+fn commits_between(gits: &mut Gits, from: Option<&str>, to: &str) -> Result<Vec<u8>, OpsError> {
+    let range = from.map_or_else(|| to.into(), |from| format!("{from}..{to}"));
+    Ok(run(gits, &["rev-list", "--end-of-options", &range])?)
+}
+
+/// For what each of `commits` changes, a line each: its id, or also the ids of what it is compared with instead of its
+/// parents. A replay also writes a file that one adds and a later one removes, so what the two ends of it differ in is
+/// not enough.
+fn require_commits_inside(
+    gits: &mut Gits,
+    top: &str,
+    commits: Vec<u8>,
+    rules: Rules,
+) -> Result<(), OpsError> {
+    if commits.is_empty() {
+        return Ok(());
+    }
+    let mut git = command(gits, &[&CHANGED_IN[..], &["--stdin"]].concat(), &[0]);
+    git.stdin = Some(commits);
+    let paths = listed_paths(&git.run(gits.cancel)?.stdout)?;
+    require_no_links(top, paths.iter().map(|path| &**path), rules.path)
+}
+
+/// For all that has changed in tracked files. Also without a commit in HEAD.
+fn require_changes_inside(gits: &mut Gits, top: &str, rules: Rules) -> Result<(), OpsError> {
+    let status = [
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=no",
+        "--no-renames",
+    ];
+    let status = run(gits, &status)?;
+    let paths = records(&status)?.into_iter().map(|record| {
+        // `XY <path>`
+        listed_path(record.get(3..).ok_or(MALFORMED)?)
+    });
+    let paths = paths.collect::<Result<Vec<_>, _>>()?;
+    require_no_links(top, paths.iter().map(|path| &**path), rules.path)
+}
+
+// MARK: - Before an operation that stopped goes on
+
+/// Where git keeps a stopped `git am`, and a rebase that works with patches.
+const REBASE_APPLY: &str = "rebase-apply";
+
+/// Before the rest of `stopped`, whose changed files are reset first when it `skips` a commit. One that stopped on its
+/// only commit writes nothing more.
+pub(super) fn require_rest_inside(
+    repo: &mut Repo,
+    stopped: Operation,
+    skips: bool,
+) -> Result<(), OpsError> {
+    if repo.rules.links == Links::Inside {
+        return Ok(());
+    }
+    if skips {
+        at_top(repo, require_changes_inside)?;
+    }
+    match stopped {
+        Operation::Merge => require_autostash_inside(repo),
+        Operation::Rebase => {
+            require_autostash_inside(repo)?;
+            let folder = rebase_folder(repo)?;
+            require_replay_inside(repo, &folder)
+        }
+        Operation::CherryPick | Operation::Revert => {
+            let files = ["sequencer/head", "sequencer/todo", "sequencer/opts"];
+            let files = git_paths(&mut repo.gits, repo.folder, &files)?;
+            // Git goes on with the list, also when it does not know any more where that began.
+            if !files[..2].iter().any(|file| may_exist(file)) {
+                return Ok(());
+            }
+            let mainline = mainline_in(&mut repo.gits, &files[2])?;
+            let commits = commits_to_do(&files[1])?;
+            require_picks_inside(repo, &commits, mainline.as_deref())
+        }
+        Operation::Am => require_patches_inside(repo),
+    }
+}
+
+/// Before `stopped` is taken back.
+pub(super) fn require_abort_inside(repo: &mut Repo, stopped: Operation) -> Result<(), OpsError> {
+    if repo.rules.links == Links::Inside {
+        return Ok(());
+    }
+    at_top(repo, require_changes_inside)?;
+    if matches!(stopped, Operation::Merge | Operation::Rebase) {
+        require_autostash_inside(repo)?;
+    }
+    let original = match stopped {
+        Operation::Merge | Operation::Am => {
+            if is_commit(&mut repo.gits, "ORIG_HEAD")? {
+                "ORIG_HEAD".into()
+            } else if stopped == Operation::Am && is_commit(&mut repo.gits, "HEAD")? {
+                // Git would take it for one that began without a commit, and delete the branch with all its files.
+                let what = "aborting git am without ORIG_HEAD";
+                return Err(OpsError::Unsupported(what.into()));
+            } else {
+                return Ok(());
+            }
+        }
+        Operation::CherryPick | Operation::Revert => {
+            // Without it git goes back to HEAD, and only throws the changes away.
+            let file = git_paths(&mut repo.gits, repo.folder, &["sequencer/head"])?;
+            if !may_exist(&file[0]) {
+                return Ok(());
+            }
+            id_in(Path::new(&file[0]))?
+        }
+        Operation::Rebase => {
+            let folder = rebase_folder(repo)?;
+            id_in(&folder.join("orig-head"))?
+        }
+    };
+    require_target_inside(repo, &original)
+}
+
+/// The folder that git goes on with. When both are there it takes the first one.
+fn rebase_folder(repo: &mut Repo) -> Result<PathBuf, OpsError> {
+    let folders = [REBASE_APPLY, "rebase-merge"];
+    let folders = git_paths(&mut repo.gits, repo.folder, &folders)?;
+    let mut folders = folders.into_iter().map(PathBuf::from);
+    folders
+        .find(|folder| folder.is_dir())
+        .ok_or(OpsError::NoOperation)
+}
+
+/// Before the rest of the stopped rebase in `folder`.
+fn require_replay_inside(repo: &mut Repo, folder: &Path) -> Result<(), OpsError> {
+    let onto = id_in(&folder.join("onto"))?;
+    let original = id_in(&folder.join("orig-head"))?;
+    let is_apply = folder.ends_with(REBASE_APPLY);
+    let to_do = if is_apply {
+        commits_in_mails(folder)?
+    } else {
+        rebase_to_do(&mut repo.gits, folder)?
+    };
+    at_top(repo, |gits, top, rules| {
+        require_diff_inside(gits, top, "HEAD", &original, rules)?;
+        let mut commits = commits_between(gits, Some(&onto), &original)?;
+        commits.extend(to_do.others(gits, &commits)?.into_bytes());
+        require_commits_inside(gits, top, commits, rules)?;
+        if to_do.begins_anew {
+            require_writes_inside(gits, top, &[&FILES[..], &["HEAD"]].concat(), rules)?;
+        }
+        if is_apply {
+            // A patch that does not fit is merged with HEAD, and git may take any file there for one that was renamed.
+            // What is staged is in HEAD by then.
+            let staged = ["--literal-pathspecs", "ls-files", "-z", "--full-name"];
+            require_writes_inside(gits, top, &staged, rules)?;
+        }
+        Ok(())
+    })
+}
+
+/// What a stopped rebase still has to do.
+#[derive(Default)]
+struct ToDo {
+    /// Commits to replay. Their ids can be short.
+    commits: Vec<String>,
+    /// What it goes to or merges, each as the label and as the other revision that its name can stand for.
+    targets: Vec<String>,
+    /// Whether it goes on without any file.
+    begins_anew: bool,
+}
+
+impl ToDo {
+    /// Adds a line of the to-do list. `None` when it is not one that git writes.
+    fn add(&mut self, line: &str) -> Option<()> {
+        let blank = [' ', '\t'];
+        let (command, rest) = line.split_once(blank).unwrap_or((line, ""));
+        let mut rest = rest.trim_start_matches(blank);
+        // The message comes from there.
+        let message = ["-C", "-c"]
+            .iter()
+            .find_map(|&flag| rest.strip_prefix(flag));
+        if matches!(command, "fixup" | "f" | "merge" | "m")
+            && let Some(message) = message
+        {
+            rest = message.trim_start_matches(blank);
+        }
+        let mut words = rest.split(blank).filter(|word| !word.is_empty());
+        match command {
+            // They write no file. What `exec` runs is a command of the user, which can do anything.
+            "exec" | "x" | "break" | "b" | "label" | "l" | "update-ref" | "u" | "noop" | "drop"
+            | "d" => {}
+            "pick" | "p" | "reword" | "r" | "edit" | "e" | "squash" | "s" | "fixup" | "f" => {
+                self.commits.push(commit_id(words.next()?)?);
+            }
+            "merge" | "m" => {
+                if message.is_some() {
+                    self.commits.push(commit_id(words.next()?)?);
+                }
+                // The subject comes after a `#`.
+                for word in words.take_while(|&word| word != "#") {
+                    self.add_target(word)?;
+                }
+            }
+            "reset" | "t" if rest.trim_end_matches(blank) == "[new root]" => {
+                self.begins_anew = true;
+            }
+            "reset" | "t" => self.add_target(words.next()?)?,
+            _ => return None,
+        }
+        Some(())
+    }
+
+    fn add_target(&mut self, name: &str) -> Option<()> {
+        // Git writes a plain label or a short id there. All else can be another commit by the time that git comes to
+        // it, or end in another place for git. Where case does not count `orig_head` is a file of git too. A label of
+        // git such as `fix-HEAD` is none: git has no such file, and writes no `_` into a label.
+        let last = name.rsplit(['/', '_']).next()?;
+        let moves = last.eq_ignore_ascii_case("HEAD");
+        let is_plain = !name.starts_with('-') && !name.contains(['@', '{', '}', '\u{FFFD}']);
+        let label = format!("refs/rewritten/{name}");
+        if moves || !is_plain || !is_ref_name(&label) {
+            return None;
+        }
+        self.targets.extend([label, name.into()]);
+        Some(())
+    }
+
+    /// The lines for `require_commits_inside` of all that is not among the lines of `known`. A file that HEAD has under
+    /// another name is written there, and only a comparison with HEAD lists that name.
+    fn others(&self, gits: &mut Gits, known: &[u8]) -> Result<String, OpsError> {
+        let known: HashSet<_> = lines(known)?.into_iter().collect();
+        let commits = self.commits.iter();
+        let commits: Vec<_> = commits
+            .filter(|commit| !known.contains(commit.as_bytes()))
+            .collect();
+        if commits.is_empty() && self.targets.is_empty() {
+            return Ok(String::new());
+        }
+        let head = "HEAD".to_owned();
+        let names = [&head].into_iter().chain(commits.iter().copied());
+        let names: String = (names.chain(&self.targets))
+            .map(|name| format!("{name}^{{commit}}\n"))
+            .collect();
+        let mut git = command(gits, &["cat-file", "--batch-check"], &[0]);
+        git.stdin = Some(names.into());
+        let found = git.run(gits.cancel)?.stdout;
+        let found = lines(&found)?.into_iter().map(|line| {
+            // `<id> commit <size>`, or the name and why there is none.
+            let mut words = str::from_utf8(line).ok()?.split(' ');
+            let id = words.next().filter(|id| is_object_id(id))?;
+            (words.next() == Some("commit")).then_some(id)
+        });
+        let found: Vec<_> = found.collect();
+        if found.len() != 1 + commits.len() + self.targets.len() {
+            return Err(MALFORMED);
+        }
+        let head = found[0].ok_or(MALFORMED)?;
+        let (replayed, targets) = found[1..].split_at(commits.len());
+        let mut others = String::new();
+        for id in replayed {
+            let id = id.ok_or_else(unreadable_line)?;
+            others += &format!("{id}\n{id} {head}\n");
+        }
+        // One that is not there yet stops the rebase, unless a line before makes it from what is listed here too.
+        for id in targets.iter().flatten() {
+            others += &format!("{id} {head}\n");
+        }
+        Ok(others)
+    }
+}
+
+fn commit_id(word: &str) -> Option<String> {
+    is_object_id(word).then(|| word.to_ascii_lowercase())
+}
+
+fn unreadable_line() -> OpsError {
+    OpsError::Unsupported("a rebase to-do line Histq cannot read".into())
+}
+
+/// The to-do list in the `folder` of a stopped rebase. It has none after its last line, and when the file is not there
+/// git refuses to go on.
+fn rebase_to_do(gits: &mut Gits, folder: &Path) -> Result<ToDo, OpsError> {
+    let read = |name| {
+        let text = fs::read(folder.join(name)).map(|text| String::from_utf8_lossy(&text).into());
+        match text {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(unreadable_rebase()),
+            text => Ok(text.ok()),
+        }
+    };
+    let strategy: Option<String> = read("strategy")?;
+    if strategy.is_none() {
+        require_plain_default(gits)?;
+    }
+    let options = read("strategy_opts")?.unwrap_or_default();
+    require_plain_strategy(
+        strategy
+            .as_deref()
+            .map(|name| name.trim_end_matches(['\r', '\n'])),
+        &options,
+    )?;
+    let list = read("git-rebase-todo")?.unwrap_or_default();
+    // Git stops reading there.
+    if list.contains('\0') {
+        return Err(unreadable_line());
+    }
+    let mut to_do = ToDo::default();
+    let mut comment = None;
+    for line in list.lines() {
+        let line = line.trim_start_matches([' ', '\t']);
+        if line.is_empty() || line.starts_with('#') || to_do.add(line).is_some() {
+            continue;
+        }
+        if comment.is_none() {
+            comment = Some(comment_mark(gits)?);
+        }
+        let is_comment = (comment.as_ref()).is_some_and(|mark| line.starts_with(mark.as_str()));
+        if !is_comment {
+            return Err(unreadable_line());
+        }
+    }
+    if to_do.begins_anew
+        && let Some(id) = read("squash-onto")?
+    {
+        // Git begins with this commit then. The one that it makes itself has no files.
+        let id = commit_id(id.trim_end()).ok_or_else(unreadable_rebase)?;
+        to_do.commits.push(id);
+    }
+    Ok(to_do)
+}
+
+fn unreadable_rebase() -> OpsError {
+    OpsError::Unsupported("a rebase Histq cannot read".into())
+}
+
+/// What begins a comment when the user does not want a `#` for that.
+fn comment_mark(gits: &mut Gits) -> Result<String, OpsError> {
+    let args = [
+        "config",
+        "-z",
+        "--get-regexp",
+        "^core\\.comment(char|string)$",
+    ];
+    let found = run_allowing(gits, &args, &[0, 1])?;
+    // The last one counts, whichever of the two names it has.
+    let mark = settings(&found)?.pop().map(|(_, mark)| mark);
+    let mark = mark.filter(|mark| !mark.is_empty() && !mark.eq_ignore_ascii_case("auto"));
+    Ok(mark.unwrap_or_else(|| "#".into()))
+}
+
+/// The names and values of a `config -z --get-regexp`.
+fn settings(listing: &[u8]) -> Result<Vec<(String, String)>, OpsError> {
+    let records = records(listing)?.into_iter().map(|record| {
+        let record = String::from_utf8_lossy(record);
+        let (name, value) = record.split_once('\n').unwrap_or((&record, ""));
+        (name.to_owned(), value.to_owned())
+    });
+    Ok(records.collect())
+}
+
+/// Others can put files in places that no listing here has: `subtree` moves all of them into a folder, and a strategy
+/// can be any program.
+fn require_plain_strategy(strategy: Option<&str>, options: &str) -> Result<(), OpsError> {
+    let refused = |what: &str| Err(OpsError::Unsupported(what.into()));
+    if strategy.is_some_and(|name| !["ort", "recursive", "resolve"].contains(&name)) {
+        return refused("a merge strategy other than ort, recursive or resolve");
+    }
+    // They can be in quotes.
+    if options.replace(['"', '\'', '\\'], "").contains("subtree") {
+        return refused("the merge strategy option subtree");
+    }
+    Ok(())
+}
+
+/// For the strategy of the config, which a rebase, a cherry-pick and a revert follow. They take the first
+/// `pull.twohead` that git reads, so `-c` cannot replace that of the user as it does in a merge.
+fn require_plain_default(gits: &mut Gits) -> Result<(), OpsError> {
+    let args = ["config", "-z", "--get-all", "pull.twohead"];
+    let found = run_allowing(gits, &args, &[0, 1])?;
+    let Some(names) = records(&found)?.first().copied() else {
+        return Ok(());
+    };
+    // The names of more than one can be in it.
+    let name = String::from_utf8_lossy(names);
+    require_plain_strategy(name.split(' ').next(), "")
+}
+
+/// Those that a `git rebase --apply` still has to do. Git takes only the id of a commit from each mail.
+fn commits_in_mails(folder: &Path) -> Result<ToDo, OpsError> {
+    // Without this file it would take the patches from the mails.
+    if !folder.join("rebasing").exists() {
+        return Err(unreadable_rebase());
+    }
+    let options = fs::read_to_string(folder.join("apply-opt")).map_err(|_| unreadable_rebase())?;
+    let is_known = |option: &str| {
+        let option = option.trim_matches('\'');
+        let context = option.strip_prefix("-C");
+        let action = option.strip_prefix("--whitespace=");
+        ["--ignore-whitespace", "--ignore-space-change"].contains(&option)
+            || context.is_some_and(|lines| lines.bytes().all(|byte| byte.is_ascii_digit()))
+            || action.is_some_and(|name| name.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'))
+    };
+    if !options.split_whitespace().all(is_known) {
+        let what = "a rebase begun with apply options Histq does not know";
+        return Err(OpsError::Unsupported(what.into()));
+    }
+    let mails = mails_left(folder).ok_or_else(unreadable_rebase)?;
+    let commits = mails.map(|mail| {
+        let mail = fs::read(mail).ok()?;
+        let line = mail.split(|&byte| byte == b'\n').next()?;
+        let line = str::from_utf8(line).ok()?.strip_prefix("From ")?;
+        commit_id(line.split(' ').next()?)
+    });
+    let commits = commits.collect::<Option<_>>();
+    Ok(ToDo {
+        commits: commits.ok_or_else(unreadable_rebase)?,
+        ..ToDo::default()
+    })
+}
+
+/// The files of the mails that git goes on with in `folder`, with the one that it stopped on.
+fn mails_left(folder: &Path) -> Option<impl Iterator<Item = PathBuf>> {
+    let count = |name| {
+        let count = first_line(folder.join(name)).filter(|count| !count.starts_with('+'));
+        let count = count.and_then(|count| count.parse::<i32>().ok());
+        count.filter(|&count| count > 0)
+    };
+    let (next, last) = (count("next")?, count("last")?);
+    (next <= last).then(|| (next..=last).map(|number| folder.join(format!("{number:04}"))))
+}
+
+/// The id in the first line of a `file` in git's folder.
+fn id_in(file: &Path) -> Result<String, OpsError> {
+    let id = first_line(file).filter(|id| is_object_id(id));
+    id.ok_or_else(|| OpsError::InvalidName {
+        what: NameKind::ObjectId,
+        value: (file.file_name().unwrap_or_default().to_string_lossy()).into(),
+    })
+}
+
+fn may_exist(file: &str) -> bool {
+    Path::new(file).try_exists().unwrap_or(true)
+}
+
+/// The mainline that is kept with a sequence of picks. Refuses a merge strategy that could lead git elsewhere.
+fn mainline_in(gits: &mut Gits, options: &str) -> Result<Option<String>, OpsError> {
+    if !may_exist(options) {
+        return Ok(None);
+    }
+    let names = "^options\\.(mainline|strategy|strategy-option)$";
+    let args = ["config", "--file", options, "-z", "--get-regexp", names];
+    let (mut mainline, mut strategy) = (None, None);
+    let mut merge_options = String::new();
+    for (name, value) in settings(&run_allowing(gits, &args, &[0, 1])?)? {
+        match &*name {
+            "options.mainline" => mainline = Some(value),
+            "options.strategy" => strategy = Some(value),
+            _ => merge_options += &(value + "\n"),
+        }
+    }
+    require_plain_strategy(strategy.as_deref(), &merge_options)?;
+    if let Some(mainline) = &mainline {
+        require_name(NameKind::Mainline, mainline)?;
+    }
+    Ok(mainline)
+}
+
+/// Those in the to-do list of a sequence of picks or reverts. What it cannot read it refuses, so that no commit goes
+/// unseen.
+fn commits_to_do(file: &str) -> Result<Vec<String>, OpsError> {
+    let refused = |what: &str| OpsError::Unsupported(what.into());
+    let list =
+        fs::read(file).map_err(|_| refused("a cherry-pick or revert without its to-do list"))?;
+    let list = String::from_utf8_lossy(&list);
+    let lines = list.lines().map(str::trim);
+    let lines = lines.filter(|line| !line.is_empty() && !line.starts_with('#'));
+    let commits = lines.map(|line| {
+        let mut words = line.split_whitespace();
+        let (Some("pick" | "p" | "revert"), Some(commit)) = (words.next(), words.next()) else {
+            return Err(refused(
+                "a cherry-pick or revert to-do line Histq cannot read",
+            ));
+        };
+        require_name(NameKind::ObjectId, commit)?;
+        Ok(commit.into())
+    });
+    commits.collect()
+}
+
+// MARK: - Patches in mails
+
+/// Before what is left of a stopped `git am`: its patches, and what it merges them with when they do not fit.
+fn require_patches_inside(repo: &mut Repo) -> Result<(), OpsError> {
+    let refused = |what: &str| OpsError::Unsupported(what.into());
+    let folder = git_paths(&mut repo.gits, repo.folder, &[REBASE_APPLY])?;
+    let folder = Path::new(&folder[0]);
+    if !folder.is_dir() {
+        return Err(OpsError::NoOperation);
+    }
+    // They can lead the patches to other places than their paths say.
+    let options = fs::read(folder.join("apply-opt"));
+    let options = options.map_err(|_| refused("a git am without its options"))?;
+    if !options.trim_ascii().is_empty() {
+        return Err(refused("a git am begun with apply options"));
+    }
+    let mails = mails_left(folder);
+    // With this file git takes the ids of commits from the mails, and not the patches.
+    let mails = mails.filter(|_| !folder.join("rebasing").exists());
+    let mails = mails.ok_or_else(|| refused("a git am Histq cannot read"))?;
+    at_top(repo, |gits, top, rules| {
+        require_mails_inside(gits, top, mails, rules)?;
+        let staged = ["--literal-pathspecs", "ls-files", "-s", "-z", "--full-name"];
+        // The first patch is committed with whatever is staged, and the others are merged with that.
+        Replaced::new(top, rules.path).require_inside(&run(gits, &staged)?, gits.cancel)
+    })
+}
+
+/// Before `git am` applies the `mails`, one file each. A patch that does not fit is merged with HEAD, which writes to
+/// the places where HEAD has its files.
+fn require_mails_inside(
+    gits: &mut Gits,
+    top: &str,
+    mut mails: impl Iterator<Item = PathBuf>,
+    rules: Rules,
+) -> Result<(), OpsError> {
+    let folder = std::env::temp_dir().join(format!("HistqAm-{}", random_id()));
+    let failed = |path: &Path, error: io::Error| OpsError::Disk {
+        path: path.to_string_lossy().into(),
+        error: error.to_string(),
+    };
+    make_private_folder(&folder).map_err(|error| failed(&folder, error))?;
+    let checked = mails.try_for_each(|mail| {
+        let mail = fs::read(mail)
+            .map_err(|_| OpsError::Unsupported("a git am without its patches".into()))?;
+        let [message, patch] = ["message", "patch"].map(|name| folder.join(name));
+        let files = [&message, &patch].map(|file| file.to_str().ok_or(MALFORMED));
+        let [Ok(message), Ok(patch_file)] = files else {
+            return Err(MALFORMED);
+        };
+        // As am takes the patch out of a mail, for one from base64.
+        let mut git = command(gits, &["mailinfo", "-u", message, patch_file], &[0]);
+        git.stdin = Some(mail);
+        git.run(gits.cancel)?;
+        let patch = fs::read(&patch).map_err(|error| failed(&patch, error))?;
+        if patch.is_empty() {
+            return Ok(());
+        }
+        let paths = listed_paths(&patch_file::paths(gits.new, &patch, gits.cancel)?)?;
+        require_no_links(top, paths.iter().map(|path| &**path), rules.path)
+    });
+    // It holds nothing but a patch.
+    let _ = fs::remove_dir_all(&folder);
+    checked?;
+    if is_commit(gits, "HEAD")? {
+        let files = [
+            "--literal-pathspecs",
+            "ls-tree",
+            "-r",
+            "-z",
+            "--full-name",
+            "--end-of-options",
+            "HEAD",
+        ];
+        Replaced::new(top, rules.path).require_inside(&run(gits, &files)?, gits.cancel)?;
+    }
+    Ok(())
+}
+
+fn make_private_folder(folder: &Path) -> io::Result<()> {
+    #[cfg_attr(not(unix), expect(unused_mut))]
+    let mut builder = DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(folder)
 }
 
 // MARK: - Paths that git prints

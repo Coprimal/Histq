@@ -6,6 +6,7 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{env, fs, process};
 
 use histq_core::base::paths::PathRules;
@@ -63,7 +64,10 @@ pub fn git_program() -> PathBuf {
 
 impl Fixture {
     pub fn new(name: &str) -> Self {
-        let folder = env::temp_dir().join(format!("histq-ops-{name}-{}", process::id()));
+        // Tests that run at once may use the same name.
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let number = COUNT.fetch_add(1, Ordering::Relaxed);
+        let folder = env::temp_dir().join(format!("histq-ops-{name}-{}-{number}", process::id()));
         let _ = fs::remove_dir_all(&folder);
         fs::create_dir_all(folder.join("repo")).unwrap();
         let fixture = Self {

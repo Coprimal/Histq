@@ -5,12 +5,14 @@ use std::path::{Path, PathBuf};
 
 use histq_core::git_env::listings::Gits;
 use histq_core::git_env::nullable;
+use histq_core::ops::history::{self, MergeMode, ResetMode, Step as SequencerStep};
 use histq_core::ops::index::{self, Signing};
 use histq_core::ops::journal::file::Limits;
 use histq_core::ops::journal::step::{self, Direction, UndoError};
 use histq_core::ops::journal::{Date, Kind, State};
 use histq_core::ops::refs::{self, Changes, Target};
-use histq_core::ops::repo_state;
+use histq_core::ops::remotes;
+use histq_core::ops::repo_state::{self, Operation};
 use histq_core::ops::{self, NameKind, OpsError, Rules, is_valid_name};
 use histq_core::state::Uuid;
 use serde::de::DeserializeOwned;
@@ -39,6 +41,14 @@ impl From<OpsError> for Error {
                 .with("what", json!(what))
                 .with("value", value),
             OpsError::NoPaths => Self::new("no_paths"),
+            OpsError::RebaseWouldConflict {
+                paths,
+                local_changes,
+            } => Self::new("rebase_would_conflict")
+                .with("paths", paths)
+                .with("local_changes", local_changes),
+            OpsError::HeadMoved(expected) => Self::new("head_moved").with("expected", expected),
+            OpsError::NoOperation => Self::new("no_operation"),
             OpsError::Unsupported(value) => Self::new("unsupported").with("value", value),
             OpsError::GitDirOnShare(path) => Self::new("git_dir_on_share").with("path", path),
             OpsError::Disk { path, error } => {
@@ -163,6 +173,31 @@ impl InRepo<ReadState> {
             repo_state::read(&mut repo.gits, repo.folder, conflicts, labels)
         })?;
         Ok(Message::new(&state, Vec::new()))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CheckAncestor {
+    ancestor: String,
+    descendant: String,
+}
+
+#[derive(Serialize)]
+struct Ancestry {
+    is_ancestor: bool,
+}
+
+impl InRepo<CheckAncestor> {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        let is_ancestor = self.repo.run(op, request, |repo| {
+            let CheckAncestor {
+                ancestor,
+                descendant,
+            } = &self.fields;
+            history::is_ancestor(&mut repo.gits, ancestor, descendant)
+        })?;
+        Ok(Message::new(&Ancestry { is_ancestor }, Vec::new()))
     }
 }
 
@@ -375,6 +410,188 @@ impl InRepo<CheckName> {
         let CheckName { kind, name } = self.fields;
         let valid = (self.repo).run(op, request, |_| Ok(is_valid_name(kind, &name)))?;
         Ok(Message::new(&Checked { valid }, Vec::new()))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Merge {
+    revision: String,
+    #[serde(deserialize_with = "nullable")]
+    mode: Option<MergeMode>,
+    #[serde(deserialize_with = "nullable")]
+    expected_head: Option<String>,
+}
+
+impl InRepo<Merge> {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        self.change(op, request, |repo, fields| {
+            let expected_head = fields.expected_head.as_deref();
+            history::merge(repo, &fields.revision, fields.mode, expected_head)
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FastForward {
+    branch: String,
+    source: String,
+}
+
+impl InRepo<FastForward> {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        self.change(op, request, |repo, fields| {
+            history::fast_forward(repo, &fields.branch, &fields.source)
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Rebase {
+    onto: String,
+    autostash: bool,
+}
+
+impl InRepo<Rebase> {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        self.change(op, request, |repo, fields| {
+            history::rebase(repo, &fields.onto, fields.autostash)
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CherryPick {
+    commits: Vec<String>,
+    #[serde(deserialize_with = "nullable")]
+    mainline: Option<i64>,
+}
+
+impl InRepo<CherryPick> {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        self.change(op, request, |repo, fields| {
+            history::cherry_pick(repo, &fields.commits, fields.mainline)
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Revert {
+    commit: String,
+    #[serde(deserialize_with = "nullable")]
+    mainline: Option<i64>,
+}
+
+impl InRepo<Revert> {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        self.change(op, request, |repo, fields| {
+            history::revert(repo, &fields.commit, fields.mainline)
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Reset {
+    revision: String,
+    mode: ResetMode,
+    #[serde(deserialize_with = "nullable")]
+    expected_head: Option<String>,
+}
+
+impl InRepo<Reset> {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        self.change(op, request, |repo, fields| {
+            let expected_head = fields.expected_head.as_deref();
+            history::reset(repo, &fields.revision, fields.mode, expected_head)
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Sequencer {
+    #[serde(deserialize_with = "nullable")]
+    operation: Option<Operation>,
+    step: SequencerStep,
+}
+
+impl InRepo<Sequencer> {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        self.change(op, request, |repo, fields| {
+            history::sequencer(repo, fields.operation, fields.step)
+        })
+    }
+}
+
+// MARK: - Remotes
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SetRemote {
+    name: String,
+    url: String,
+}
+
+impl InRepo<SetRemote> {
+    pub fn add(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        self.change(op, request, |repo, fields| {
+            remotes::add(repo, &fields.name, &fields.url)
+        })
+    }
+
+    pub fn set_url(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        self.change(op, request, |repo, fields| {
+            remotes::set_url(repo, &fields.name, &fields.url)
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RemoveRemote {
+    name: String,
+}
+
+impl InRepo<RemoveRemote> {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        self.change(op, request, |repo, fields| {
+            remotes::remove(repo, &fields.name)
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RenameRemote {
+    name: String,
+    new_name: String,
+}
+
+impl InRepo<RenameRemote> {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        self.change(op, request, |repo, fields| {
+            remotes::rename(repo, &fields.name, &fields.new_name)
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SetUpstream {
+    branch: String,
+    upstream: String,
+}
+
+impl InRepo<SetUpstream> {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        self.change(op, request, |repo, fields| {
+            remotes::set_upstream(repo, &fields.branch, &fields.upstream)
+        })
     }
 }
 

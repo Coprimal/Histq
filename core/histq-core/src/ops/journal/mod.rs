@@ -210,7 +210,7 @@ impl Entry {
 }
 
 /// No secret: it only has to be another one each time.
-fn random_id() -> Uuid {
+pub(super) fn random_id() -> Uuid {
     let [high, low] = [0; 2].map(|_| RandomState::new().hash_one(0));
     let mut bytes = (u128::from(high) << 64 | u128::from(low)).to_be_bytes();
     // Version 4, variant 1.

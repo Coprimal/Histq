@@ -1351,8 +1351,10 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *                    "links": "inside" | "refuse",      "refuse": git writes nothing below a link; "inside": git is
  *                                                       trusted to stay in the worktree
  *                    "directory_renames": true,         whether a merge may move a file along with its folder
- *                    "autostash_config": true,          whether merge.autoStash and rebase.autoStash count in a pull
- *                    "listed_remotes": false,           whether a remote must be one that git lists
+ *                    "autostash_config": true,          whether merge.autoStash and rebase.autoStash count in a merge, a
+ *                                                       rebase and a pull
+ *                    "listed_remotes": false,           whether a remote must be one that git lists, or may be written
+ *                                                       as git takes it
  *                    "protocol_from_user": true}        whether git may use the protocols that it allows only a user
  *          These four stand beside the keys of the op itself. Every key must be there, also one that is null.
  *   LIMITS = {"file": 8388608, "entry": 2097152, "content_paths": 20000, "entries": 50}
@@ -1376,6 +1378,10 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *       two sides of a conflict are called, names of branches and subjects of commits of the repository. Both take gits
  *       of their own: when not asked for, the paths are [] and the labels null. Only reads.
  *
+ *   {"ops.is_ancestor": {REPO, "ancestor": "main", "descendant": "topic"}}
+ *       final: {"is_ancestor":true}, also when both are the same commit. Any revisions; one that git does not know is a
+ *       "git_failed". Only reads.
+ *
  * The ops from here on write, and record what they do in the journal. Each ends with {}. A name, a path or a revision
  * is never taken for an option or a pattern. PATHS = ["src/a.c"], from "cwd" on: files, or folders for all in them.
  * SIGNING = "default" (as commit.gpgSign says) | "sign" | "no_sign". A message is the byte section, UTF-8, as it is.
@@ -1391,23 +1397,66 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *       "tracking" makes the local branch "name"; "commit" is any revision, and HEAD is on no branch then.
  *       "autostash": "carry" lets the changed files go along, and git refuses when they do not fit. "none" is the same
  *       for a caller who knows that nothing has changed. "stash" stashes them first, also untracked ones, and puts them
- *       back after it; see "autostash_kept".
+ *       back after it; see "autostash_kept". "unsupported" with "stash" while another operation has stopped, even when
+ *       nothing has changed: the stash would end a merge.
  *   {"ops.checkout_files": {REPO, "paths": PATHS, "revision": "v1"}}
- *       Writes them as the revision has them, to the index too, over what has changed. The only one here that is not
- *       recorded. "unsupported" for "-" and "@{-1}".
+ *       Writes them as the revision has them, to the index too, over what has changed. Not recorded. "unsupported" for
+ *       "-" and "@{-1}".
  *   {"ops.create_branch": {REPO, "name": "topic", "from": "v1", "checkout": true}}
  *   {"ops.rename_branch": {REPO, "name": "topic", "new_name": "other"}}
  *   {"ops.delete_branch": {REPO, "name": "topic", "force": false}}      false: git refuses one that is not merged
  *   {"ops.create_tag": {REPO, "name": "v1", "at": "main", "has_message": true}}    bytes: the message; false: none
  *       Git leaves out the lines of it that begin with a "#".
  *   {"ops.delete_tag": {REPO, "name": "v1"}}
+ *
+ * What moves the current branch. A conflict is a "git_failed" of the class "conflict": then the operation has stopped,
+ * and "ops.sequencer" goes on with it or takes it back. A "revision", a "commit" and "onto" are any revision.
+ * HEAD_NAME = "refs/heads/main" | "HEAD" (on no branch) | null (asks nothing). When HEAD is on another one by now the
+ * op fails with "head_moved", and nothing has changed.
+ * MAINLINE = 1 | null: the number of the parent that a merge is compared with, from 1 on. Git refuses a merge without.
+ *
+ *   {"ops.merge": {REPO, "revision": "topic", "mode": "fast_forward" | "fast_forward_only" | "no_fast_forward" | null,
+ *                  "expected_head": HEAD_NAME}}        "mode" null: as the config says
+ *   {"ops.fast_forward": {REPO, "branch": "main", "source": "refs/remotes/origin/main"}}
+ *       Moves the local branch, also one that is not checked out, unless commits would be lost. "source" is the full
+ *       name of a ref, else "invalid_name" with "branch". Not recorded.
+ *   {"ops.rebase": {REPO, "onto": "main", "autostash": true}}
+ *       "autostash": the changes of tracked files are stashed first and put back at the end. All of it goes through, or
+ *       it is taken back and "rebase_would_conflict" says why; see "autostash_kept" too. "unsupported" with true while
+ *       another operation has stopped. When there is nothing to stash, and with false, a conflict stops the rebase.
+ *   {"ops.cherry_pick": {REPO, "commits": ["<hash>"], "mainline": MAINLINE}}      in this order; "unsupported" for []
+ *   {"ops.revert": {REPO, "commit": "<hash>", "mainline": MAINLINE}}
+ *   {"ops.reset": {REPO, "revision": "v1", "mode": "soft" | "mixed" | "hard", "expected_head": HEAD_NAME}}
+ *       "soft" keeps the index and the files, "mixed" the files; "hard" throws away what has changed in tracked files,
+ *       and an undo brings it back. It also replaces an untracked file where "revision" has one, and that is lost.
+ *   {"ops.sequencer": {REPO, "operation": OPERATION, "step": "continue" | "abort" | "skip"}}
+ *       OPERATION as "repo_state.read" tells it; "no_operation" for null. "skip" goes on without the commit or patch
+ *       that it stopped on, "unsupported" for a merge. What is completed is recorded as the one operation that had
+ *       stopped. An abort is not recorded, and forgets what was kept of it. With "refuse" these are "unsupported" too:
+ *       an op that has stopped in a way that cannot be read, or that goes on with a merge strategy other than "ort",
+ *       "recursive" and "resolve", or with the merge option "subtree".
+ *
+ * The remotes in the config. None of these asks a remote, and none is recorded. "invalid_name" with "remote_url" for a
+ * URL that is empty, begins with a "-" or has a control or format character: its "value" has no user and password.
+ *
+ *   {"remote.add": {REPO, "name": "origin", "url": "https://example.com/a.git"}}
+ *   {"remote.remove": {REPO, "name": "origin"}}      its remote-tracking branches go too
+ *   {"remote.rename": {REPO, "name": "origin", "new_name": "upstream"}}
+ *   {"remote.set_url": {REPO, "name": "origin", "url": "https://example.com/a.git"}}
+ *   {"ops.set_upstream": {REPO, "branch": "main", "upstream": "origin/main"}}
+ *
  *   {"ops.check_name": {REPO, "kind": "branch" | "tag" | "remote", "name": "topic"}}
  *       final: {"valid":true}, whether a new one may have this name. Runs no git, needs no turn, and records nothing.
  *
  * The errors of all ops with a REPO, beside those of a git and "listing_malformed":
- *   "invalid_name" {what, value}    "what" is "branch", "tag", "remote" or "object_id"
+ *   "invalid_name" {what, value}    "what" is "branch", "tag", "remote", "object_id", "remote_url" or "mainline"
  *   "no_paths"                   an empty list, which git would take for everything
  *   "unsupported" {value}        what the op does not do
+ *   "rebase_would_conflict" {paths, local_changes}    the branch and the changes are as they were. "local_changes":
+ *                                they did not fit, else a commit did not. The paths can be [], as when a staged change did
+ *                                not fit
+ *   "head_moved" {expected}      nothing has changed
+ *   "no_operation"               there is nothing to go on with
  *   "git_dir_on_share" {path}    git's folder is on a server, but the worktree is not
  *   "path_inside_link" {path}    git could leave the worktree through this path
  *   "unreadable_path" {path}     not UTF-8, as git quotes it

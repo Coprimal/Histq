@@ -614,6 +614,32 @@ enum StartRequest<'a> {
     OpsDeleteTag(ops::InRepo<ops::DeleteTag>),
     #[serde(rename = "ops.check_name")]
     OpsCheckName(ops::InRepo<ops::CheckName>),
+    #[serde(rename = "ops.is_ancestor")]
+    OpsIsAncestor(ops::InRepo<ops::CheckAncestor>),
+    #[serde(rename = "ops.merge")]
+    OpsMerge(ops::InRepo<ops::Merge>),
+    #[serde(rename = "ops.fast_forward")]
+    OpsFastForward(ops::InRepo<ops::FastForward>),
+    #[serde(rename = "ops.rebase")]
+    OpsRebase(ops::InRepo<ops::Rebase>),
+    #[serde(rename = "ops.cherry_pick")]
+    OpsCherryPick(ops::InRepo<ops::CherryPick>),
+    #[serde(rename = "ops.revert")]
+    OpsRevert(ops::InRepo<ops::Revert>),
+    #[serde(rename = "ops.reset")]
+    OpsReset(ops::InRepo<ops::Reset>),
+    #[serde(rename = "ops.sequencer")]
+    OpsSequencer(ops::InRepo<ops::Sequencer>),
+    #[serde(rename = "ops.set_upstream")]
+    OpsSetUpstream(ops::InRepo<ops::SetUpstream>),
+    #[serde(rename = "remote.add")]
+    RemoteAdd(ops::InRepo<ops::SetRemote>),
+    #[serde(rename = "remote.remove")]
+    RemoteRemove(ops::InRepo<ops::RemoveRemote>),
+    #[serde(rename = "remote.rename")]
+    RemoteRename(ops::InRepo<ops::RenameRemote>),
+    #[serde(rename = "remote.set_url")]
+    RemoteSetUrl(ops::InRepo<ops::SetRemote>),
     #[serde(rename = "undo.load")]
     UndoLoad(ops::InRepo<ops::LoadHistory>),
     #[serde(rename = "undo.step")]
@@ -695,6 +721,19 @@ pub fn run_op(op: &Op, request: Message) -> Result<Message, Error> {
         StartRequest::OpsCreateTag(create) => create.run(op, &request),
         StartRequest::OpsDeleteTag(delete) => delete.run(op, &request),
         StartRequest::OpsCheckName(check) => check.run(op, &request),
+        StartRequest::OpsIsAncestor(check) => check.run(op, &request),
+        StartRequest::OpsMerge(change) => change.run(op, &request),
+        StartRequest::OpsFastForward(change) => change.run(op, &request),
+        StartRequest::OpsRebase(change) => change.run(op, &request),
+        StartRequest::OpsCherryPick(change) => change.run(op, &request),
+        StartRequest::OpsRevert(change) => change.run(op, &request),
+        StartRequest::OpsReset(change) => change.run(op, &request),
+        StartRequest::OpsSequencer(change) => change.run(op, &request),
+        StartRequest::OpsSetUpstream(change) => change.run(op, &request),
+        StartRequest::RemoteAdd(change) => change.add(op, &request),
+        StartRequest::RemoteRemove(change) => change.run(op, &request),
+        StartRequest::RemoteRename(change) => change.run(op, &request),
+        StartRequest::RemoteSetUrl(change) => change.set_url(op, &request),
         StartRequest::UndoLoad(load) => load.run(op, &request),
         StartRequest::UndoStep(step) => step.run(op, &request),
     }

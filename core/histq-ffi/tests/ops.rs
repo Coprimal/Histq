@@ -210,6 +210,28 @@ fn the_state_of_a_repository_is_told() {
     assert_eq!(read(false)["operation"], "cherryPick");
 }
 
+#[test]
+fn an_ancestor_is_told_from_other_commits() {
+    let fixture = Fixture::new("ancestor");
+    let before = fixture.everything();
+    let request = |ancestor: &str, descendant: &str| {
+        let fields = json!({"ancestor": ancestor, "descendant": descendant});
+        fixture.request("ops.is_ancestor", &fields)
+    };
+    for (ancestor, descendant, is_ancestor) in [
+        ("HEAD~1", "main", true),
+        ("main", "HEAD", true),
+        ("main", "HEAD~1", false),
+    ] {
+        let answer = done(&request(ancestor, descendant));
+        assert_eq!(answer, json!({"is_ancestor": is_ancestor}));
+    }
+    let unknown = failure(&request("nothing", "main"));
+    assert_eq!(unknown["kind"], "git_failed");
+    assert_eq!(unknown["fields"]["exit_code"], 128);
+    assert_eq!(fixture.everything(), before);
+}
+
 // MARK: - Operations
 
 /// Of each op a request that is right, with the ops before it done, and its message.
@@ -278,6 +300,135 @@ fn operations(head: &str) -> Vec<(&'static str, Value, String)> {
         (name, fields, message)
     };
     rows.into_iter().enumerate().map(with_message).collect()
+}
+
+/// The same for what moves the branch, and for remotes. `other` has a commit that `main` does not have, and `back` is
+/// behind `main`.
+fn history_operations() -> Vec<(&'static str, Value)> {
+    let main = "refs/heads/main";
+    let url = format!("https://ada:{TOKEN}@histq.invalid/a");
+    let merge = |mode: Option<&str>, head: Option<&str>| {
+        let fields = json!({"revision": "other", "mode": mode, "expected_head": head});
+        ("ops.merge", fields)
+    };
+    let reset = |mode: &str, head: Option<&str>| {
+        let fields = json!({"revision": "HEAD~1", "mode": mode, "expected_head": head});
+        ("ops.reset", fields)
+    };
+    vec![
+        (
+            "ops.fast_forward",
+            json!({"branch": "back", "source": main}),
+        ),
+        merge(Some("no_fast_forward"), Some(main)),
+        reset("hard", Some(main)),
+        merge(Some("fast_forward"), None),
+        reset("hard", None),
+        merge(None, None),
+        merge(Some("fast_forward_only"), None),
+        reset("hard", None),
+        (
+            "ops.cherry_pick",
+            json!({"commits": ["other~1"], "mainline": null}),
+        ),
+        ("ops.revert", json!({"commit": "HEAD", "mainline": null})),
+        reset("soft", None),
+        ("ops.rebase", json!({"onto": "other", "autostash": true})),
+        reset("hard", None),
+        ("ops.rebase", json!({"onto": "other", "autostash": false})),
+        reset("mixed", None),
+        ("remote.add", json!({"name": "origin", "url": url})),
+        ("remote.set_url", json!({"name": "origin", "url": url})),
+        ("remote.rename", json!({"name": "origin", "new_name": "up"})),
+        (
+            "ops.set_upstream",
+            json!({"branch": "back", "upstream": "main"}),
+        ),
+        ("remote.remove", json!({"name": "up"})),
+    ]
+}
+
+#[test]
+fn the_branch_is_moved_as_the_request_says() {
+    let fixture = Fixture::new("history");
+    fixture.write_journal(&[]);
+    let now = |args: &[&str]| git(&fixture.repo, args);
+    now(&["branch", "back", "HEAD~1"]);
+    now(&["checkout", "-q", "-b", "other", "HEAD~1"]);
+    fs::write(fixture.repo.join("first"), "x\n").unwrap();
+    commit(&fixture.repo, "First");
+    fs::write(fixture.repo.join("second"), "x\n").unwrap();
+    commit(&fixture.repo, "Second");
+    now(&["checkout", "-q", "main"]);
+    for (name, fields) in history_operations() {
+        let request = fixture.request(name, &fields);
+        assert_eq!(done(&request), json!({}), "{name} {fields}");
+    }
+    assert_eq!(now(&["remote"]), "");
+    assert_eq!(
+        now(&["rev-parse", "--abbrev-ref", "back@{upstream}"]),
+        "main"
+    );
+
+    // A conflict is an error, and the way on or back is another request.
+    now(&["reset", "-q", "--hard", "back"]);
+    now(&["clean", "-q", "-f"]);
+    fixture.stop_merge();
+    let step = |operation: Option<&str>, step: &str| {
+        let fields = json!({"operation": operation, "step": step});
+        fixture.request("ops.sequencer", &fields)
+    };
+    assert_eq!(done(&step(Some("merge"), "abort")), json!({}));
+    let merge = json!({"revision": "side", "mode": null, "expected_head": null});
+    let conflict = failure(&fixture.request("ops.merge", &merge));
+    assert_eq!(conflict["kind"], "git_failed");
+    assert_eq!(conflict["fields"]["class"], "conflict");
+    let state = failure(&step(None, "continue"));
+    assert_eq!(state, error("no_operation", &json!({})));
+    let state = failure(&step(Some("merge"), "skip"));
+    let what = json!({"value": "git merge --skip"});
+    assert_eq!(state, error("unsupported", &what));
+    let what = "stashing your changes first while a merge is in progress";
+    let what = error("unsupported", &json!({"value": what}));
+    let checkout = json!({"target": {"branch": "back"}, "autostash": "stash"});
+    assert_eq!(failure(&fixture.request("ops.checkout", &checkout)), what);
+    let rebase = json!({"onto": "back", "autostash": true});
+    assert_eq!(failure(&fixture.request("ops.rebase", &rebase)), what);
+    fs::write(fixture.repo.join("file"), "both\n").unwrap();
+    now(&["add", "-A"]);
+    assert_eq!(done(&step(Some("merge"), "continue")), json!({}));
+
+    // `file` is changed in both.
+    now(&["checkout", "-q", "-b", "topic", "side"]);
+    fs::write(fixture.repo.join("first"), "local\n").unwrap();
+    now(&["add", "-A"]);
+    let fields = json!({"onto": "back", "autostash": true});
+    let refused = failure(&fixture.request("ops.rebase", &fields));
+    let fields = json!({"paths": ["file"], "local_changes": false});
+    assert_eq!(refused, error("rebase_would_conflict", &fields));
+
+    let state: Value = serde_json::from_slice(&fs::read(&fixture.journal).unwrap()).unwrap();
+    let entries = state["undo"].as_array().unwrap().iter();
+    let titles: Vec<_> = entries
+        .map(|entry| entry["title"].as_str().unwrap())
+        .collect();
+    // One that changed nothing is not there.
+    let expected = [
+        "Merge other",
+        "Reset to HEAD~1",
+        "Merge other",
+        "Reset to HEAD~1",
+        "Merge other",
+        "Reset to HEAD~1",
+        "Cherry-pick other~1",
+        "Revert HEAD",
+        "Reset to HEAD~1",
+        "Rebase onto other",
+        "Reset to HEAD~1",
+        "Reset to HEAD~1",
+        "Merge side",
+    ];
+    assert_eq!(titles, expected);
 }
 
 /// The message has a token as well: nobody may be told what is in it, also not when a git starts or ends.
@@ -408,6 +559,56 @@ fn an_operation_that_is_refused_says_why() {
             json!({"name": "a..b"}),
             invalid("tag", "a..b"),
         ),
+        (
+            "ops.merge",
+            json!({"revision": "HEAD", "mode": null, "expected_head": "refs/heads/old"}),
+            error("head_moved", &json!({"expected": "refs/heads/old"})),
+        ),
+        (
+            "ops.reset",
+            json!({"revision": "HEAD", "mode": "hard", "expected_head": "HEAD"}),
+            error("head_moved", &json!({"expected": "HEAD"})),
+        ),
+        (
+            "ops.fast_forward",
+            json!({"branch": "main", "source": "main"}),
+            invalid("branch", "main"),
+        ),
+        (
+            "ops.cherry_pick",
+            json!({"commits": [], "mainline": null}),
+            unsupported("cherry-pick without commits"),
+        ),
+        (
+            "ops.cherry_pick",
+            json!({"commits": ["HEAD"], "mainline": 0}),
+            invalid("mainline", "0"),
+        ),
+        (
+            "ops.revert",
+            json!({"commit": "HEAD", "mainline": -1}),
+            invalid("mainline", "-1"),
+        ),
+        (
+            "ops.set_upstream",
+            json!({"branch": "-u", "upstream": "main"}),
+            invalid("branch", "-u"),
+        ),
+        (
+            "remote.add",
+            json!({"name": "-f", "url": "x"}),
+            invalid("remote", "-f"),
+        ),
+        (
+            "remote.rename",
+            json!({"name": "a", "new_name": "a b"}),
+            invalid("remote", "a b"),
+        ),
+        (
+            "remote.set_url",
+            json!({"name": "a", "url": format!("https://ada:{TOKEN}@histq.invalid/\n")}),
+            invalid("remote_url", "https://histq.invalid/\n"),
+        ),
     ];
     for (name, fields, expected) in rows {
         assert_eq!(failure(&fixture.request(name, &fields)), expected, "{name}");
@@ -440,6 +641,12 @@ fn an_operation_with_something_else_is_refused() {
     let mut rows = operations(&"0".repeat(40));
     let name = json!({"kind": "branch", "name": "a"});
     rows.push(("ops.check_name", name, String::new()));
+    let ancestry = json!({"ancestor": "main", "descendant": "main"});
+    rows.push(("ops.is_ancestor", ancestry, String::new()));
+    let sequencer = json!({"operation": "cherryPick", "step": "abort"});
+    let history = history_operations().into_iter();
+    let history = history.chain([("ops.sequencer", sequencer)]);
+    rows.extend(history.map(|(name, fields)| (name, fields, String::new())));
     for (name, fields, _) in rows {
         let with = |field: &str, value: Value| {
             let mut fields = fields.clone();
@@ -448,8 +655,9 @@ fn an_operation_with_something_else_is_refused() {
         };
         refused(&with("other", json!(1)));
         for field in fields.as_object().unwrap().keys() {
-            // No field takes a number.
-            refused(&with(field, json!(1)));
+            // Only this field takes a number.
+            let is_number = field == "mainline";
+            refused(&with(field, if is_number { json!("1") } else { json!(1) }));
             let mut request = fixture.request(name, &fields);
             let all = request[name].as_object_mut().unwrap();
             all.remove(field).unwrap();
@@ -476,6 +684,18 @@ fn an_operation_with_something_else_is_refused() {
                 "autostash": "none"}),
         ),
         ("ops.check_name", json!({"kind": "object_id", "name": "a"})),
+        (
+            "ops.reset",
+            json!({"revision": "HEAD", "mode": "keep", "expected_head": null}),
+        ),
+        (
+            "ops.sequencer",
+            json!({"operation": "cherry_pick", "step": "abort"}),
+        ),
+        (
+            "ops.sequencer",
+            json!({"operation": "merge", "step": "quit"}),
+        ),
         ("ops.other", json!({})),
     ] {
         refused(&fixture.request(name, &fields));
@@ -882,6 +1102,9 @@ fn every_error_has_its_kind() {
             OpsError::UndoFailed(_) => "undo_failed",
             OpsError::InvalidName { .. } => "invalid_name",
             OpsError::NoPaths => "no_paths",
+            OpsError::RebaseWouldConflict { .. } => "rebase_would_conflict",
+            OpsError::HeadMoved(_) => "head_moved",
+            OpsError::NoOperation => "no_operation",
             OpsError::Unsupported(_) => "unsupported",
             OpsError::GitDirOnShare(_) => "git_dir_on_share",
             OpsError::Disk { .. } => "disk",
@@ -926,12 +1149,23 @@ fn every_error_has_its_kind() {
         ),
         (OpsError::AutostashKept(None), json!({"hash": null})),
         (OpsError::NoPaths, json!({})),
+        (
+            OpsError::RebaseWouldConflict {
+                paths: vec![path()],
+                local_changes: true,
+            },
+            json!({"paths": ["a/b"], "local_changes": true}),
+        ),
+        (OpsError::HeadMoved("-".into()), json!({"expected": "-"})),
+        (OpsError::NoOperation, json!({})),
         (OpsError::Unsupported("-".into()), json!({"value": "-"})),
         (OpsError::GitDirOnShare(path()), json!({"path": "a/b"})),
         (invalid_name(NameKind::Branch), named("branch")),
         (invalid_name(NameKind::Tag), named("tag")),
         (invalid_name(NameKind::Remote), named("remote")),
         (invalid_name(NameKind::ObjectId), named("object_id")),
+        (invalid_name(NameKind::RemoteUrl), named("remote_url")),
+        (invalid_name(NameKind::Mainline), named("mainline")),
         (
             OpsError::Disk {
                 path: path(),

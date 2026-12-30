@@ -189,15 +189,14 @@ fn changes_that_git_held_for_a_stopped_merge_are_named_too() {
     }
 }
 
-/// Git stores the changes of now first, and then on top of them those that it held for the merge, which the push ends.
+/// The push would end the merge, and store the changes that git held for it as well.
 #[test]
-fn a_push_that_ends_a_merge_names_the_changes_of_now() {
+fn nothing_is_stashed_for_an_operation_while_another_has_stopped() {
     for command in ["merge", "rebase"] {
         let fixture = Fixture::with_conflict("frame-two");
         fixture.commit("kept", "1\n", "Kept");
         fixture.write("kept", "older\n");
         fixture.run(&["stash", "push", "-q", "-m", "older"]);
-        let older = fixture.everything().stashes;
         fixture.write("kept", "held\n");
         assert!(
             fixture
@@ -206,34 +205,19 @@ fn a_push_that_ends_a_merge_names_the_changes_of_now() {
         );
         fixture.write("file", "both\n");
         fixture.run(&["add", "-A"]);
-        let has_run = Cell::new(false);
+        let before = fixture.everything();
         let result = fixture.with(|repo| {
             journaled(
                 repo,
                 &continuing(),
                 Some(Autostash::WithUntracked),
                 |_| Ok(()),
-                |_, _| {
-                    has_run.set(true);
-                    Ok(())
-                },
+                |_, _| panic!(),
             )
         });
-        let stashes = fixture.everything().stashes;
-        if command == "rebase" {
-            // The push does not end that one, so its stash is the only new one, and goes again.
-            assert_eq!((result, has_run.get()), (Ok(()), true));
-            assert_eq!(stashes, older);
-            assert_eq!(fixture.run(&["show", ":file"]), "both");
-            continue;
-        }
-        assert!(!has_run.get());
-        let lines: Vec<_> = stashes.lines().collect();
-        assert_eq!((lines.len(), lines[2]), (3, &*older));
-        let [held, now] = [0, 1].map(|place| lines[place].split_once(' ').unwrap().0);
-        assert_eq!(fixture.run(&["show", &format!("{held}:kept")]), "held");
-        assert_eq!(fixture.run(&["show", &format!("{now}:file")]), "both");
-        assert_eq!(result, Err(OpsError::AutostashKept(Some(now.into()))));
+        let what = format!("stashing your changes first while a {command} is in progress");
+        assert_eq!(result, Err(OpsError::Unsupported(what)));
+        assert_eq!(fixture.everything(), before);
     }
 }
 
@@ -448,6 +432,23 @@ exec "$git" "$@""#
         let is_right = matches!(result, Err(OpsError::Git(GitError::LaunchFailed(_))));
         assert!(is_right, "{result:?}");
         assert_eq!((gits.get(), fixture.everything()), (3, before));
+
+        // Neither when nobody can tell whether another operation has stopped.
+        let mut fixture = with_changes("frame-unread-files");
+        let before = fixture.everything();
+        fixture.program = fixture.folder.join("git");
+        stand_in(&fixture.program, "'rev-parse --path-format'*", "exit 3");
+        let result = fixture.with(|repo| {
+            let stash = Some(Autostash::Tracked);
+            journaled(repo, &plan, stash, |_| Ok(()), |_, _| panic!())
+        });
+        let failed = matches!(
+            result,
+            Err(OpsError::Git(GitError::Failed { exit_code: 3, .. }))
+        );
+        assert!(failed, "{result:?}");
+        fixture.program = git_program();
+        assert_eq!(fixture.everything(), before);
 
         // The changes that git held for a merge.
         for body in [

@@ -5,7 +5,7 @@ use std::path::Path;
 
 use super::autostash::{apply, pop, save, stash_top, stashes_now, status};
 use super::journal::record::{Plan, begin, finish};
-use super::repo_state::{MARKERS, git_paths};
+use super::repo_state::{MARKERS, Operation, git_paths, operation};
 use super::{OpsError, Repo, write_command};
 
 /// Where git keeps the changes that it stashed itself for a merge or a rebase that stopped.
@@ -25,8 +25,9 @@ pub enum Autostash {
 
 /// Runs the operation of `plan`. The caller has the turn in the lane.
 ///
-/// `guard` can refuse it before anything is read, stashed or recorded. `body` gets the commit of the stash that
-/// `autostash` made, if there was something to stash. When it fails, the changes only go back into a worktree that is as
+/// `guard` can refuse it before anything is read, stashed or recorded. With an `autostash` it is also refused while
+/// another operation has stopped. `body` gets the commit of the stash that `autostash` made, if there was something to
+/// stash. When it fails, the changes only go back into a worktree that is as
 /// it was. A body can also fail with `AutostashKept` itself, and then nothing is put back.
 ///
 /// Fails with `AutostashKept` instead of the error of `body` when changes stay in a stash, also those that git had
@@ -50,13 +51,16 @@ pub fn journaled(
         .as_ref()
         .map(|files| files.split_at(AUTOSTASHES.len()))
         .unzip();
-    // Read before `save`, which can end the operation too.
+    if autostash.is_some() && is_one_there(markers) {
+        refuse_stopped(repo)?;
+    }
+    // Read before `save`, which makes a new one.
     let top = if is_one_there(autostashes) {
         Some(stash_top(&mut repo.gits)?)
     } else {
         None
     };
-    let has_no_operation = autostash.is_none() && !is_one_there(markers);
+    let has_no_operation = !is_one_there(markers);
     let saved = match autostash {
         Some(changes) => save(repo, changes, top.is_some())?,
         None => None,
@@ -94,6 +98,21 @@ pub fn journaled(
         }
     }
     result
+}
+
+/// A stash takes away what git needs to go on: the other side of a merge that the user has resolved, or the commit that
+/// is picked. And what leads back after an error would end that operation, not the new one.
+fn refuse_stopped(repo: &mut Repo) -> Result<(), OpsError> {
+    let stopped = match operation(&mut repo.gits, repo.folder)? {
+        None => return Ok(()),
+        Some(Operation::Merge) => "a merge",
+        Some(Operation::Rebase) => "a rebase",
+        Some(Operation::CherryPick) => "a cherry-pick",
+        Some(Operation::Revert) => "a revert",
+        Some(Operation::Am) => "a git am",
+    };
+    let what = format!("stashing your changes first while {stopped} is in progress");
+    Err(OpsError::Unsupported(what))
 }
 
 /// As `journaled`, for an operation that is one git: its `args`, and what it reads from stdin.

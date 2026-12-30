@@ -106,7 +106,12 @@ pub(super) fn reference(gits: &mut Gits, hash: &str) -> Option<String> {
     Some(format!("stash@{{{place}}}"))
 }
 
-fn applies(gits: &mut Gits, verb: &[&str], stash: &str, rules: Rules) -> Result<(), GitError> {
+pub(super) fn applies(
+    gits: &mut Gits,
+    verb: &[&str],
+    stash: &str,
+    rules: Rules,
+) -> Result<(), GitError> {
     let config = rules.merge_config();
     let args = [config, &["stash"], verb, &["--end-of-options", stash]].concat();
     write_command(gits, &args).run(gits.cancel).map(drop)

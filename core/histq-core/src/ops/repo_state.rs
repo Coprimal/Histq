@@ -6,7 +6,7 @@ use std::fs;
 use std::io::Read;
 use std::path::Path;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::guards::{listed_path, local_path};
 use super::{MALFORMED, OpsError, command, run, run_allowing, without_fsmonitor};
@@ -25,7 +25,7 @@ pub const MARKERS: [&str; 5] = [
 /// How much of such a file is read for its first line.
 const MAX_LINE: u64 = 64 << 10;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Operation {
     Merge,
@@ -77,11 +77,7 @@ pub fn read(
     let markers = Markers::read(gits, folder)?;
     let operation = markers.operation();
     let conflicted_paths = if with_conflicts {
-        // `:/` is the whole worktree, also in a folder of it.
-        let args = ["ls-files", "-u", "-z", "--full-name", "--", ":/"];
-        let mut git = command(gits, &args, &[0]);
-        without_fsmonitor(&mut git);
-        conflicted_paths(&git.run(gits.cancel)?.stdout)
+        conflicts(gits)?
     } else {
         Vec::new()
     };
@@ -138,6 +134,15 @@ fn trimmed(text: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(text);
     let text = text.trim();
     (!text.is_empty()).then(|| text.into())
+}
+
+/// The conflicted paths alone, as in `RepoState`.
+pub(super) fn conflicts(gits: &mut Gits) -> Result<Vec<String>, OpsError> {
+    // `:/` is the whole worktree, also in a folder of it.
+    let args = ["ls-files", "-u", "-z", "--full-name", "--", ":/"];
+    let mut git = command(gits, &args, &[0]);
+    without_fsmonitor(&mut git);
+    Ok(conflicted_paths(&git.run(gits.cancel)?.stdout))
 }
 
 /// Each path of `<mode> <object> <stage>\t<path>` records once.

@@ -10,6 +10,9 @@ use std::fs;
 
 use histq_core::base::paths::PathRules;
 use histq_core::ops::frame::{Autostash, journaled};
+use histq_core::ops::history::{
+    ResetMode, Step, cherry_pick, merge, rebase, reset, revert, sequencer,
+};
 use histq_core::ops::index::{Signing, amend, commit, stage, unstage};
 use histq_core::ops::journal::record::{Plan, Scope};
 use histq_core::ops::journal::stash::{begin_resolve, finish_resolve, record_drop};
@@ -18,6 +21,7 @@ use histq_core::ops::journal::{Entry, Kind, Mode, StashRef};
 use histq_core::ops::refs::{
     Changes, Target, checkout, create_branch, create_tag, delete_branch, delete_tag, rename_branch,
 };
+use histq_core::ops::repo_state::Operation as Stopped;
 use histq_core::ops::{OpsError, Repo, Rules};
 #[cfg(unix)]
 use histq_core::process::{CancelToken, GitCommand, GitError};
@@ -113,37 +117,11 @@ fn undo_and_redo_bring_everything_back() {
     };
 
     // In the frame. Those with `true` begin with changed files, which stay.
-    let index = |kind| plan(kind, "Title", Mode::Index);
-    let carry = |kind| plan(kind, "Title", Mode::Carry);
-    let hard = Plan {
-        discards: Some(Scope {
-            untracked: None,
-            ..whole_worktree()
-        }),
-        ..plan(Kind::Reset, "Title", Mode::Discard)
-    };
+    let am = plan(Kind::Am, "Title", Mode::Carry);
     let patch = std::env::temp_dir().join(format!("histq-undo-exit-{}.patch", std::process::id()));
     let patch = patch.to_str().unwrap();
-    let rows: [(Plan, bool, &[&[&str]]); 8] = [
-        (
-            index(Kind::Reset),
-            true,
-            &[&["reset", "-q", "--mixed", "HEAD~1"]],
-        ),
-        (hard, true, &[&["reset", "-q", "--hard", "HEAD~1"]]),
-        (
-            carry(Kind::Merge),
-            false,
-            &[&["merge", "-q", "--no-edit", "side"]],
-        ),
-        (carry(Kind::Rebase), false, &[&["rebase", "-q", "side"]]),
-        (carry(Kind::CherryPick), false, &[&["cherry-pick", "side"]]),
-        (
-            carry(Kind::Revert),
-            false,
-            &[&["revert", "--no-edit", "HEAD"]],
-        ),
-        (carry(Kind::Am), false, &[&["am", "-q", patch]]),
+    let rows: [(Plan, bool, &[&[&str]]); 2] = [
+        (am, false, &[&["am", "-q", patch]]),
         (
             discard(whole_worktree()),
             true,
@@ -174,11 +152,28 @@ fn undo_and_redo_bring_everything_back() {
     }
     let _ = fs::remove_file(patch);
 
-    // The operations themselves, all with changed files.
+    // The operations themselves. Git begins those without changed files only in a clean index.
     type Operation<'a> = &'a dyn Fn(&mut Repo) -> Result<(), OpsError>;
     let to_side = Target::Branch("side".into());
     let to_tag = Target::Commit("v1".into());
-    let rows: [(Kind, Operation); 11] = [
+    let clean: [(Kind, Operation); 4] = [
+        (Kind::Merge, &|repo| merge(repo, "side", None, None)),
+        (Kind::Rebase, &|repo| rebase(repo, "side", false)),
+        (Kind::CherryPick, &|repo| {
+            cherry_pick(repo, &["side".into()], None)
+        }),
+        (Kind::Revert, &|repo| revert(repo, "HEAD", None)),
+    ];
+    let changed: [(Kind, Operation); 14] = [
+        (Kind::Reset, &|repo| {
+            reset(repo, "HEAD~1", ResetMode::Soft, None)
+        }),
+        (Kind::Reset, &|repo| {
+            reset(repo, "HEAD~1", ResetMode::Mixed, None)
+        }),
+        (Kind::Reset, &|repo| {
+            reset(repo, "HEAD~1", ResetMode::Hard, None)
+        }),
         (Kind::Commit, &|repo| commit(repo, b"x", Signing::Default)),
         (Kind::Amend, &|repo| {
             amend(repo, Some(b"x"), Signing::Default)
@@ -205,9 +200,13 @@ fn undo_and_redo_bring_everything_back() {
         (Kind::Stage, &|repo| stage(repo, None)),
         (Kind::Unstage, &|repo| unstage(repo, None)),
     ];
-    for (kind, operation) in rows {
+    let clean = clean.map(|row| (row, false));
+    let changed = changed.map(|row| (row, true));
+    for ((kind, operation), has_changes) in clean.into_iter().chain(changed) {
         let fixture = with_history("exit");
-        change_files(&fixture);
+        if has_changes {
+            change_files(&fixture);
+        }
         let steps = steps(&fixture, || {
             assert_eq!(fixture.with(operation), Ok(()), "{kind:?}");
         });
@@ -699,6 +698,53 @@ fn a_merge_that_0_9_1_saw_stop_is_undone() {
     assert_eq!(fixture.everything(), before);
     go(&fixture, Direction::Redo).unwrap();
     assert_eq!(fixture.everything(), after);
+}
+
+/// Histories that the versions before this one wrote on the Mac and on Windows, each with an operation that had stopped.
+/// Their ids are of other repositories.
+#[test]
+fn what_0_9_1_saw_stop_is_completed_and_undone() {
+    for (text, verb, operation, kind, title) in [
+        (
+            include_str!("fixtures/undo/swift-0.9.1.json"),
+            "merge",
+            Stopped::Merge,
+            Kind::Merge,
+            "Merge other",
+        ),
+        (
+            include_str!("fixtures/undo/cs-0.9.1.json"),
+            "cherry-pick",
+            Stopped::CherryPick,
+            Kind::CherryPick,
+            "Cherry-pick other",
+        ),
+    ] {
+        let fixture = Fixture::with_conflict("exit-0.9.1-files");
+        let before = fixture.everything();
+        let head = fixture.run(&["rev-parse", "HEAD"]);
+        let mut history: Value = serde_json::from_str(text).unwrap();
+        let snapshot = &mut history["pending"]["before"];
+        snapshot["head"]["commit"] = head.clone().into();
+        snapshot["refs"][0]["oid"] = head.into();
+        snapshot["index"] = fixture.run(&["write-tree"]).into();
+        assert!(fixture.try_run(&[verb, "other"]).is_none());
+        fs::write(fixture.journal(), history.to_string()).unwrap();
+        let entries = fixture.kinds().len();
+
+        fixture.write("file", "both\n");
+        fixture.run(&["add", "-A"]);
+        let result = fixture.with(|repo| sequencer(repo, Some(operation), Step::Continue));
+        assert_eq!(result, Ok(()));
+        let after = fixture.everything();
+        assert_eq!(fixture.state().pending, None);
+        assert_eq!(fixture.kinds().len(), entries + 1);
+        let undone = go(&fixture, Direction::Undo).unwrap();
+        assert_eq!((undone.kind, &*undone.title), (kind, title));
+        assert_eq!(fixture.everything(), before);
+        go(&fixture, Direction::Redo).unwrap();
+        assert_eq!(fixture.everything(), after);
+    }
 }
 
 /// People stage lines and use a terminal. An undo of the commit below must not wait for what they did there.

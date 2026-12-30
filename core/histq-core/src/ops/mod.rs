@@ -7,9 +7,11 @@
 mod autostash;
 pub mod frame;
 pub mod guards;
+pub mod history;
 pub mod index;
 pub mod journal;
 pub mod refs;
+pub mod remotes;
 pub mod repo_state;
 
 use std::path::Path;
@@ -20,6 +22,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::base::ids::{Oid, is_object_id};
 use crate::base::paths::PathRules;
+use crate::base::redact;
 use crate::diff;
 use crate::git_env::guard::add_config;
 use crate::git_env::listings::{Gits, ListingError};
@@ -46,7 +49,8 @@ pub struct Rules {
     /// Whether a merge may move a file along with its folder, as the user's git does. That can lead it into a folder
     /// that nobody looked at before.
     pub directory_renames: bool,
-    /// Whether the user's `merge.autoStash` and `rebase.autoStash` count in a pull, or only what the host asks for.
+    /// Whether the user's `merge.autoStash` and `rebase.autoStash` count in a merge, a rebase and a pull, or only what
+    /// the host asks for.
     pub autostash_config: bool,
     /// Whether a remote must be one that git lists, or may be written as git takes it.
     pub listed_remotes: bool,
@@ -55,12 +59,32 @@ pub struct Rules {
 }
 
 impl Rules {
-    /// What goes before the verb of a git that may merge.
+    /// What goes before the verb of a git that may merge. A `subtree` in the user's `pull.twohead` would lead a merge
+    /// elsewhere too. A rebase, a cherry-pick and a revert do not take that from here: see `require_plain_default`.
     fn merge_config(self) -> &'static [&'static str] {
         if self.directory_renames {
             &[]
         } else {
-            &["-c", "merge.directoryRenames=false"]
+            &[
+                "-c",
+                "pull.twohead=ort",
+                "-c",
+                "merge.directoryRenames=false",
+            ]
+        }
+    }
+
+    /// The same for one that would stash the changes itself when the config says so.
+    fn own_autostash_config(self) -> &'static [&'static str] {
+        if self.autostash_config {
+            &[]
+        } else {
+            &[
+                "-c",
+                "rebase.autoStash=false",
+                "-c",
+                "merge.autoStash=false",
+            ]
         }
     }
 }
@@ -115,6 +139,17 @@ pub enum OpsError {
     },
     /// Git would take none for all.
     NoPaths,
+    /// A rebase that had to put changes back, or go through. The branch and the changes are as they were.
+    RebaseWouldConflict {
+        /// From the top of the worktree. Can be empty.
+        paths: Vec<String>,
+        /// Whether the changes did not fit the rebased branch, or a commit did not fit.
+        local_changes: bool,
+    },
+    /// HEAD is not on this branch any more, or not detached any more when this is `HEAD`. Nothing was changed.
+    HeadMoved(String),
+    /// There is nothing to go on with.
+    NoOperation,
     /// What the operation does not do.
     Unsupported(String),
     /// Git's folder at this path is on a server, but the worktree is not, so nobody looks at what is in there.
@@ -228,10 +263,15 @@ pub enum NameKind {
     Remote,
     #[serde(skip_deserializing)]
     ObjectId,
+    #[serde(skip_deserializing)]
+    RemoteUrl,
+    /// Which parent of a merge a cherry-pick or a revert is about, from 1 on.
+    #[serde(skip_deserializing)]
+    Mainline,
 }
 
-/// Whether git takes `name` for a new branch, tag or remote, and never for an option or for HEAD. Of an object id only
-/// the form counts.
+/// Whether git takes `name` for a new branch, tag or remote, and never for an option or for HEAD. Of the others only the
+/// form counts.
 pub fn is_valid_name(kind: NameKind, name: &str) -> bool {
     if name.starts_with('-') {
         return false;
@@ -244,17 +284,33 @@ pub fn is_valid_name(kind: NameKind, name: &str) -> bool {
             name.bytes().all(is_allowed) && is_ref_name(&format!("refs/remotes/{name}/x"))
         }
         NameKind::ObjectId => is_object_id(name),
+        NameKind::RemoteUrl => !name.is_empty() && !name.contains(is_control_or_format),
+        NameKind::Mainline => {
+            name.bytes().all(|byte| byte.is_ascii_digit())
+                && name.parse::<i32>().is_ok_and(|number| number > 0)
+        }
     }
+}
+
+/// Of the categories Cc and Cf of Unicode 15.1. The second one shows nothing, or changes the order of what is shown.
+fn is_control_or_format(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{AD}' | '\u{600}'..='\u{605}' | '\u{61C}' | '\u{6DD}' | '\u{70F}' | '\u{890}'..='\u{891}'
+            | '\u{8E2}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}' | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}' | '\u{110BD}' | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}' | '\u{1BCA0}'..='\u{1BCA3}' | '\u{1D173}'..='\u{1D17A}' | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}')
 }
 
 fn require_name(kind: NameKind, name: &str) -> Result<(), OpsError> {
     if is_valid_name(kind, name) {
         return Ok(());
     }
-    Err(OpsError::InvalidName {
-        what: kind,
-        value: name.into(),
-    })
+    let value = match kind {
+        NameKind::RemoteUrl => redact::url_credentials(name),
+        _ => name.into(),
+    };
+    Err(OpsError::InvalidName { what: kind, value })
 }
 
 /// Whether `text` is a whole object id as git writes it.
