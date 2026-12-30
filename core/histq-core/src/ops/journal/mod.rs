@@ -6,8 +6,13 @@
 //! texts, such as ids and paths, are untrusted.
 
 pub mod file;
+pub mod record;
+pub mod stash;
+pub mod step;
 
 use std::fmt;
+use std::hash::{BuildHasher, RandomState};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -185,6 +190,35 @@ pub struct Entry {
     pub dropped: Option<bool>,
 }
 
+impl Entry {
+    /// A new one of now, without its optional fields.
+    fn new(kind: Kind, title: &str, mode: Mode, before: Snapshot, after: Snapshot) -> Self {
+        Self {
+            id: random_id(),
+            kind,
+            title: title.into(),
+            date: Date::now(),
+            mode,
+            before,
+            after,
+            content: None,
+            stash: None,
+            paths: None,
+            dropped: None,
+        }
+    }
+}
+
+/// No secret: it only has to be another one each time.
+fn random_id() -> Uuid {
+    let [high, low] = [0; 2].map(|_| RandomState::new().hash_one(0));
+    let mut bytes = (u128::from(high) << 64 | u128::from(low)).to_be_bytes();
+    // Version 4, variant 1.
+    bytes[6] = bytes[6] & 0x0F | 0x40;
+    bytes[8] = bytes[8] & 0x3F | 0x80;
+    Uuid(bytes)
+}
+
 /// An operation that stopped, for example at conflicts. It becomes an entry once it is done.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pending {
@@ -260,6 +294,14 @@ impl Date {
     const LAST: i64 = 253_402_300_799;
     /// The largest offset, in minutes.
     const MAX_OFFSET: i64 = 14 * 60;
+
+    /// What the clock says, cut to those years.
+    pub fn now() -> Self {
+        let seconds = |time: Duration| i64::try_from(time.as_secs()).unwrap_or(i64::MAX);
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        let now = now.map_or_else(|error| -seconds(error.duration()), seconds);
+        Self(now.clamp(Self::FIRST, Self::LAST))
+    }
 
     fn parse(text: &str) -> Option<Self> {
         let (local, zone) = text.split_at_checked("2026-12-29T10:11:12".len())?;

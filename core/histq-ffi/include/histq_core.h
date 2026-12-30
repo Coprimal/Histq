@@ -1467,8 +1467,9 @@ uint64_t hc_start(const hc_message *request, hc_event_callback HC_NULLABLE callb
                   void *HC_NULLABLE context);
 
 /* Asks an op to end, and does not wait until it has. The final event still comes, once git is gone: "cancelled", or the
- * result when the op had just finished. Any number of calls is fine, also for a finished or unknown op. It returns at
- * once, so it may be called on the UI thread: the processes are ended on another thread. */
+ * result when the op had just finished. An op that changes the repository can first run more gits, to record what it did
+ * and to put changes back; no cancel stops those. Any number of calls is fine, also for a finished or unknown op. It
+ * returns at once, so it may be called on the UI thread: the processes are ended on another thread. */
 void hc_cancel(uint64_t op);
 
 /* Asks the host for something on behalf of an op. Runs on a thread of that op, which waits for the answer; so it never
@@ -1484,11 +1485,12 @@ void hc_cancel(uint64_t op);
  * An op can ask several at the same time, each on a thread of its own: a log read both, and "refs.read" up to three
  * "process_started", one for each git.
  *
- * Answer every request with hc_host_reply, from this callback or later from any thread. When the op is cancelled it no
- * longer waits. Its final event then says that the host can drop what it still does for the op. Nothing else ends the
- * wait: "timeout_ms" cannot fire during "process_started", though the time counts, so a late answer can end in
- * "timeout"; and when a git fails during "log_layout" or the "process_started" of another one, the op's error comes only
- * after the answer. */
+ * Answer every request with hc_host_reply, from this callback or later from any thread, also one that comes after
+ * hc_cancel: it can be for a git that no cancel stops, and then the op waits for the answer. For any other request a
+ * cancelled op no longer waits. Its final event then says that the host can drop what it still does for the op. Nothing
+ * else ends the wait: "timeout_ms" cannot fire during "process_started", though the time counts, so a late answer can
+ * end in "timeout"; and when a git fails during "log_layout" or the "process_started" of another one, the op's error
+ * comes only after the answer. */
 typedef void (*hc_host_callback)(void *HC_NULLABLE context, uint64_t request, uint64_t op,
                                  void *HC_NULLABLE op_context, const hc_message *message);
 

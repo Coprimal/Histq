@@ -35,6 +35,8 @@ use histq_core::process::CancelToken;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+pub use process::Git;
+
 #[cfg(not(panic = "unwind"))]
 compile_error!("a panic must unwind, or it ends the app instead of becoming an error");
 
@@ -310,6 +312,7 @@ static REQUESTS: Mutex<BTreeMap<u64, Request>> = Mutex::new(BTreeMap::new());
 
 struct Request {
     op: u64,
+    outlives_cancel: bool,
     answer: Sender<Result<Message, Error>>,
 }
 
@@ -319,9 +322,20 @@ pub struct Host {
     op: u64,
     context: Context,
     cancel: CancelToken,
+    /// `hc_cancel` leaves its open requests alone.
+    outlives_cancel: bool,
 }
 
 impl Host {
+    /// The same host for what an op still has to do after a cancel, with a token that nobody cancels.
+    fn uncancelled(&self) -> Self {
+        Self {
+            cancel: CancelToken::new(),
+            outlives_cancel: true,
+            ..self.clone()
+        }
+    }
+
     /// Sends the host a request and waits for its answer: its reply, the error it answered with, or `cancelled` once the
     /// op is.
     pub fn ask(&self, json: &impl Serialize, bytes: &[u8]) -> Result<Message, Error> {
@@ -331,7 +345,12 @@ impl Host {
         let (answer, answered) = channel();
         // Before the callback, which may already answer.
         let op = self.op;
-        lock(&REQUESTS).insert(request, Request { op, answer });
+        let open = Request {
+            op,
+            outlives_cancel: self.outlives_cancel,
+            answer,
+        };
+        lock(&REQUESTS).insert(request, open);
         // After the insert: a cancel from now on finds the request, an earlier one shows here.
         if self.cancel.is_cancelled() {
             lock(&REQUESTS).remove(&request);
@@ -401,6 +420,7 @@ pub unsafe fn start(
             op: id,
             context: Context(context),
             cancel: CancelToken::new(),
+            outlives_cancel: false,
         };
         lock(&OPS).insert(id, host.cancel.clone());
         let op = Op { host, callback };
@@ -1041,7 +1061,7 @@ pub extern "C" fn hc_cancel(op: u64) {
         if let Some(cancel) = cancel {
             // First, so that an op woken below sees that it is cancelled.
             cancel.cancel();
-            lock(&REQUESTS).retain(|_, request| request.op != op);
+            lock(&REQUESTS).retain(|_, request| request.op != op || request.outlives_cancel);
         }
     });
 }
