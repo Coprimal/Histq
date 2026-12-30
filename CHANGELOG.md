@@ -4,6 +4,12 @@ All notable changes to Histq are listed here. `scripts/publish-release.sh` uses 
 
 ## [Unreleased]
 
+### Fixed
+- Undo of a discard no longer overwrites a file that changed since, such as one that was removed from the index and edited: it refuses, or leaves the file alone.
+- Undo and redo of a discard also work when a file had become a folder, or a folder a file, and when a file was removed from the index but kept.
+- Redo refuses when the branch it goes to has moved since, instead of going to another commit.
+- A tab opened on a folder inside a repository now also knows of the conflicts outside that folder.
+
 ## [0.9.1] - 2026-12-29
 
 ### Changed

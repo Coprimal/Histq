@@ -4,6 +4,12 @@ All notable changes to Histq for Windows are listed here. Windows ships in the s
 
 ## [Unreleased]
 
+### Fixed
+- Undo of a discard no longer overwrites a file that changed since, such as one that was removed from the index and edited: it refuses, or leaves the file alone.
+- Undo and redo of a discard also work when a file had become a folder, or a folder a file, and when a file was removed from the index but kept.
+- Redo refuses when the branch it goes to has moved since, instead of going to another commit.
+- An undo history file larger than 8 MB is read again instead of being lost.
+
 ## [0.9.1] - 2026-12-29
 
 ### Changed

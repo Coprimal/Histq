@@ -54,6 +54,164 @@ public enum GitOperationError: Error, Equatable, Sendable {
     case pullWouldConflict(branch: String, paths: [String])
     /// `pullBranch` cannot merge or rebase `branch` without checking it out, for `reason`; `branch` was not changed.
     case pullNeedsCheckout(branch: String, reason: String)
+    /// Git could leave the worktree through this path: a folder on the way is a link.
+    case pathInsideLink(String)
+    /// The system did not let Histq write or delete the file at `path`; `error` says why. After an undo or a redo it
+    /// can be the undo history alone that was not saved.
+    case disk(path: String, error: String)
+    /// HEAD is no longer at `expected`. Only an app that sends what it expects gets this, as the next two only one with
+    /// the path rules of Windows.
+    case headMoved(expected: String)
+    /// A path that is not UTF-8, as git quotes it.
+    case unreadablePath(String)
+    /// The repository's git folder is on a server that Histq does not connect to.
+    case gitDirOnShare(String)
+}
+
+extension CoreFailure {
+    /// The app's error for one of an op on a repository, whose kinds and fields histq_core.h has at OPERATIONS and
+    /// UNDO; nil for any other kind, which is a `GitError`. Those of the ops that Swift still runs itself are here
+    /// already.
+    var operationError: (any Error)? {
+        let reply = try? JSONSerialization.jsonObject(with: json) as? [String: Any]
+        let fields = reply?["fields"] as? [String: Any] ?? [:]
+        func text(_ key: String) -> String { fields[key] as? String ?? "" }
+        func texts(_ key: String) -> [String] { fields[key] as? [String] ?? [] }
+        func objects(_ key: String) -> [[String: Any]] { fields[key] as? [[String: Any]] ?? [] }
+        switch kind {
+        case "invalid_name": return Self.invalidName(text("what"), text("value"))
+        case "no_paths": return GitOperationError.noPaths
+        case "unsupported": return GitOperationError.unsupported(text("value"))
+        case "stash_not_found": return GitOperationError.stashNotFound(text("hash"))
+        case "no_operation": return GitOperationError.noOperationInProgress
+        case "not_a_worktree": return GitOperationError.notAWorktree(text("path"))
+        case "main_worktree": return GitOperationError.mainWorktree(text("path"))
+        case "current_worktree": return GitOperationError.currentWorktree(text("path"))
+        case "remote_group_loop":
+            return GitOperationError.unsupported("the remote group \(text("name")), which contains itself")
+        case "rebase_would_conflict":
+            return GitOperationError.rebaseWouldConflict(
+                paths: texts("paths"), localChanges: fields["local_changes"] as? Bool ?? false)
+        case "pull_would_conflict":
+            return GitOperationError.pullWouldConflict(branch: text("branch"), paths: texts("paths"))
+        case "pull_needs_checkout":
+            return GitOperationError.pullNeedsCheckout(branch: text("branch"), reason: text("reason"))
+        case "path_inside_link": return GitOperationError.pathInsideLink(text("path"))
+        case "disk": return GitOperationError.disk(path: text("path"), error: text("error"))
+        case "head_moved": return GitOperationError.headMoved(expected: text("expected"))
+        case "unreadable_path": return GitOperationError.unreadablePath(text("path"))
+        case "git_dir_on_share": return GitOperationError.gitDirOnShare(text("path"))
+        // The one of EDITABLE FILES has no path.
+        case "unsafe_path": return (fields["path"] as? String).map(UndoError.unsafePath)
+        case "undo_failed": return Self.undoError(text("reason"), text("path"))
+        case "token_withheld":
+            let error = Self.nested(fields["error"])
+            let reason: NetworkTokenWithheld.Reason? = switch text("reason") {
+            case "repo_network_config": .repoNetworkConfig(keys: texts("keys"))
+            case "submodule_recursion": .submoduleRecursion(keys: texts("keys"))
+            case "remote_group": .remoteGroup(name: text("name"))
+            case "no_account": .noAccount(host: text("host"))
+            default: nil
+            }
+            guard let reason, let error = error as? GitError else { return error }
+            return NetworkTokenWithheld(reason: reason, error: error)
+        case "remotes_failed":
+            return RemoteFetchFailure(
+                failures: objects("failures").map {
+                    .init(remote: $0["remote"] as? String ?? "", error: Self.nested($0["error"]))
+                },
+                tags: fields["tags"] as? [String: [String: String]] ?? [:])
+        case "submodules_failed":
+            return SubmoduleUpdateFailure(
+                failures: objects("failures").map {
+                    .init(path: $0["path"] as? String ?? "", message: $0["message"] as? String ?? "")
+                },
+                skipped: objects("skipped").map {
+                    SkippedSubmodule(path: $0["path"] as? String ?? "", mode: $0["mode"] as? String ?? "")
+                })
+        case "invalid_submodule": return Self.invalidSubmodule(text("what"), text("value"))
+        case "pull_request_changed": return PullRequestDiffError.changed
+        case "no_common_history": return PullRequestDiffError.noCommonHistory
+        case "invalid_todo": return Self.invalidTodo(text("reason"), text("value"))
+        case "demo_refused": return Self.demoRefused(text("reason"), text("path"))
+        default: return nil
+        }
+    }
+
+    /// The whole error that a field of another one holds.
+    private static func nested(_ value: Any?) -> any Error {
+        let object = value as? [String: Any] ?? [:]
+        // It came out of JSON, so it goes back into it.
+        let json = (try? JSONSerialization.data(withJSONObject: object)) ?? Data()
+        return GitError.from(CoreFailure(kind: object["kind"] as? String ?? "unreadable", json: json))
+    }
+
+    private static func invalidName(_ what: String, _ value: String) -> GitOperationError? {
+        switch what {
+        case "branch": .invalidBranchName(value)
+        case "tag": .invalidTagName(value)
+        case "remote": .invalidRemoteName(value)
+        case "refspec": .invalidRefspec(value)
+        case "remote_url": .invalidRemoteURL(value)
+        case "worktree_path": .invalidWorktreePath(value)
+        case "object_id": .invalidObjectID(value)
+        case "mainline": .invalidMainline(Int(value) ?? 0)
+        default: nil
+        }
+    }
+
+    /// Not "symlink_not_allowed", which only Windows gives.
+    private static func undoError(_ reason: String, _ path: String) -> UndoError? {
+        switch reason {
+        case "nothing_to_undo": .nothingToUndo
+        case "nothing_to_redo": .nothingToRedo
+        case "repository_changed": .repositoryChanged
+        case "operation_in_progress": .operationInProgress
+        case "objects_missing": .objectsMissing
+        case "unsafe_path": .unsafePath(path)
+        case "unreadable_journal": .unreadableJournal
+        case "conflict_gone": .conflictGone
+        default: nil
+        }
+    }
+
+    private static func invalidSubmodule(_ what: String, _ value: String) -> SubmoduleOperationError? {
+        switch what {
+        case "url": .invalidURL(value)
+        case "path": .invalidPath(value)
+        case "name": .invalidName(value)
+        case "not_a_submodule": .notASubmodule(value)
+        case "not_own_repository": .notItsOwnRepository(value)
+        default: nil
+        }
+    }
+
+    private static func invalidTodo(_ reason: String, _ value: String) -> RebaseTodoError? {
+        switch reason {
+        case "invalid_object_id": .invalidObjectID(value)
+        case "not_a_commit": .notACommit(value)
+        case "not_ancestor_of_head": .notAncestorOfHead(value)
+        case "merge_commit": .mergeCommit(value)
+        case "non_contiguous_selection": .nonContiguousSelection
+        case "selection_too_small": .selectionTooSmall
+        case "nothing_to_fold_into": .nothingToFoldInto(value)
+        case "empty_message": .emptyMessage(value)
+        case "commits_changed": .commitsChanged
+        case "unsafe_path": .unsafePath(value)
+        case "nothing_to_replay": .nothingToReplay(value)
+        default: nil
+        }
+    }
+
+    private static func demoRefused(_ reason: String, _ path: String) -> DemoRepository.RemoveError? {
+        switch reason {
+        case "not_a_demo": .notADemo(path)
+        case "wrong_parent": .wrongParent(path)
+        case "protected_folder": .protectedFolder(path)
+        case "link_on_path": .linkOnPath(path)
+        default: nil
+        }
+    }
 }
 
 /// A network command that failed to sign in after the token gate kept the GitHub token back for `reason`; `error` is
@@ -1454,7 +1612,7 @@ public struct GitOperations: Sendable {
 
     /// Resolves the conflicted `path` (relative to `cwd`): writes `content` to it (`writeResolution`; nil deletes it)
     /// and stages it, in one lane. While a merge, rebase, cherry-pick or revert is stopped, undo puts the conflict back
-    /// (`UndoJournal.stepResolve`) as long as that operation is still at the same stop.
+    /// as long as that operation is still at the same stop.
     public func resolve(path: String, content: Data?) async throws {
         try await lane { ops in
             let start = await ops.journal?.beginResolve(path, ops: ops)
@@ -1961,6 +2119,20 @@ public struct GitOperations: Sendable {
         isObjectID(revision) && revision.count > 7 ? String(revision.prefix(7)) : revision
     }
 
+    /// Runs the op `name` of OPERATIONS or UNDO in histq_core.h, its gits in `cwd` with `env`. `fields`: what its
+    /// request has besides the REPO. `journal`: another one than that of these operations. `writes`: only call it from
+    /// inside `lane` then, and what it did counts more than a cancel (`RustCore.write`).
+    func runOp(
+        _ name: String, _ fields: some Encodable, journal: UndoJournal? = nil, writes: Bool = false
+    ) async throws -> CoreMessage {
+        let request = RepoRequest(journal: journal ?? self.journal, fields: fields)
+        do {
+            return try await runner.runOp(name, request, cwd: cwd, env: env, writes: writes)
+        } catch {
+            throw GitError.from(error)
+        }
+    }
+
     /// One write in the lane.
     @discardableResult
     private func write(_ args: [String], stdin: Data? = nil, network: Bool = false) async throws -> GitResult {
@@ -2092,5 +2264,31 @@ public struct GitOperations: Sendable {
             return host
         }
         return nil
+    }
+}
+
+/// The REPO of histq_core.h but for its GIT, with the rules of the Mac, beside the `fields` of the op itself.
+private struct RepoRequest<Fields: Encodable>: Encodable {
+    struct Rules: Encodable {
+        let path = GitInvocation.Platform().path_rules
+        /// Git itself never writes through a link here.
+        let links = "inside"
+        let directory_renames = true
+        let autostash_config = true
+        let listed_remotes = false
+        let protocol_from_user = true
+    }
+
+    let journal: UndoJournal?
+    let fields: Fields
+
+    private enum Key: CodingKey { case journal, limits, rules }
+
+    func encode(to encoder: any Encoder) throws {
+        try fields.encode(to: encoder)
+        var container = encoder.container(keyedBy: Key.self)
+        try container.encode(journal?.file.path, forKey: .journal)
+        try container.encode(UndoJournal.Limits(entries: journal?.limit ?? 0), forKey: .limits)
+        try container.encode(Rules(), forKey: .rules)
     }
 }

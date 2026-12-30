@@ -12,6 +12,8 @@ public enum DemoRepository {
         case wrongParent(String)
         /// `/` or the home folder.
         case protectedFolder(String)
+        /// A folder on the way to it is a link. Only the Rust core looks for that.
+        case linkOnPath(String)
     }
 
     /// The marker file at the top of a demo base folder.

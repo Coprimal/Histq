@@ -785,6 +785,41 @@ public sealed partial class GitOperations
 
     // Helpers.
 
+    /// <summary>
+    /// Runs the op <paramref name="name"/> of OPERATIONS or UNDO in histq_core.h, its gits in <see cref="Cwd"/> with
+    /// <see cref="Env"/>, and makes its value with <paramref name="unpack"/>. <paramref name="fields"/>: what its
+    /// request has besides the REPO, with the names of the header. <paramref name="journal"/>: another one than
+    /// <see cref="Journal"/>. <paramref name="writes"/>: only call it from inside the lane then, and what it did counts
+    /// more than a cancel (<see cref="NativeCore.WriteAsync"/>). Throws what <see cref="OperationErrors"/> makes.
+    /// </summary>
+    internal Task<T> RunOpAsync<T>(
+        string name, Dictionary<string, object?> fields, Func<CoreView, T> unpack, UndoJournal? journal = null,
+        bool writes = false, CancellationToken ct = default)
+    {
+        journal ??= Journal;
+        // A dictionary, because every key must be there, also one that is null.
+        return CoreReads.RunAsync(
+            name, git => new Dictionary<string, object?>(fields)
+            {
+                ["git"] = git,
+                ["journal"] = journal?.File,
+                ["limits"] = UndoJournal.Limits(journal?.Limit ?? 0),
+                ["rules"] = RepoRules,
+            }, unpack, Runner, Cwd, Env, ct, mapError: OperationErrors.Of, writes: writes);
+    }
+
+    /// <summary>The RULES of a REPO: those of Windows, also where the tests run on the Mac.</summary>
+    private static readonly object RepoRules = new
+    {
+        Path = "windows",
+        // Git for Windows takes a junction for a plain folder and writes through it.
+        Links = "refuse",
+        DirectoryRenames = false,
+        AutostashConfig = false,
+        ListedRemotes = true,
+        ProtocolFromUser = false,
+    };
+
     internal async Task<bool> CheckRefFormatAsync(string reference)
     {
         try

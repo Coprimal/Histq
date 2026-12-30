@@ -1,24 +1,22 @@
-// Undo and redo of local operations. Before and after each undoable operation GitOperations takes a snapshot of HEAD
-// (its branch or detached commit), the local branches the operation touches, the index (as a tree from `write-tree`)
-// and, for a discard, the content it throws away (`stash create` for tracked files, `hash-object -w` for untracked
-// ones). Undo puts the before-snapshot back, redo the after-snapshot, both only while the repository still is in the
-// other snapshot's state: a commit made in a terminal (or anything else the journal did not see) makes them refuse with
-// UndoErrorKind.RepositoryChanged instead of overwriting work.
+// The journal of local operations, which undo and redo step through. Before and after each undoable operation
+// GitOperations takes a snapshot of HEAD (its branch or detached commit), the local branches the operation touches, the
+// index (as a tree from `write-tree`) and, for a discard, the content it throws away (`stash create` for tracked files,
+// `hash-object -w` for untracked ones). Recording is here; the Rust core reads the history, undoes and redoes (UNDO in
+// histq_core.h; core/histq-core/src/ops/journal): only while the repository still is in the state an entry left it in,
+// else it refuses instead of overwriting work.
 //
 // Storage: one JSON file per worktree (Swift's JSONEncoder shapes, dates as ISO 8601), at `Root\undo\<stateKey>.json`
 // (FileFor). It holds object ids only: content lives as git objects. Nothing is written inside `.git` except through
 // git's own object and ref commands. The journal adds no refs (a ref would keep its objects from `git gc` but would be
 // pushed by `push --mirror` and shown by every `log --all`); objects it created are fresh, and `gc` prunes unreachable
-// objects only after `gc.pruneExpire`, so undo and redo check every object they need first and refuse with
-// ObjectsMissing rather than restore half a state.
+// objects only after `gc.pruneExpire`.
 //
-// The file is untrusted (it lives outside the repo and could be edited): every ref, object id, path and HEAD target is
-// checked before any of it reaches git or the disk, with the Windows path rules on every host (RepoPath), and a
-// recorded untracked symlink is written only when its target is a plain relative path inside the worktree.
+// What a step would refuse is not recorded, so it never blocks the older history: every recorded path follows the
+// Windows path rules on every host (RepoPath).
 //
 // Ported from UndoJournal.swift at fa39b0c: the core M3 needs (commit, amend, stage, unstage, discard; index, carry and
 // discard modes; pending operations). The stash entries and the per-path states they record (M4) live in
-// UndoJournal.Stash.cs, with the resolve entries and their step (M7).
+// UndoJournal.Stash.cs, with the resolve entries (M7).
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -220,13 +218,10 @@ public sealed partial class UndoJournal
         [property: JsonPropertyName("refs")] IReadOnlyList<RefValue> Refs,
         [property: JsonPropertyName("index")] string Index)
     {
-        /// <summary>Same HEAD, branch commits and index (upstreams are restored, never compared);
-        /// <paramref name="ignoringIndex"/>: HEAD and branches only.</summary>
-        public bool Matches(Snapshot other, bool ignoringIndex = false) =>
-            Head == other.Head && (ignoringIndex || Index == other.Index)
+        /// <summary>Same HEAD, branch commits and index (upstreams are restored, never compared).</summary>
+        public bool Matches(Snapshot other) =>
+            Head == other.Head && Index == other.Index
             && Refs.Select(r => (r.Name, r.Oid ?? "")).SequenceEqual(other.Refs.Select(r => (r.Name, r.Oid ?? "")));
-
-        public string? OidOf(string name) => Refs.FirstOrDefault(r => r.Name == name)?.Oid;
     }
 
     /// <summary>A recorded untracked file. <paramref name="Directory"/>: a Windows symlink that pointed at a folder (it
@@ -295,13 +290,6 @@ public sealed partial class UndoJournal
 
         [JsonInclude, JsonPropertyName("content")]
         internal Content? Content { get; }
-
-        /// <summary>
-        /// Undo and redo leave the index as it is (a commit, an amend): files staged since are no reason to refuse, so
-        /// only HEAD and the branches are compared. A discard keeps the strict check: its content check compares the
-        /// files with the index.
-        /// </summary>
-        internal bool KeepsIndex => Before.Index == After.Index && Mode != Mode.Discard;
     }
 
     /// <summary>An operation that stopped (conflicts, an <c>edit</c> stop) and becomes an entry once it completes;
@@ -371,8 +359,8 @@ public sealed partial class UndoJournal
     /// <summary>The most entries kept for undo.</summary>
     public int Limit { get; }
 
-    /// <summary>A journal file larger than this is not read (<see cref="UndoErrorKind.UnreadableJournal"/>); a save
-    /// that would pass it drops the oldest undo entries first, then the oldest redo entries.</summary>
+    /// <summary>The most a save writes: one that would pass it drops the oldest undo entries first, then the oldest
+    /// redo entries. A larger file is still read.</summary>
     public const int MaxFileSize = 8 * 1024 * 1024;
 
     /// <summary>The most one new entry may take in the file; an operation whose entry is larger runs without one, so
@@ -388,47 +376,37 @@ public sealed partial class UndoJournal
     public static string FileFor(string stateRoot, string worktree) =>
         System.IO.Path.Combine(stateRoot, "undo", RepoKeys.StateKey(worktree) + ".json");
 
-    /// <summary>The recorded history (empty when the file cannot be read, as when it does not exist yet). Throws
-    /// <see cref="UndoError"/> (<see cref="UndoErrorKind.UnreadableJournal"/>) when it holds something else.</summary>
-    /// <remarks>A file larger than <see cref="MaxFileSize"/> is refused; a list longer than <see cref="Limit"/> keeps
-    /// its last entries.</remarks>
+    /// <summary>The recorded history (empty when there is no file). Throws <see cref="UndoError"/>
+    /// (<see cref="UndoErrorKind.UnreadableJournal"/>) when the file cannot be read or holds something else. A list
+    /// longer than <see cref="Limit"/> keeps its last entries.</summary>
     public State Load()
     {
-        byte[] data;
         try
         {
-            using var stream = new FileStream(File, FileMode.Open, FileAccess.Read, FileShare.Read);
-            if (stream.Length > MaxFileSize)
-            {
-                throw new UndoError(UndoErrorKind.UnreadableJournal);
-            }
-
-            data = new byte[stream.Length];
-            stream.ReadExactly(data);
+            return NativeCore.Call(
+                CoreMessage.Request("undo.read", new { Journal = File, Limits = Limits(Limit) }),
+                reply => StateOf(reply.Bytes));
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        catch (CoreException error)
         {
-            return new State();
+            throw OperationErrors.From(error);
         }
+    }
 
+    /// <summary>The LIMITS of histq_core.h.</summary>
+    internal static object Limits(int entries) =>
+        new { File = MaxFileSize, Entry = MaxEntrySize, ContentPaths = MaxContentPaths, Entries = entries };
+
+    private static State StateOf(ReadOnlySpan<byte> history)
+    {
         try
         {
-            var state = SwiftJson.Deserialize<State>(data, SwiftJson.Iso8601Options);
-            // A null element of a list is an error, as in Swift.
-            if (state.Version == 1 && !state.UndoEntries.Contains(null!) && !state.RedoEntries.Contains(null!)
-                && (state.Resolves is null
-                    || (!state.Resolves.Undo.Contains(null!) && !state.Resolves.Redo.Contains(null!))))
-            {
-                Trim(state.UndoEntries);
-                Trim(state.RedoEntries);
-                return state;
-            }
+            return SwiftJson.Deserialize<State>(history, SwiftJson.Iso8601Options);
         }
         catch (JsonException)
         {
+            throw new UndoError(UndoErrorKind.UnreadableJournal);
         }
-
-        throw new UndoError(UndoErrorKind.UnreadableJournal);
     }
 
     /// <summary>
@@ -465,15 +443,6 @@ public sealed partial class UndoJournal
 
     private static byte[] Serialize(State state) =>
         SwiftJson.Serialize(state, SwiftJsonFormatting.None, SwiftJson.Iso8601Options);
-
-    /// <summary>Keeps the last <see cref="Limit"/> entries of <paramref name="entries"/>.</summary>
-    private void Trim(List<Entry> entries)
-    {
-        if (entries.Count > Limit)
-        {
-            entries.RemoveRange(0, entries.Count - Limit);
-        }
-    }
 
     // Recording (inside the operation's write lane).
 
@@ -694,190 +663,35 @@ public sealed partial class UndoJournal
         return true;
     }
 
-    // Undo and redo (inside the write lane).
+    // Undo and redo.
 
-    /// <summary>Moves the repository from the entry's after-state back to its before-state (undo) or forward again
-    /// (redo). Checks everything first, so a refusal changes nothing.</summary>
-    internal async Task<Entry> StepAsync(Direction direction, GitOperations ops)
-    {
-        var state = Load();
-        // While an operation is in progress only its resolve entries step; another operation's are forgotten (with
-        // this step's save).
-        var key = await OperationKeyAsync(ops).ConfigureAwait(false);
-        if (state.Resolves?.Operation != key)
-        {
-            state.Resolves = null;
-        }
-
-        if (key is not null)
-        {
-            var resolves = state.Resolves ?? throw new UndoError(UndoErrorKind.OperationInProgress);
-            var stepped = await StepResolveAsync(direction, resolves, (await TopLevelAsync(ops).ConfigureAwait(false)).Ops)
-                .ConfigureAwait(false);
-            Save(state);
-            return stepped;
-        }
-
-        // Saved only with the step: a refusal leaves the skipped entries in the file.
-        await DropStaleAsync(direction, state, ops).ConfigureAwait(false);
-        var entry = (direction == Direction.Undo ? state.NextUndo : state.NextRedo)
-            ?? throw new UndoError(direction == Direction.Undo ? UndoErrorKind.NothingToUndo : UndoErrorKind.NothingToRedo);
-        Validate(entry);
-        await ValidateNamesAsync(entry, ops).ConfigureAwait(false);
-        if (entry.Kind == Kind.Resolve)
-        {
-            // Recorded only in their own lists: one found here is not a journal Histq wrote.
-            throw new UndoError(UndoErrorKind.UnreadableJournal);
-        }
-
-        if (IsStashKind(entry.Kind))
-        {
-            // Checks everything first too (no operation is in progress: checked above).
-            await StepStashAsync(direction, entry, (await TopLevelAsync(ops).ConfigureAwait(false)).Ops)
-                .ConfigureAwait(false);
-            return SaveStepped(entry, direction, state);
-        }
-
-        var (from, to) = direction == Direction.Undo ? (entry.After, entry.Before) : (entry.Before, entry.After);
-        var names = to.Refs.Select(r => r.Name).ToList();
-        Snapshot current;
-        try
-        {
-            current = await CaptureAsync(ops, names, new HashSet<string>()).ConfigureAwait(false);
-        }
-        catch (GitError error) when (error.Kind != GitErrorKind.RefusedPlace)
-        {
-            // `write-tree` fails on an index with conflicts: not the recorded state.
-            throw new UndoError(UndoErrorKind.RepositoryChanged);
-        }
-
-        if (!current.Matches(from, ignoringIndex: entry.KeepsIndex))
-        {
-            throw new UndoError(UndoErrorKind.RepositoryChanged);
-        }
-
-        // The content's paths are top-level relative (`ops` may run in a subfolder).
-        var root = entry.Content is null ? ops : (await TopLevelAsync(ops).ConfigureAwait(false)).Ops;
-        // The objects first: the listings below read the stash and the index trees, which `git gc` may have pruned.
-        await RequireObjectsAsync(to, direction == Direction.Undo ? entry.Content : null, ops).ConfigureAwait(false);
-        await CheckWritesInsideAsync(entry, direction, from, to, root).ConfigureAwait(false);
-        if (entry.Content is { } recorded)
-        {
-            var unchanged = direction == Direction.Undo
-                ? await IsDiscardedAsync(recorded, root).ConfigureAwait(false)
-                : await IsPresentAsync(recorded, root).ConfigureAwait(false);
-            if (!unchanged)
+    /// <summary>Moves the repository from the last entry's after-state back to its before-state (undo) or forward again
+    /// (redo) and returns that entry, its snapshots empty. Inside the write lane. Checks everything first, so a refusal
+    /// changes nothing. Takes no token: here a write is never cancelled.</summary>
+    internal Task<Entry> StepAsync(Direction direction, GitOperations ops) =>
+        ops.RunOpAsync(
+            "undo.step", new() { ["direction"] = direction == Direction.Undo ? "undo" : "redo" },
+            reply =>
             {
-                throw new UndoError(UndoErrorKind.RepositoryChanged);
-            }
-        }
+                var step = SwiftJson.Deserialize<Stepped>(reply.Json, SwiftJson.Iso8601Options);
+                var unknown = new Snapshot(new Head(), [], "");
+                return new Entry(step.Id, step.Kind, step.Title, step.Date, Mode.Index, unknown, unknown);
+            }, journal: this, writes: true);
 
-        if (direction == Direction.Undo && entry.Content is { } restored)
-        {
-            await CheckSymlinksAsync(restored.Untracked, root).ConfigureAwait(false);
-        }
-
-        var message = $"Histq: {(direction == Direction.Undo ? "undo" : "redo")} {RawKind(entry.Kind)}";
-        if (direction == Direction.Redo && entry.Content is { } thrown)
-        {
-            // Throw the content away again first, so the files are clean when the index moves on.
-            await DiscardAsync(thrown, root).ConfigureAwait(false);
-        }
-
-        if (from.Index != to.Index)
-        {
-            string[] readTree = entry.Mode == Mode.Index
-                ? ["read-tree", to.Index]
-                : ["read-tree", "-m", "-u", from.Index, to.Index];
-            await ops.ExecAsync(readTree).ConfigureAwait(false);
-        }
-
-        await MoveRefsAsync(from, to, message, ops).ConfigureAwait(false);
-        await MoveHeadAsync(from.Head, to.Head, message, ops).ConfigureAwait(false);
-        if (direction == Direction.Undo && entry.Content is { } content)
-        {
-            await RestoreAsync(content, root).ConfigureAwait(false);
-        }
-
-        return SaveStepped(entry, direction, state);
-    }
-
-    /// <summary>Moves the stepped <paramref name="entry"/> to the other list and saves the history.</summary>
-    private Entry SaveStepped(Entry entry, Direction direction, State state)
-    {
-        if (direction == Direction.Undo)
-        {
-            state.UndoEntries.RemoveAt(state.UndoEntries.Count - 1);
-            state.RedoEntries.Add(entry);
-        }
-        else
-        {
-            state.RedoEntries.RemoveAt(state.RedoEntries.Count - 1);
-            state.UndoEntries.Add(entry);
-        }
-
-        Save(state);
-        return entry;
-    }
+    private sealed record Stepped(
+        [property: JsonPropertyName("id")] Guid Id,
+        [property: JsonPropertyName("kind")] Kind Kind,
+        [property: JsonPropertyName("title")] string Title,
+        [property: JsonPropertyName("date")] DateTimeOffset Date);
 
     /// <summary>
-    /// The recorded history as Undo and Redo see it: stage and unstage entries the index moved on from are left out
-    /// (<see cref="DropStaleAsync"/>), so the next titles name what Undo and Redo will do. Only reads (the file and the
-    /// index), so it may run outside the write lane; the file is not changed.
+    /// The recorded history as Undo and Redo see it: without the stage and unstage entries that the index moved on from
+    /// and the resolved files of another operation, so the next titles name what Undo and Redo will do. Only reads, so
+    /// it may run outside the write lane and <paramref name="ops"/> may have the read environment; it needs no journal.
+    /// Throws <see cref="UndoError"/> as <see cref="Load"/> does, and git's own error when git fails.
     /// </summary>
-    public async Task<State> LoadAsync(GitOperations ops)
-    {
-        var state = Load();
-        // Read only when there are some: the history is read with every status refresh.
-        if (state.Resolves is { } resolves && await OperationKeyOrNullAsync(ops).ConfigureAwait(false) != resolves.Operation)
-        {
-            state.Resolves = null;
-        }
-
-        await DropStaleAsync(Direction.Undo, state, ops).ConfigureAwait(false);
-        await DropStaleAsync(Direction.Redo, state, ops).ConfigureAwait(false);
-        return state;
-    }
-
-    /// <summary>
-    /// Drops the stage and unstage entries on top of <paramref name="direction"/>'s list whose index is no longer the
-    /// current one: something Histq does not journal (line staging, a terminal <c>git add</c>) changed the index since.
-    /// They recorded only the index, so they are left out instead of refused; the index itself is not touched.
-    /// </summary>
-    internal static async Task DropStaleAsync(Direction direction, State state, GitOperations ops)
-    {
-        var list = direction == Direction.Undo ? state.UndoEntries : state.RedoEntries;
-        while (list.Count > 0 && list[^1] is { Kind: Kind.Stage or Kind.Unstage } entry
-               && await IndexDiffersAsync(direction == Direction.Undo ? entry.After.Index : entry.Before.Index, ops)
-                   .ConfigureAwait(false))
-        {
-            list.RemoveAt(list.Count - 1);
-        }
-    }
-
-    /// <summary>Whether the index differs from <paramref name="tree"/> (<c>diff-index</c>, which writes nothing). True
-    /// when git cannot compare (the tree was pruned); false for a tree that is no object id, which validation then
-    /// refuses.</summary>
-    private static async Task<bool> IndexDiffersAsync(string tree, GitOperations ops)
-    {
-        // The journal is untrusted: only a full object id reaches git.
-        if (!IsFullObjectID(tree))
-        {
-            return false;
-        }
-
-        try
-        {
-            var result = await ops.ExecAsync(
-                ["diff-index", "--cached", "--quiet", "--ignore-submodules=none", tree, "--"], allowedExitCodes: [0, 1])
-                .ConfigureAwait(false);
-            return result.ExitCode != 0;
-        }
-        catch (Exception error) when (IsExpected(error))
-        {
-            return true;
-        }
-    }
+    public Task<State> LoadAsync(GitOperations ops) =>
+        ops.RunOpAsync("undo.load", new() { ["skip_stale"] = true }, reply => StateOf(reply.Bytes), journal: this);
 
     // Snapshots.
 
@@ -1031,7 +845,7 @@ public sealed partial class UndoJournal
                 throw GitError.Other(0, "too many untracked files to record for undo");
             }
 
-            var blobs = await HashesAsync(files, write: true, ops).ConfigureAwait(false);
+            var blobs = await HashesAsync(files, ops).ConfigureAwait(false);
             untracked = files.Zip(blobs, (file, blob) => new UntrackedFile(
                 file.Path, blob, file.Kind,
                 file.Kind == FileKind.Symlink && IsDirectoryLink(System.IO.Path.Combine(ops.Cwd, file.Path)) ? true : null))
@@ -1058,60 +872,6 @@ public sealed partial class UndoJournal
         return (ops.InFolder(top), lines.Length > 1 ? lines[1] : "");
     }
 
-    // Checks.
-
-    /// <summary>The after-state of a discard: the tracked paths match the index and the removed untracked files are
-    /// gone.</summary>
-    private static async Task<bool> IsDiscardedAsync(Content content, GitOperations ops)
-    {
-        if (content.Paths.Count > 0)
-        {
-            var diff = await ops.ExecAsync(
-                ["--literal-pathspecs", "diff", "--quiet", "--no-ext-diff", "--no-textconv", "--", .. content.Paths],
-                allowedExitCodes: [0, 1]).ConfigureAwait(false);
-            if (diff.ExitCode != 0)
-            {
-                return false;
-            }
-        }
-
-        return content.Untracked.All(file =>
-            RepoPath.Lstat(RepoPath.CheckedFolders(ops.Cwd, file.Path, create: false)) == RepoPath.EntryKind.Missing);
-    }
-
-    /// <summary>The before-state of a discard: the tracked paths still hold the stashed content and the untracked files
-    /// are back with the same bytes.</summary>
-    private static async Task<bool> IsPresentAsync(Content content, GitOperations ops)
-    {
-        if (content.Paths.Count > 0)
-        {
-            string[] source = content.Stash is { } stash ? [stash] : [];
-            var diff = await ops.ExecAsync(
-                ["--literal-pathspecs", "diff", "--quiet", "--no-ext-diff", "--no-textconv", .. source, "--",
-                 .. content.Paths],
-                allowedExitCodes: [0, 1]).ConfigureAwait(false);
-            if (diff.ExitCode != 0)
-            {
-                return false;
-            }
-        }
-
-        foreach (var file in content.Untracked)
-        {
-            var kind = FileKindOf(ops.Cwd, file.Path);
-            if (kind is null || (kind == FileKind.Symlink) != (file.Kind == FileKind.Symlink)
-                || (kind == FileKind.Symlink
-                    && IsDirectoryLink(System.IO.Path.Combine(ops.Cwd, file.Path)) != (file.Directory == true)))
-            {
-                return false;
-            }
-        }
-
-        var files = content.Untracked.Select(file => (file.Path, file.Kind)).ToList();
-        var blobs = await HashesAsync(files, write: false, ops).ConfigureAwait(false);
-        return blobs.SequenceEqual(content.Untracked.Select(file => file.Blob));
-    }
-
     /// <summary>The kind of the worktree file at <paramref name="path"/> (top-level relative), its folders checked
     /// first (<see cref="RepoPath.CheckedFolders"/>); null when it is missing, a folder or anything else.</summary>
     private static FileKind? FileKindOf(string cwd, string path)
@@ -1133,20 +893,20 @@ public sealed partial class UndoJournal
     }
 
     /// <summary>
-    /// The blob ids of worktree files (<paramref name="write"/>: stored too). Regular files go to <c>hash-object
-    /// --no-filters</c> (the bytes on disk, exactly as restore writes them back) in batches of 200; a symlink is hashed
-    /// as its target, read without following it (with <c>/</c>, as git stores it).
+    /// Stores worktree files as blobs and returns their ids. Regular files go to <c>hash-object --no-filters</c> (the
+    /// bytes on disk, exactly as an undo writes them back) in batches of 200; a symlink is hashed as its target, read
+    /// without following it (with <c>/</c>, as git stores it).
     /// </summary>
     private static async Task<List<string>> HashesAsync(
-        IReadOnlyList<(string Path, FileKind Kind)> files, bool write, GitOperations ops)
+        IReadOnlyList<(string Path, FileKind Kind)> files, GitOperations ops)
     {
-        string[] flags = write ? ["hash-object", "-w"] : ["hash-object"];
         var blobs = new string?[files.Count];
         var regular = Enumerable.Range(0, files.Count).Where(i => files[i].Kind != FileKind.Symlink).ToList();
         for (var start = 0; start < regular.Count; start += 200)
         {
             var batch = regular.Skip(start).Take(200).ToList();
-            var output = (await ops.ExecAsync([.. flags, "--no-filters", "--", .. batch.Select(i => files[i].Path)])
+            var output = (await ops.ExecAsync(
+                    ["hash-object", "-w", "--no-filters", "--", .. batch.Select(i => files[i].Path)])
                 .ConfigureAwait(false)).Text;
             var ids = output.Split('\n', StringSplitOptions.RemoveEmptyEntries);
             if (ids.Length != batch.Count)
@@ -1174,319 +934,11 @@ public sealed partial class UndoJournal
                 target = target.Replace('\\', '/');
             }
 
-            blobs[i] = Trimmed((await ops.ExecAsync([.. flags, "--stdin"], Encoding.UTF8.GetBytes(target))
+            blobs[i] = Trimmed((await ops.ExecAsync(["hash-object", "-w", "--stdin"], Encoding.UTF8.GetBytes(target))
                 .ConfigureAwait(false)).Text);
         }
 
         return blobs.Select(blob => blob ?? "").ToList();
-    }
-
-    /// <summary>Refuses when <c>git gc</c> pruned an object the target state needs.</summary>
-    private static async Task RequireObjectsAsync(Snapshot snapshot, Content? content, GitOperations ops)
-    {
-        var oids = snapshot.Refs.Select(r => r.Oid).OfType<string>().Append(snapshot.Index).ToList();
-        if (snapshot.Head.Commit is { } commit)
-        {
-            oids.Add(commit);
-        }
-
-        if (content is not null)
-        {
-            if (content.Stash is { } stash)
-            {
-                oids.Add(stash);
-            }
-
-            oids.AddRange(content.Untracked.Select(file => file.Blob));
-        }
-
-        var input = Encoding.UTF8.GetBytes(string.Concat(oids.Select(oid => oid + "\n")));
-        var output = (await ops.ExecAsync(["cat-file", "--batch-check"], input).ConfigureAwait(false)).Text;
-        if (output.Split('\n').Any(line => line.EndsWith(" missing", StringComparison.Ordinal)))
-        {
-            throw new UndoError(UndoErrorKind.ObjectsMissing);
-        }
-    }
-
-    /// <summary>
-    /// Before anything moves: no file the step writes lies below a link (a folder swapped for a junction, or a tampered
-    /// path such as <c>junc/x</c>), else <see cref="UndoErrorKind.UnsafePath"/> names it. Checked: every recorded tracked
-    /// path but <c>.</c>; the files the stash restore (undo) or the discard again (redo) would write, listed by
-    /// <c>git diff --name-only</c>, <c>.</c> included; and the files <c>read-tree -u</c> moves between the two index
-    /// trees (carry and discard modes). A stash entry checks its recorded paths and the stash's listing instead
-    /// (<see cref="CheckStashWritesInsideAsync"/>).
-    /// </summary>
-    private static async Task CheckWritesInsideAsync(
-        Entry entry, Direction direction, Snapshot from, Snapshot to, GitOperations root)
-    {
-        // `--no-relative`: top-level paths whatever `diff.relative` says, as the walk starts there.
-        string[] diff = ["--literal-pathspecs", "diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-relative"];
-        try
-        {
-            // By kind, never by the fields present: a tampered discard with a `stash` field keeps every check below.
-            if (IsStashKind(entry.Kind))
-            {
-                // A stash step writes its recorded paths only: no index trees or discarded content to list.
-                await CheckStashWritesInsideAsync(entry, root).ConfigureAwait(false);
-                return;
-            }
-
-            if (entry.Content is { Paths.Count: > 0 } content)
-            {
-                if (content.Paths.FirstOrDefault(path => path != "." && RepoPath.IsBelowLink(root.Cwd, path)) is { } linked)
-                {
-                    throw UndoError.UnsafePath(linked);
-                }
-
-                if (direction == Direction.Redo)
-                {
-                    await root.RequireWritesInsideAsync([.. diff, "--", .. content.Paths]).ConfigureAwait(false);
-                }
-                else if (content.Stash is { } stash)
-                {
-                    await root.RequireWritesInsideAsync([.. diff, stash, "--", .. content.Paths]).ConfigureAwait(false);
-                }
-            }
-
-            if (entry.Mode != Mode.Index && from.Index != to.Index)
-            {
-                await root.RequireWritesInsideAsync(
-                    ["diff-tree", "-r", "--name-only", "-z", "--no-renames", "--no-relative", from.Index, to.Index])
-                    .ConfigureAwait(false);
-            }
-        }
-        catch (GitOperationError error)
-            when (error.Kind is GitOperationErrorKind.PathInsideLink or GitOperationErrorKind.UnreadablePath)
-        {
-            throw UndoError.UnsafePath(error.Value);
-        }
-    }
-
-    /// <summary>
-    /// Before anything moves: every recorded untracked symlink an undo writes back has a target that stays a plain
-    /// relative path (else <see cref="UndoErrorKind.UnsafePath"/>), and Windows lets this process create symlinks (else
-    /// <see cref="UndoErrorKind.SymlinkNotAllowed"/>), so neither refusal leaves a half-done undo.
-    /// </summary>
-    private static async Task CheckSymlinksAsync(IEnumerable<UntrackedFile> files, GitOperations ops)
-    {
-        var links = files.Where(file => file.Kind == FileKind.Symlink).ToList();
-        foreach (var link in links)
-        {
-            await LinkTargetAsync(link, ops).ConfigureAwait(false);
-        }
-
-        // Probes each kind the undo makes (Windows tells a folder link from a file link).
-        foreach (var kind in links.GroupBy(link => link.Directory == true))
-        {
-            if (!CanCreateSymlinks(kind.Key))
-            {
-                throw new UndoError(UndoErrorKind.SymlinkNotAllowed, kind.First().Path);
-            }
-        }
-    }
-
-    /// <summary>The target stored in a recorded symlink's blob; <see cref="UndoErrorKind.UnsafePath"/> when it is not
-    /// a plain relative path: empty, absolute, with a drive or any colon, a UNC or device path, a <c>..</c> component
-    /// (either separator), a NUL, or any component <see cref="RepoPath.IsSafe"/> refuses by the Windows rules
-    /// (<c>.git</c>, a reserved device name, a trailing dot or space).</summary>
-    private static async Task<string> LinkTargetAsync(UntrackedFile link, GitOperations ops)
-    {
-        var target = Encoding.UTF8.GetString(
-            (await ops.ExecAsync(["cat-file", "blob", link.Blob]).ConfigureAwait(false)).Stdout);
-        var safe = target.Length > 0 && target[0] is not ('/' or '\\')
-            && !target.Contains(':', StringComparison.Ordinal) && !target.Contains('\0', StringComparison.Ordinal)
-            && !PathFlavor.Windows.IsUncOrDevice(target) && !RepoPath.Parts(target, PathFlavor.Windows).Contains("..")
-            && RepoPath.IsSafe(target, PathFlavor.Windows);
-        return safe ? target : throw UndoError.UnsafePath(link.Path);
-    }
-
-    /// <summary>Whether this process may create a symlink (a folder link when <paramref name="directory"/>): always
-    /// off Windows; on Windows only with Developer Mode or administrator rights, probed with a throwaway link of that
-    /// kind in the temp folder.</summary>
-    private static bool CanCreateSymlinks(bool directory)
-    {
-        if (!OperatingSystem.IsWindows())
-        {
-            return true;
-        }
-
-        var probe = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"histq-link-{Guid.NewGuid():N}");
-        try
-        {
-            if (directory)
-            {
-                Directory.CreateSymbolicLink(probe, "histq-probe-target");
-                Directory.Delete(probe);
-            }
-            else
-            {
-                System.IO.File.CreateSymbolicLink(probe, "histq-probe-target");
-                System.IO.File.Delete(probe);
-            }
-
-            return true;
-        }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-        {
-            return false;
-        }
-    }
-
-    // Moving refs, HEAD and files.
-
-    /// <summary>One <c>update-ref --stdin</c> transaction, each change checked against the current value; then the
-    /// upstream of every branch that comes back, and the config section of every branch that goes away.</summary>
-    private static async Task MoveRefsAsync(Snapshot from, Snapshot to, string message, GitOperations ops)
-    {
-        var commands = new StringBuilder();
-        foreach (var target in to.Refs)
-        {
-            var old = from.OidOf(target.Name);
-            switch (old, target.Oid)
-            {
-                case (null, null):
-                    continue;
-                case ({ } was, null):
-                    commands.Append($"delete {target.Name} {was}\n");
-                    break;
-                case (null, { } now):
-                    commands.Append($"create {target.Name} {now}\n");
-                    break;
-                case ({ } was, { } now) when was != now:
-                    commands.Append($"update {target.Name} {now} {was}\n");
-                    break;
-            }
-        }
-
-        if (commands.Length == 0)
-        {
-            return;
-        }
-
-        await ops.ExecAsync(["update-ref", "-m", message, "--stdin"], Encoding.UTF8.GetBytes(commands.ToString()))
-            .ConfigureAwait(false);
-        foreach (var target in to.Refs.Where(r => (from.OidOf(r.Name) is null) != (r.Oid is null)))
-        {
-            if (ShortBranch(target.Name) is not { } shortName)
-            {
-                continue;
-            }
-
-            if (target.Oid is null)
-            {
-                // Best effort: the section may not exist.
-                try
-                {
-                    await ops.ExecAsync(["config", "--remove-section", $"branch.{shortName}"], allowedExitCodes: [0, 1, 128])
-                        .ConfigureAwait(false);
-                }
-                catch (GitError)
-                {
-                }
-            }
-            else if (target.Upstream is { } upstream)
-            {
-                await ops.ExecAsync(["config", $"branch.{shortName}.remote", upstream.Remote]).ConfigureAwait(false);
-                await ops.ExecAsync(["config", $"branch.{shortName}.merge", upstream.Merge]).ConfigureAwait(false);
-            }
-        }
-    }
-
-    private static async Task MoveHeadAsync(Head from, Head to, string message, GitOperations ops)
-    {
-        if (to.Ref is { } headRef)
-        {
-            if (from.Ref != headRef)
-            {
-                await ops.ExecAsync(["symbolic-ref", "-m", message, "HEAD", headRef]).ConfigureAwait(false);
-            }
-        }
-        else if (to.Commit is { } commit && (from.Ref is not null || from.Commit != commit))
-        {
-            await ops.ExecAsync(["update-ref", "--no-deref", "-m", message, "HEAD", commit]).ConfigureAwait(false);
-        }
-    }
-
-    /// <summary>Undo of a discard: the tracked paths from the stash's tree, the untracked files from their blobs.</summary>
-    private static async Task RestoreAsync(Content content, GitOperations ops)
-    {
-        if (content.Stash is { } stash && content.Paths.Count > 0)
-        {
-            await ops.ExecAsync(
-                ["--literal-pathspecs", "restore", $"--source={stash}", "--worktree", "--", .. content.Paths])
-                .ConfigureAwait(false);
-        }
-
-        foreach (var file in content.Untracked)
-        {
-            await WriteFileAsync(file, RepoPath.SafeFileForWrite(ops.Cwd, file.Path), ops).ConfigureAwait(false);
-        }
-    }
-
-    /// <summary>Writes the recorded file at <paramref name="full"/> (from <see cref="RepoPath.SafeFileForWrite"/>; a
-    /// symlink needs the place free). A symlink Windows refuses to create throws
-    /// <see cref="UndoErrorKind.SymlinkNotAllowed"/>.</summary>
-    private static async Task WriteFileAsync(UntrackedFile file, string full, GitOperations ops)
-    {
-        if (file.Kind == FileKind.Symlink)
-        {
-            var target = await LinkTargetAsync(file, ops).ConfigureAwait(false);
-            try
-            {
-                var native = OperatingSystem.IsWindows() ? target.Replace('/', '\\') : target;
-                if (file.Directory == true && OperatingSystem.IsWindows())
-                {
-                    Directory.CreateSymbolicLink(full, native);
-                }
-                else
-                {
-                    System.IO.File.CreateSymbolicLink(full, native);
-                }
-            }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-            {
-                throw new UndoError(UndoErrorKind.SymlinkNotAllowed, file.Path);
-            }
-
-            return;
-        }
-
-        var data = (await ops.ExecAsync(["cat-file", "blob", file.Blob]).ConfigureAwait(false)).Stdout;
-        AtomicFile.Write(full, data);
-        if (!OperatingSystem.IsWindows())
-        {
-            // 644 or 755 (AtomicFile makes it 600).
-            System.IO.File.SetUnixFileMode(full, file.Kind == FileKind.Executable ? (UnixFileMode)0b111_101_101 : (UnixFileMode)0b110_100_100);
-        }
-    }
-
-    /// <summary>Redo of a discard: the tracked paths from the index again, the recorded untracked files removed (a
-    /// symlink as the link itself, never what it points at).</summary>
-    private static async Task DiscardAsync(Content content, GitOperations ops)
-    {
-        if (content.Paths.Count > 0)
-        {
-            await ops.ExecAsync(["--literal-pathspecs", "restore", "--worktree", "--", .. content.Paths])
-                .ConfigureAwait(false);
-        }
-
-        if (!content.RemovesUntracked)
-        {
-            return;
-        }
-
-        foreach (var file in content.Untracked)
-        {
-            var full = RepoPath.CheckedFolders(ops.Cwd, file.Path, create: false);
-            if (IsDirectoryLink(full))
-            {
-                Directory.Delete(full);
-            }
-            else
-            {
-                System.IO.File.Delete(full);
-            }
-        }
     }
 
     // Validation of the untrusted file.
@@ -1548,50 +1000,6 @@ public sealed partial class UndoJournal
         }
     }
 
-    /// <summary>The checks of <see cref="Validate"/> that need git: every branch is a name <c>git branch</c> accepts,
-    /// every tag one <c>git tag</c> accepts, and every upstream's merge ref passes <c>git check-ref-format</c>.</summary>
-    internal static async Task ValidateNamesAsync(Entry entry, GitOperations ops)
-    {
-        Snapshot[] snapshots = [entry.Before, entry.After];
-        var names = snapshots.SelectMany(s => s.Refs.Select(r => r.Name).Append(s.Head.Ref)).OfType<string>()
-            .ToHashSet(StringComparer.Ordinal);
-        foreach (var name in names)
-        {
-            if (ShortBranch(name) is { } branch && await IsAcceptedAsync(() => ops.ValidateBranchNameAsync(branch)).ConfigureAwait(false))
-            {
-                continue;
-            }
-
-            // Validate already keeps tags out of HEAD.
-            if (!name.StartsWith("refs/tags/", StringComparison.Ordinal)
-                || !await IsAcceptedAsync(() => ops.ValidateTagNameAsync(name["refs/tags/".Length..])).ConfigureAwait(false))
-            {
-                throw new UndoError(UndoErrorKind.UnreadableJournal);
-            }
-        }
-
-        foreach (var upstream in snapshots.SelectMany(s => s.Refs).Select(r => r.Upstream).OfType<Upstream>())
-        {
-            if (!await IsValidUpstreamAsync(upstream, ops).ConfigureAwait(false))
-            {
-                throw new UndoError(UndoErrorKind.UnreadableJournal);
-            }
-        }
-    }
-
-    private static async Task<bool> IsAcceptedAsync(Func<Task> validation)
-    {
-        try
-        {
-            await validation().ConfigureAwait(false);
-            return true;
-        }
-        catch (GitOperationError)
-        {
-            return false;
-        }
-    }
-
     /// <summary>The errors a recording or a read for it may meet (Swift's <c>try?</c>); anything else is a bug and
     /// propagates.</summary>
     internal static bool IsExpected(Exception error) =>
@@ -1627,9 +1035,6 @@ public sealed partial class UndoJournal
 
     private static string? ShortBranch(string name) =>
         name.StartsWith("refs/heads/", StringComparison.Ordinal) ? name["refs/heads/".Length..] : null;
-
-    /// <summary>The kind as the journal file stores it (<c>cherryPick</c>).</summary>
-    private static string RawKind(Kind kind) => JsonSerializer.Serialize(kind).Trim('"');
 
     internal static string? Trimmed(string text)
     {

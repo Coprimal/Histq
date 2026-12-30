@@ -84,7 +84,8 @@ public sealed class GitError : Exception, IEquatable<GitError>
         _ => _detail,
     };
 
-    /// <summary>The stash commit hash of <see cref="GitErrorKind.AutostashKept"/>, else null.</summary>
+    /// <summary>The stash commit hash of <see cref="GitErrorKind.AutostashKept"/> (empty when git did not say which:
+    /// unless the changes are in the working tree, it is the newest one), else null.</summary>
     public string? StashHash => Kind == GitErrorKind.AutostashKept ? _detail : null;
 
     public static GitError Auth(int exit, string stderrTail) => WithExit(GitErrorKind.Auth, exit, stderrTail);
@@ -109,7 +110,9 @@ public sealed class GitError : Exception, IEquatable<GitError>
     }
 
     public static GitError AutostashKept(string hash) =>
-        new(GitErrorKind.AutostashKept, null, hash, $"Changes kept in stash {hash[..Math.Min(7, hash.Length)]}.");
+        new(GitErrorKind.AutostashKept, null, hash, hash.Length == 0
+            ? "Your changes may be in the newest stash."
+            : $"Changes kept in stash {hash[..Math.Min(7, hash.Length)]}.");
 
     /// <param name="file">The file that names <paramref name="place"/>, the name of a variable, or <c>arguments</c> for a
     /// remote of the command.</param>
@@ -155,7 +158,8 @@ public sealed class GitError : Exception, IEquatable<GitError>
         _ => GitErrorKind.Other,
     };
 
-    /// <summary>The error for one of an op that runs a process. Its text never holds an argument or an environment value:
+    /// <summary>The error for one of an op that runs a process; one of an op on a repository goes through
+    /// <see cref="OperationErrors.From"/>. Its text never holds an argument or an environment value:
     /// the core puts none into an error.</summary>
     internal static GitError From(CoreException error)
     {
@@ -180,6 +184,10 @@ public sealed class GitError : Exception, IEquatable<GitError>
                 return Other(fields?.ExitCode ?? -1, $"git wrote more than {fields?.Limit} bytes.");
             case "refused_place":
                 return RefusedPlace(fields?.File ?? "a file", fields?.Place);
+            case "autostash_kept":
+                return AutostashKept(fields?.Hash ?? "");
+            case "listing_malformed":
+                return Other(0, "git wrote something unexpected.");
             default:
                 var reason = fields?.Message ?? (fields?.Field is { } field ? $"{field} is not valid" : error.Kind);
                 return LaunchFailed($"The program could not be run: {reason}.");
@@ -190,7 +198,7 @@ public sealed class GitError : Exception, IEquatable<GitError>
 
     private sealed record ErrorFields(
         string? Class, int? ExitCode, string? StderrTail, long? Limit, string? Message, string? Field, string? File,
-        string? Place);
+        string? Place, string? Hash);
 
     public bool Equals(GitError? other) =>
         other is not null && Kind == other.Kind && ExitCode == other.ExitCode

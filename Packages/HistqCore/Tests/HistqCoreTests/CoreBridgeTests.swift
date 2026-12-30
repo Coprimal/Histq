@@ -1,5 +1,6 @@
-// The bridge to the Rust core: a result, an error and a cancel come out as Swift's own, a stream delivers its items, and
-// an op the consumer gave up is stopped and freed.
+// The bridge to the Rust core: a result, an error and a cancel come out as Swift's own, what a write did counts more
+// than a cancel, a stream delivers its items, and an op the consumer gave up is stopped and freed. Every error of an op
+// on a repository has one of Swift's.
 import Foundation
 @testable import HistqCore
 import Synchronization
@@ -138,6 +139,175 @@ struct CoreBridgeTests {
         task.cancel()
         executor.run(resume)
         await #expect(throws: CancellationError.self) { try await task.value }
+    }
+
+    @Test("a cancel right after a write ended hands on its reply or its own error", .timeLimit(.minutes(5)),
+          arguments: [0, 1] as [Int32])
+    func cancelAfterWrite(exitCode: Int32) async throws {
+        let folder = try Fixtures.makeTempDirectory()
+        defer { Fixtures.removeTempDirectory(folder) }
+        let script = folder.appending(path: "git")
+        try Fixtures.writeScript("until [ -e go ]; do sleep 0.01; done; exit \(exitCode)", to: script)
+        let request = try CoreMessage(
+            "git.run",
+            Git(program: script.path, cwd: folder.path, env: Fixtures.hermeticEnvironment(home: folder)))
+        let executor = Jobs()
+        var jobs = executor.stream.makeAsyncIterator()
+
+        let task = Task(executorPreference: executor) { try await RustCore.write(request) }
+        executor.run(try #require(await jobs.next()))
+        // As in `cancelAfterFailure`: the second job comes once the op has ended.
+        try Data().write(to: folder.appending(path: "go"))
+        let resume = try #require(await jobs.next())
+        task.cancel()
+        executor.run(resume)
+        if exitCode == 0 {
+            let reply: Reply = try await task.value.decode()
+            #expect(reply.exit_code == 0)
+        } else {
+            let error = await #expect(throws: CoreFailure.self) { try await task.value }
+            #expect(error?.kind == "git_failed")
+        }
+    }
+
+    @Test("a write that a cancel stopped, or that never started, throws CancellationError", arguments: [true, false])
+    func cancelWrite(started: Bool) async throws {
+        let folder = try Fixtures.makeTempDirectory()
+        defer { Fixtures.removeTempDirectory(folder) }
+        let script = folder.appending(path: "git")
+        let ran = folder.appending(path: "ran")
+        try Fixtures.writeScript("touch ran && exec sleep 60", to: script)
+        let request = try CoreMessage(
+            "git.run",
+            Git(program: script.path, cwd: folder.path, env: Fixtures.hermeticEnvironment(home: folder)))
+
+        let task = Task {
+            while !started, !Task.isCancelled { await Task.yield() }
+            return try await RustCore.write(request)
+        }
+        if started {
+            #expect(await Self.poll { FileManager.default.fileExists(atPath: ran.path) }, "the script did not start")
+        }
+        task.cancel()
+        await #expect(throws: CancellationError.self) { try await task.value }
+        #expect(FileManager.default.fileExists(atPath: ran.path) == started)
+    }
+
+    // MARK: - Errors
+
+    /// The kinds of histq_core.h and of the ops that are still to come, with the texts of their fields.
+    @Test("every error of an op on a repository becomes one of Swift's", arguments: [
+        ("timeout", "{}", GitError.timeout),
+        ("git_failed", #"{"class":"auth","exit_code":128,"signal":null,"stderr_tail":"no"}"#,
+         GitError.auth(exit: 128, stderrTail: "no")),
+        ("launch_failed", #"{"message":"gone"}"#, GitError.launchFailed("The program could not be run: gone.")),
+        ("autostash_kept", #"{"hash":"abcd1234"}"#, GitError.autostashKept("abcd1234")),
+        ("autostash_kept", #"{"hash":null}"#, GitError.autostashKept("")),
+        ("invalid_name", #"{"what":"branch","value":"-x"}"#, GitOperationError.invalidBranchName("-x")),
+        ("invalid_name", #"{"what":"tag","value":"-x"}"#, GitOperationError.invalidTagName("-x")),
+        ("invalid_name", #"{"what":"remote","value":"-x"}"#, GitOperationError.invalidRemoteName("-x")),
+        ("invalid_name", #"{"what":"refspec","value":"+a:b"}"#, GitOperationError.invalidRefspec("+a:b")),
+        ("invalid_name", #"{"what":"remote_url","value":"-x"}"#, GitOperationError.invalidRemoteURL("-x")),
+        ("invalid_name", #"{"what":"worktree_path","value":"a"}"#, GitOperationError.invalidWorktreePath("a")),
+        ("invalid_name", #"{"what":"object_id","value":"xy"}"#, GitOperationError.invalidObjectID("xy")),
+        ("invalid_name", #"{"what":"mainline","value":"3"}"#, GitOperationError.invalidMainline(3)),
+        ("no_paths", "{}", GitOperationError.noPaths),
+        ("unsupported", #"{"value":"that"}"#, GitOperationError.unsupported("that")),
+        ("stash_not_found", #"{"hash":"abcd"}"#, GitOperationError.stashNotFound("abcd")),
+        ("no_operation", "{}", GitOperationError.noOperationInProgress),
+        ("not_a_worktree", #"{"path":"/w"}"#, GitOperationError.notAWorktree("/w")),
+        ("main_worktree", #"{"path":"/w"}"#, GitOperationError.mainWorktree("/w")),
+        ("current_worktree", #"{"path":"/w"}"#, GitOperationError.currentWorktree("/w")),
+        ("remote_group_loop", #"{"name":"all"}"#,
+         GitOperationError.unsupported("the remote group all, which contains itself")),
+        ("rebase_would_conflict", #"{"paths":["a"],"local_changes":true}"#,
+         GitOperationError.rebaseWouldConflict(paths: ["a"], localChanges: true)),
+        ("pull_would_conflict", #"{"branch":"b","paths":["a"]}"#,
+         GitOperationError.pullWouldConflict(branch: "b", paths: ["a"])),
+        ("pull_needs_checkout", #"{"branch":"b","reason":"why"}"#,
+         GitOperationError.pullNeedsCheckout(branch: "b", reason: "why")),
+        ("head_moved", #"{"expected":"abcd"}"#, GitOperationError.headMoved(expected: "abcd")),
+        ("git_dir_on_share", #"{"path":"//s/g"}"#, GitOperationError.gitDirOnShare("//s/g")),
+        ("unreadable_path", #"{"path":"a"}"#, GitOperationError.unreadablePath("a")),
+        ("path_inside_link", #"{"path":"d/a"}"#, GitOperationError.pathInsideLink("d/a")),
+        ("disk", #"{"path":"/f","error":"full"}"#, GitOperationError.disk(path: "/f", error: "full")),
+        ("unsafe_path", #"{"path":"../a"}"#, UndoError.unsafePath("../a")),
+        ("undo_failed", #"{"reason":"nothing_to_undo","path":null}"#, UndoError.nothingToUndo),
+        ("undo_failed", #"{"reason":"nothing_to_redo","path":null}"#, UndoError.nothingToRedo),
+        ("undo_failed", #"{"reason":"repository_changed","path":null}"#, UndoError.repositoryChanged),
+        ("undo_failed", #"{"reason":"operation_in_progress","path":null}"#, UndoError.operationInProgress),
+        ("undo_failed", #"{"reason":"objects_missing","path":null}"#, UndoError.objectsMissing),
+        ("undo_failed", #"{"reason":"unsafe_path","path":"../a"}"#, UndoError.unsafePath("../a")),
+        ("undo_failed", #"{"reason":"unreadable_journal","path":null}"#, UndoError.unreadableJournal),
+        ("undo_failed", #"{"reason":"conflict_gone","path":null}"#, UndoError.conflictGone),
+        ("token_withheld", #"{"reason":"repo_network_config","keys":["k"],"error":\#(auth)}"#,
+         NetworkTokenWithheld(reason: .repoNetworkConfig(keys: ["k"]), error: .auth(exit: 128, stderrTail: "no"))),
+        ("token_withheld", #"{"reason":"submodule_recursion","keys":["k"],"error":\#(auth)}"#,
+         NetworkTokenWithheld(reason: .submoduleRecursion(keys: ["k"]), error: .auth(exit: 128, stderrTail: "no"))),
+        ("token_withheld", #"{"reason":"remote_group","name":"all","error":\#(auth)}"#,
+         NetworkTokenWithheld(reason: .remoteGroup(name: "all"), error: .auth(exit: 128, stderrTail: "no"))),
+        ("token_withheld", #"{"reason":"no_account","host":"h","error":\#(auth)}"#,
+         NetworkTokenWithheld(reason: .noAccount(host: "h"), error: .auth(exit: 128, stderrTail: "no"))),
+        ("submodules_failed", #"{"failures":[{"path":"s","message":"m"}],"skipped":[{"path":"t","mode":"none"}]}"#,
+         SubmoduleUpdateFailure(
+            failures: [.init(path: "s", message: "m")], skipped: [SkippedSubmodule(path: "t", mode: "none")])),
+        ("invalid_submodule", #"{"what":"url","value":"v"}"#, SubmoduleOperationError.invalidURL("v")),
+        ("invalid_submodule", #"{"what":"path","value":"v"}"#, SubmoduleOperationError.invalidPath("v")),
+        ("invalid_submodule", #"{"what":"name","value":"v"}"#, SubmoduleOperationError.invalidName("v")),
+        ("invalid_submodule", #"{"what":"not_a_submodule","value":"v"}"#, SubmoduleOperationError.notASubmodule("v")),
+        ("invalid_submodule", #"{"what":"not_own_repository","value":"v"}"#,
+         SubmoduleOperationError.notItsOwnRepository("v")),
+        ("pull_request_changed", "{}", PullRequestDiffError.changed),
+        ("no_common_history", "{}", PullRequestDiffError.noCommonHistory),
+        ("invalid_todo", #"{"reason":"invalid_object_id","value":"v"}"#, RebaseTodoError.invalidObjectID("v")),
+        ("invalid_todo", #"{"reason":"not_a_commit","value":"v"}"#, RebaseTodoError.notACommit("v")),
+        ("invalid_todo", #"{"reason":"not_ancestor_of_head","value":"v"}"#, RebaseTodoError.notAncestorOfHead("v")),
+        ("invalid_todo", #"{"reason":"merge_commit","value":"v"}"#, RebaseTodoError.mergeCommit("v")),
+        ("invalid_todo", #"{"reason":"non_contiguous_selection"}"#, RebaseTodoError.nonContiguousSelection),
+        ("invalid_todo", #"{"reason":"selection_too_small"}"#, RebaseTodoError.selectionTooSmall),
+        ("invalid_todo", #"{"reason":"nothing_to_fold_into","value":"v"}"#, RebaseTodoError.nothingToFoldInto("v")),
+        ("invalid_todo", #"{"reason":"empty_message","value":"v"}"#, RebaseTodoError.emptyMessage("v")),
+        ("invalid_todo", #"{"reason":"commits_changed"}"#, RebaseTodoError.commitsChanged),
+        ("invalid_todo", #"{"reason":"unsafe_path","value":"v"}"#, RebaseTodoError.unsafePath("v")),
+        ("invalid_todo", #"{"reason":"nothing_to_replay","value":"v"}"#, RebaseTodoError.nothingToReplay("v")),
+        ("demo_refused", #"{"reason":"not_a_demo","path":"/d"}"#, DemoRepository.RemoveError.notADemo("/d")),
+        ("demo_refused", #"{"reason":"wrong_parent","path":"/d"}"#, DemoRepository.RemoveError.wrongParent("/d")),
+        ("demo_refused", #"{"reason":"protected_folder","path":"/d"}"#,
+         DemoRepository.RemoveError.protectedFolder("/d")),
+        ("demo_refused", #"{"reason":"link_on_path","path":"/d"}"#, DemoRepository.RemoveError.linkOnPath("/d")),
+        // Those that have no error of their own, one without its path among them.
+        ("ask_pass_missing", "{}", GitError.launchFailed("The program could not be run: ask_pass_missing.")),
+        ("listing_malformed", "{}", GitError.other(exit: 0, stderrTail: "git wrote something unexpected.")),
+        ("unsafe_path", "{}", GitError.launchFailed("The program could not be run: unsafe_path.")),
+        ("new_kind", "{}", GitError.launchFailed("The program could not be run: new_kind.")),
+    ] as [(String, String, any Error)])
+    func operationErrors(kind: String, fields: String, expected: any Error) {
+        let error = GitError.from(CoreFailure(kind: kind, json: Data(Self.failure(kind, fields).utf8)))
+        #expect(type(of: error) == type(of: expected))
+        // All these errors are values, which this shows whole.
+        #expect(String(reflecting: error) == String(reflecting: expected))
+    }
+
+    @Test("the error of each remote of a fetch is one of Swift's too, also one inside another")
+    func nestedErrors() throws {
+        let withheld = Self.failure("token_withheld", #"{"reason":"no_account","host":"h","error":\#(Self.auth)}"#)
+        let fields = #"{"failures":[{"remote":"a","error":{"kind":"timeout","fields":{}}},"#
+            + #"{"remote":"b","error":\#(withheld)}],"tags":{"c":{"v1":"abcd"}}}"#
+        let error = GitError.from(
+            CoreFailure(kind: "remotes_failed", json: Data(Self.failure("remotes_failed", fields).utf8)))
+        let failure = try #require(error as? RemoteFetchFailure)
+        #expect(failure.failures.map(\.remote) == ["a", "b"])
+        #expect(failure.failures.first?.error as? GitError == .timeout)
+        #expect(failure.failures.last?.error as? NetworkTokenWithheld
+            == NetworkTokenWithheld(reason: .noAccount(host: "h"), error: .auth(exit: 128, stderrTail: "no")))
+        #expect(failure.tags == ["c": ["v1": "abcd"]])
+    }
+
+    private static let auth = failure(
+        "git_failed", #"{"class":"auth","exit_code":128,"signal":null,"stderr_tail":"no"}"#)
+
+    private static func failure(_ kind: String, _ fields: String) -> String {
+        #"{"kind":"\#(kind)","fields":\#(fields)}"#
     }
 
     // MARK: - Handles and host requests

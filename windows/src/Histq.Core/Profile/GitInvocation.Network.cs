@@ -201,7 +201,7 @@ public static partial class GitInvocation
             : OperatingSystem.IsWindows() ? InstalledAskPass.Value : "/usr/bin/false";
 
     /// <summary>Where a missing one was looked for.</summary>
-    private static string AskPassPath =>
+    internal static string AskPassPath =>
         AskPassOverride ?? System.IO.Path.Combine(AppContext.BaseDirectory, AskPassFileName);
 
     /// <summary>

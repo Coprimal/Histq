@@ -178,21 +178,25 @@ internal static class CoreReads
     /// <paramref name="request"/> makes the request of its <c>GIT</c>, and <paramref name="onItem"/> gets the items with
     /// data, on a thread of the core. <paramref name="bytes"/> is the byte section of the request. Throws what
     /// <paramref name="mapError"/> makes of the core's error, else <see cref="GitError"/>, and
-    /// <see cref="OperationCanceledException"/> when <paramref name="ct"/> is cancelled, once git is gone.
+    /// <see cref="OperationCanceledException"/> when <paramref name="ct"/> is cancelled, once git is gone; with
+    /// <paramref name="writes"/> only as <see cref="NativeCore.WriteAsync"/> does.
     /// </summary>
     public static async Task<T> RunAsync<T>(
         string name, Func<GitRunner.GitRequest, object> request, Func<CoreView, T> unpack, GitRunner runner, string cwd,
         IReadOnlyDictionary<string, string> env, CancellationToken ct, Action<CoreView>? onItem = null,
-        byte[]? bytes = null, Func<CoreException, Exception?>? mapError = null)
+        byte[]? bytes = null, Func<CoreException, Exception?>? mapError = null, bool writes = false)
     {
         ct.ThrowIfCancellationRequested();
         var observer = GitRunner.ProcessObserver;
         var git = runner.LogRequest(cwd, env, isObserved: observer is not null);
         try
         {
-            return await NativeCore.RunAsync(
-                CoreMessage.Request(name, request(git), bytes), reply => unpack(reply.View), ct,
-                item => Take(item, observer, onItem), runner.Started).ConfigureAwait(false);
+            var message = CoreMessage.Request(name, request(git), bytes);
+            void Item(CoreView item) => Take(item, observer, onItem);
+            return writes
+                ? unpack((await NativeCore.WriteAsync(message, ct, Item, runner.Started).ConfigureAwait(false)).View)
+                : await NativeCore.RunAsync(message, reply => unpack(reply.View), ct, Item, runner.Started)
+                    .ConfigureAwait(false);
         }
         catch (CoreException error)
         {

@@ -152,15 +152,18 @@ extension GitRunner {
     }
 
     /// Runs the op `name`, whose gits run in `cwd` with `env`, to its end. `fields`: what its request has besides the
-    /// GIT; `bytes`: its byte section. An error of the core comes as it is, a `CoreFailure`.
+    /// GIT; `bytes`: its byte section; `writes`: see `RustCore.write`. An error of the core comes as it is, a
+    /// `CoreFailure`.
     nonisolated func runOp(
         _ name: String, _ fields: some Encodable = [String: String](), bytes: Data = Data(), cwd: URL,
-        env: [String: String], timeout: Duration? = nil
+        env: [String: String], timeout: Duration? = nil, writes: Bool = false
     ) async throws -> CoreMessage {
         let observer = Self.processObserver
         let git = logRequest(cwd: cwd, env: env, observed: observer != nil, timeout: timeout)
         let request = try CoreMessage(name, ReaderRequest(git: git, fields: fields), bytes: bytes)
-        return try await RustCore.run(request) { try Self.report($0, to: observer) }
+        let report: @Sendable (CoreView) throws -> Void = { try Self.report($0, to: observer) }
+        return writes
+            ? try await RustCore.write(request, onItem: report) : try await RustCore.run(request, onItem: report)
     }
 }
 

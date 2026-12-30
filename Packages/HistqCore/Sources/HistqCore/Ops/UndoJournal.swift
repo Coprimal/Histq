@@ -1,9 +1,10 @@
-// Undo and redo of local operations (task 9.1). Before and after each undoable operation `GitOperations` takes a
-// snapshot of HEAD (its branch or detached commit), the local branches the operation touches, the index (as a tree
-// from `write-tree`) and, for a discard, the content it throws away (`stash create` for tracked files, `hash-object
-// -w` for untracked ones). Undo puts the before-snapshot back, redo the after-snapshot, both only while the
-// repository still is in the other snapshot's state: a commit made in a terminal (or anything else the journal did
-// not see) makes them refuse with `UndoError.repositoryChanged` instead of overwriting work.
+// Undo and redo of local operations (task 9.1): the recording and the file's format are here, while the Rust core reads
+// the file, undoes and redoes. Before and after each undoable operation `GitOperations` takes a snapshot of HEAD (its
+// branch or detached commit), the local branches the operation touches, the index (as a tree from `write-tree`) and,
+// for a discard, the content it throws away (`stash create` for tracked files, `hash-object -w` for untracked ones).
+// Undo puts the before-snapshot back, redo the after-snapshot, both only while the repository still is in the other
+// snapshot's state: a commit made in a terminal (or anything else the journal did not see) makes them refuse with
+// `UndoError.repositoryChanged` instead of overwriting work.
 //
 // Storage: one JSON file per worktree, at a URL the caller gives (the app keys it like `ProfileStore.repoKey`
 // under its state folder). Nothing is written inside `.git` except through git's own object and ref commands.
@@ -136,13 +137,10 @@ public struct UndoJournal: Sendable {
         var index: String
 
         /// Same HEAD, branch commits and index (upstreams are restored, never compared: setting one is not journaled).
-        /// `ignoringIndex`: HEAD and branches only.
-        func matches(_ other: Snapshot, ignoringIndex: Bool = false) -> Bool {
-            head == other.head && (ignoringIndex || index == other.index)
+        func matches(_ other: Snapshot) -> Bool {
+            head == other.head && index == other.index
                 && refs.map { [$0.name, $0.oid ?? ""] } == other.refs.map { [$0.name, $0.oid ?? ""] }
         }
-
-        func oid(of name: String) -> String? { refs.first { $0.name == name }?.oid }
     }
 
     struct UntrackedFile: Codable, Equatable, Sendable {
@@ -203,19 +201,13 @@ public struct UndoJournal: Sendable {
         let before: Snapshot
         let after: Snapshot
         let content: Content?
-        /// Stash kinds only (optional, so older journal files still decode). Their step uses these and not
-        /// `before`/`after` (see `recordStash`).
+        /// Stash kinds only (optional, so older journal files still decode). Undo uses these and not `before`/`after`
+        /// (see `recordStash`).
         var stash: StashRef?
         /// The paths a stash save, apply or pop touched.
         var paths: [StashedPath]?
         /// A stash pop: whether it dropped the stash (undo stores it back, redo drops it again).
         var dropped: Bool?
-
-        /// Undo and redo leave the index as it is (a commit, an amend, a soft reset, a branch create, delete or
-        /// rename): files staged since then are no reason to refuse, so only HEAD and the branches are compared, and
-        /// the staged changes stay staged (as `reset --soft` keeps them). A discard keeps the strict check: its
-        /// content check compares the files with the index.
-        var keepsIndex: Bool { before.index == after.index && mode != .discard }
     }
 
     /// An operation that stopped (conflicts, an `edit` stop) and becomes an entry once it completes.
@@ -277,13 +269,62 @@ public struct UndoJournal: Sendable {
 
     /// The recorded history (empty when the file does not exist yet). Safe to call any time: writes are atomic.
     public func load() throws -> State {
-        guard let data = try? Data(contentsOf: file) else { return State() }
+        struct Request: Encodable {
+            let journal: String
+            let limits: Limits
+        }
+        do {
+            let request = try CoreMessage("undo.read", Request(journal: file.path, limits: Limits(entries: limit)))
+            return try Self.state(RustCore.call(request) { Data($0.bytes) })
+        } catch {
+            throw GitError.from(error)
+        }
+    }
+
+    /// The recorded history as Undo and Redo see it: stage and unstage entries the index moved on from and the resolved
+    /// files of another operation are left out, so the next titles name what Undo and Redo will do. Only reads (the
+    /// file and the index), so it may run outside the write lane. `ops` need not have this journal.
+    public func load(_ ops: GitOperations) async throws -> State {
+        try Self.state(await ops.runOp("undo.load", ["skip_stale": true], journal: self).bytes)
+    }
+
+    enum Direction: String, Encodable { case undo, redo }
+
+    /// Moves the repository from the last entry's after-state back to its before-state (undo) or forward again (redo),
+    /// inside the write lane. The entry it returns has only what names it: its snapshots are empty.
+    func step(_ direction: Direction, ops: GitOperations) async throws -> Entry {
+        struct Stepped: Decodable {
+            let id: UUID
+            let kind: Kind
+            let title: String
+            let date: Date
+        }
+        let reply = try await ops.runOp("undo.step", ["direction": direction], journal: self, writes: true)
+        let entry = try Self.decoder.decode(Stepped.self, from: reply.json)
+        let unused = Snapshot(head: Head(ref: nil, commit: nil), refs: [], index: "")
+        return Entry(
+            id: entry.id, kind: entry.kind, title: entry.title, date: entry.date, mode: .index, before: unused,
+            after: unused, content: nil)
+    }
+
+    /// The LIMITS of histq_core.h. On the Mac only the number of entries has one.
+    struct Limits: Encodable {
+        let file = GitInvocation.OrNull<Int>(value: nil)
+        let entry = GitInvocation.OrNull<Int>(value: nil)
+        let content_paths = GitInvocation.OrNull<Int>(value: nil)
+        let entries: Int
+    }
+
+    /// The HISTORY of histq_core.h.
+    private static func state(_ history: Data) throws -> State {
+        guard let state = try? decoder.decode(State.self, from: history) else { throw UndoError.unreadableJournal }
+        return state
+    }
+
+    private static var decoder: JSONDecoder {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        guard let state = try? decoder.decode(State.self, from: data), state.version == 1 else {
-            throw UndoError.unreadableJournal
-        }
-        return state
+        return decoder
     }
 
     func save(_ state: State) throws {
@@ -427,7 +468,7 @@ public struct UndoJournal: Sendable {
             let operation = try? await RepoState.readOperation(runner: ops.runner, cwd: ops.cwd, env: ops.env),
             let stashes = try? await ops.stashList(),
             let changed = try? await Self.changedPaths(ops),
-            let states = try? await Self.pathStates(changed, write: true, ops: ops)
+            let states = try? await Self.pathStates(changed, ops: ops)
         else { return nil }
         return StashStart(states: states, stashes: stashes.map(\.hash), operation: operation)
     }
@@ -442,7 +483,7 @@ public struct UndoJournal: Sendable {
             stashes.dropFirst().map(\.hash) == start.stashes,
             (try? await RepoState.readOperation(runner: ops.runner, cwd: ops.cwd, env: ops.env)) == start.operation,
             let touched = try? await Self.stashTouched(stash.hash, ops: ops), !touched.isEmpty,
-            let after = try? await Self.pathStates(Array(touched), write: true, ops: ops)
+            let after = try? await Self.pathStates(Array(touched), ops: ops)
         else { return }
         var paths: [StashedPath] = []
         for path in touched.sorted() {
@@ -468,7 +509,7 @@ public struct UndoJournal: Sendable {
         guard let ops = try? await Self.topLevel(cwdOps).ops,
             let stash = try? await ops.stashList().first(where: { $0.hash == hash }),
             let touched = try? await Self.stashTouched(hash, index: false, ops: ops), !touched.isEmpty,
-            let paths = try? await Self.pathStates(Array(touched), write: true, ops: ops), paths.count == touched.count,
+            let paths = try? await Self.pathStates(Array(touched), ops: ops), paths.count == touched.count,
             let status = try? await Self.statusRecords(ops)
         else { return nil }
         return StashApplyStart(stash: StashRef(hash: stash.hash, message: stash.message), paths: paths, status: status)
@@ -484,7 +525,7 @@ public struct UndoJournal: Sendable {
             Set(start.status.keys).union(status.keys).allSatisfy({
                 start.paths[$0] != nil || start.status[$0] == status[$0]
             }),
-            let after = try? await Self.pathStates(Array(start.paths.keys), write: true, ops: ops),
+            let after = try? await Self.pathStates(Array(start.paths.keys), ops: ops),
             let stashes = try? await ops.stashList()
         else { return false }
         var paths: [StashedPath] = []
@@ -533,7 +574,7 @@ public struct UndoJournal: Sendable {
     /// operation, never through `append`: `pending` and the main lists stay as they are.
     func finishResolve(_ start: (key: OperationKey, path: String), title: String, ops cwdOps: GitOperations) async {
         guard let ops = try? await Self.topLevel(cwdOps).ops,
-            let resolved = try? await Self.pathStates([start.path], write: true, ops: ops)[start.path]
+            let resolved = try? await Self.pathStates([start.path], ops: ops)[start.path]
         else { return }
         var state = (try? load()) ?? State()
         var resolves = state.resolves.flatMap { $0.operation == start.key ? $0 : nil } ?? Resolves(operation: start.key)
@@ -545,227 +586,6 @@ public struct UndoJournal: Sendable {
         resolves.redo = []
         state.resolves = resolves
         try? save(state)
-    }
-
-    // MARK: - Undo and redo (inside the write lane)
-
-    enum Direction { case undo, redo }
-
-    /// Moves the repository from the entry's after-state back to its before-state (undo) or forward again (redo).
-    func step(_ direction: Direction, ops: GitOperations) async throws -> Entry {
-        var state = try load()
-        // While an operation is in progress only its resolve entries step; another operation's are forgotten.
-        let key = try await Self.operationKey(ops)
-        if state.resolves?.operation != key { state.resolves = nil }
-        if key != nil {
-            guard var resolves = state.resolves else { throw UndoError.operationInProgress }
-            let entry = try await Self.stepResolve(direction, in: &resolves, ops: try await Self.topLevel(ops).ops)
-            state.resolves = resolves
-            try save(state)
-            return entry
-        }
-        // Saved only with the step: a refusal leaves the skipped entries in the file.
-        await Self.dropStale(direction, from: &state, ops: ops)
-        guard let entry = direction == .undo ? state.undo.last : state.redo.last else {
-            throw direction == .undo ? UndoError.nothingToUndo : UndoError.nothingToRedo
-        }
-        try entry.validate()
-        try await entry.validateNames(ops)
-        let (from, to) = direction == .undo ? (entry.after, entry.before) : (entry.before, entry.after)
-        let names = to.refs.map(\.name)
-
-        // Check everything first, so a refusal changes nothing (no operation is in progress: checked above).
-        if [.stashSave, .stashDrop, .stashApply, .stashPop].contains(entry.kind) {
-            try await Self.stepStash(direction, entry, ops: try await Self.topLevel(ops).ops)
-            return try save(stepped: entry, direction, state)
-        }
-        // `write-tree` fails on an index with conflicts (after a conflicting stash pop): not the recorded state.
-        guard let current = try? await Self.capture(ops, names: names, upstreamOf: []),
-            current.matches(from, ignoringIndex: entry.keepsIndex)
-        else {
-            throw UndoError.repositoryChanged
-        }
-        // The content's paths are top-level relative (`ops` may run in a subfolder).
-        let root = entry.content == nil ? ops : try await Self.topLevel(ops).ops
-        if let content = entry.content {
-            let unchanged = direction == .undo
-                ? try await Self.isDiscarded(content, ops: root) : try await Self.isPresent(content, ops: root)
-            guard unchanged else { throw UndoError.repositoryChanged }
-        }
-        try await Self.requireObjects(of: to, content: direction == .undo ? entry.content : nil, ops: ops)
-
-        let message = "Histq: \(direction == .undo ? "undo" : "redo") \(entry.kind.rawValue)"
-        if direction == .redo, let content = entry.content {
-            // Throw the content away again first, so the files are clean when the index moves on.
-            try await Self.discard(content, ops: root)
-        }
-        if from.index != to.index {
-            switch entry.mode {
-            case .index: try await ops.exec(["read-tree", to.index])
-            case .carry, .discard: try await ops.exec(["read-tree", "-m", "-u", from.index, to.index])
-            }
-        }
-        try await Self.moveRefs(from: from, to: to, message: message, ops: ops)
-        try await Self.moveHead(from: from.head, to: to.head, message: message, ops: ops)
-        if direction == .undo, let content = entry.content {
-            try await Self.restore(content, ops: root)
-        }
-        return try save(stepped: entry, direction, state)
-    }
-
-    /// Moves the stepped `entry` to the other list and saves the history.
-    private func save(stepped entry: Entry, _ direction: Direction, _ state: State) throws -> Entry {
-        var state = state
-        if direction == .undo {
-            state.undo.removeLast()
-            state.redo.append(entry)
-        } else {
-            state.redo.removeLast()
-            state.undo.append(entry)
-        }
-        try save(state)
-        return entry
-    }
-
-    /// Undo and redo of a stash save, drop, apply or pop (`ops` at the worktree's top level). Checks everything
-    /// first, so a refusal changes nothing: the stash is listed when this step drops it and not listed when it stores
-    /// it back (`stash store` would list it twice), every touched path is in the state this step starts from, and git
-    /// still has the stash commit and every recorded blob. The stash is stored back before the files lose the content
-    /// it holds, and dropped only once they have it back; an apply (or a pop that kept its stash) leaves the list
-    /// alone. Paths go back one by one (index and file), never with `stash apply --index`: a partial stash holds the
-    /// whole index, which conflicts when another file is staged; and only the recorded paths move, so a staged edit in
-    /// another hunk of an applied file (its recorded index entry) and every other file stay as they are.
-    private static func stepStash(_ direction: Direction, _ entry: Entry, ops: GitOperations) async throws {
-        guard let stash = entry.stash, entry.kind == .stashDrop || entry.paths?.isEmpty == false else {
-            throw UndoError.unreadableJournal
-        }
-        let paths = entry.paths ?? []
-        // Undo of a drop or of a pop that dropped, and redo of a save, put the stash back; their opposites remove it.
-        let moves = entry.kind != .stashApply && (entry.kind != .stashPop || entry.dropped == true)
-        let stores = moves && (entry.kind == .stashSave) == (direction == .redo)
-        let position = try await ops.stashList().firstIndex { $0.hash == stash.hash }
-        guard !moves || (position == nil) == stores else { throw UndoError.repositoryChanged }
-        let current = try await pathStates(paths.map(\.path), write: false, ops: ops)
-        guard paths.allSatisfy({ current[$0.path] == (direction == .undo ? $0.after : $0.before) }) else {
-            throw UndoError.repositoryChanged
-        }
-        let blobs = paths.flatMap { [$0.before, $0.after] }.flatMap { [$0.index?.blob, $0.file?.blob].compactMap(\.self) }
-        try await requireObjects(commit: stash.hash, blobs: blobs, ops: ops)
-        let targets = try paths.map { path in
-            (path: path.path, state: direction == .undo ? path.before : path.after,
-             url: try safeFile(path.path, in: ops.cwd))
-        }.filter { current[$0.path] != $0.state }
-
-        if stores { try await ops.exec(["stash", "store", "--message=\(stash.message)", stash.hash]) }
-        if !targets.isEmpty {
-            // Mode 0 removes an entry; its object id only needs the repository's length (`validate()` checks it).
-            let null = String(repeating: "0", count: stash.hash.count)
-            let info = targets.map { "\($0.state.index?.mode ?? "0") \($0.state.index?.blob ?? null)\t\($0.path)\0" }
-            try await ops.exec(["update-index", "-z", "--index-info"], stdin: Data(info.joined().utf8))
-            for target in targets {
-                var info = stat()
-                if lstat(target.url.path, &info) == 0, info.st_mode & S_IFMT != S_IFDIR {
-                    try FileManager.default.removeItem(at: target.url)
-                }
-                if let file = target.state.file {
-                    try await writeFile(file.blob, kind: file.kind, to: target.url, ops: ops)
-                }
-            }
-        }
-        if moves, let position, !stores {
-            try await ops.exec(["stash", "drop", "--end-of-options", "stash@{\(position)}"])
-        }
-    }
-
-    /// Undo and redo of a resolved file (`ops` at the worktree's top level), moving the entry between the lists of
-    /// `resolves`. Undo runs only while the index entry and the file are still the resolved ones, and puts the
-    /// conflict back from git's resolve-undo record (`checkout -m`; `git add` writes it, the commit ends it), refusing
-    /// with `conflictGone` when git has none or cannot use it. Redo runs only while the path is still unmerged and the
-    /// file is the one undo left (so no edit is overwritten), then writes the resolved file back and stages it.
-    private static func stepResolve(
-        _ direction: Direction, in resolves: inout Resolves, ops: GitOperations
-    ) async throws -> Entry {
-        guard var entry = direction == .undo ? resolves.undo.last : resolves.redo.last else {
-            throw direction == .undo ? UndoError.nothingToUndo : UndoError.nothingToRedo
-        }
-        try entry.validate()
-        guard entry.kind == .resolve, let path = entry.paths?.first, entry.paths?.count == 1 else {
-            throw UndoError.unreadableJournal
-        }
-        let unmerged = { try await ops.exec(["--literal-pathspecs", "ls-files", "-u", "-z", "--", path.path]).stdout }
-        if direction == .undo {
-            guard try await pathStates([path.path], write: false, ops: ops)[path.path] == path.after else {
-                throw UndoError.repositoryChanged
-            }
-            let record = try await ops.exec(["--literal-pathspecs", "ls-files", "--resolve-undo", "-z", "--", path.path])
-            guard !record.stdout.isEmpty else { throw UndoError.conflictGone }
-            do {
-                try await ops.exec(["--literal-pathspecs", "checkout", "-m", "--", path.path])
-            } catch {
-                throw UndoError.conflictGone
-            }
-            // An older git may exit 0 without bringing the stages back.
-            guard try await !unmerged().isEmpty else { throw UndoError.conflictGone }
-            let conflicted = PathState(index: nil, file: try await fileState(path.path, ops: ops))
-            entry.paths = [StashedPath(path: path.path, before: conflicted, after: path.after)]
-            resolves.undo.removeLast()
-            resolves.redo.append(entry)
-        } else {
-            guard try await !unmerged().isEmpty, try await fileState(path.path, ops: ops) == path.before.file else {
-                throw UndoError.repositoryChanged
-            }
-            let blobs = [path.after.index?.blob, path.after.file?.blob].compactMap(\.self)
-            let input = Data(blobs.map { $0 + "\n" }.joined().utf8)
-            if !blobs.isEmpty, try await ops.exec(["cat-file", "--batch-check"], stdin: input).text.contains(" missing") {
-                throw UndoError.objectsMissing
-            }
-            let url = try safeFile(path.path, in: ops.cwd)
-            var info = stat()
-            if lstat(url.path, &info) == 0, info.st_mode & S_IFMT != S_IFDIR { try FileManager.default.removeItem(at: url) }
-            if let file = path.after.file { try await writeFile(file.blob, kind: file.kind, to: url, ops: ops) }
-            try await ops.exec(["--literal-pathspecs", "add", "-A", "--", path.path])
-            resolves.redo.removeLast()
-            resolves.undo.append(entry)
-        }
-        return entry
-    }
-
-    /// The recorded history as Undo and Redo see it: stage and unstage entries the index moved on from are left out
-    /// (`dropStale`), so the next titles name what Undo and Redo will do. Only reads (the file and the index), so it
-    /// may run outside the write lane.
-    public func load(_ ops: GitOperations) async throws -> State {
-        var state = try load()
-        // Read only when there are some: the history is read with every status refresh.
-        if let resolves = state.resolves, (try? await Self.operationKey(ops)) != resolves.operation {
-            state.resolves = nil
-        }
-        await Self.dropStale(.undo, from: &state, ops: ops)
-        await Self.dropStale(.redo, from: &state, ops: ops)
-        return state
-    }
-
-    /// Drops the stage and unstage entries on top of `direction`'s list whose index is no longer the current one:
-    /// something Histq does not journal (line staging, a terminal `git add`) changed the index since. They recorded
-    /// only the index, so they are left out instead of refused, which would block every entry under them; the index
-    /// itself is not touched.
-    static func dropStale(_ direction: Direction, from state: inout State, ops: GitOperations) async {
-        while let entry = direction == .undo ? state.undo.last : state.redo.last,
-            entry.kind == .stage || entry.kind == .unstage,
-            await indexDiffers(from: direction == .undo ? entry.after.index : entry.before.index, ops: ops)
-        {
-            if direction == .undo { state.undo.removeLast() } else { state.redo.removeLast() }
-        }
-    }
-
-    /// Whether the index differs from `tree` (`diff-index`, which writes nothing). True when git cannot compare (the
-    /// tree was pruned: that entry cannot be stepped anyway); false for a tree that is no object id, which
-    /// `validate()` then refuses.
-    private static func indexDiffers(from tree: String, ops: GitOperations) async -> Bool {
-        // The journal is untrusted: only an object id reaches git.
-        guard GitOperations.isObjectID(tree) else { return false }
-        let result = try? await ops.exec(
-            ["diff-index", "--cached", "--quiet", "--ignore-submodules=none", tree, "--"], allowedExitCodes: [0, 1])
-        return result?.exitCode != 0
     }
 
     // MARK: - Snapshots
@@ -892,7 +712,7 @@ public struct UndoJournal: Sendable {
                 default: continue
                 }
             }
-            let blobs = try await hashes(of: files, write: true, ops: ops)
+            let blobs = try await hashes(of: files, ops: ops)
             untracked = zip(files, blobs).map { UntrackedFile(path: $0.path, blob: $1, kind: $0.kind) }
         }
         return Content(
@@ -936,9 +756,9 @@ public struct UndoJournal: Sendable {
         return Dictionary(records) { first, _ in first }
     }
 
-    /// The state of each of `paths` (top-level relative; `write`: the file blobs are stored). A path left out cannot
-    /// be recorded: a conflict, a submodule or another mode, a folder, or one `lstat` cannot read.
-    static func pathStates(_ paths: [String], write: Bool, ops: GitOperations) async throws -> [String: PathState] {
+    /// The state of each of `paths` (top-level relative), the file blobs stored. A path left out cannot be recorded: a
+    /// conflict, a submodule or another mode, a folder, or one `lstat` cannot read.
+    static func pathStates(_ paths: [String], ops: GitOperations) async throws -> [String: PathState] {
         var index: [String: PathState.IndexEntry] = [:]
         var skipped = Set<String>()
         // `<mode> <blob> <stage>\t<path>`, matched by exact path (a pathspec `a` would also match `a/b`).
@@ -967,24 +787,10 @@ public struct UndoJournal: Sendable {
             default: continue
             }
         }
-        for (file, blob) in zip(files, try await hashes(of: files, write: write, ops: ops)) {
+        for (file, blob) in zip(files, try await hashes(of: files, ops: ops)) {
             states[file.path] = PathState(index: index[file.path], file: PathState.File(blob: blob, kind: file.kind))
         }
         return states
-    }
-
-    /// The worktree file at `path` (top-level relative) as `pathStates` records it, its blob not stored; nil when
-    /// absent (or a folder). Also for an unmerged path, which `pathStates` leaves out.
-    static func fileState(_ path: String, ops: GitOperations) async throws -> PathState.File? {
-        var info = stat()
-        guard lstat(ops.cwd.appending(path: path, directoryHint: .notDirectory).path, &info) == 0 else { return nil }
-        let kind: UntrackedFile.FileKind
-        switch info.st_mode & S_IFMT {
-        case S_IFLNK: kind = .symlink
-        case S_IFREG: kind = info.st_mode & 0o111 != 0 ? .executable : .regular
-        default: return nil
-        }
-        return PathState.File(blob: try await hashes(of: [(path, kind)], write: false, ops: ops)[0], kind: kind)
     }
 
     /// The paths the stash `hash` touched (top-level relative): its working tree and (`index`) index against its
@@ -1002,51 +808,13 @@ public struct UndoJournal: Sendable {
         return Set(lists.flatMap { $0.split(separator: "\0").map(String.init) })
     }
 
-    // MARK: - Checks
-
-    /// The after-state of a discard: the tracked paths match the index and the removed untracked files are gone.
-    private static func isDiscarded(_ content: Content, ops: GitOperations) async throws -> Bool {
-        if !content.paths.isEmpty {
-            let diff = try await ops.exec(
-                ["--literal-pathspecs", "diff", "--quiet", "--no-ext-diff", "--no-textconv", "--"] + content.paths,
-                allowedExitCodes: [0, 1])
-            if diff.exitCode != 0 { return false }
-        }
-        for file in content.untracked {
-            var info = stat()
-            if lstat(ops.cwd.appending(path: file.path).path, &info) == 0 { return false }
-        }
-        return true
-    }
-
-    /// The before-state of a discard: the tracked paths still hold the stashed content and the untracked files
-    /// are back with the same bytes.
-    private static func isPresent(_ content: Content, ops: GitOperations) async throws -> Bool {
-        if !content.paths.isEmpty {
-            let source = content.stash.map { [$0] } ?? []
-            let diff = try await ops.exec(
-                ["--literal-pathspecs", "diff", "--quiet", "--no-ext-diff", "--no-textconv"] + source + ["--"]
-                    + content.paths,
-                allowedExitCodes: [0, 1])
-            if diff.exitCode != 0 { return false }
-        }
-        for file in content.untracked {
-            var info = stat()
-            guard lstat(ops.cwd.appending(path: file.path, directoryHint: .notDirectory).path, &info) == 0,
-                info.st_mode & S_IFMT == (file.kind == .symlink ? S_IFLNK : S_IFREG)
-            else { return false }
-        }
-        let files = content.untracked.map { (path: $0.path, kind: $0.kind) }
-        return try await hashes(of: files, write: false, ops: ops) == content.untracked.map(\.blob)
-    }
-
-    /// The blob ids of worktree files (`write`: stored too). Regular files go to `hash-object --no-filters` (the
+    /// The blob ids of worktree files, which it stores. Regular files go to `hash-object --no-filters` (the
     /// bytes on disk, exactly as restore writes them back) in batches, so thousands of untracked files do not mean
     /// thousands of processes inside the write lane; a symlink is hashed as its target path, like git stores it.
     private static func hashes(
-        of files: [(path: String, kind: UntrackedFile.FileKind)], write: Bool, ops: GitOperations
+        of files: [(path: String, kind: UntrackedFile.FileKind)], ops: GitOperations
     ) async throws -> [String] {
-        let flags = ["hash-object"] + (write ? ["-w"] : [])
+        let flags = ["hash-object", "-w"]
         var blobs: [String?] = Array(repeating: nil, count: files.count)
         let regular = files.indices.filter { files[$0].kind != .symlink }
         for start in stride(from: 0, to: regular.count, by: 200) {
@@ -1064,103 +832,7 @@ public struct UndoJournal: Sendable {
         return blobs.map { $0 ?? "" }
     }
 
-    /// Refuses when `git gc` pruned an object the target state needs.
-    private static func requireObjects(of snapshot: Snapshot, content: Content?, ops: GitOperations) async throws {
-        var oids = snapshot.refs.compactMap(\.oid) + [snapshot.index] + (snapshot.head.commit.map { [$0] } ?? [])
-        if let content { oids += (content.stash.map { [$0] } ?? []) + content.untracked.map(\.blob) }
-        let input = oids.map { $0 + "\n" }.joined()
-        let output = try await ops.exec(["cat-file", "--batch-check"], stdin: Data(input.utf8)).text
-        if output.split(separator: "\n").contains(where: { $0.hasSuffix(" missing") }) {
-            throw UndoError.objectsMissing
-        }
-    }
-
-    /// Refuses when `git gc` pruned the stash `commit` or one of `blobs`, or when the journal names another type.
-    private static func requireObjects(commit: String, blobs: [String], ops: GitOperations) async throws {
-        let input = ([commit] + blobs).map { $0 + "\n" }.joined()
-        let output = try await ops.exec(["cat-file", "--batch-check=%(objecttype)"], stdin: Data(input.utf8)).text
-        let types = output.split(separator: "\n").map(String.init)
-        if types.contains(where: { $0.hasSuffix(" missing") }) { throw UndoError.objectsMissing }
-        guard types == ["commit"] + Array(repeating: "blob", count: blobs.count) else { throw UndoError.unreadableJournal }
-    }
-
-    // MARK: - Moving refs, HEAD and files
-
-    /// One `update-ref --stdin` transaction, each change checked against the current value; then the upstream of
-    /// every branch that comes back, and the config section of every branch that goes away (as `git branch -d`).
-    private static func moveRefs(from: Snapshot, to: Snapshot, message: String, ops: GitOperations) async throws {
-        var commands = ""
-        for ref in to.refs {
-            let old = from.oid(of: ref.name)
-            switch (old, ref.oid) {
-            case (nil, nil): continue
-            case (let old?, nil): commands += "delete \(ref.name) \(old)\n"
-            case (nil, let new?): commands += "create \(ref.name) \(new)\n"
-            case (let old?, let new?) where old != new: commands += "update \(ref.name) \(new) \(old)\n"
-            default: continue
-            }
-        }
-        guard !commands.isEmpty else { return }
-        try await ops.exec(["update-ref", "-m", message, "--stdin"], stdin: Data(commands.utf8))
-
-        for ref in to.refs where (from.oid(of: ref.name) == nil) != (ref.oid == nil) {
-            guard let short = ref.name.dropFirstPrefix("refs/heads/") else { continue }
-            if ref.oid == nil {
-                // Best effort: the section may not exist.
-                _ = try? await ops.exec(["config", "--remove-section", "branch.\(short)"], allowedExitCodes: [0, 1, 128])
-            } else if let upstream = ref.upstream {
-                try await ops.exec(["config", "branch.\(short).remote", upstream.remote])
-                try await ops.exec(["config", "branch.\(short).merge", upstream.merge])
-            }
-        }
-    }
-
-    private static func moveHead(from: Head, to: Head, message: String, ops: GitOperations) async throws {
-        if let ref = to.ref {
-            if from.ref != ref { try await ops.exec(["symbolic-ref", "-m", message, "HEAD", ref]) }
-        } else if let commit = to.commit, from.ref != nil || from.commit != commit {
-            try await ops.exec(["update-ref", "--no-deref", "-m", message, "HEAD", commit])
-        }
-    }
-
-    /// Undo of a discard: the tracked paths from the stash's tree, the untracked files from their blobs.
-    private static func restore(_ content: Content, ops: GitOperations) async throws {
-        if let stash = content.stash, !content.paths.isEmpty {
-            try await ops.exec(
-                ["--literal-pathspecs", "restore", "--source=\(stash)", "--worktree", "--"] + content.paths)
-        }
-        for file in content.untracked {
-            try await writeFile(file.blob, kind: file.kind, to: try safeFile(file.path, in: ops.cwd), ops: ops)
-        }
-    }
-
-    /// Writes the blob `blob` as a file of `kind` at `url` (from `safeFile`; a symlink needs the place free).
-    private static func writeFile(
-        _ blob: String, kind: UntrackedFile.FileKind, to url: URL, ops: GitOperations
-    ) async throws {
-        let data = try await ops.exec(["cat-file", "blob", blob]).stdout
-        switch kind {
-        case .symlink:
-            try FileManager.default.createSymbolicLink(
-                atPath: url.path, withDestinationPath: String(decoding: data, as: UTF8.self))
-        case .regular, .executable:
-            try data.write(to: url, options: .atomic)
-            try FileManager.default.setAttributes(
-                [.posixPermissions: kind == .executable ? 0o755 : 0o644], ofItemAtPath: url.path)
-        }
-    }
-
-    /// Redo of a discard: the tracked paths from the index again, the recorded untracked files removed.
-    private static func discard(_ content: Content, ops: GitOperations) async throws {
-        if !content.paths.isEmpty {
-            try await ops.exec(["--literal-pathspecs", "restore", "--worktree", "--"] + content.paths)
-        }
-        if content.removesUntracked {
-            for file in content.untracked {
-                try FileManager.default.removeItem(at: try safeFile(file.path, in: ops.cwd))
-            }
-        }
-    }
+    // MARK: - Paths
 
     /// A recorded path that stays inside the worktree and out of every repository's `.git` (a nested one too): not
     /// absolute, no empty, `.` or `..` component, and no component that names `.git` on a case-insensitive file
@@ -1176,9 +848,9 @@ public struct UndoJournal: Sendable {
         }
     }
 
-    /// The URL of a recorded path, inside `cwd`: an `isSafePath` path without a symlinked folder (each parent is
-    /// checked with lstat from the worktree down and created when missing), so a journal file or a planted link
-    /// cannot send a write elsewhere.
+    /// The URL of a file to write, inside `cwd`: an `isSafePath` path without a symlinked folder (each parent is
+    /// checked with lstat from the worktree down and created when missing), so a planted link cannot send the write
+    /// elsewhere.
     static func safeFile(_ path: String, in cwd: URL) throws -> URL {
         guard isSafePath(path) else { throw UndoError.unsafePath(path) }
         let parts = path.split(separator: "/", omittingEmptySubsequences: false)
@@ -1198,77 +870,6 @@ public struct UndoJournal: Sendable {
     static func trimmed(_ text: String) -> String? {
         let value = text.trimmingCharacters(in: .newlines)
         return value.isEmpty ? nil : value
-    }
-}
-
-extension UndoJournal.Entry {
-    /// The journal file lives outside the repository and could be edited: every ref, object id and HEAD target
-    /// must look like what Histq writes before any of it reaches git.
-    func validate() throws {
-        func validObject(_ oid: String?) -> Bool { oid.map(GitOperations.isObjectID) ?? true }
-        func validRef(_ name: String, tags: Bool = false) -> Bool {
-            (name.hasPrefix("refs/heads/") || tags && name.hasPrefix("refs/tags/")) && !name.unicodeScalars.contains {
-                $0.value <= 0x20 || $0.value == 0x7F
-            }
-        }
-        for snapshot in [before, after] {
-            guard GitOperations.isObjectID(snapshot.index), validObject(snapshot.head.commit),
-                snapshot.head.ref.map({ validRef($0) }) ?? true,
-                snapshot.refs.allSatisfy({ validRef($0.name, tags: true) && validObject($0.oid) })
-            else { throw UndoError.unreadableJournal }
-        }
-        for upstream in (before.refs + after.refs).compactMap(\.upstream) {
-            guard UndoJournal.isPlainRemote(upstream.remote), upstream.merge.hasPrefix("refs/heads/") else {
-                throw UndoError.unreadableJournal
-            }
-        }
-        if let content {
-            guard validObject(content.stash), content.untracked.allSatisfy({ GitOperations.isObjectID($0.blob) }) else {
-                throw UndoError.unreadableJournal
-            }
-            // Checked before anything moves, so a refused path never leaves a half-done undo.
-            if let unsafe = content.untracked.first(where: { !UndoJournal.isSafePath($0.path) }) {
-                throw UndoError.unsafePath(unsafe.path)
-            }
-        }
-        // Stash ids are full length: `stepStash` builds the null id of `update-index` from one.
-        func validFull(_ oid: String) -> Bool { GitOperations.isObjectID(oid) && (oid.count == 40 || oid.count == 64) }
-        if let stash {
-            guard validFull(stash.hash), !stash.message.contains(where: { $0.isNewline || $0 == "\0" }) else {
-                throw UndoError.unreadableJournal
-            }
-        }
-        for path in paths ?? [] {
-            for state in [path.before, path.after] {
-                guard state.index.map({ UndoJournal.PathState.modes.contains($0.mode) && validFull($0.blob) }) ?? true,
-                    state.file.map({ validFull($0.blob) }) ?? true
-                else { throw UndoError.unreadableJournal }
-            }
-            // A NUL would end the path early in `update-index -z` input.
-            guard UndoJournal.isSafePath(path.path), !path.path.contains("\0") else {
-                throw UndoError.unsafePath(path.path)
-            }
-        }
-    }
-
-    /// The checks of `validate()` that need git: every branch is a name `git branch` accepts (its short name builds
-    /// the `branch.<name>.*` config keys), every tag one `git tag` accepts, and every upstream's `merge` passes
-    /// `git check-ref-format`.
-    func validateNames(_ ops: GitOperations) async throws {
-        let snapshots = [before, after]
-        let names = Set(snapshots.flatMap { snapshot in snapshot.refs.map(\.name) + [snapshot.head.ref].compactMap(\.self) })
-        for name in names {
-            if let short = name.dropFirstPrefix("refs/heads/"), (try? await ops.validateBranchName(short)) != nil {
-                continue
-            }
-            // `validate()` already keeps tags out of HEAD.
-            guard let short = name.dropFirstPrefix("refs/tags/"), (try? await ops.validateTagName(short)) != nil else {
-                throw UndoError.unreadableJournal
-            }
-        }
-        for upstream in snapshots.flatMap({ $0.refs.compactMap(\.upstream) }) {
-            guard await UndoJournal.isValidUpstream(upstream, ops: ops) else { throw UndoError.unreadableJournal }
-        }
     }
 }
 

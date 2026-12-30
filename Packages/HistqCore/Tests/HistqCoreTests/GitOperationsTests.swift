@@ -25,9 +25,12 @@ struct GitOperationsTests {
         @discardableResult
         func git(_ args: [String]) async throws -> String { try await copy.git(args, in: repo) }
 
-        func state() async throws -> RepoState {
-            let env = try await GitInvocation.readEnvironment(profile: nil, base: copy.base, runner: copy.runner, cwd: repo)
-            return try await RepoState.read(runner: copy.runner, cwd: repo, env: env)
+        /// `folder`: of the repo, as when only that was opened.
+        func state(in folder: String = "") async throws -> RepoState {
+            let cwd = repo.appending(path: folder, directoryHint: .isDirectory)
+            let env = try await GitInvocation.readEnvironment(
+                profile: nil, base: copy.base, runner: copy.runner, cwd: cwd)
+            return try await RepoState.read(runner: copy.runner, cwd: cwd, env: env)
         }
 
         func lines(_ args: [String]) async throws -> [String] {
@@ -53,6 +56,9 @@ struct GitOperationsTests {
         #expect(merging.operation == .merge)
         #expect(merging.conflictedPaths.contains("long.txt"))
         #expect(Set(merging.conflictedPaths) == ["add.txt", "gone.txt", "long.txt"])
+        // A folder of the repository knows of the conflicts outside of it.
+        try FileManager.default.createDirectory(at: fx.repo.appending(path: "sub"), withIntermediateDirectories: false)
+        #expect(try await fx.state(in: "sub") == merging)
         #expect(merging.labels == ConflictLabels(a: "main", b: "feature"))
 
         try await fx.ops.abortOperation(.merge)

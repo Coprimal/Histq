@@ -517,15 +517,18 @@ struct UndoStatus: Equatable, Sendable {
 
     /// Reads the journal file without the stage and unstage entries the index moved on from, which Undo and Redo skip
     /// (`UndoJournal.load(_:)`), so the titles name what they will do (off the main actor: file I/O and git).
-    nonisolated init(_ journal: UndoJournal, ops: GitOperations) async {
+    /// Nil when git failed, which says nothing about the history.
+    nonisolated init?(_ journal: UndoJournal, ops: GitOperations) async {
         do {
             let state = try await journal.load(ops)
             undo = state.nextUndo?.title
             redo = state.nextRedo?.title
             resolveUndo = state.nextResolveUndo?.title
             resolveRedo = state.nextResolveRedo?.title
-        } catch {
+        } catch is UndoError {
             isUnreadable = true
+        } catch {
+            return nil
         }
     }
 }
@@ -6323,7 +6326,7 @@ final class RepoSession: Identifiable {
         } catch GitError.autostashKept(let hash) where { if case .commit = write { true } else { false } }() {
             UITiming.opEnd(id, ok: false)
             // A commit that concluded a stopped pull is made (the WIP panel calls `perform`, not `run`).
-            postToast(.warning("Commit", detail: "Changes kept in stash \(hash.prefix(7))."))
+            postToast(.warning("Commit", detail: GitError.autostashKept(hash).stderrTail))
             outcome = .done
         } catch {
             UITiming.opEnd(id, ok: false)
@@ -6663,7 +6666,7 @@ final class RepoSession: Identifiable {
                 if outcome == .done, !stopped { then?() }
             } catch GitError.autostashKept(let hash) {
                 // A warning, not a failure, and before any cancellation check: the changes may be only in that stash.
-                postToast(.warning(title, detail: "Changes kept in stash \(hash.prefix(7))."))
+                postToast(.warning(title, detail: GitError.autostashKept(hash).stderrTail))
             } catch {
                 // Fetch All failed for some remotes only: the others fetched.
                 if case .fetchAll = write, let fetch = error as? RemoteFetchFailure {
@@ -7280,6 +7283,13 @@ final class RepoSession: Identifiable {
                     + ", so nothing was changed: \(branch) is as it was."
             case .pullNeedsCheckout(let branch, let reason):
                 "\(branch) can only be pulled once it is checked out (\(reason)), so nothing was changed."
+            case .pathInsideLink(let path):
+                "\"\(path)\" is behind a link in the working tree, which can lead out of the repository. "
+                    + "Remove the link first."
+            case .disk(let path, let error): "\(path) could not be written or deleted: \(error)."
+            case .headMoved: "The branch moved in the meantime, so nothing was changed. Try again."
+            case .unreadablePath(let path): "\(path) is not a name Histq can read (not UTF-8)."
+            case .gitDirOnShare(let path): "The git folder \(path) is on a server Histq does not connect to."
             }
         case let error as SubmoduleOperationError:
             switch error {

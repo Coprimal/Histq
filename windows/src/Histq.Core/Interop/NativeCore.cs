@@ -113,6 +113,27 @@ public static partial class NativeCore
         Action<CoreView>? onHostRequest = null) =>
         RunAsync(request, message => message, ct, onItem, onHostRequest);
 
+    /// <summary>The same for an op that writes: what it did counts more than a cancel that comes meanwhile. So the
+    /// caller gets the reply of an op that was done already, and the op's own error, such as where the changes are now.
+    /// Only an op that the cancel stopped, or that never started, throws
+    /// <see cref="OperationCanceledException"/>.</summary>
+    internal static async Task<CoreMessage> WriteAsync(
+        CoreMessage request, CancellationToken ct = default, Action<CoreView>? onItem = null,
+        Action<CoreView>? onHostRequest = null)
+    {
+        ct.ThrowIfCancellationRequested();
+        var (result, error, failure) = await EndAsync(request, ct, onItem, onHostRequest).ConfigureAwait(false);
+        if (result is not null)
+            return result;
+        // What failed here ended the op with one of these two; any other error is the op's own.
+        if (failure is not null && error is OperationCanceledException or CoreException { Kind: "host_failed" })
+            ExceptionDispatchInfo.Throw(failure);
+        if (error is OperationCanceledException)
+            ct.ThrowIfCancellationRequested();
+        ExceptionDispatchInfo.Throw(error!);
+        return null!;
+    }
+
     /// <summary>The same for an op that brings a handle: <paramref name="read"/> makes the value that owns it, also when
     /// the token was cancelled or an item failed meanwhile. That value is then disposed, and the handle with it.
     /// <paramref name="logLayout"/> answers "log_layout".</summary>
@@ -121,19 +142,9 @@ public static partial class NativeCore
         Action<CoreView>? onItem = null, Action<CoreView>? onHostRequest = null, LogLayoutAnswer? logLayout = null)
     {
         ct.ThrowIfCancellationRequested();
-        // Asynchronously: the caller must not go on on the core's thread.
-        var done = new TaskCompletionSource<(CoreMessage? Result, Exception? Error)>(
-            TaskCreationOptions.RunContinuationsAsynchronously);
-        var op = Op.Start(
-            request, onItem, onHostRequest, logLayout, (message, error) => done.SetResult((message, error)));
-        CoreMessage? result;
-        Exception? error;
-        // A token cancelled since the check above cancels the op right here.
-        using (ct.UnsafeRegister(static op => ((Op)op!).Cancel(), op))
-        {
-            (result, error) = await done.Task.ConfigureAwait(false);
-        }
-
+        var (result, own, failed) =
+            await EndAsync(request, ct, onItem, onHostRequest, logLayout).ConfigureAwait(false);
+        var error = failed ?? own;
         T? value = default;
         try
         {
@@ -152,6 +163,25 @@ public static partial class NativeCore
         ct.ThrowIfCancellationRequested();
         ExceptionDispatchInfo.Throw(error!);
         return value!;
+    }
+
+    /// <summary>Starts an op, which <paramref name="ct"/> cancels, and waits for its final event: its result or its own
+    /// error, and what a handler here threw first.</summary>
+    private static async Task<(CoreMessage? Result, Exception? Error, Exception? Failure)> EndAsync(
+        CoreMessage request, CancellationToken ct, Action<CoreView>? onItem, Action<CoreView>? onHostRequest,
+        LogLayoutAnswer? logLayout = null)
+    {
+        // Asynchronously: the caller must not go on on the core's thread.
+        var done = new TaskCompletionSource<(CoreMessage?, Exception?, Exception?)>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var op = Op.Start(
+            request, onItem, onHostRequest, logLayout,
+            (message, error, failure) => done.SetResult((message, error, failure)));
+        // A token cancelled since the caller's check cancels the op right here.
+        using (ct.UnsafeRegister(static op => ((Op)op!).Cancel(), op))
+        {
+            return await done.Task.ConfigureAwait(false);
+        }
     }
 
     /// <summary>The same for a request about <paramref name="handle"/>, made of its number.</summary>
@@ -198,7 +228,7 @@ public static partial class NativeCore
             }
         }
 
-        var op = Op.Start(request, Item, onHostRequest, logLayout, (_, error) => End(error));
+        var op = Op.Start(request, Item, onHostRequest, logLayout, (_, error, failure) => End(failure ?? error));
         try
         {
             while (await CancelFirstAsync(channel.Reader.WaitToReadAsync(ct).AsTask(), ct).ConfigureAwait(false))
@@ -270,12 +300,12 @@ public static partial class NativeCore
         /// <summary>For <see cref="_logLayout"/>; null without it.</summary>
         private readonly CancellationTokenSource? _layoutCancel;
 
-        /// <summary>Gets the result or the error, exactly once.</summary>
-        private readonly Action<CoreMessage?, Exception?> _onEnd;
+        /// <summary>Gets the result or the op's own error, and beside it <see cref="_failure"/>, exactly once.</summary>
+        private readonly Action<CoreMessage?, Exception?, Exception?> _onEnd;
 
         private ulong _id;
 
-        /// <summary>What an item or a request of the core threw first. It becomes the result.</summary>
+        /// <summary>What an item or a request of the core threw first.</summary>
         private Exception? _failure;
 
         /// <summary>What <see cref="_logLayout"/> threw.</summary>
@@ -283,7 +313,7 @@ public static partial class NativeCore
 
         private Op(
             Action<CoreView>? onItem, Action<CoreView>? onHostRequest, LogLayoutAnswer? logLayout,
-            Action<CoreMessage?, Exception?> onEnd)
+            Action<CoreMessage?, Exception?, Exception?> onEnd)
         {
             (_onItem, _onHostRequest, _logLayout, _onEnd) = (onItem, onHostRequest, logLayout, onEnd);
             _layoutCancel = logLayout is null ? null : new CancellationTokenSource();
@@ -294,7 +324,7 @@ public static partial class NativeCore
         /// this returns.</summary>
         public static unsafe Op Start(
             CoreMessage request, Action<CoreView>? onItem, Action<CoreView>? onHostRequest,
-            LogLayoutAnswer? logLayout, Action<CoreMessage?, Exception?> onEnd)
+            LogLayoutAnswer? logLayout, Action<CoreMessage?, Exception?, Exception?> onEnd)
         {
             CheckAbi();
             if (HostSet.Value != Ok)
@@ -311,7 +341,7 @@ public static partial class NativeCore
             if (op._id == 0)
             {
                 context.Dispose();
-                onEnd(null, new CoreException("not_started"));
+                onEnd(null, new CoreException("not_started"), null);
             }
 
             return op;
@@ -417,24 +447,24 @@ public static partial class NativeCore
         private unsafe void End(int kind, HcMessage* message)
         {
             CoreMessage? result = null;
-            var error = _failure;
+            Exception? error = null;
             try
             {
                 var view = new CoreView(message);
                 if (kind == EventDone)
                     result = new CoreMessage(view.Json.ToArray(), view.Bytes.ToArray());
                 else
-                    error ??= CoreException.From(view.Json);
+                    error = CoreException.From(view.Json);
                 if (error is CoreException { Kind: LayoutFailed })
                     error = _layoutError ?? error;
             }
             catch (Exception failure)
             {
-                error ??= failure;
+                error = failure;
             }
 
             CancelLayout();
-            _onEnd(result, error);
+            _onEnd(result, error, _failure);
         }
     }
 

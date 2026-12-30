@@ -420,7 +420,7 @@ public sealed partial class GitOperations
         {
             return await RepoState.ReadOperationAsync(Runner, Cwd, Env).ConfigureAwait(false);
         }
-        catch (GitError)
+        catch (Exception error) when (UndoJournal.IsExpected(error))
         {
             return RepoState.Operation.None;
         }

@@ -17,7 +17,8 @@
 // file brings back its stages and markers and redo resolves it again, undo refuses once the resolved file was edited,
 // and resolves undone and redone during a merge Histq started keep the merge's own undo. Undo and redo of a cherry-pick
 // (a commit, a merge with its mainline, one that stopped on a conflict and was continued) keep a local edit. The
-// journals of 0.9.1 that the Rust core wrote again hold the same entries.
+// journals of 0.9.1 that the Rust core wrote again hold the same entries. The history is read with operations that have
+// no journal, as the app does.
 import Foundation
 import HistqCore
 import Testing
@@ -102,9 +103,11 @@ struct UndoJournalTests {
 
         try await fx.ops.commit(message: "Commit to undo")
         #expect(try await fx.git(["log", "-1", "--format=%s"]) == "Commit to undo")
-        #expect(try fx.journal.load().nextUndo?.kind == .commit)
+        let recorded = try #require(try fx.journal.load().nextUndo)
+        #expect(recorded.kind == .commit)
 
         let undone = try await fx.ops.undo()
+        #expect(undone.id == recorded.id && undone.title == recorded.title && undone.date == recorded.date)
         #expect(undone.kind == .commit)
         #expect(try await fx.state() == before)
         #expect(try fx.journal.load().nextRedo?.id == undone.id)
@@ -488,6 +491,11 @@ struct UndoJournalTests {
         try await fx.stageFirstLine("README.md")
         let file = try Data(contentsOf: fx.journal.file)
         #expect(try await fx.journal.load(fx.ops).nextUndo?.title == "Commit \"First commit\"")
+        // As the app reads it: with the read environment, and without a journal in the operations.
+        let readEnv = try await GitInvocation.readEnvironment(
+            profile: nil, base: fx.copy.base, runner: fx.copy.runner, cwd: fx.repo)
+        let reader = GitOperations(runner: fx.copy.runner, cwd: fx.repo, env: readEnv)
+        #expect(try await fx.journal.load(reader).nextUndo?.title == "Commit \"First commit\"")
         #expect(try fx.journal.load().nextUndo?.kind == .stage, "reading drops nothing from the file")
         #expect(try Data(contentsOf: fx.journal.file) == file)
     }

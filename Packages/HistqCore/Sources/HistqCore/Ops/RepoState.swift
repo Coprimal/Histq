@@ -1,17 +1,17 @@
 // What the repository is in the middle of (a stopped merge, rebase, cherry-pick, revert or `git am`), its conflicted
-// paths and the names of the conflict editor's A and B panes. During a rebase git replays the branch's
-// commits on top of the upstream, so stage :2 ("ours", pane A) is the upstream and stage :3 ("theirs",
-// pane B) is the commit being replayed: the labels follow the stages, not the checked-out branch.
+// paths and the names of the conflict editor's A and B panes, read by the Rust core. During a rebase git replays the
+// branch's commits on top of the upstream, so stage :2 ("ours", pane A) is the upstream and stage :3 ("theirs", pane B)
+// is the commit being replayed: the labels follow the stages, not the checked-out branch.
 import Foundation
 
 public struct RepoState: Sendable, Equatable {
-    public enum Operation: Sendable, Equatable {
+    public enum Operation: String, Sendable, Equatable, Decodable {
         case none, merge, rebase, cherryPick, revert, am
     }
 
     public let operation: Operation
-    /// Root-relative paths with unmerged index entries, in index order (also set after a conflicting
-    /// `stash pop`/`apply`, where `operation` is `.none`).
+    /// Root-relative paths of the whole worktree with unmerged index entries, in index order (also set after a
+    /// conflicting `stash pop`/`apply`, where `operation` is `.none`).
     public let conflictedPaths: [String]
     /// Pane A = stage :2, pane B = stage :3. Merge: the current branch / the merged ref. Rebase: the
     /// upstream (`onto`) / the commit being replayed. Cherry-pick and revert: the current branch / the
@@ -29,95 +29,39 @@ public struct RepoState: Sendable, Equatable {
 
     /// Reads the state of the worktree at `cwd`. `env` must be the read environment for `cwd`.
     public static func read(runner: GitRunner, cwd: URL, env: [String: String]) async throws -> RepoState {
-        let paths = try await operationPaths(runner: runner, cwd: cwd, env: env)
-        let mergeHead = paths[0], rebaseMerge = paths[1], rebaseApply = paths[2]
-        let cherryPickHead = paths[3], revertHead = paths[4], amApplying = paths[5]
-
-        let conflicted = try await conflictedPaths(runner: runner, cwd: cwd, env: env)
-        let head = try await headLabel(runner: runner, cwd: cwd, env: env)
-
-        if let folder = rebaseFolder(merge: rebaseMerge, apply: rebaseApply) {
-            let onto = firstLine(folder.appending(path: "onto"))
-            let replayed = firstLine(folder.appending(path: "stopped-sha"))
-                ?? firstLine(folder.deletingLastPathComponent().appending(path: "REBASE_HEAD"))
-            let a = try await refLabel(onto, runner: runner, cwd: cwd, env: env) ?? "upstream"
-            let b = try await commitLabel(replayed, runner: runner, cwd: cwd, env: env) ?? "commit being replayed"
-            return RepoState(operation: .rebase, conflictedPaths: conflicted, labels: ConflictLabels(a: a, b: b))
+        struct State: Decodable {
+            struct Labels: Decodable { let a, b: String }
+            let operation: Operation?
+            let conflicted_paths: [String]
+            let labels: Labels
         }
-        if FileManager.default.fileExists(atPath: amApplying.path) {
-            let b = amLabel(rebaseApply)
-            return RepoState(operation: .am, conflictedPaths: conflicted, labels: ConflictLabels(a: head, b: b))
-        }
-        if let merged = firstLine(mergeHead) {
-            let b = try await refLabel(merged, runner: runner, cwd: cwd, env: env) ?? "MERGE_HEAD"
-            return RepoState(operation: .merge, conflictedPaths: conflicted, labels: ConflictLabels(a: head, b: b))
-        }
-        if let picked = firstLine(cherryPickHead) {
-            let b = try await commitLabel(picked, runner: runner, cwd: cwd, env: env) ?? "CHERRY_PICK_HEAD"
-            return RepoState(
-                operation: .cherryPick, conflictedPaths: conflicted, labels: ConflictLabels(a: head, b: b))
-        }
-        if let reverted = firstLine(revertHead) {
-            let b = try await commitLabel(reverted, runner: runner, cwd: cwd, env: env).map { "Revert \($0)" }
-                ?? "REVERT_HEAD"
-            return RepoState(operation: .revert, conflictedPaths: conflicted, labels: ConflictLabels(a: head, b: b))
-        }
-        return RepoState(operation: .none, conflictedPaths: conflicted, labels: ConflictLabels(a: head, b: "Incoming"))
+        let state: State = try await reply(all: true, runner: runner, cwd: cwd, env: env).decode()
+        return RepoState(
+            operation: state.operation ?? Operation.none, conflictedPaths: state.conflicted_paths,
+            labels: ConflictLabels(a: state.labels.a, b: state.labels.b))
     }
 
     /// The operation in progress alone, as `read` finds it, in one git process (`read` takes three or more): for
     /// callers that need neither its labels nor the conflicted paths.
     public static func readOperation(runner: GitRunner, cwd: URL, env: [String: String]) async throws -> Operation {
-        let paths = try await operationPaths(runner: runner, cwd: cwd, env: env)
-        if rebaseFolder(merge: paths[1], apply: paths[2]) != nil { return .rebase }
-        if FileManager.default.fileExists(atPath: paths[5].path) { return .am }
-        if firstLine(paths[0]) != nil { return .merge }
-        if firstLine(paths[3]) != nil { return .cherryPick }
-        if firstLine(paths[4]) != nil { return .revert }
-        return .none
+        struct State: Decodable { let operation: Operation? }
+        let state: State = try await reply(all: false, runner: runner, cwd: cwd, env: env).decode()
+        return state.operation ?? Operation.none
     }
 
     // MARK: - Helpers
 
+    /// `all`: with the conflicted paths and the labels, else the operation alone.
+    private static func reply(
+        all: Bool, runner: GitRunner, cwd: URL, env: [String: String]
+    ) async throws -> CoreMessage {
+        try await GitOperations(runner: runner, cwd: cwd, env: env)
+            .runOp("repo_state.read", ["conflicts": all, "labels": all])
+    }
+
     /// The files and folders whose presence `readOperation` reads as an operation in progress (`rebase-apply/applying`,
     /// a `git am`, lives inside `rebase-apply`): none of them present means none is in progress.
     static let operationMarkers = ["MERGE_HEAD", "rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD", "REVERT_HEAD"]
-
-    /// MERGE_HEAD, rebase-merge, rebase-apply, CHERRY_PICK_HEAD, REVERT_HEAD and rebase-apply/applying (a `git am`
-    /// in progress, checked before merge, cherry-pick and revert): per-worktree paths (`.git` is a file in a linked
-    /// worktree), absolute.
-    private static func operationPaths(runner: GitRunner, cwd: URL, env: [String: String]) async throws -> [URL] {
-        let names = operationMarkers + ["rebase-apply/applying"]
-        let result = try await runner.run(
-            ["rev-parse", "--path-format=absolute"] + names.flatMap { ["--git-path", $0] }, cwd: cwd, env: env)
-        let paths = result.text.split(separator: "\n").map { URL(filePath: String($0)) }
-        guard paths.count == names.count else {
-            throw GitError.other(exit: 0, stderrTail: "unexpected rev-parse --git-path output")
-        }
-        return paths
-    }
-
-    /// The folder of a rebase in progress; nil when there is none. Checked before the other operations: a rebase may
-    /// leave REBASE_HEAD/MERGE_MSG next to its folder.
-    private static func rebaseFolder(merge: URL, apply: URL) -> URL? {
-        let fm = FileManager.default
-        if fm.fileExists(atPath: merge.path) { return merge }
-        if fm.fileExists(atPath: apply.path), !fm.fileExists(atPath: apply.appending(path: "applying").path) {
-            return apply
-        }
-        return nil
-    }
-
-    /// "Patch N/M: <subject>" of the patch `git am` stopped at, from its `next`, `last` and `final-commit` files
-    /// in `folder` (rebase-apply); "Patch N/M" without a message, "Patch" without the counters.
-    private static func amLabel(_ folder: URL) -> String {
-        var label = "Patch"
-        if let next = firstLine(folder.appending(path: "next")), let last = firstLine(folder.appending(path: "last")) {
-            label += " \(next)/\(last)"
-        }
-        guard let subject = firstLine(folder.appending(path: "final-commit")) else { return label }
-        return "\(label): \(subject)"
-    }
 
     /// Unique paths of `ls-files -u -z` records (`<mode> <object> <stage>\t<path>\0`), in order.
     static func conflictedPaths(runner: GitRunner, cwd: URL, env: [String: String]) async throws -> [String] {
@@ -130,54 +74,5 @@ public struct RepoState: Sendable, Equatable {
             if seen.insert(path).inserted { paths.append(path) }
         }
         return paths
-    }
-
-    /// The current branch name, else the short hash of a detached HEAD, else "HEAD" (unborn and detached
-    /// cannot both fail).
-    static func headLabel(runner: GitRunner, cwd: URL, env: [String: String]) async throws -> String {
-        let branch = try await runner.run(
-            ["symbolic-ref", "-q", "--short", "HEAD"], cwd: cwd, env: env, allowedExitCodes: [0, 1])
-        if branch.exitCode == 0, let name = trimmed(branch.text) { return name }
-        let short = try await runner.run(
-            ["rev-parse", "-q", "--short", "--verify", "HEAD"], cwd: cwd, env: env, allowedExitCodes: [0, 1])
-        return trimmed(short.text) ?? "HEAD"
-    }
-
-    /// A ref pointing at `hash` (local branch, then remote branch, then tag), else its short hash.
-    static func refLabel(_ hash: String?, runner: GitRunner, cwd: URL, env: [String: String]) async throws
-        -> String?
-    {
-        guard let hash, GitOperations.isObjectID(hash) else { return nil }
-        let refs = try await runner.run(
-            ["for-each-ref", "--points-at", hash, "--format=%(refname)", "refs/heads", "refs/remotes", "refs/tags"],
-            cwd: cwd, env: env
-        ).text.split(separator: "\n").map(String.init)
-        for prefix in ["refs/heads/", "refs/remotes/", "refs/tags/"] {
-            if let ref = refs.first(where: { $0.hasPrefix(prefix) && !($0.hasPrefix("refs/remotes/") && $0.hasSuffix("/HEAD")) }) {
-                return String(ref.dropFirst(prefix.count))
-            }
-        }
-        return try await commitLabel(hash, runner: runner, cwd: cwd, env: env, subject: false)
-    }
-
-    /// "<short hash> <subject>" (or the short hash alone) of the commit `hash`.
-    static func commitLabel(
-        _ hash: String?, runner: GitRunner, cwd: URL, env: [String: String], subject: Bool = true
-    ) async throws -> String? {
-        guard let hash, GitOperations.isObjectID(hash) else { return nil }
-        let format = subject ? "--format=%h %s" : "--format=%h"
-        let result = try await runner.run(
-            ["log", "-1", "--no-walk", format, "--end-of-options", hash], cwd: cwd, env: env, allowedExitCodes: [0, 128])
-        return result.exitCode == 0 ? trimmed(result.text) : String(hash.prefix(7))
-    }
-
-    private static func firstLine(_ url: URL) -> String? {
-        guard let data = FileManager.default.contents(atPath: url.path) else { return nil }
-        return trimmed(String(decoding: data, as: UTF8.self).split(separator: "\n").first.map(String.init) ?? "")
-    }
-
-    private static func trimmed(_ text: String) -> String? {
-        let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        return value.isEmpty ? nil : value
     }
 }
