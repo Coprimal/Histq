@@ -588,6 +588,32 @@ enum StartRequest<'a> {
     SshKeyGenerate(git_env::GenerateKey),
     #[serde(rename = "repo_state.read")]
     RepoStateRead(ops::InRepo<ops::ReadState>),
+    #[serde(rename = "ops.stage")]
+    OpsStage(ops::InRepo<ops::ChangeIndex>),
+    #[serde(rename = "ops.unstage")]
+    OpsUnstage(ops::InRepo<ops::ChangeIndex>),
+    #[serde(rename = "ops.commit")]
+    OpsCommit(ops::InRepo<ops::Commit>),
+    #[serde(rename = "ops.amend")]
+    OpsAmend(ops::InRepo<ops::Amend>),
+    #[serde(rename = "ops.edit_message")]
+    OpsEditMessage(ops::InRepo<ops::EditMessage>),
+    #[serde(rename = "ops.checkout")]
+    OpsCheckout(ops::InRepo<ops::Checkout>),
+    #[serde(rename = "ops.checkout_files")]
+    OpsCheckoutFiles(ops::InRepo<ops::CheckoutFiles>),
+    #[serde(rename = "ops.create_branch")]
+    OpsCreateBranch(ops::InRepo<ops::CreateBranch>),
+    #[serde(rename = "ops.rename_branch")]
+    OpsRenameBranch(ops::InRepo<ops::RenameBranch>),
+    #[serde(rename = "ops.delete_branch")]
+    OpsDeleteBranch(ops::InRepo<ops::DeleteBranch>),
+    #[serde(rename = "ops.create_tag")]
+    OpsCreateTag(ops::InRepo<ops::CreateTag>),
+    #[serde(rename = "ops.delete_tag")]
+    OpsDeleteTag(ops::InRepo<ops::DeleteTag>),
+    #[serde(rename = "ops.check_name")]
+    OpsCheckName(ops::InRepo<ops::CheckName>),
     #[serde(rename = "undo.load")]
     UndoLoad(ops::InRepo<ops::LoadHistory>),
     #[serde(rename = "undo.step")]
@@ -656,6 +682,19 @@ pub fn run_op(op: &Op, request: Message) -> Result<Message, Error> {
         StartRequest::ReadEnvDrivers(list) => list.run(op, &request),
         StartRequest::SshKeyGenerate(key) => key.run(op),
         StartRequest::RepoStateRead(read) => read.run(op, &request),
+        StartRequest::OpsStage(change) => change.stage(op, &request),
+        StartRequest::OpsUnstage(change) => change.unstage(op, &request),
+        StartRequest::OpsCommit(commit) => commit.run(op, &request),
+        StartRequest::OpsAmend(amend) => amend.run(op, &request),
+        StartRequest::OpsEditMessage(edit) => edit.run(op, &request),
+        StartRequest::OpsCheckout(checkout) => checkout.run(op, &request),
+        StartRequest::OpsCheckoutFiles(checkout) => checkout.run(op, &request),
+        StartRequest::OpsCreateBranch(create) => create.run(op, &request),
+        StartRequest::OpsRenameBranch(rename) => rename.run(op, &request),
+        StartRequest::OpsDeleteBranch(delete) => delete.run(op, &request),
+        StartRequest::OpsCreateTag(create) => create.run(op, &request),
+        StartRequest::OpsDeleteTag(delete) => delete.run(op, &request),
+        StartRequest::OpsCheckName(check) => check.run(op, &request),
         StartRequest::UndoLoad(load) => load.run(op, &request),
         StartRequest::UndoStep(step) => step.run(op, &request),
     }

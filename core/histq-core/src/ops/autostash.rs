@@ -65,6 +65,13 @@ pub(super) fn save(
     }
 }
 
+/// What git lists as changed or untracked; `None` in doubt. Equal lists before and after an operation that failed: it
+/// left the worktree alone.
+pub(super) fn status(gits: &mut Gits) -> Option<Vec<u8>> {
+    let status = ["status", "--porcelain=v1", "-z", "--untracked-files=all"];
+    run(gits, &status).ok()
+}
+
 /// Puts the stash `hash` back into the worktree as `save` left it, with what was staged. Gives whether the changes are
 /// all back; the stash stays when they are not.
 pub(super) fn pop(gits: &mut Gits, hash: &str, rules: Rules) -> bool {
@@ -76,8 +83,7 @@ pub(super) fn pop(gits: &mut Gits, hash: &str, rules: Rules) -> bool {
 /// Puts the stash `hash` into a worktree that has changed since. Only when all of it is back does the stash go, and
 /// only then this gives `true`.
 pub(super) fn apply(gits: &mut Gits, hash: &str, rules: Rules) -> bool {
-    const STATUS: [&str; 4] = ["status", "--porcelain=v1", "-z", "--untracked-files=all"];
-    let before = run(gits, &STATUS);
+    let before = status(gits);
     if applies(gits, &["apply", "--index"], hash, rules).is_ok() {
         return has_no_conflicts(gits)
             && reference(gits, hash).is_some_and(|stash| {
@@ -86,7 +92,7 @@ pub(super) fn apply(gits: &mut Gits, hash: &str, rules: Rules) -> bool {
             });
     }
     // Git can refuse only for what is staged, and then it changed nothing. What is staged stays in the stash alone.
-    if before.is_ok() && run(gits, &STATUS) == before {
+    if before.is_some() && status(gits) == before {
         let _ = applies(gits, &["apply"], hash, rules);
     }
     false
@@ -101,11 +107,7 @@ pub(super) fn reference(gits: &mut Gits, hash: &str) -> Option<String> {
 }
 
 fn applies(gits: &mut Gits, verb: &[&str], stash: &str, rules: Rules) -> Result<(), GitError> {
-    let config: &[&str] = if rules.directory_renames {
-        &[]
-    } else {
-        &["-c", "merge.directoryRenames=false"]
-    };
+    let config = rules.merge_config();
     let args = [config, &["stash"], verb, &["--end-of-options", stash]].concat();
     write_command(gits, &args).run(gits.cancel).map(drop)
 }

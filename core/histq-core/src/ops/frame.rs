@@ -3,13 +3,13 @@
 
 use std::path::Path;
 
-use super::autostash::{apply, pop, save, stash_top, stashes_now};
+use super::autostash::{apply, pop, save, stash_top, stashes_now, status};
 use super::journal::record::{Plan, begin, finish};
 use super::repo_state::{MARKERS, git_paths};
-use super::{OpsError, Repo};
+use super::{OpsError, Repo, write_command};
 
 /// Where git keeps the changes that it stashed itself for a merge or a rebase that stopped.
-const AUTOSTASHES: [&str; 3] = [
+pub(super) const AUTOSTASHES: [&str; 3] = [
     "MERGE_AUTOSTASH",
     "rebase-merge/autostash",
     "rebase-apply/autostash",
@@ -26,9 +26,8 @@ pub enum Autostash {
 /// Runs the operation of `plan`. The caller has the turn in the lane.
 ///
 /// `guard` can refuse it before anything is read, stashed or recorded. `body` gets the commit of the stash that
-/// `autostash` made, if there was something to stash. When it fails, it leaves the worktree as it was or in the middle
-/// of a merge, a rebase or the like. A body that cannot do so fails with `AutostashKept` itself, and nothing is put into
-/// that worktree.
+/// `autostash` made, if there was something to stash. When it fails, the changes only go back into a worktree that is as
+/// it was. A body can also fail with `AutostashKept` itself, and then nothing is put back.
 ///
 /// Fails with `AutostashKept` instead of the error of `body` when changes stay in a stash, also those that git had
 /// stashed for an operation that had stopped earlier.
@@ -63,6 +62,8 @@ pub fn journaled(
         None => None,
     };
 
+    // Not always empty: without a stashed edit of `.gitignore`, git lists what that ignored.
+    let left = (saved.as_ref()).and_then(|_| repo.without_cancel(status));
     let start = begin(repo, plan, has_no_operation);
     let result = body(repo, saved.as_deref());
     if let Some(start) = start {
@@ -76,8 +77,11 @@ pub fn journaled(
         let is_back = if result.is_ok() {
             repo.without_cancel(|gits| apply(gits, &hash, rules))
         } else {
-            // Only the worktree as it was takes back what was staged.
-            !is_one_there(markers) && repo.without_cancel(|gits| pop(gits, &hash, rules))
+            // Only the worktree as it was takes back what was staged. A checkout can stop halfway, for one because the
+            // program that gets the large files fails.
+            !is_one_there(markers)
+                && left.is_some()
+                && repo.without_cancel(|gits| status(gits) == left && pop(gits, &hash, rules))
         };
         if !is_back {
             return Err(OpsError::AutostashKept(Some(hash)));
@@ -90,4 +94,21 @@ pub fn journaled(
         }
     }
     result
+}
+
+/// As `journaled`, for an operation that is one git: its `args`, and what it reads from stdin.
+pub(super) fn journaled_git(
+    repo: &mut Repo,
+    plan: &Plan,
+    autostash: Option<Autostash>,
+    guard: impl FnOnce(&mut Repo) -> Result<(), OpsError>,
+    args: &[&str],
+    stdin: Option<&[u8]>,
+) -> Result<(), OpsError> {
+    journaled(repo, plan, autostash, guard, |repo, _| {
+        let mut git = write_command(&mut repo.gits, args);
+        git.stdin = stdin.map(Into::into);
+        git.run(repo.gits.cancel)?;
+        Ok(())
+    })
 }

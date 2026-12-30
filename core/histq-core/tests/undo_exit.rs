@@ -1,6 +1,6 @@
 //! Undo and redo of every kind of operation, with a real git: all that the operation changed comes back, and goes
-//! again. The operations are plain git commands here. Then what undo and redo refuse, and that a refusal changes
-//! nothing.
+//! again. Those that the core does not have yet are plain git commands here. Then what undo and redo refuse, and that
+//! a refusal changes nothing.
 
 mod repository;
 #[cfg(unix)]
@@ -10,11 +10,15 @@ use std::fs;
 
 use histq_core::base::paths::PathRules;
 use histq_core::ops::frame::{Autostash, journaled};
+use histq_core::ops::index::{Signing, amend, commit, stage, unstage};
 use histq_core::ops::journal::record::{Plan, Scope};
 use histq_core::ops::journal::stash::{begin_resolve, finish_resolve, record_drop};
 use histq_core::ops::journal::step::{Direction, UndoError, load, step};
 use histq_core::ops::journal::{Entry, Kind, Mode, StashRef};
-use histq_core::ops::{OpsError, Rules};
+use histq_core::ops::refs::{
+    Changes, Target, checkout, create_branch, create_tag, delete_branch, delete_tag, rename_branch,
+};
+use histq_core::ops::{OpsError, Repo, Rules};
 #[cfg(unix)]
 use histq_core::process::{CancelToken, GitCommand, GitError};
 use histq_core::read::log::is_ref_name;
@@ -109,34 +113,18 @@ fn undo_and_redo_bring_everything_back() {
     };
 
     // In the frame. Those with `true` begin with changed files, which stay.
-    let refs = |kind, mode, refs| Plan {
-        refs,
-        ..plan(kind, "Title", mode)
-    };
-    let index = |kind| refs(kind, Mode::Index, &[]);
-    let carry = |kind| refs(kind, Mode::Carry, &[]);
+    let index = |kind| plan(kind, "Title", Mode::Index);
+    let carry = |kind| plan(kind, "Title", Mode::Carry);
     let hard = Plan {
         discards: Some(Scope {
             untracked: None,
             ..whole_worktree()
         }),
-        ..refs(Kind::Reset, Mode::Discard, &[])
+        ..plan(Kind::Reset, "Title", Mode::Discard)
     };
     let patch = std::env::temp_dir().join(format!("histq-undo-exit-{}.patch", std::process::id()));
     let patch = patch.to_str().unwrap();
-    let rows: [(Plan, bool, &[&[&str]]); 19] = [
-        (index(Kind::Commit), true, &[&["commit", "-q", "-m", "x"]]),
-        (
-            index(Kind::Amend),
-            true,
-            &[&["commit", "-q", "--amend", "-m", "x"]],
-        ),
-        (carry(Kind::Checkout), true, &[&["checkout", "-q", "side"]]),
-        (
-            carry(Kind::Checkout),
-            true,
-            &[&["checkout", "-q", "--detach", "v1"]],
-        ),
+    let rows: [(Plan, bool, &[&[&str]]); 8] = [
         (
             index(Kind::Reset),
             true,
@@ -157,41 +145,10 @@ fn undo_and_redo_bring_everything_back() {
         ),
         (carry(Kind::Am), false, &[&["am", "-q", patch]]),
         (
-            refs(Kind::CreateBranch, Mode::Carry, &["refs/heads/topic"]),
-            true,
-            &[&["checkout", "-q", "-b", "topic", "side"]],
-        ),
-        (
-            refs(Kind::DeleteBranch, Mode::Index, &["refs/heads/gone"]),
-            true,
-            &[&["branch", "-q", "-D", "gone"]],
-        ),
-        (
-            refs(
-                Kind::RenameBranch,
-                Mode::Index,
-                &["refs/heads/gone", "refs/heads/renamed"],
-            ),
-            true,
-            &[&["branch", "-m", "gone", "renamed"]],
-        ),
-        (
             discard(whole_worktree()),
             true,
             &[&["reset", "-q", "--hard"], &["clean", "-q", "-f", "-d"]],
         ),
-        (
-            refs(Kind::CreateTag, Mode::Index, &["refs/tags/v2"]),
-            true,
-            &[&["tag", "-a", "v2", "-m", "Two"]],
-        ),
-        (
-            refs(Kind::DeleteTag, Mode::Index, &["refs/tags/v1"]),
-            true,
-            &[&["tag", "-d", "v1"]],
-        ),
-        (index(Kind::Stage), true, &[&["add", "-A"]]),
-        (index(Kind::Unstage), true, &[&["reset", "-q"]]),
     ];
     for (plan, has_changes, body) in rows {
         let fixture = with_history("exit");
@@ -216,6 +173,46 @@ fn undo_and_redo_bring_everything_back() {
         check(kind, steps);
     }
     let _ = fs::remove_file(patch);
+
+    // The operations themselves, all with changed files.
+    type Operation<'a> = &'a dyn Fn(&mut Repo) -> Result<(), OpsError>;
+    let to_side = Target::Branch("side".into());
+    let to_tag = Target::Commit("v1".into());
+    let rows: [(Kind, Operation); 11] = [
+        (Kind::Commit, &|repo| commit(repo, b"x", Signing::Default)),
+        (Kind::Amend, &|repo| {
+            amend(repo, Some(b"x"), Signing::Default)
+        }),
+        (Kind::Checkout, &|repo| {
+            checkout(repo, &to_side, Changes::Carry)
+        }),
+        (Kind::Checkout, &|repo| {
+            checkout(repo, &to_tag, Changes::Carry)
+        }),
+        (Kind::CreateBranch, &|repo| {
+            create_branch(repo, "topic", "side", true)
+        }),
+        (Kind::DeleteBranch, &|repo| {
+            delete_branch(repo, "gone", true)
+        }),
+        (Kind::RenameBranch, &|repo| {
+            rename_branch(repo, "gone", "renamed")
+        }),
+        (Kind::CreateTag, &|repo| {
+            create_tag(repo, "v2", "HEAD", Some(b"Two"))
+        }),
+        (Kind::DeleteTag, &|repo| delete_tag(repo, "v1")),
+        (Kind::Stage, &|repo| stage(repo, None)),
+        (Kind::Unstage, &|repo| unstage(repo, None)),
+    ];
+    for (kind, operation) in rows {
+        let fixture = with_history("exit");
+        change_files(&fixture);
+        let steps = steps(&fixture, || {
+            assert_eq!(fixture.with(operation), Ok(()), "{kind:?}");
+        });
+        check(kind, steps);
+    }
 
     // With their own recording.
     let fixture = with_history("exit-stash");

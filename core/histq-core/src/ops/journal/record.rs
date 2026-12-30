@@ -39,6 +39,19 @@ pub struct Plan<'a> {
     pub completes: bool,
 }
 
+impl<'a> Plan<'a> {
+    pub fn new(kind: Kind, title: &'a str, mode: Mode) -> Self {
+        Self {
+            kind,
+            title,
+            mode,
+            refs: &[],
+            discards: None,
+            completes: false,
+        }
+    }
+}
+
 /// What a discard throws away. The paths start at the folder of the gits, and `.` is that folder.
 pub struct Scope {
     /// Of tracked files.

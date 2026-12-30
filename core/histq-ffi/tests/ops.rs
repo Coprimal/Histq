@@ -10,8 +10,8 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use histq_core::git_env::listings::ListingError;
-use histq_core::ops::OpsError;
 use histq_core::ops::journal::step::UndoError;
+use histq_core::ops::{NameKind, OpsError};
 use histq_core::process::GitError;
 use histq_ffi::{Error, hc_cancel};
 use serde_json::{Value, json};
@@ -140,8 +140,12 @@ fn end(probe: &Probe) -> (i32, Value, Vec<u8>) {
 }
 
 fn run(request: &Value) -> (i32, Value, Vec<u8>) {
+    run_with(request, &[])
+}
+
+fn run_with(request: &Value, bytes: &[u8]) -> (i32, Value, Vec<u8>) {
     let probe = Probe::default().leak();
-    start_op(&request.to_string(), &[], probe);
+    start_op(&request.to_string(), bytes, probe);
     end(probe)
 }
 
@@ -204,6 +208,298 @@ fn the_state_of_a_repository_is_told() {
     let head = git(&fixture.repo, &["rev-parse", "side"]);
     fs::write(fixture.repo.join(".git/CHERRY_PICK_HEAD"), head).unwrap();
     assert_eq!(read(false)["operation"], "cherryPick");
+}
+
+// MARK: - Operations
+
+/// Of each op a request that is right, with the ops before it done, and its message.
+fn operations(head: &str) -> Vec<(&'static str, Value, String)> {
+    let default = "default";
+    let mut rows = vec![
+        ("ops.stage", json!({"paths": ["a file"]})),
+        ("ops.unstage", json!({"paths": ["a file"]})),
+        ("ops.stage", json!({"paths": null})),
+        ("ops.unstage", json!({"paths": null})),
+        (
+            "ops.edit_message",
+            json!({"commit": head, "signing": default}),
+        ),
+        ("ops.stage", json!({"paths": null})),
+        ("ops.commit", json!({"signing": "no_sign"})),
+        (
+            "ops.amend",
+            json!({"has_message": false, "signing": default}),
+        ),
+        (
+            "ops.amend",
+            json!({"has_message": true, "signing": default}),
+        ),
+        (
+            "ops.create_branch",
+            json!({"name": "topic", "from": "HEAD~1", "checkout": false}),
+        ),
+        (
+            "ops.create_branch",
+            json!({"name": "new", "from": "topic", "checkout": true}),
+        ),
+    ];
+    let targets = [
+        json!({"branch": "main"}),
+        json!({"tracking": {"branch": "main", "name": "local"}}),
+        json!({"commit": "topic"}),
+    ];
+    let checkouts = targets.into_iter().zip(["none", "carry", "stash"]);
+    rows.extend(checkouts.map(|(target, autostash)| {
+        let fields = json!({"target": target, "autostash": autostash});
+        ("ops.checkout", fields)
+    }));
+    rows.extend([
+        (
+            "ops.checkout_files",
+            json!({"paths": ["file"], "revision": "main"}),
+        ),
+        (
+            "ops.rename_branch",
+            json!({"name": "topic", "new_name": "other"}),
+        ),
+        ("ops.delete_branch", json!({"name": "other", "force": true})),
+        (
+            "ops.create_tag",
+            json!({"name": "v1", "at": "main", "has_message": false}),
+        ),
+        (
+            "ops.create_tag",
+            json!({"name": "v2", "at": "main", "has_message": true}),
+        ),
+        ("ops.delete_tag", json!({"name": "v1"})),
+    ]);
+    let with_message = |(number, (name, fields))| {
+        let message = format!("Subject {TOKEN}\n\nBody {number}\n");
+        (name, fields, message)
+    };
+    rows.into_iter().enumerate().map(with_message).collect()
+}
+
+/// The message has a token as well: nobody may be told what is in it, also not when a git starts or ends.
+#[test]
+fn each_operation_is_done_and_recorded() {
+    set_host();
+    let fixture = Fixture::new("all");
+    fixture.write_journal(&[]);
+    fs::write(fixture.repo.join("a file"), "x\n").unwrap();
+    let head = git(&fixture.repo, &["rev-parse", "HEAD"]);
+    for (name, fields, message) in operations(&head) {
+        let mut request = fixture.request(name, &fields);
+        for report in ["report_start", "report_finish"] {
+            request[name]["git"][report] = true.into();
+        }
+        let on_request = |request, _, json: &str| {
+            assert!(!json.contains(TOKEN));
+            reply(request, 0, "{}");
+        };
+        let probe = Probe {
+            on_request: Some(Box::new(on_request)),
+            ..Probe::default()
+        };
+        let probe = probe.leak();
+        start_op(&request.to_string(), message.as_bytes(), probe);
+        assert_eq!(end(probe), (1, json!({}), vec![]), "{name} {fields}");
+    }
+    let state = state(&fs::read(&fixture.journal).unwrap());
+    let entries = state["undo"].as_array().unwrap().iter();
+    let titles: Vec<_> = entries
+        .map(|entry| entry["title"].as_str().unwrap().replace(TOKEN, "x"))
+        .collect();
+    let expected = [
+        "Stage changes",
+        "Unstage changes",
+        "Stage all changes",
+        "Unstage all changes",
+        "Edit message of \"Subject x\"",
+        "Stage all changes",
+        "Commit \"Subject x\"",
+        // The one with the old message made the same commit again.
+        "Amend last commit",
+        "Create branch topic",
+        "Create branch new",
+        "Checkout main",
+        "Checkout local",
+        "Checkout topic",
+        "Rename branch topic to other",
+        "Delete branch other",
+        "Create tag v1",
+        "Create tag v2",
+        "Delete tag v1",
+    ];
+    assert_eq!(titles, expected);
+    let now = |args: &[&str]| git(&fixture.repo, args);
+    let subject = format!("Subject {TOKEN}");
+    let subjects = format!("{subject}\n{subject}\nAdd");
+    assert_eq!(now(&["log", "--format=%s", "main"]), subjects);
+    let of_tag = ["tag", "--list", "--format=%(contents:subject)", "v*"];
+    assert_eq!(now(&of_tag), subject);
+    let branches = ["for-each-ref", "--format=%(refname:short)", "refs/heads"];
+    assert_eq!(now(&branches), "local\nmain\nnew");
+}
+
+/// Each says why, and a message that nobody can use is not in it.
+#[test]
+fn an_operation_that_is_refused_says_why() {
+    let fixture = Fixture::new("why");
+    let before = fixture.everything();
+    let head = git(&fixture.repo, &["rev-parse", "HEAD"]);
+    let invalid = |what: &str, value: &str| {
+        let fields = json!({"what": what, "value": value});
+        error("invalid_name", &fields)
+    };
+    let unsupported = |value: &str| error("unsupported", &json!({"value": value}));
+    let no_paths = error("no_paths", &json!({}));
+    let default = "default";
+    let rows = [
+        ("ops.stage", json!({"paths": []}), no_paths.clone()),
+        ("ops.unstage", json!({"paths": []}), no_paths.clone()),
+        (
+            "ops.checkout_files",
+            json!({"paths": [], "revision": "HEAD"}),
+            no_paths,
+        ),
+        (
+            "ops.checkout_files",
+            json!({"paths": ["file"], "revision": "@{-1}"}),
+            unsupported("@{-1}"),
+        ),
+        (
+            "ops.edit_message",
+            json!({"commit": "HEAD", "signing": default}),
+            invalid("object_id", "HEAD"),
+        ),
+        (
+            "ops.edit_message",
+            json!({"commit": head, "signing": default}),
+            unsupported("an empty commit message"),
+        ),
+        (
+            "ops.checkout",
+            json!({"target": {"branch": "-"}, "autostash": "none"}),
+            invalid("branch", "-"),
+        ),
+        (
+            "ops.create_branch",
+            json!({"name": "a b", "from": "main", "checkout": false}),
+            invalid("branch", "a b"),
+        ),
+        (
+            "ops.rename_branch",
+            json!({"name": "main", "new_name": "HEAD"}),
+            invalid("branch", "HEAD"),
+        ),
+        (
+            "ops.delete_branch",
+            json!({"name": "-D", "force": false}),
+            invalid("branch", "-D"),
+        ),
+        (
+            "ops.create_tag",
+            json!({"name": "-d", "at": "main", "has_message": false}),
+            invalid("tag", "-d"),
+        ),
+        (
+            "ops.delete_tag",
+            json!({"name": "a..b"}),
+            invalid("tag", "a..b"),
+        ),
+    ];
+    for (name, fields, expected) in rows {
+        assert_eq!(failure(&fixture.request(name, &fields)), expected, "{name}");
+    }
+    // Nothing is staged. Git knows the message then, and no error may have it.
+    let commit = fixture.request("ops.commit", &json!({"signing": default}));
+    let (kind, json, _) = run_with(&commit, TOKEN.as_bytes());
+    assert_eq!((kind, &json["kind"]), (2, &json!("git_failed")));
+    assert_eq!(json["fields"]["exit_code"], 1);
+    assert_eq!(fixture.everything(), before);
+
+    // The changes do not fit, so they stay where the error says.
+    git(&fixture.repo, &["branch", "old", "HEAD~1"]);
+    fs::write(fixture.repo.join("file"), "local\n").unwrap();
+    let fields = json!({"target": {"branch": "old"}, "autostash": "stash"});
+    let kept = failure(&fixture.request("ops.checkout", &fields));
+    let stash = git(&fixture.repo, &["rev-parse", "refs/stash"]);
+    assert_eq!(kept, error("autostash_kept", &json!({"hash": stash})));
+}
+
+/// One that git would read as another must not come from a caller of another version.
+#[test]
+fn an_operation_with_something_else_is_refused() {
+    let fixture = Fixture::new("invalid-ops");
+    let before = fixture.everything();
+    let refused = |request: &Value| {
+        let error = failure(request);
+        assert_eq!(error["kind"], "invalid_message", "{request} {error}");
+    };
+    let mut rows = operations(&"0".repeat(40));
+    let name = json!({"kind": "branch", "name": "a"});
+    rows.push(("ops.check_name", name, String::new()));
+    for (name, fields, _) in rows {
+        let with = |field: &str, value: Value| {
+            let mut fields = fields.clone();
+            fields[field] = value;
+            fixture.request(name, &fields)
+        };
+        refused(&with("other", json!(1)));
+        for field in fields.as_object().unwrap().keys() {
+            // No field takes a number.
+            refused(&with(field, json!(1)));
+            let mut request = fixture.request(name, &fields);
+            let all = request[name].as_object_mut().unwrap();
+            all.remove(field).unwrap();
+            refused(&request);
+        }
+    }
+    for (name, fields) in [
+        ("ops.commit", json!({"signing": "yes"})),
+        (
+            "ops.checkout",
+            json!({"target": {"branch": "a"}, "autostash": "yes"}),
+        ),
+        (
+            "ops.checkout",
+            json!({"target": {"tag": "a"}, "autostash": "none"}),
+        ),
+        (
+            "ops.checkout",
+            json!({"target": {"branch": "a", "commit": "b"}, "autostash": "none"}),
+        ),
+        (
+            "ops.checkout",
+            json!({"target": {"tracking": {"branch": "a", "name": "b", "other": 1}},
+                "autostash": "none"}),
+        ),
+        ("ops.check_name", json!({"kind": "object_id", "name": "a"})),
+        ("ops.other", json!({})),
+    ] {
+        refused(&fixture.request(name, &fields));
+    }
+    assert_eq!(fixture.everything(), before);
+}
+
+#[test]
+fn a_name_is_checked_without_git() {
+    let fixture = Fixture::new("check-name");
+    for (kind, name, is_valid) in [
+        ("branch", "a/b", true),
+        ("branch", "HEAD", false),
+        ("branch", "-a", false),
+        ("tag", "HEAD", true),
+        ("tag", "a b", false),
+        ("remote", "origin", true),
+        ("remote", "a/b", false),
+    ] {
+        let mut request = fixture.request("ops.check_name", &json!({"kind": kind, "name": name}));
+        let missing = fixture.journal.with_file_name("no-git");
+        request["ops.check_name"]["git"]["program"] = json!(missing);
+        assert_eq!(done(&request), json!({"valid": is_valid}), "{kind} {name}");
+    }
 }
 
 // MARK: - The history
@@ -584,6 +880,10 @@ fn every_error_has_its_kind() {
             OpsError::UnsafePath(_) => "unsafe_path",
             OpsError::AutostashKept(_) => "autostash_kept",
             OpsError::UndoFailed(_) => "undo_failed",
+            OpsError::InvalidName { .. } => "invalid_name",
+            OpsError::NoPaths => "no_paths",
+            OpsError::Unsupported(_) => "unsupported",
+            OpsError::GitDirOnShare(_) => "git_dir_on_share",
             OpsError::Disk { .. } => "disk",
         }
     }
@@ -601,6 +901,11 @@ fn every_error_has_its_kind() {
         }
     }
     let path = || "a/b".to_owned();
+    let invalid_name = |what| OpsError::InvalidName {
+        what,
+        value: "-".into(),
+    };
+    let named = |what: &str| json!({"what": what, "value": "-"});
     let failed = GitError::Failed {
         class: histq_core::process::FailureClass::Conflict,
         exit_code: 1,
@@ -620,6 +925,13 @@ fn every_error_has_its_kind() {
             json!({"hash": "ab"}),
         ),
         (OpsError::AutostashKept(None), json!({"hash": null})),
+        (OpsError::NoPaths, json!({})),
+        (OpsError::Unsupported("-".into()), json!({"value": "-"})),
+        (OpsError::GitDirOnShare(path()), json!({"path": "a/b"})),
+        (invalid_name(NameKind::Branch), named("branch")),
+        (invalid_name(NameKind::Tag), named("tag")),
+        (invalid_name(NameKind::Remote), named("remote")),
+        (invalid_name(NameKind::ObjectId), named("object_id")),
         (
             OpsError::Disk {
                 path: path(),

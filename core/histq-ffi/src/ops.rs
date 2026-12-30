@@ -5,18 +5,21 @@ use std::path::{Path, PathBuf};
 
 use histq_core::git_env::listings::Gits;
 use histq_core::git_env::nullable;
+use histq_core::ops::index::{self, Signing};
 use histq_core::ops::journal::file::Limits;
 use histq_core::ops::journal::step::{self, Direction, UndoError};
 use histq_core::ops::journal::{Date, Kind, State};
+use histq_core::ops::refs::{self, Changes, Target};
 use histq_core::ops::repo_state;
-use histq_core::ops::{self, OpsError, Rules};
+use histq_core::ops::{self, NameKind, OpsError, Rules, is_valid_name};
 use histq_core::state::Uuid;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::model::bytes_only;
 use crate::process::Git;
+use crate::read::Done;
 use crate::{Error, Message, Op, to_json};
 
 // MARK: - Errors
@@ -32,6 +35,12 @@ impl From<OpsError> for Error {
             OpsError::UnsafePath(path) => Self::new("unsafe_path").with("path", path),
             OpsError::AutostashKept(hash) => Self::new("autostash_kept").with("hash", hash),
             OpsError::UndoFailed(error) => error.into(),
+            OpsError::InvalidName { what, value } => Self::new("invalid_name")
+                .with("what", json!(what))
+                .with("value", value),
+            OpsError::NoPaths => Self::new("no_paths"),
+            OpsError::Unsupported(value) => Self::new("unsupported").with("value", value),
+            OpsError::GitDirOnShare(path) => Self::new("git_dir_on_share").with("path", path),
             OpsError::Disk { path, error } => {
                 Self::new("disk").with("path", path).with("error", error)
             }
@@ -154,6 +163,218 @@ impl InRepo<ReadState> {
             repo_state::read(&mut repo.gits, repo.folder, conflicts, labels)
         })?;
         Ok(Message::new(&state, Vec::new()))
+    }
+}
+
+// MARK: - Operations
+
+impl<T> InRepo<T> {
+    /// Runs an op that has nothing to tell. The caller has the turn in the lane.
+    fn change(
+        self,
+        op: &Op,
+        request: &Message,
+        work: impl FnOnce(&mut ops::Repo, &T) -> Result<(), OpsError>,
+    ) -> Result<Message, Error> {
+        (self.repo).run(op, request, |repo| work(repo, &self.fields))?;
+        Ok(Message::new(&Done {}, Vec::new()))
+    }
+}
+
+/// The message in the byte section, when the request says that there is one: it can be empty too.
+fn message(request: &Message, has_message: bool) -> Option<&[u8]> {
+    has_message.then_some(&request.bytes)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ChangeIndex {
+    #[serde(deserialize_with = "nullable")]
+    paths: Option<Vec<String>>,
+}
+
+impl InRepo<ChangeIndex> {
+    pub fn stage(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        self.change(op, request, |repo, fields| {
+            index::stage(repo, fields.paths.as_deref())
+        })
+    }
+
+    pub fn unstage(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        self.change(op, request, |repo, fields| {
+            index::unstage(repo, fields.paths.as_deref())
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Commit {
+    signing: Signing,
+}
+
+impl InRepo<Commit> {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        self.change(op, request, |repo, fields| {
+            index::commit(repo, &request.bytes, fields.signing)
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Amend {
+    has_message: bool,
+    signing: Signing,
+}
+
+impl InRepo<Amend> {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        self.change(op, request, |repo, fields| {
+            index::amend(repo, message(request, fields.has_message), fields.signing)
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EditMessage {
+    commit: String,
+    signing: Signing,
+}
+
+impl InRepo<EditMessage> {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        self.change(op, request, |repo, fields| {
+            index::edit_message(repo, &fields.commit, &request.bytes, fields.signing)
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Checkout {
+    target: Target,
+    autostash: Changes,
+}
+
+impl InRepo<Checkout> {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        self.change(op, request, |repo, fields| {
+            refs::checkout(repo, &fields.target, fields.autostash)
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CheckoutFiles {
+    paths: Vec<String>,
+    revision: String,
+}
+
+impl InRepo<CheckoutFiles> {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        self.change(op, request, |repo, fields| {
+            refs::checkout_files(repo, &fields.paths, &fields.revision)
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CreateBranch {
+    name: String,
+    from: String,
+    checkout: bool,
+}
+
+impl InRepo<CreateBranch> {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        self.change(op, request, |repo, fields| {
+            refs::create_branch(repo, &fields.name, &fields.from, fields.checkout)
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RenameBranch {
+    name: String,
+    new_name: String,
+}
+
+impl InRepo<RenameBranch> {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        self.change(op, request, |repo, fields| {
+            refs::rename_branch(repo, &fields.name, &fields.new_name)
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DeleteBranch {
+    name: String,
+    force: bool,
+}
+
+impl InRepo<DeleteBranch> {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        self.change(op, request, |repo, fields| {
+            refs::delete_branch(repo, &fields.name, fields.force)
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CreateTag {
+    name: String,
+    at: String,
+    has_message: bool,
+}
+
+impl InRepo<CreateTag> {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        self.change(op, request, |repo, fields| {
+            let message = message(request, fields.has_message);
+            refs::create_tag(repo, &fields.name, &fields.at, message)
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DeleteTag {
+    name: String,
+}
+
+impl InRepo<DeleteTag> {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        self.change(op, request, |repo, fields| {
+            refs::delete_tag(repo, &fields.name)
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CheckName {
+    kind: NameKind,
+    name: String,
+}
+
+#[derive(Serialize)]
+struct Checked {
+    valid: bool,
+}
+
+impl InRepo<CheckName> {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        let CheckName { kind, name } = self.fields;
+        let valid = (self.repo).run(op, request, |_| Ok(is_valid_name(kind, &name)))?;
+        Ok(Message::new(&Checked { valid }, Vec::new()))
     }
 }
 

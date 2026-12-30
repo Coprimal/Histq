@@ -11,6 +11,7 @@ use serde::Serialize;
 use super::guards::{listed_path, local_path};
 use super::{MALFORMED, OpsError, command, run, run_allowing, without_fsmonitor};
 use crate::base::ids::is_object_id;
+use crate::base::paths::{PathRules, is_unc_or_device};
 use crate::git_env::listings::{Gits, lines};
 
 /// Those in the folder of a worktree that say an operation is in progress. Without any of them there is none.
@@ -103,7 +104,18 @@ pub fn git_paths(gits: &mut Gits, folder: &str, names: &[&str]) -> Result<Vec<St
     args.extend(names.iter().flat_map(|name| ["--git-path", name]));
     let output = run(gits, &args)?;
     let paths = lines(&output)?.into_iter();
-    let paths = paths.map(|path| local_path(&listed_path(path)?, folder).ok_or(MALFORMED));
+    let paths = paths.map(|path| {
+        let path = listed_path(path)?;
+        if let Some(path) = local_path(&path, folder) {
+            return Ok(path);
+        }
+        let is_on_server = cfg!(windows) && is_unc_or_device(&path, PathRules::Windows);
+        Err(if is_on_server {
+            OpsError::GitDirOnShare(path)
+        } else {
+            MALFORMED
+        })
+    });
     let paths = paths.collect::<Result<Vec<_>, _>>()?;
     // A path with a line feed gives more.
     if paths.len() != names.len() {

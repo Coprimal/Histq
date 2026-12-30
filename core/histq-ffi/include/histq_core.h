@@ -16,6 +16,7 @@
  *   {"patch_file.commits": ...} and four more write, list and preview patch files, see DIFFS AND PATCHES
  *   {"merge.source": ...}           final: the versions of a file in conflict, see MERGES
  *   {"repo_state.read": ...}        final: what the repository is in the middle of, see OPERATIONS
+ *   {"ops.stage": ...} and twelve more stage, commit, check out and change branches and tags, see OPERATIONS
  *   {"undo.load": ...}              final: the history, and {"undo.step": ...} undoes or redoes, see UNDO
  *   {"search.add_log": ...}         also for hc_call, see THE COMMIT SEARCH
  *   {"paths.first_link_in": ...}    final: {"link":null}, see PATH GUARDS
@@ -1375,7 +1376,39 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *       two sides of a conflict are called, names of branches and subjects of commits of the repository. Both take gits
  *       of their own: when not asked for, the paths are [] and the labels null. Only reads.
  *
+ * The ops from here on write, and record what they do in the journal. Each ends with {}. A name, a path or a revision
+ * is never taken for an option or a pattern. PATHS = ["src/a.c"], from "cwd" on: files, or folders for all in them.
+ * SIGNING = "default" (as commit.gpgSign says) | "sign" | "no_sign". A message is the byte section, UTF-8, as it is.
+ *
+ *   {"ops.stage": {REPO, "paths": PATHS}}      also what is deleted; "paths" null: all in the worktree
+ *   {"ops.unstage": {REPO, "paths": PATHS}}    the same
+ *   {"ops.commit": {REPO, "signing": SIGNING}}                          bytes: the message
+ *   {"ops.amend": {REPO, "has_message": true, "signing": SIGNING}}      bytes: the message; false: the old one stays
+ *   {"ops.edit_message": {REPO, "commit": "<hash>", "signing": SIGNING}}    bytes: the message
+ *       Only of the commit that HEAD is on, else git refuses. Runs no hook, and leaves the index as it is.
+ *   {"ops.checkout": {REPO, "target": TARGET, "autostash": "none" | "carry" | "stash"}}
+ *       TARGET = {"branch": "main"} | {"tracking": {"branch": "origin/topic", "name": "topic"}} | {"commit": "v1"}
+ *       "tracking" makes the local branch "name"; "commit" is any revision, and HEAD is on no branch then.
+ *       "autostash": "carry" lets the changed files go along, and git refuses when they do not fit. "none" is the same
+ *       for a caller who knows that nothing has changed. "stash" stashes them first, also untracked ones, and puts them
+ *       back after it; see "autostash_kept".
+ *   {"ops.checkout_files": {REPO, "paths": PATHS, "revision": "v1"}}
+ *       Writes them as the revision has them, to the index too, over what has changed. The only one here that is not
+ *       recorded. "unsupported" for "-" and "@{-1}".
+ *   {"ops.create_branch": {REPO, "name": "topic", "from": "v1", "checkout": true}}
+ *   {"ops.rename_branch": {REPO, "name": "topic", "new_name": "other"}}
+ *   {"ops.delete_branch": {REPO, "name": "topic", "force": false}}      false: git refuses one that is not merged
+ *   {"ops.create_tag": {REPO, "name": "v1", "at": "main", "has_message": true}}    bytes: the message; false: none
+ *       Git leaves out the lines of it that begin with a "#".
+ *   {"ops.delete_tag": {REPO, "name": "v1"}}
+ *   {"ops.check_name": {REPO, "kind": "branch" | "tag" | "remote", "name": "topic"}}
+ *       final: {"valid":true}, whether a new one may have this name. Runs no git, needs no turn, and records nothing.
+ *
  * The errors of all ops with a REPO, beside those of a git and "listing_malformed":
+ *   "invalid_name" {what, value}    "what" is "branch", "tag", "remote" or "object_id"
+ *   "no_paths"                   an empty list, which git would take for everything
+ *   "unsupported" {value}        what the op does not do
+ *   "git_dir_on_share" {path}    git's folder is on a server, but the worktree is not
  *   "path_inside_link" {path}    git could leave the worktree through this path
  *   "unreadable_path" {path}     not UTF-8, as git quotes it
  *   "unsafe_path" {path}         leads out of the worktree or into a .git, or is below a link

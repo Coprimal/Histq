@@ -7,15 +7,18 @@
 mod autostash;
 pub mod frame;
 pub mod guards;
+pub mod index;
 pub mod journal;
+pub mod refs;
 pub mod repo_state;
 
 use std::path::Path;
 use std::time::Duration;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use unicode_segmentation::UnicodeSegmentation;
 
-use crate::base::ids::Oid;
+use crate::base::ids::{Oid, is_object_id};
 use crate::base::paths::PathRules;
 use crate::diff;
 use crate::git_env::guard::add_config;
@@ -23,12 +26,15 @@ use crate::git_env::listings::{Gits, ListingError};
 use crate::ops::journal::file::Limits;
 use crate::ops::journal::step::UndoError;
 use crate::process::{GitCommand, GitError};
+use crate::read::log::is_ref_name;
 use crate::read::submodules::Links;
 
 /// Of a git that reads after a cancel.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// Of one that writes then: a large worktree must not be left half written.
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(600);
+/// How long the paths in one command line may be. Windows has 32,767 characters for all of it.
+const MAX_PATHS: usize = 24 << 10;
 
 /// Where the two apps differ. The host chooses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -46,6 +52,17 @@ pub struct Rules {
     pub listed_remotes: bool,
     /// Whether git may use the protocols that it allows only to a user, such as that of a plain path.
     pub protocol_from_user: bool,
+}
+
+impl Rules {
+    /// What goes before the verb of a git that may merge.
+    fn merge_config(self) -> &'static [&'static str] {
+        if self.directory_renames {
+            &[]
+        } else {
+            &["-c", "merge.directoryRenames=false"]
+        }
+    }
 }
 
 /// What an operation works with.
@@ -92,6 +109,16 @@ pub enum OpsError {
     /// did not say whether there is a new stash, or which: if they are not in the worktree, they are in the newest one.
     AutostashKept(Option<String>),
     UndoFailed(UndoError),
+    InvalidName {
+        what: NameKind,
+        value: String,
+    },
+    /// Git would take none for all.
+    NoPaths,
+    /// What the operation does not do.
+    Unsupported(String),
+    /// Git's folder at this path is on a server, but the worktree is not, so nobody looks at what is in there.
+    GitDirOnShare(String),
     /// The system did not let this process write or delete the file at `path`.
     Disk {
         path: String,
@@ -143,6 +170,13 @@ fn without_fsmonitor(git: &mut GitCommand) {
     add_config(&mut git.env, &[("core.fsmonitor".into(), "false".into())]);
 }
 
+/// The apps give each message in UTF-8. With another `i18n.commitEncoding` git would take its bytes for letters of that
+/// one.
+fn store_as_utf8(git: &mut GitCommand) {
+    let encoding = ("i18n.commitEncoding".into(), "UTF-8".into());
+    add_config(&mut git.env, &[encoding]);
+}
+
 /// What git writes to stdout for `args`.
 fn run(gits: &mut Gits, args: &[&str]) -> Result<Vec<u8>, GitError> {
     run_allowing(gits, args, &[0])
@@ -152,7 +186,76 @@ fn run_allowing(gits: &mut Gits, args: &[&str], codes: &[i32]) -> Result<Vec<u8>
     Ok(command(gits, args, codes).run(gits.cancel)?.stdout)
 }
 
+/// The git that writes for `args`, then `rest`, a `--` and `paths`. It reads the paths from stdin when no command line
+/// holds them.
+fn write_to_paths(gits: &mut Gits, args: &[&str], rest: &[&str], paths: &[String]) -> GitCommand {
+    // A path with a NUL would be two in there, and no system takes it as an argument.
+    if batches(paths).len() > 1 && !paths.iter().any(|path| path.contains('\0')) {
+        let from_stdin = ["--pathspec-from-file=-", "--pathspec-file-nul"];
+        let mut git = write_command(gits, &[args, &from_stdin, rest, &["--"]].concat());
+        git.stdin = Some(paths.join("\0").into());
+        return git;
+    }
+    let mut args = [args, rest, &["--"]].concat();
+    args.extend(paths.iter().map(|path| &**path));
+    write_command(gits, &args)
+}
+
+/// `paths` in parts that a command line holds.
+fn batches(mut paths: &[String]) -> Vec<&[String]> {
+    let mut batches = Vec::new();
+    while !paths.is_empty() {
+        let mut length = 0;
+        let fitting = paths.iter().take_while(|path| {
+            // Windows needs quotes and a space.
+            length += path.len() + 3;
+            length <= MAX_PATHS
+        });
+        let (batch, rest) = paths.split_at(fitting.count().max(1));
+        batches.push(batch);
+        paths = rest;
+    }
+    batches
+}
+
 // MARK: - Names and ids
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NameKind {
+    Branch,
+    Tag,
+    Remote,
+    #[serde(skip_deserializing)]
+    ObjectId,
+}
+
+/// Whether git takes `name` for a new branch, tag or remote, and never for an option or for HEAD. Of an object id only
+/// the form counts.
+pub fn is_valid_name(kind: NameKind, name: &str) -> bool {
+    if name.starts_with('-') {
+        return false;
+    }
+    match kind {
+        NameKind::Branch => name != "HEAD" && is_ref_name(&format!("refs/heads/{name}")),
+        NameKind::Tag => is_ref_name(&format!("refs/tags/{name}")),
+        NameKind::Remote => {
+            let is_allowed = |byte: u8| byte.is_ascii_alphanumeric() || b"._-".contains(&byte);
+            name.bytes().all(is_allowed) && is_ref_name(&format!("refs/remotes/{name}/x"))
+        }
+        NameKind::ObjectId => is_object_id(name),
+    }
+}
+
+fn require_name(kind: NameKind, name: &str) -> Result<(), OpsError> {
+    if is_valid_name(kind, name) {
+        return Ok(());
+    }
+    Err(OpsError::InvalidName {
+        what: kind,
+        value: name.into(),
+    })
+}
 
 /// Whether `text` is a whole object id as git writes it.
 fn is_full_id(text: &str) -> bool {
@@ -173,4 +276,23 @@ fn only_id(output: &[u8]) -> Result<Option<String>, OpsError> {
         return Err(MALFORMED);
     }
     Ok(id)
+}
+
+// MARK: - Titles
+
+/// The first line of a commit's `message`, cut for a menu.
+fn subject(message: &str) -> String {
+    let line = message.split('\n').find(|line| !line.is_empty());
+    let line = line.unwrap_or_default().trim_end_matches('\r');
+    if line.graphemes(true).nth(50).is_none() {
+        return line.into();
+    }
+    let start: String = line.graphemes(true).take(49).collect();
+    start + "…"
+}
+
+/// The first digits of a hash. A name stays as it is.
+fn short_revision(revision: &str) -> &str {
+    let digits = is_object_id(revision).then(|| revision.get(..7)).flatten();
+    digits.unwrap_or(revision)
 }
