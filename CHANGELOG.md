@@ -4,6 +4,9 @@ All notable changes to Histq are listed here. `scripts/publish-release.sh` uses 
 
 ## [Unreleased]
 
+### Added
+- Copy Worktree Name in a worktree's right-click menu.
+
 ## [0.9.1] - 2026-12-29
 
 ### Changed

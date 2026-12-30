@@ -263,7 +263,7 @@ public sealed partial class SidebarCard : Grid
 /// the folders of its matches, all open. A branch or tag row's double-click checks it out (<see cref="CheckoutFlow"/>),
 /// and its menu has the checkout, rename and delete items (<see cref="RefMenus.Ref"/>). The Worktrees card's "…" adds a
 /// worktree or prunes the missing ones, and a worktree row's menu opens it in a tab, removes it (confirmed; Force Remove
-/// for one with changes), copies its path or reveals it (<see cref="WorktreeMenu"/>; GraphMenus.swift 1001-1054 at
+/// for one with changes), copies its name or path or reveals it (<see cref="WorktreeMenu"/>; GraphMenus.swift 1001-1054 at
 /// 888c259). Not ported yet: a worktree row's double-click open, the other operation items of the menus,
 /// remotes with no fetched branch, owner avatars, the "Show Sections" button to Settings.
 /// </para>
@@ -2519,13 +2519,14 @@ public sealed partial class SidebarView : UserControl
     /// A worktree row's menu (<paramref name="path"/> as the worktree list has it): Open in New Tab (off for this tab's
     /// own and a missing one), Remove &lt;name&gt;… (confirmed; off with the Mac's reason for the main worktree, this
     /// tab's own, a missing or a locked one), Force Remove &lt;name&gt;… for one with changes (confirmed), the card's
-    /// Prune Worktrees, Copy Path and Reveal in File Explorer (off for a missing folder). A path the list does not have
-    /// keeps only Copy Path enabled.
+    /// Prune Worktrees, Copy Worktree Name, Copy Path and Reveal in File Explorer (off for a missing folder). A path the
+    /// list does not have keeps only the copy items enabled.
     /// </summary>
     private static List<MenuFlyoutItemBase> WorktreeMenu(string path, IRepoMenuHost host, TabContextMenu.MenuActions actions)
     {
         WorktreeInfo? info = host.Worktrees.FirstOrDefault(each => string.Equals(each.Path, path, StringComparison.Ordinal));
-        string name = DisplayText.Sanitize(info?.Name ?? PathFlavor.Host.LastComponent(path));
+        string rawName = info?.Name ?? PathFlavor.Host.LastComponent(path);
+        string name = DisplayText.Sanitize(rawName);
         bool canOpen = info is { IsCurrent: false, Worktree.IsPrunable: false };
         string? reason = info is null ? null : RemoveUnavailableReason(info);
         bool missing = info?.Worktree.IsPrunable ?? false;
@@ -2543,6 +2544,7 @@ public sealed partial class SidebarView : UserControl
         // The card's menu without Add Worktree… (the Mac's dropFirst).
         items.AddRange(WorktreesMenu(host, actions).Skip(1));
         items.Add(new MenuFlyoutSeparator());
+        items.Add(actions.Item("Copy Worktree Name", () => host.Copy(rawName, "Worktree Name")));
         items.Add(actions.Item("Copy Path", () => host.Copy(path, "Path")));
         items.Add(actions.Item("Reveal in File Explorer", () => RevealWorktree(host, path), enabled: !missing,
             toolTip: missing ? "Its folder is missing." : null));

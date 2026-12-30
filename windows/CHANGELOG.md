@@ -4,6 +4,9 @@ All notable changes to Histq for Windows are listed here. Windows ships in the s
 
 ## [Unreleased]
 
+### Added
+- Copy Worktree Name in a worktree's right-click menu.
+
 ## [0.9.1] - 2026-12-29
 
 ### Changed
