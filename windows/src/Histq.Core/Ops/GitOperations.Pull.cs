@@ -403,6 +403,7 @@ public sealed partial class GitOperations
                 throw GitError.Other(1, "Cannot rebase onto multiple branches.");
             }
 
+            await RequirePlainStrategyAsync().ConfigureAwait(false);
             var fetched = candidates[0];
             await RequireRebaseOntoInsideAsync(fetched).ConfigureAwait(false);
             if (forkPoint is not null)

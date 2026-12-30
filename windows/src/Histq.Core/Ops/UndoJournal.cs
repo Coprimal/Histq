@@ -604,27 +604,6 @@ public sealed partial class UndoJournal
         Save(state, added);
     }
 
-    /// <summary>Forgets the pending operation and its resolved files (it was aborted). Never throws: an unreadable or
-    /// unwritable file only keeps them, and the next recorded entry or a later step drops them.</summary>
-    internal void ClearPending()
-    {
-        try
-        {
-            var state = Load();
-            if (state.Pending is null && state.Resolves is null)
-            {
-                return;
-            }
-
-            state.Pending = null;
-            state.Resolves = null;
-            Save(state);
-        }
-        catch (Exception error) when (IsExpected(error))
-        {
-        }
-    }
-
     /// <summary>The history, or an empty one when the file is unreadable (recording never fails on it).</summary>
     private State LoadOrEmpty()
     {

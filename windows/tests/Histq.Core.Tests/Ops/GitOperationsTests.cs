@@ -248,6 +248,9 @@ public sealed class GitOperationsTests
         Assert.Equal("../elsewhere.git", await fx.GitAsync("config", "remote.mirror.2.url"));
         await fx.Ops.RemoveRemoteAsync("mirror.2", Token);
         Assert.Equal(["origin"], await fx.LinesAsync("remote"));
+        await fx.GitAsync("branch", "--no-track", "follows", "main");
+        await fx.Ops.SetUpstreamAsync("follows", "origin/main", Token);
+        Assert.Equal("origin/main", await fx.GitAsync("rev-parse", "--abbrev-ref", "follows@{upstream}"));
 
         var configBefore = await fx.GitAsync("config", "--local", "--list");
         foreach (var name in new[] { "-x", "bad name", "a/b", "..", "x.lock" })
@@ -281,6 +284,19 @@ public sealed class GitOperationsTests
             Assert.Equal(
                 expected,
                 await Assert.ThrowsAsync<GitOperationError>(() => fx.Ops.SetRemoteUrlAsync(remote, url, Token)));
+        }
+
+        // Security: the error of a refused URL does not hold its password.
+        const string secret = "https://ada:hunter2@histq.invalid/a\n";
+        foreach (var write in new[]
+                 {
+                     () => fx.Ops.AddRemoteAsync("evil", secret, Token),
+                     () => fx.Ops.SetRemoteUrlAsync("origin", secret, Token),
+                 })
+        {
+            Assert.Equal(
+                new GitOperationError(GitOperationErrorKind.InvalidRemoteURL, "https://histq.invalid/a\n"),
+                await Assert.ThrowsAsync<GitOperationError>(write));
         }
 
         Assert.Equal(["origin"], await fx.LinesAsync("remote"));
@@ -591,6 +607,7 @@ public sealed class GitOperationsTests
             new GitRunner(fx.Copy.Runner.Executable, _ => started++), fx.Folder, fx.Ops.Env);
         await ops.ValidateBranchNameAsync("feature/caf\u00E9");
         await ops.ValidateTagNameAsync("v1.0");
+        await ops.ValidateRemoteNameAsync("mirror.2");
         foreach (var name in new[] { "", "-x", "a..b", "a b", "x.lock", "a\nb" })
         {
             Assert.Equal(
@@ -599,7 +616,13 @@ public sealed class GitOperationsTests
             Assert.Equal(
                 new GitOperationError(GitOperationErrorKind.InvalidTagName, name),
                 await Assert.ThrowsAsync<GitOperationError>(() => ops.ValidateTagNameAsync(name)));
+            Assert.Equal(
+                new GitOperationError(GitOperationErrorKind.InvalidRemoteName, name),
+                await Assert.ThrowsAsync<GitOperationError>(() => ops.ValidateRemoteNameAsync(name)));
         }
+
+        // Git takes this one, but Histq does not.
+        await Assert.ThrowsAsync<GitOperationError>(() => ops.ValidateRemoteNameAsync("a/b"));
 
         await Assert.ThrowsAsync<GitOperationError>(() => ops.ValidateBranchNameAsync("HEAD"));
         Assert.Equal(0, started);
@@ -1120,6 +1143,16 @@ public sealed class GitOperationsTests
         Assert.Contains("refusing to merge unrelated histories", unrelated.StderrTail, StringComparison.Ordinal);
         Assert.Equal(local, await fx.GitAsync("rev-parse", "HEAD"));
 
+        // Nothing has stopped, and git cannot skip a merge.
+        Assert.Equal(
+            new GitOperationError(GitOperationErrorKind.NoOperationInProgress),
+            await Assert.ThrowsAsync<GitOperationError>(() =>
+                fx.Ops.ContinueOperationAsync(RepoState.Operation.None, Token)));
+        Assert.Equal(
+            new GitOperationError(GitOperationErrorKind.Unsupported, "git merge --skip"),
+            await Assert.ThrowsAsync<GitOperationError>(() =>
+                fx.Ops.SkipOperationAsync(RepoState.Operation.Merge, Token)));
+
         Assert.True(await fx.Ops.IsAncestorAsync(@base, "ahead", Token));
         Assert.False(await fx.Ops.IsAncestorAsync("ahead", "main", Token));
         await Assert.ThrowsAsync<GitError>(() => fx.Ops.IsAncestorAsync("no-such-rev", "main", Token));
@@ -1289,6 +1322,9 @@ public sealed class GitOperationsTests
             new GitOperationError(GitOperationErrorKind.HeadMoved, "refs/heads/main"),
             await Assert.ThrowsAsync<GitOperationError>(() =>
                 fx.Ops.ResetAsync("HEAD~1", GitOperations.ResetMode.Hard, "refs/heads/main", Token)));
+        Assert.Equal(
+            new GitOperationError(GitOperationErrorKind.HeadMoved, "HEAD"),
+            await Assert.ThrowsAsync<GitOperationError>(() => fx.Ops.MergeAsync("main", null, "HEAD", Token)));
         Assert.Equal(head, (await fx.GitAsync("rev-parse", "HEAD")).Trim());
 
         await fx.Ops.ResetAsync("HEAD~1", GitOperations.ResetMode.Soft, "refs/heads/other", Token);
@@ -1577,6 +1613,40 @@ public sealed class GitOperationsTests
         Assert.Equal(stash, await fx.GitAsync("rev-parse", "refs/stash"));
         Assert.Equal("dirty\n", await File.ReadAllTextAsync(fx.PathOf("src/feature.swift"), Token));
         Assert.Equal(RepoState.Operation.None, (await fx.StateAsync()).Operation);
+    }
+
+    // `pull.twohead=subtree` would move what comes in into the folder that has the files now. A merge goes on without it,
+    // a rebase cannot, and is refused.
+    [Theory]
+    [InlineData(GitOperations.PullMode.FastForward)]
+    [InlineData(GitOperations.PullMode.Rebase)]
+    public async Task PullFollowsNoOtherStrategyOfTheConfig(GitOperations.PullMode mode)
+    {
+        using var fx = await Repo.CreateAsync();
+        await fx.CleanAsync();
+        await BranchAddingAsync(fx, "incoming", "incoming.txt");
+        await fx.GitAsync("push", "-q", "origin", "incoming:main");
+        var files = await fx.LinesAsync("ls-tree", "--name-only", "HEAD");
+        Directory.CreateDirectory(fx.PathOf("moved"));
+        await fx.GitAsync(["mv", .. files, "moved"]);
+        await fx.GitAsync("commit", "-q", "-m", "Move all files");
+        await fx.GitAsync("config", "pull.twohead", "subtree");
+        var head = await fx.GitAsync("rev-parse", "HEAD");
+
+        if (mode == GitOperations.PullMode.Rebase)
+        {
+            Assert.Equal(
+                new GitOperationError(
+                    GitOperationErrorKind.Unsupported, "a merge strategy other than ort, recursive or resolve"),
+                await Assert.ThrowsAsync<GitOperationError>(() => fx.Ops.PullAsync(mode, ct: Token)));
+            Assert.Equal(head, await fx.GitAsync("rev-parse", "HEAD"));
+            return;
+        }
+
+        await fx.Ops.PullAsync(mode, ct: Token);
+        Assert.Equal(head, await fx.GitAsync("rev-parse", "HEAD^1"));
+        Assert.True(File.Exists(fx.PathOf("incoming.txt")));
+        Assert.False(File.Exists(fx.PathOf("moved/incoming.txt")));
     }
 
     // A pull (merge or rebase) of an upstream that adds j/x: the fetch runs, then the merge or rebase is refused.

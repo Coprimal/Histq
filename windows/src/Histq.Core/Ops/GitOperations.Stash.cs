@@ -8,14 +8,11 @@
 // holds and the paths the index changed since its base (renames), Apply This File the path and the files below it that
 // it writes or removes.
 //
-// The auto-stash of a Stash & Rebase (GitOperations.History.cs) is saved and put back here too, inside the rebase's lane:
-// it is not journaled as a stash entry (the rebase's entry covers the operation), and a stash that did not come back
-// cleanly is never dropped (GitError.AutostashKept names it). That of a checkout is the core's.
+// The auto-stash of a checkout or a Stash & Rebase is the core's.
 //
 // Ported from GitOperations.swift at 52c12c9 (stashPush 1398-1406, StashApplyOutcome 1408-1414, stashPop and stashApply
 // 1416-1426, stashDrop 1428-1440, stashRestoreFile 1442-1448, stashRef 1471-1478; stashList 1480-1486 is
-// UndoJournal.StashListAsync, stashTop 1488-1492 is StashTopAsync; saveAutostash, restoreAutostash and appliesCleanly
-// 1495-1545). StashWorktreeReader.swift 1-143 needed no port
+// UndoJournal.StashListAsync, stashTop 1488-1492 is StashTopAsync). StashWorktreeReader.swift 1-143 needed no port
 // here: StashWorktreeReader.cs already reads the stashes, and the session reads a stash's untracked files from `^3`.
 using System.Globalization;
 
@@ -117,8 +114,7 @@ public sealed partial class GitOperations
         }, ct);
     }
 
-    // Inside the lane (only ExecAsync, never another public operation): the auto-stash and the Stash & Rebase trial
-    // (phase 11) use these too.
+    // Inside the lane (only ExecAsync, never another public operation).
 
     /// <summary><c>stash@{n}</c> of the stash whose commit is <paramref name="hash"/>, from <c>stash list</c> (git takes
     /// no bare hash as a stash reference); <see cref="GitOperationErrorKind.StashNotFound"/> when it is not listed.
@@ -174,103 +170,6 @@ public sealed partial class GitOperations
             ["diff", "--cached", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-relative", $"{hash}^1", "--"])
             .ConfigureAwait(false);
     }
-
-    /// <summary>
-    /// The auto-stash save, for <see cref="JournaledAsync"/>'s <c>before</c>: <c>stash push -u</c> (<c>-u</c> only with
-    /// <paramref name="includeUntracked"/>; Stash &amp; Rebase leaves the untracked files where they are). Returns the new
-    /// stash's hash; null when there was nothing to save (an empty push leaves <c>refs/stash</c> as it was, so nothing is
-    /// put back later). Its caller's guard checked the files it stashes first (<see cref="RequireStashPushInsideAsync"/>
-    /// with <c>-u</c>, the changed files without). A push that fails after
-    /// saving a stash throws <see cref="GitErrorKind.AutostashKept"/> naming it. Inside the lane.
-    /// </summary>
-    internal async Task<string?> SaveAutostashAsync(bool includeUntracked = true)
-    {
-        var top = await StashTopAsync().ConfigureAwait(false);
-        try
-        {
-            await ExecAsync(includeUntracked ? ["stash", "push", "-u"] : ["stash", "push"]).ConfigureAwait(false);
-        }
-        catch (GitError)
-        {
-            // A push that saved the stash and then failed (a locked HEAD after the files were reset) may have left the
-            // changes only in the stash: name it.
-            if (await StashTopAsync().ConfigureAwait(false) is { } kept && kept != top)
-            {
-                throw GitError.AutostashKept(kept);
-            }
-
-            throw;
-        }
-
-        var saved = await StashTopAsync().ConfigureAwait(false);
-        return saved == top ? null : saved;
-    }
-
-    /// <summary>
-    /// The auto-stash restore, for <see cref="JournaledAsync"/>'s <c>after</c>, of the stash <paramref name="hash"/>
-    /// (null: nothing was saved). When the operation failed (<paramref name="failure"/>), <c>stash pop --index</c> (the
-    /// tree is as the push left it). Else <c>stash apply --index</c>, and only when git refused before changing anything
-    /// (status as before, e.g. "Conflicts in index") one plain <c>stash apply</c>. Only a clean <c>--index</c> apply
-    /// (exit 0, nothing unmerged) drops the stash; every other way out keeps it and throws
-    /// <see cref="GitErrorKind.AutostashKept"/> naming it (a plain apply ignores the stashed index, so staged-only content
-    /// would exist only in the stash). Inside the lane.
-    /// </summary>
-    internal async Task RestoreAutostashAsync(string? hash, Exception? failure)
-    {
-        if (hash is null)
-        {
-            return;
-        }
-
-        // Every way out but a clean restore names the stash: the changes may be nowhere else.
-        string reference;
-        try
-        {
-            reference = await StashRefAsync(hash).ConfigureAwait(false);
-        }
-        catch (Exception error) when (error is GitError or GitOperationError)
-        {
-            throw GitError.AutostashKept(hash);
-        }
-
-        if (failure is not null)
-        {
-            if (!await AppliesCleanlyAsync([.. NoDirectoryRenames, "stash", "pop", "--index", "--end-of-options", reference])
-                    .ConfigureAwait(false))
-            {
-                throw GitError.AutostashKept(hash);
-            }
-
-            return;
-        }
-
-        string[] status = ["status", "--porcelain=v1", "-z", "--untracked-files=all"];
-        var before = await TextOrNullAsync(status).ConfigureAwait(false);
-        if (await AppliesCleanlyAsync([.. NoDirectoryRenames, "stash", "apply", "--index", "--end-of-options", reference])
-                .ConfigureAwait(false))
-        {
-            if (await TextOrNullAsync(["stash", "drop", "--end-of-options", reference]).ConfigureAwait(false) is null)
-            {
-                throw GitError.AutostashKept(hash);
-            }
-
-            return;
-        }
-
-        if (before is not null && await TextOrNullAsync(status).ConfigureAwait(false) == before)
-        {
-            await TextOrNullAsync([.. NoDirectoryRenames, "stash", "apply", "--end-of-options", reference])
-                .ConfigureAwait(false);
-        }
-
-        throw GitError.AutostashKept(hash);
-    }
-
-    /// <summary>Runs a <c>stash apply</c> or <c>pop</c>: true only when it exited 0 and a successful read finds no
-    /// unmerged entry anywhere in the worktree (a failed read counts as unclean, so the stash is kept).</summary>
-    private async Task<bool> AppliesCleanlyAsync(IReadOnlyList<string> args) =>
-        await TextOrNullAsync(args).ConfigureAwait(false) is not null
-        && await TextOrNullAsync(["ls-files", "--unmerged", "--", ":/"]).ConfigureAwait(false) is { Length: 0 };
 
     /// <summary>The output of one command, or null when git failed.</summary>
     private async Task<string?> TextOrNullAsync(IReadOnlyList<string> args)

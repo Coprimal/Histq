@@ -265,9 +265,12 @@ public sealed class GitRunner
 
     private string? _realRoot;
 
-    /// <summary>What <see cref="Changed"/> told since the last command; null when anything may have changed. Under
+    /// <summary>What <see cref="Changed"/> told and the guard does not know yet; null when anything may have changed. Under
     /// <see cref="_guardLock"/>.</summary>
     private HashSet<string>? _changed = new(StringComparer.Ordinal);
+
+    /// <summary>Whether <see cref="TellChangesSoonAsync"/> will tell it. Under <see cref="_guardLock"/>.</summary>
+    private bool _tellsSoon;
 
     /// <summary>For the git that <see cref="GitExecutable"/> found, whose version makes the guard's checks quicker. For
     /// another git make another runner.</summary>
@@ -472,11 +475,18 @@ public sealed class GitRunner
     }
 
     /// <summary>The watcher saw a change at <paramref name="path"/>, relative to the watched worktree with <c>/</c>; null
-    /// when anything may have changed. The guard is told right before the next command.</summary>
+    /// when anything may have changed. The guard is told soon, and at the latest right before the next command.</summary>
     internal void Changed(string? path)
     {
         lock (_guardLock)
         {
+            // One request can run many gits, and each must be checked with what changed since the one before.
+            if (!_tellsSoon)
+            {
+                _tellsSoon = true;
+                _ = TellChangesSoonAsync();
+            }
+
             // JSON cannot hold half a character.
             if (path is null || !RepoPath.IsText(path) || _changed?.Count >= RepoWatcher.MaxPaths)
             {
@@ -487,19 +497,37 @@ public sealed class GitRunner
         }
     }
 
+    /// <summary>Collects for a moment, since changes come in bursts, and never holds up the watcher.</summary>
+    private async Task TellChangesSoonAsync()
+    {
+        await Task.Delay(20).ConfigureAwait(false);
+        lock (_guardLock)
+        {
+            _tellsSoon = false;
+            TellChanges();
+        }
+    }
+
+    /// <summary>Under <see cref="_guardLock"/>.</summary>
+    private void TellChanges()
+    {
+        if (_changed is { Count: 0 })
+        {
+            return;
+        }
+
+        Tell(_guard, "guard.changed", "paths", _changed);
+        Tell(_realGuard, "guard.changed", "paths", _changed);
+        _changed = new(StringComparer.Ordinal);
+    }
+
     /// <summary>The number of the guard for a command in <paramref name="cwd"/>, once the guard knows what changed. This
     /// runner keeps it.</summary>
     private ulong Guard(string cwd)
     {
         lock (_guardLock)
         {
-            if (_changed is not { Count: 0 })
-            {
-                Tell(_guard, "guard.changed", "paths", _changed);
-                Tell(_realGuard, "guard.changed", "paths", _changed);
-                _changed = new(StringComparer.Ordinal);
-            }
-
+            TellChanges();
             var isReal = _realRoot is { } root
                 && PathFlavor.Host.Relative(root, cwd)?.Split('/')[0] is { } way && way != "..";
             return (isReal ? _realGuard! : _guard ??= NewGuard()).Id;

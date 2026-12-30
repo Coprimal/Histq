@@ -9,8 +9,8 @@
 // pathspec magic), revisions after `--end-of-options`, messages through stdin or `--message=`, new
 // branch/tag/remote names are checked (no leading `-`, `git check-ref-format`; remote names
 // `[A-Za-z0-9._-]+`), push refspecs are full refs (`refs/heads/x`, so a name can never mean `+force`), and
-// a stash is named by its commit hash (its `stash@{n}` is looked up inside the lane). Merge, pull and revert pass `--no-edit`; continue/abort/skip run
-// with `-c core.editor=true`, so git never waits for an editor.
+// a stash is named by its commit hash (its `stash@{n}` is looked up inside the lane). Git never waits for
+// an editor: a pull passes `--no-edit`.
 //
 // Token: with a `credential`, each network operation asks `GitInvocation.networkToken` first (inside its lane, for
 // the remotes it contacts) and gets the tokens of the hosts it reaches only when the gate lets it; see `networkExec`.
@@ -19,7 +19,6 @@
 // cherry-pick, revert, am, local branch create/delete/rename, discard) are snapshotted before and after inside their
 // own lane, so no other write can slip in between; `undo()` and `redo()` move between those snapshots.
 import Foundation
-import Synchronization
 
 public enum GitOperationError: Error, Equatable, Sendable {
     case invalidBranchName(String)
@@ -374,7 +373,8 @@ public struct GitOperations: Sendable {
     // MARK: - Checkout
 
     /// Switches to the local branch `name`. `autostash`: the local changes are stashed first and put back on the
-    /// branch; throws `GitError.autostashKept` when they stay in the stash, also after a cancel.
+    /// branch; throws `GitError.autostashKept` when they stay in the stash, also after a cancel. Refused
+    /// (`GitOperationError.unsupported`) while a merge, a rebase or the like has stopped.
     public func checkout(branch name: String, autostash: Bool = false) async throws {
         try await checkout(["branch": name], autostash: autostash)
     }
@@ -1150,29 +1150,25 @@ public struct GitOperations: Sendable {
 
     /// Sets the upstream of `branch` to `upstream` (e.g. `origin/main`).
     public func setUpstream(of branch: String, to upstream: String) async throws {
-        try await write(["branch", "--set-upstream-to=\(upstream)", "--end-of-options", branch])
+        try await change("ops.set_upstream", ["branch": branch, "upstream": upstream])
     }
 
     // MARK: - Remotes
 
     public func addRemote(_ name: String, url: String) async throws {
-        try await validateRemoteName(name)
-        try Self.validateRemoteURL(url)
-        try await write(["remote", "add", "--end-of-options", name, url])
+        try await change("remote.add", ["name": name, "url": url])
     }
 
     public func removeRemote(_ name: String) async throws {
-        try await write(["remote", "remove", "--end-of-options", name])
+        try await change("remote.remove", ["name": name])
     }
 
     public func renameRemote(_ name: String, to newName: String) async throws {
-        try await validateRemoteName(newName)
-        try await write(["remote", "rename", "--end-of-options", name, newName])
+        try await change("remote.rename", ["name": name, "new_name": newName])
     }
 
     public func setRemoteURL(_ name: String, url: String) async throws {
-        try Self.validateRemoteURL(url)
-        try await write(["remote", "set-url", "--end-of-options", name, url])
+        try await change("remote.set_url", ["name": name, "url": url])
     }
 
     // MARK: - Worktrees
@@ -1378,120 +1374,61 @@ public struct GitOperations: Sendable {
     /// `GitError.conflict` and leaves the merge in progress (see `RepoState`); `.fastForwardOnly` throws
     /// `GitError.nonFastForward` when the branches diverged.
     public func merge(_ revision: String, mode: MergeMode? = nil) async throws {
-        let flags: [String] = switch mode {
-        case nil: []
-        case .fastForward: ["--ff"]
-        case .fastForwardOnly: ["--ff-only"]
-        case .noFastForward: ["--no-ff"]
+        let mode: String? = switch mode {
+        case nil: nil
+        case .fastForward: "fast_forward"
+        case .fastForwardOnly: "fast_forward_only"
+        case .noFastForward: "no_fast_forward"
         }
-        try await journaled(.merge, "Merge \(Self.shortRevision(revision))", mode: .carry) { ops in
-            // An empty `merge.suppressDest` keeps "into <branch>" in the message for every branch (git drops it for main).
-            try await ops.exec(["-c", "merge.suppressDest=", "merge", "--no-edit"] + flags + ["--end-of-options", revision])
-        }
+        let fields: [String: String?] = ["revision": revision, "mode": mode, "expected_head": nil]
+        try await change("ops.merge", fields)
     }
 
-    /// Whether `ancestor` is an ancestor of (or the same commit as) `descendant` (`merge-base --is-ancestor`). Throws
-    /// when git fails otherwise (an unknown revision).
+    /// Whether `ancestor` is an ancestor of (or the same commit as) `descendant`. Throws git's error for an unknown
+    /// revision. A read: it does not wait for the lane.
     public func isAncestor(_ ancestor: String, of descendant: String) async throws -> Bool {
-        let result = try await runner.run(
-            ["merge-base", "--is-ancestor", "--end-of-options", ancestor, descendant], cwd: cwd, env: env,
-            allowedExitCodes: [0, 1])
-        return result.exitCode == 0
+        struct Reply: Decodable { let is_ancestor: Bool }
+        return try await runOp("ops.is_ancestor", ["ancestor": ancestor, "descendant": descendant])
+            .decode(Reply.self).is_ancestor
     }
 
     /// Rebases the current branch onto `upstream`. `autostash`: the tracked local changes are stashed first (untracked
     /// files stay where they are) and put back on the rebased branch, and nothing changes when anything conflicts: a
-    /// commit that does not replay cleanly (the rebase is aborted) or changes that do not apply cleanly to the rebased
-    /// branch (a trial apply, then a hard reset to where the branch was). Both throw
-    /// `GitOperationError.rebaseWouldConflict` once the branch and the changes are back as they were.
+    /// commit that does not replay cleanly or changes that do not apply cleanly to the rebased branch. Both throw
+    /// `GitOperationError.rebaseWouldConflict` once the branch and the changes are back as they were. Refused
+    /// (`GitOperationError.unsupported`) with `autostash` while another operation has stopped. Throws
+    /// `GitError.autostashKept` when the changes stay in the stash, also after a cancel.
     public func rebase(onto upstream: String, autostash: Bool = false) async throws {
-        let saved = StashHash()
-        let save: @Sendable (GitOperations) async throws -> String? = { ops in
-            let hash = try await ops.saveAutostash()
-            saved.value.withLock { $0 = hash }
-            return hash
+        struct Fields: Encodable {
+            let onto: String
+            let autostash: Bool
         }
-        try await journaled(
-            .rebase, "Rebase onto \(Self.shortRevision(upstream))", mode: .carry, before: autostash ? save : nil,
-            after: autostash ? Self.restoreAutostash : nil
-        ) { ops in
-            if let hash = saved.value.withLock({ $0 }) {
-                try await ops.rebaseOrRollBack(onto: upstream, stash: hash)
-            } else {
-                try await ops.exec(["rebase", "--end-of-options", upstream])
-            }
-        }
-    }
-
-    /// `rebase(onto:autostash:)`'s body with the changes in the stash `hash`: the tree is clean, so a failure leaves
-    /// it as the stash push did and `restoreAutostash` pops the stash back. A clean trial apply is reset away too:
-    /// the real one runs in `after`, once the journal has recorded the rebase.
-    private func rebaseOrRollBack(onto upstream: String, stash hash: String) async throws {
-        let original = try await exec(["rev-parse", "--verify", "HEAD"]).text.trimmingCharacters(in: .newlines)
-        do {
-            try await exec(["rebase", "--end-of-options", upstream])
-        } catch {
-            guard (try? await RepoState.readOperation(runner: runner, cwd: cwd, env: env)) == .rebase else { throw error }
-            let paths = await unmergedPaths()
-            try await exec(["rebase", "--abort"])
-            throw GitOperationError.rebaseWouldConflict(paths: paths, localChanges: false)
-        }
-        let ref = try await stashRef(hash)
-        let clean = await appliesCleanly(["stash", "apply", "--index", "--end-of-options", ref])
-        let paths = clean ? [] : await unmergedPaths()
-        try await exec(["reset", "-q", "--hard"] + (clean ? [] : ["--end-of-options", original, "--"]))
-        if !clean { throw GitOperationError.rebaseWouldConflict(paths: paths, localChanges: true) }
-    }
-
-    /// The stash `rebase(onto:autostash:)`'s `before` pushed, for its body.
-    private final class StashHash: Sendable {
-        let value = Mutex<String?>(nil)
-    }
-
-    /// The unmerged paths, relative to the top level.
-    private func unmergedPaths() async -> [String] {
-        let text = (try? await exec(["diff", "--name-only", "--diff-filter=U", "-z"]))?.text ?? ""
-        return text.split(separator: "\0").map(String.init)
+        try await change("ops.rebase", Fields(onto: upstream, autostash: autostash))
     }
 
     /// Fast-forwards the local `branch` to `source`, a full ref (`refs/heads/x`, `refs/remotes/origin/x`). Refused
     /// (`GitError.nonFastForward`) unless `branch` is an ancestor of `source`. The checked-out branch moves with
-    /// `merge --ff-only` (its index and files follow); another branch with a local `fetch . <source>:refs/heads/<branch>`,
-    /// which also refuses a branch checked out in another worktree.
+    /// its index and files; one that is checked out in another worktree is refused too.
     public func fastForward(_ branch: String, to source: String) async throws {
-        try await validateBranchName(branch)
-        guard source.hasPrefix("refs/"), await checkRefFormat(source) else {
-            throw GitOperationError.invalidBranchName(source)
-        }
-        try await lane { ops in
-            let head = try await ops.exec(["symbolic-ref", "-q", "HEAD"], allowedExitCodes: [0, 1])
-            if head.text.trimmingCharacters(in: .whitespacesAndNewlines) == "refs/heads/\(branch)" {
-                try await ops.exec(["merge", "--ff-only", "--end-of-options", source])
-            } else {
-                // Nothing for a submodule comes from here.
-                try await ops.exec(
-                    ["fetch", "--no-write-fetch-head", "--no-recurse-submodules", "--end-of-options", ".",
-                     "\(source):refs/heads/\(branch)"])
-            }
-        }
+        try await change("ops.fast_forward", ["branch": branch, "source": source])
     }
 
     /// Cherry-picks `commits` in order; `mainline` (1 or 2) picks a merge relative to that parent.
     public func cherryPick(_ commits: [String], mainline: Int? = nil) async throws {
-        guard !commits.isEmpty else { throw GitOperationError.unsupported("cherry-pick without commits") }
-        let flags = try Self.mainlineFlags(mainline)
-        let title = commits.count == 1 ? "Cherry-pick \(Self.shortRevision(commits[0]))" : "Cherry-pick \(commits.count) commits"
-        try await journaled(.cherryPick, title, mode: .carry) { ops in
-            try await ops.exec(["cherry-pick"] + flags + ["--end-of-options"] + commits)
+        struct Fields: Encodable {
+            let commits: [String]
+            let mainline: GitInvocation.OrNull<Int>
         }
+        try await change("ops.cherry_pick", Fields(commits: commits, mainline: .init(value: mainline)))
     }
 
     /// Reverts `commit`; a merge needs `mainline` (1 = keep the first parent's side, 2 = the second's).
     public func revert(_ commit: String, mainline: Int? = nil) async throws {
-        let flags = try Self.mainlineFlags(mainline)
-        try await journaled(.revert, "Revert \(Self.shortRevision(commit))", mode: .carry) { ops in
-            try await ops.exec(["revert", "--no-edit"] + flags + ["--end-of-options", commit])
+        struct Fields: Encodable {
+            let commit: String
+            let mainline: GitInvocation.OrNull<Int>
         }
+        try await change("ops.revert", Fields(commit: commit, mainline: .init(value: mainline)))
     }
 
     // MARK: - Patches
@@ -1548,7 +1485,7 @@ public struct GitOperations: Sendable {
                    (try? await RepoState.conflictedPaths(runner: ops.runner, cwd: ops.cwd, env: ops.env))?.isEmpty
                     == true
                 {
-                    _ = try? await ops.exec(Self.sequencerArguments(.am, "--abort"))
+                    _ = try? await ops.exec(["-c", "core.editor=true", "am", "--abort"])
                 }
                 throw error
             }
@@ -1557,19 +1494,8 @@ public struct GitOperations: Sendable {
 
     /// Moves the current branch to `revision`: soft keeps index and files, mixed keeps files, hard resets both.
     public func reset(to revision: String, mode: ResetMode) async throws {
-        // A hard reset throws the working tree's changes away: the journal keeps them like a discard.
-        let content: UndoJournal.ContentScope? =
-            mode == .hard ? .init(paths: ["."], untrackedPaths: nil, wholeWorktree: true) : nil
-        try await journaled(
-            .reset, "Reset to \(Self.shortRevision(revision))", mode: mode == .hard ? .discard : .index, content: content
-        ) { ops in
-            try await ops.exec(["reset", "-q", "--\(mode.rawValue)", "--end-of-options", revision, "--"])
-        }
-    }
-
-    /// "Uncommit": soft reset to `HEAD~1` (the commit's changes stay staged).
-    public func uncommit() async throws {
-        try await reset(to: "HEAD~1", mode: .soft)
+        let fields: [String: String?] = ["revision": revision, "mode": mode.rawValue, "expected_head": nil]
+        try await change("ops.reset", fields)
     }
 
     // MARK: - Conflicts
@@ -1610,28 +1536,23 @@ public struct GitOperations: Sendable {
 
     /// A continue that completes the operation makes it undoable as a whole (back to before it started).
     public func continueOperation(_ operation: RepoState.Operation) async throws {
-        let args = try Self.sequencerArguments(operation, "--continue")
-        try await journaled(Self.journalKind(operation), "Continue", mode: .carry, completesOperation: true) { ops in
-            try await ops.exec(args)
-        }
+        try await sequencer(operation, step: "continue")
     }
 
     /// `merge --abort` / `rebase --abort` also put back an auto-stash the stopped pull holds.
     public func abortOperation(_ operation: RepoState.Operation) async throws {
-        let args = try Self.sequencerArguments(operation, "--abort")
-        try await lane { ops in
-            try await ops.exec(args)
-            ops.journal?.clearPending()
-        }
+        try await sequencer(operation, step: "abort")
     }
 
-    /// Skips the current commit of a rebase, cherry-pick or revert (`git merge` has no `--skip`).
+    /// Skips the current commit of a rebase, cherry-pick or revert, or the patch of an am (`git merge` has no `--skip`).
     public func skipOperation(_ operation: RepoState.Operation) async throws {
-        if operation == .merge { throw GitOperationError.unsupported("git merge has no --skip") }
-        let args = try Self.sequencerArguments(operation, "--skip")
-        try await journaled(Self.journalKind(operation), "Skip", mode: .carry, completesOperation: true) { ops in
-            try await ops.exec(args)
-        }
+        try await sequencer(operation, step: "skip")
+    }
+
+    private func sequencer(_ operation: RepoState.Operation, step: String) async throws {
+        let stopped = operation == .none ? nil : operation.rawValue
+        let fields: [String: String?] = ["operation": stopped, "step": step]
+        try await change("ops.sequencer", fields)
     }
 
     // MARK: - Stashes
@@ -1733,55 +1654,6 @@ public struct GitOperations: Sendable {
     func stashTop() async throws -> String? {
         let result = try await exec(["rev-parse", "-q", "--verify", "refs/stash"], allowedExitCodes: [0, 1])
         return result.exitCode == 0 ? result.text.trimmingCharacters(in: .newlines) : nil
-    }
-
-    /// `journaled`'s `after:` for an auto-stash.
-    private static let restoreAutostash: @Sendable (GitOperations, String?, (any Error)?) async throws -> Void = {
-        try await $0.restoreAutostash($1, failure: $2)
-    }
-
-    /// `journaled`'s `before:` for an auto-stash: `stash push` (untracked files stay). Returns the new stash's hash;
-    /// nil when there was nothing to save (an empty push leaves `refs/stash` as it was, so nothing is put back later).
-    private func saveAutostash() async throws -> String? {
-        let top = try await stashTop()
-        try await exec(["stash", "push"])
-        let saved = try await stashTop()
-        return saved == top ? nil : saved
-    }
-
-    /// `journaled`'s `after:` for the auto-stash `hash`. When the body failed, `stash pop --index` (the tree is as the
-    /// push left it). Else `stash apply --index`, and only when git refused before changing anything (status as
-    /// before, e.g. "Conflicts in index") one plain `stash apply`. Only a clean `--index` apply (exit 0, nothing
-    /// unmerged) drops the stash; anything else keeps it and throws `GitError.autostashKept` (a plain apply ignores
-    /// the stashed index, so staged-only content would exist only in the stash).
-    private func restoreAutostash(_ hash: String?, failure: (any Error)?) async throws {
-        guard let hash else { return }
-        // Every way out but a clean restore names the stash: the changes may be nowhere else.
-        guard let ref = try? await stashRef(hash) else { throw GitError.autostashKept(hash) }
-        if failure != nil {
-            guard await appliesCleanly(["stash", "pop", "--index", "--end-of-options", ref]) else {
-                throw GitError.autostashKept(hash)
-            }
-            return
-        }
-        let status = ["status", "--porcelain=v1", "-z", "--untracked-files=all"]
-        let before = try? await exec(status).stdout
-        if await appliesCleanly(["stash", "apply", "--index", "--end-of-options", ref]) {
-            guard (try? await exec(["stash", "drop", "--end-of-options", ref])) != nil else {
-                throw GitError.autostashKept(hash)
-            }
-            return
-        }
-        if let before, (try? await exec(status))?.stdout == before {
-            _ = try? await exec(["stash", "apply", "--end-of-options", ref])
-        }
-        throw GitError.autostashKept(hash)
-    }
-
-    /// Runs a `stash apply` or `pop`: true when it exited 0 and left no unmerged entry.
-    private func appliesCleanly(_ args: [String]) async -> Bool {
-        guard (try? await exec(args)) != nil else { return false }
-        return (try? await exec(["ls-files", "--unmerged"]))?.stdout.isEmpty == true
     }
 
     private static let autostashFiles = ["MERGE_AUTOSTASH", "rebase-merge/autostash", "rebase-apply/autostash"]
@@ -1985,34 +1857,14 @@ public struct GitOperations: Sendable {
         return gpgSign == "true" ? ["--gpg-sign"] : []
     }
 
-    private static func mainlineFlags(_ mainline: Int?) throws -> [String] {
-        guard let mainline else { return [] }
-        guard mainline >= 1 else { throw GitOperationError.invalidMainline(mainline) }
-        return ["-m", String(mainline)]
-    }
-
-    static func sequencerArguments(_ operation: RepoState.Operation, _ step: String) throws -> [String] {
-        let verb: String = switch operation {
-        case .none: throw GitOperationError.noOperationInProgress
-        case .merge: "merge"
-        case .rebase: "rebase"
-        case .cherryPick: "cherry-pick"
-        case .revert: "revert"
-        case .am: "am"
-        }
-        return ["-c", "core.editor=true", verb, step]
-    }
-
     /// Runs an undoable operation in the lane between the journal's before- and after-snapshots (when there is a
     /// journal). `refs` are the branches or tags it creates, deletes or renames (the journal adds HEAD's branch itself).
-    /// `completesOperation`: a commit, continue or skip, which may complete a merge, rebase, cherry-pick or revert
-    /// that stopped earlier (it then becomes undoable as a whole). A stopped pull's auto-stash that git keeps in
-    /// `refs/stash` during the operation throws `GitError.autostashKept`. `before` runs in the lane before the
-    /// before-snapshot and returns a value for `after`, which runs once the entry is recorded (with the body's error
-    /// when it threw, which is then rethrown); both also run without a journal.
+    /// A stopped pull's auto-stash that git keeps in `refs/stash` during the operation throws `GitError.autostashKept`.
+    /// `before` runs in the lane before the before-snapshot and returns a value for `after`, which runs once the entry
+    /// is recorded (with the body's error when it threw, which is then rethrown); both also run without a journal.
     func journaled(
         _ kind: UndoJournal.Kind, _ title: String, mode: UndoJournal.Mode, refs: [String] = [],
-        content: UndoJournal.ContentScope? = nil, completesOperation: Bool = false,
+        content: UndoJournal.ContentScope? = nil,
         before: (@Sendable (GitOperations) async throws -> String?)? = nil,
         after: (@Sendable (GitOperations, String?, (any Error)?) async throws -> Void)? = nil,
         _ body: @escaping @Sendable (GitOperations) async throws -> Void
@@ -2034,7 +1886,7 @@ public struct GitOperations: Sendable {
             let top = held ? try await ops.stashTop() : nil
             let saved = try await before?(ops) ?? nil
             let start = await ops.journal?.begin(
-                ops, refs: refs, content: content, completesOperation: completesOperation, noOperation: noOperation)
+                ops, refs: refs, content: content, completesOperation: false, noOperation: noOperation)
             do {
                 try await body(ops)
             } catch {
@@ -2050,16 +1902,6 @@ public struct GitOperations: Sendable {
             }
             try await after?(ops, saved, nil)
             if held, let now = try await ops.stashTop(), now != top { throw GitError.autostashKept(now) }
-        }
-    }
-
-    private static func journalKind(_ operation: RepoState.Operation) -> UndoJournal.Kind {
-        switch operation {
-        case .none, .merge: .merge
-        case .rebase: .rebase
-        case .cherryPick: .cherryPick
-        case .am: .am
-        case .revert: .revert
         }
     }
 

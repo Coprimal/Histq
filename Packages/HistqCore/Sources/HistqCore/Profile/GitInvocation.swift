@@ -445,7 +445,7 @@ public enum GitInvocation {
     }
 
     /// The core wants every key, also those whose value is null.
-    struct OrNull<Value: Encodable>: Encodable {
+    struct OrNull<Value: Encodable & Sendable>: Encodable, Sendable {
         let value: Value?
 
         func encode(to encoder: any Encoder) throws {

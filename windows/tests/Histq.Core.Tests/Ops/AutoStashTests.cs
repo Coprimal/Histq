@@ -406,6 +406,33 @@ public sealed class AutoStashTests
         Assert.Equal(older, await fx.StashesAsync());
     }
 
+    // A Stash & Rebase while an earlier rebase is stopped is refused, as while any other operation is: nothing is stashed
+    // then, because that could end it.
+    [Fact]
+    public async Task RebaseAutostashDuringAStoppedRebaseIsRefused()
+    {
+        using var fx = await Repo.CreateAsync();
+        await TopicBehindMainAsync(fx, ("topic.txt", "main\n"));
+        var stopped = await Assert.ThrowsAsync<GitError>(() => fx.Ops.RebaseAsync("main", ct: Token));
+        Assert.Equal(GitErrorKind.Conflict, stopped.Kind);
+        await fx.WriteAsync("topic.txt", "resolved\n");
+        await fx.GitAsync("add", "topic.txt");
+        var status = await fx.GitAsync("status", "--porcelain");
+        var older = await fx.StashesAsync();
+
+        Assert.Equal(
+            new GitOperationError(
+                GitOperationErrorKind.Unsupported,
+                "stashing your changes first while a rebase is in progress"),
+            await Assert.ThrowsAsync<GitOperationError>(() => fx.Ops.RebaseAsync("main", autostash: true, Token)));
+        Assert.Equal(status, await fx.GitAsync("status", "--porcelain"));
+        Assert.Equal(older, await fx.StashesAsync());
+
+        await fx.Ops.ContinueOperationAsync(RepoState.Operation.Rebase, Token);
+        Assert.Equal("refs/heads/topic", await fx.GitAsync("symbolic-ref", "HEAD"));
+        Assert.Equal("resolved", await fx.GitAsync("show", "HEAD:topic.txt"));
+    }
+
     // Security.
 
     // A Stash & Checkout is refused before `stash push -u` when an untracked junction lists a file outside the worktree

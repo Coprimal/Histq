@@ -16,15 +16,12 @@
 // `old/f` written to `new/f` when HEAD renamed it): every file of HEAD is listed too (an unborn HEAD has none; later
 // patches add only patch paths), so am is refused while any tracked file lies below a link, and directory rename
 // detection is off (NoDirectoryRenames, as every write that runs git's merge machinery). Neither command auto-stashes,
-// so NoAutostash is not needed. A stopped am's continue and skip (GitOperations.History.cs) apply the mails am split
-// into `rebase-apply/` on start, from `next` to `last`: they are listed the same way, with HEAD's and the index's files
-// (a continue commits the index), and an am whose `apply-opt` holds options (`-p`, `--directory`: begun outside Histq)
-// is refused, as those move the paths it writes. The fallback's merge replaces whatever is at a file's path, so for
-// HEAD's and the index's files a path that is itself a folder link, or a real folder holding one, is refused too
-// (GitOperations.RequireReplacesInsideAsync; a submodule's folder is never replaced, so a gitlink is not walked). Every
-// listing is decoded strictly (RepoPath.ListedPaths, RepoPath.ListedEntries, PatchFile.PathsAsync): Git for Windows
-// writes a path that is not UTF-8 under another name than a lossy decode gives, so such a path is refused
-// (UnreadablePath, git-quoted).
+// so NoAutostash is not needed. The continue and skip of a stopped am are the core's, which checks the same. The
+// fallback's merge replaces whatever is at a file's path, so for HEAD's files a path that is itself a folder link, or a
+// real folder holding one, is refused too (GitOperations.RequireReplacesInsideAsync; a submodule's folder is never
+// replaced, so a gitlink is not walked). Every listing is decoded strictly (RepoPath.ListedPaths,
+// RepoPath.ListedEntries, PatchFile.PathsAsync): Git for Windows writes a path that is not UTF-8 under another name than
+// a lossy decode gives, so such a path is refused (UnreadablePath, git-quoted).
 //
 // Ported from GitOperations.swift at 888c259 (PatchApplyOutcome, applyPatchToWorkingTree, applyMailbox 1376-1434).
 // Deviations: Validate inside both operations, `--patch-format=mbox`, the link guards above.
@@ -115,7 +112,8 @@ public sealed partial class GitOperations
                     {
                         try
                         {
-                            await ops.ExecAsync(SequencerArguments(RepoState.Operation.Am, "--abort")).ConfigureAwait(false);
+                            await ops.ExecAsync([.. NoDirectoryRenames, "-c", "core.editor=true", "am", "--abort"])
+                                .ConfigureAwait(false);
                         }
                         catch (GitError)
                         {
@@ -147,75 +145,6 @@ public sealed partial class GitOperations
             await top.ExecAsync(["mailsplit", "-o" + split, "-b", "--"], mailbox).ConfigureAwait(false);
             return Directory.GetFiles(split).Order(StringComparer.Ordinal).ToList();
         });
-
-    /// <summary>
-    /// What <c>am --continue</c> or <c>am --skip</c> can write after its stop, refused as
-    /// <see cref="RequireMailboxInsideAsync"/> refuses: the paths of every mail the am session has left
-    /// (<c>rebase-apply/NNNN</c> from <c>next</c> to <c>last</c>, the stopped one too; am split them on start), then
-    /// every file of HEAD and of the index. Refused with <see cref="GitOperationErrorKind.Unsupported"/> when the
-    /// session cannot be read (<c>next</c>, <c>last</c>, <c>apply-opt</c> or a mail missing, a counter that is not one)
-    /// or holds apply options: an am begun elsewhere with <c>-p</c>, <c>--directory</c>, <c>--include</c> or
-    /// <c>--exclude</c> replays them on resume and writes at paths no listing here reads. Refused with
-    /// <see cref="GitOperationErrorKind.NoOperationInProgress"/> when there is no am session.
-    /// </summary>
-    private async Task RequireAmRestInsideAsync()
-    {
-        var folder = (await GitPathsAsync(["rebase-apply"]).ConfigureAwait(false))[0];
-        if (!Directory.Exists(folder))
-        {
-            throw new GitOperationError(GitOperationErrorKind.NoOperationInProgress);
-        }
-
-        string options;
-        try
-        {
-            options = File.ReadAllText(Path.Combine(folder, "apply-opt"));
-        }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-        {
-            throw new GitOperationError(GitOperationErrorKind.Unsupported, "a git am without its options");
-        }
-
-        if (options.Trim().Length > 0)
-        {
-            throw new GitOperationError(GitOperationErrorKind.Unsupported, "a git am begun with apply options");
-        }
-
-        var next = AmCounter(folder, "next");
-        var last = AmCounter(folder, "last");
-        if (next > last)
-        {
-            throw new GitOperationError(GitOperationErrorKind.Unsupported, "a git am Histq cannot read");
-        }
-
-        var mails = new List<string>();
-        for (var number = next; number <= last; number++)
-        {
-            // Named as am names them (`%0*d`, 4 digits at least).
-            var mail = Path.Combine(folder, number.ToString("D4", System.Globalization.CultureInfo.InvariantCulture));
-            mails.Add(File.Exists(mail)
-                ? mail
-                : throw new GitOperationError(GitOperationErrorKind.Unsupported, "a git am without its patches"));
-        }
-
-        await RequireMailsInsideAsync((_, _) => Task.FromResult(mails)).ConfigureAwait(false);
-        // A continue commits the index (resolves, any file added during the stop): its files are HEAD's for the
-        // fallback of the patches after it.
-        await (await UndoJournal.TopLevelAsync(this).ConfigureAwait(false)).Ops
-            .RequireReplacesInsideAsync(["--literal-pathspecs", "ls-files", "-s", "-z", "--full-name"])
-            .ConfigureAwait(false);
-    }
-
-    /// <summary>The counter in the file <paramref name="name"/> of the am session folder <paramref name="folder"/>
-    /// (<c>next</c>, <c>last</c>): a whole number from 1; refused (<see cref="GitOperationErrorKind.Unsupported"/>)
-    /// when it is missing or holds something else.</summary>
-    private static int AmCounter(string folder, string name) =>
-        RepoState.FirstLine(Path.Combine(folder, name)) is { } line
-        && int.TryParse(line, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture,
-            out var number)
-        && number >= 1
-            ? number
-            : throw new GitOperationError(GitOperationErrorKind.Unsupported, "a git am Histq cannot read");
 
     /// <summary>
     /// The am guard, refused with <see cref="GitOperationErrorKind.PathInsideLink"/> when a path lies below a link: the

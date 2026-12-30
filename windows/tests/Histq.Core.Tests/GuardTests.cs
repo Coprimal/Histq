@@ -4,6 +4,7 @@
 // Histq asks by itself. The server is `histq.invalid`, a name nobody can have, and the finished gits of the folder show
 // that none started. The rules of Windows are asked for, so the tests run on the Mac too.
 using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
 
 namespace Histq.Core.Tests;
 
@@ -279,6 +280,51 @@ public sealed class GuardTests
         Assert.NotNull((await loader.StatusAndStashesAsync(Token)).Status.Refusal);
         Assert.NotNull((await loader.StatusAndStashesAsync(Token)).Status.Refusal);
     }
+
+    // One request to the core commits with many gits. A nested repository that names a server appears while the first of
+    // them runs, and only the watcher tells: the commit itself never starts.
+    [Fact]
+    public async Task ChangeReportedInTheMiddleOfAnOperationReachesTheGuard()
+    {
+        using var sandbox = await Sandbox.CreateAsync();
+        var repo = await sandbox.MakeRepoAsync("middle-guard");
+        await File.WriteAllTextAsync(Path.Combine(repo, "tracked.txt"), "changed\n", Token);
+        await sandbox.GitAsync(["add", "tracked.txt"], repo);
+        var head = await sandbox.GitAsync(["rev-parse", "HEAD"], repo);
+        var gits = new ConcurrentQueue<string>();
+        using var observed = Fixtures.ObserveProcesses("middle-guard", (verb, _, _) => gits.Enqueue(verb));
+        var isReported = 1;
+        GitRunner runner = null!;
+        runner = new GitRunner(
+            Git(sandbox),
+            onStarted: _ =>
+            {
+                if (Interlocked.Exchange(ref isReported, 1) == 0)
+                {
+                    MakeNested(Path.Combine(repo, "lib"));
+                    runner.Changed("lib/.git");
+                    // The core waits for this return before it goes on to the next git.
+                    SpinWait.SpinUntil(() => Untold(runner) is { Count: 0 }, TimeSpan.FromSeconds(10));
+                }
+            },
+            rules: PathFlavor.Windows);
+        runner.Watch(repo);
+        // The guard goes through the whole worktree once, and from here on by the watcher.
+        Assert.Null((await new RepoLoader(runner, repo, sandbox.Base).StatusAndStashesAsync(Token)).Status.Refusal);
+        gits.Clear();
+        Volatile.Write(ref isReported, 0);
+        var ops = new GitOperations(runner, repo, null, sandbox.Base);
+
+        AssertRefused(
+            await Assert.ThrowsAsync<GitError>(() => ops.CommitAsync("Refused", ct: Token)),
+            Path.Combine(repo, "lib", ".git"), Server);
+        Assert.NotEmpty(gits);
+        Assert.DoesNotContain("commit", gits);
+        Assert.Equal(head, await sandbox.GitAsync(["rev-parse", "HEAD"], repo));
+    }
+
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_changed")]
+    private static extern ref HashSet<string>? Untold(GitRunner runner);
 
     // The watcher tells the guard at once, also what needs no refresh (here a change during a write of Histq's own).
     [Fact]

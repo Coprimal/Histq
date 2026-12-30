@@ -327,6 +327,80 @@ struct UndoJournalTests {
         #expect(try await hash("HEAD") == hash("\(main)~1"))
     }
 
+    @Test("resets, rebases, picks, steps and upstreams get what they were asked for")
+    func argumentsOfTheHistoryOperations() async throws {
+        let fx = try await Repo()
+        defer { fx.copy.remove() }
+        func hash(_ revision: String) async throws -> String { try await fx.git(["rev-parse", "--verify", revision]) }
+        func operation() async throws -> RepoState.Operation {
+            try await RepoState.readOperation(runner: fx.copy.runner, cwd: fx.repo, env: fx.ops.env)
+        }
+        func commit(_ text: String, to path: String) async throws {
+            try Data(text.utf8).write(to: fx.repo.appending(path: path))
+            try await fx.git(["add", "--", path])
+            try await fx.git(["commit", "-q", "-m", "Change \(path)"])
+        }
+        try await fx.git(["reset", "-q", "--hard"])
+        try await fx.git(["clean", "-fdq"])
+
+        try await commit("topic\n", to: "both.txt")
+        let first = try await hash("HEAD")
+        try await fx.ops.reset(to: "HEAD~1", mode: .soft)
+        #expect(try await hash("HEAD") == hash("\(first)~1"))
+        #expect(try await fx.git(["status", "--porcelain"]) == "A  both.txt")
+        try await fx.ops.reset(to: "HEAD", mode: .mixed)
+        #expect(try await fx.git(["status", "--porcelain"]) == "?? both.txt")
+
+        try await fx.ops.createBranch("topic", from: "HEAD", checkout: true)
+        try await commit("topic\n", to: "both.txt")
+        try await commit("topic\n", to: "topic.txt")
+        try await fx.ops.setUpstream(of: "topic", to: "origin/main")
+        #expect(try await fx.git(["rev-parse", "--abbrev-ref", "topic@{upstream}"]) == "origin/main")
+        let topic = try await hash("HEAD")
+        try await fx.git(["switch", "-q", "main"])
+        try await commit("main\n", to: "both.txt")
+        try await fx.git(["switch", "-q", "topic"])
+
+        await #expect {
+            try await fx.ops.rebase(onto: "main")
+        } throws: { error in
+            if case GitError.conflict = error { true } else { false }
+        }
+        // Nothing is stashed while an operation has stopped: that could end it.
+        await #expect(throws: GitOperationError.unsupported(
+            "stashing your changes first while a rebase is in progress")) {
+            try await fx.ops.rebase(onto: "main", autostash: true)
+        }
+        #expect(try await operation() == .rebase)
+        try await fx.ops.skipOperation(.rebase)
+        #expect(try await operation() == .none)
+        #expect(try await hash("topic~1") == hash("main"))
+        #expect(try await fx.git(["show", "topic:topic.txt"]) == "topic")
+        #expect(try await fx.ops.undo().title == "Rebase onto main")
+        #expect(try await hash("topic") == topic)
+
+        try await fx.ops.revert("HEAD")
+        #expect(try await fx.git(["log", "-1", "--format=%P %s"]) == "\(topic) Revert \"Change topic.txt\"")
+
+        await #expect(throws: GitOperationError.invalidBranchName("-x")) {
+            try await fx.ops.setUpstream(of: "-x", to: "origin/main")
+        }
+        await #expect(throws: GitOperationError.invalidMainline(0)) { try await fx.ops.revert("HEAD", mainline: 0) }
+        await #expect(throws: GitOperationError.unsupported("cherry-pick without commits")) {
+            try await fx.ops.cherryPick([])
+        }
+        await #expect(throws: GitOperationError.noOperationInProgress) { try await fx.ops.continueOperation(.none) }
+        await #expect(throws: GitOperationError.unsupported("git merge --skip")) {
+            try await fx.ops.skipOperation(.merge)
+        }
+        await #expect {
+            try await fx.ops.addRemote("bad", url: "https://user:secret@example.com/a\u{7}.git")
+        } throws: { error in
+            guard case GitOperationError.invalidRemoteURL(let url) = error else { return false }
+            return url.contains("example.com") && !url.contains("secret")
+        }
+    }
+
     @Test("a name with composed letters reaches git as it is, not decomposed")
     func composedNames() async throws {
         let fx = try await Repo()

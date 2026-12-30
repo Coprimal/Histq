@@ -105,31 +105,4 @@ public static class RepoState
         Operation.Am => "am",
         _ => "none",
     };
-
-    /// <summary>The folder of a rebase in progress; null when there is none.</summary>
-    internal static string? RebaseFolder(string merge, string apply)
-    {
-        if (Path.Exists(merge))
-        {
-            return merge;
-        }
-
-        return Path.Exists(apply) && !Path.Exists(Path.Combine(apply, "applying")) ? apply : null;
-    }
-
-    /// <summary>The first line of the file at <paramref name="path"/>, trimmed; null when it is missing, a folder or
-    /// empty.</summary>
-    internal static string? FirstLine(string path)
-    {
-        try
-        {
-            var text = File.ReadAllText(path);
-            var line = text.Split('\n', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault()?.Trim();
-            return string.IsNullOrEmpty(line) ? null : line;
-        }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-        {
-            return null;
-        }
-    }
 }

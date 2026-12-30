@@ -246,6 +246,26 @@ public sealed class RebaseTodoTests
             RepoState.Operation.Rebase, await RepoState.ReadOperationAsync(fx.Copy.Runner, fx.Folder, fx.Ops.Env, Token));
     }
 
+    // The rebase would follow it, and `subtree` writes files at paths that nothing here checks.
+    [Fact]
+    public async Task AnotherStrategyInTheConfigIsRefused()
+    {
+        using var fx = await Repo.CreateAsync();
+        var todo = await fx.FromCommitAsync(await fx.GitAsync("rev-parse", "HEAD~1"), await fx.ReadEnvAsync());
+        var head = await fx.GitAsync("rev-parse", "HEAD");
+        await fx.GitAsync("config", "pull.twohead", "subtree ort");
+
+        Assert.Equal(
+            new GitOperationError(
+                GitOperationErrorKind.Unsupported, "a merge strategy other than ort, recursive or resolve"),
+            await Assert.ThrowsAsync<GitOperationError>(
+                () => fx.Ops.InteractiveRebaseAsync(todo, fx.NewFolder("rebase"), Token)));
+        Assert.Equal(head, await fx.GitAsync("rev-parse", "HEAD"));
+
+        await fx.GitAsync("config", "pull.twohead", "ort subtree");
+        await fx.Ops.InteractiveRebaseAsync(todo, fx.NewFolder("rebase"), Token);
+    }
+
     [Fact]
     public async Task ChangesThatDoNotGoBackCleanlyStayInAStash()
     {

@@ -91,6 +91,7 @@ public sealed partial class GitOperations
             throw new UndoError(UndoErrorKind.OperationInProgress);
         }
 
+        await RequirePlainStrategyAsync().ConfigureAwait(false);
         var parent = (todo.Upstream as RebaseTodo.Base.Parent)?.Commit;
         if (parent is not null && !IsObjectID(parent))
         {

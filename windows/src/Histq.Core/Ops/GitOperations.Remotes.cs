@@ -1,25 +1,21 @@
 // The remotes of a repository (add, remove, rename, set URL), a branch's upstream, and the clone of a URL into a new
-// folder. Each instance operation takes the runner's write lane exactly once with one local write (ExecAsync): none of
-// them talks to a remote, and none is journaled (they change config, not refs or files). The clone is static (there is
-// no repository yet) and takes the lane of the runner it is given once, for its one git.
+// folder. All but the clone are ops of the Rust core (OPERATIONS in histq_core.h; core/histq-core/src/ops/remotes.rs),
+// each in one turn of the write lane. None of them talks to a remote, and none is journaled (they change config, not
+// refs or files). The core checks the names and the URL, and keeps a refused URL's user and password out of the error.
 //
-// Safety: a new remote name passes ValidateRemoteNameAsync, an existing one (remove, rename's old name, set URL) must be
-// one `git remote` lists (RequireRemoteAsync, as Fetch and Push check it), a URL passes ValidateRemoteUrl, and each goes
-// after `--end-of-options`; the branch of a set upstream passes ValidateBranchNameAsync. A clone's URL and folder go
-// after `--`, the folder must not exist (nor be a link) and its parent must, both checked before git runs. Its
-// environment is GitInvocation.CloneEnvironmentAsync: the token only when the gate attaches it, never in an argument,
-// the URL or a config file. Progress lines are git's stderr as is (a URL in them may carry userinfo): they are handed to
-// the caller only, never logged here, and the UI redacts each before showing it.
+// The clone still runs here. It is static (there is no repository yet) and takes the lane of the runner it is given
+// once, for its one git. Its URL passes ValidateRemoteUrl, and it and the folder go after `--`; the folder must not exist
+// (nor be a link) and its parent must, both checked before git runs. Its environment is
+// GitInvocation.CloneEnvironmentAsync: the token only when the gate attaches it, never in an argument, the URL or a
+// config file. Progress lines are git's stderr as is (a URL in them may carry userinfo): they are handed to the caller
+// only, never logged here, and the UI redacts each before showing it. It is a network command, so unlike a local write
+// it stops: after its timeout, and when the token cancels (the token is passed to git's stream, which kills git's
+// process tree).
 //
-// The clone is a network command, so unlike a local write it stops: after its timeout, and when the token cancels
-// (the token is passed to git's stream, which kills git's process tree).
-//
-// Ported from GitOperations.swift at 888c259 (setUpstream, addRemote, removeRemote, renameRemote, setRemoteURL
-// 1029-1056, clone 1724-1746, validateRemoteName and validateRemoteURL 1792-1808). Deviations: the existing remote
-// names and the set upstream's branch are checked too (the Mac passes them as given); the clone refuses a folder that
-// exists or a missing parent before git runs (the Mac leaves that to the caller, and git takes an empty folder); its
-// timeout is null for the 1 h default and Timeout.InfiniteTimeSpan for no limit (the Mac's nil); a cancelled clone
-// throws OperationCanceledException (the Mac's stream finishes and checkCancellation throws).
+// Ported from GitOperations.swift at 888c259 (clone 1724-1746, validateRemoteURL 1792-1808). Deviations: the clone
+// refuses a folder that exists or a missing parent before git runs (the Mac leaves that to the caller, and git takes an
+// empty folder); its timeout is null for the 1 h default and Timeout.InfiniteTimeSpan for no limit (the Mac's nil); a
+// cancelled clone throws OperationCanceledException (the Mac's stream finishes and checkCancellation throws).
 using System.Globalization;
 using System.Text;
 
@@ -30,54 +26,32 @@ public sealed partial class GitOperations
     /// <summary>The time limit of <see cref="CloneAsync"/> when none is given.</summary>
     public static readonly TimeSpan DefaultCloneTimeout = TimeSpan.FromHours(1);
 
-    /// <summary>Sets the upstream of <paramref name="branch"/> to <paramref name="upstream"/> (e.g. <c>origin/main</c>):
-    /// <c>branch --set-upstream-to=&lt;upstream&gt; --end-of-options &lt;branch&gt;</c>, in one lane. The branch is
-    /// checked as <see cref="ValidateBranchNameAsync"/> checks it.</summary>
-    public async Task SetUpstreamAsync(string branch, string upstream, CancellationToken ct = default)
-    {
-        await ValidateBranchNameAsync(branch).ConfigureAwait(false);
-        await LaneAsync(ops => ops.ExecAsync(["branch", $"--set-upstream-to={upstream}", "--end-of-options", branch]), ct)
-            .ConfigureAwait(false);
-    }
+    /// <summary>Sets the upstream of <paramref name="branch"/> to <paramref name="upstream"/> (e.g. <c>origin/main</c>).
+    /// The branch is checked as <see cref="ValidateBranchNameAsync"/> checks it.</summary>
+    public Task SetUpstreamAsync(string branch, string upstream, CancellationToken ct = default) =>
+        WriteOpAsync("ops.set_upstream", new() { ["branch"] = branch, ["upstream"] = upstream }, ct);
 
     // Remotes.
 
-    /// <summary>Adds the remote <paramref name="name"/> at <paramref name="url"/>, in one lane. The name passes
-    /// <see cref="ValidateRemoteNameAsync"/>, the URL <see cref="ValidateRemoteUrl"/>.</summary>
-    public async Task AddRemoteAsync(string name, string url, CancellationToken ct = default)
-    {
-        await ValidateRemoteNameAsync(name).ConfigureAwait(false);
-        ValidateRemoteUrl(url);
-        await LaneAsync(ops => ops.ExecAsync(["remote", "add", "--end-of-options", name, url]), ct).ConfigureAwait(false);
-    }
+    /// <summary>Adds the remote <paramref name="name"/> at <paramref name="url"/>. The name is checked as
+    /// <see cref="ValidateRemoteNameAsync"/> checks it, the URL as <see cref="ValidateRemoteUrl"/> does.</summary>
+    public Task AddRemoteAsync(string name, string url, CancellationToken ct = default) =>
+        WriteOpAsync("remote.add", new() { ["name"] = name, ["url"] = url }, ct);
 
-    /// <summary>Removes the remote <paramref name="name"/> (and its remote-tracking branches), in one lane. The name
-    /// must be one <c>git remote</c> lists, else <see cref="GitOperationErrorKind.InvalidRemoteName"/>.</summary>
-    public async Task RemoveRemoteAsync(string name, CancellationToken ct = default)
-    {
-        await RequireRemoteAsync(name, ct).ConfigureAwait(false);
-        await LaneAsync(ops => ops.ExecAsync(["remote", "remove", "--end-of-options", name]), ct).ConfigureAwait(false);
-    }
+    /// <summary>Removes the remote <paramref name="name"/> (and its remote-tracking branches). The name must be one
+    /// <c>git remote</c> lists, else <see cref="GitOperationErrorKind.InvalidRemoteName"/>.</summary>
+    public Task RemoveRemoteAsync(string name, CancellationToken ct = default) =>
+        WriteOpAsync("remote.remove", new() { ["name"] = name }, ct);
 
     /// <summary>Renames the remote <paramref name="name"/> (one <c>git remote</c> lists) to <paramref name="newName"/>
-    /// (which passes <see cref="ValidateRemoteNameAsync"/>), in one lane.</summary>
-    public async Task RenameRemoteAsync(string name, string newName, CancellationToken ct = default)
-    {
-        await ValidateRemoteNameAsync(newName).ConfigureAwait(false);
-        await RequireRemoteAsync(name, ct).ConfigureAwait(false);
-        await LaneAsync(ops => ops.ExecAsync(["remote", "rename", "--end-of-options", name, newName]), ct)
-            .ConfigureAwait(false);
-    }
+    /// (checked as <see cref="ValidateRemoteNameAsync"/> checks it).</summary>
+    public Task RenameRemoteAsync(string name, string newName, CancellationToken ct = default) =>
+        WriteOpAsync("remote.rename", new() { ["name"] = name, ["new_name"] = newName }, ct);
 
     /// <summary>Sets the URL of the remote <paramref name="name"/> (one <c>git remote</c> lists) to
-    /// <paramref name="url"/> (which passes <see cref="ValidateRemoteUrl"/>), in one lane.</summary>
-    public async Task SetRemoteUrlAsync(string name, string url, CancellationToken ct = default)
-    {
-        ValidateRemoteUrl(url);
-        await RequireRemoteAsync(name, ct).ConfigureAwait(false);
-        await LaneAsync(ops => ops.ExecAsync(["remote", "set-url", "--end-of-options", name, url]), ct)
-            .ConfigureAwait(false);
-    }
+    /// <paramref name="url"/> (checked as <see cref="ValidateRemoteUrl"/> does).</summary>
+    public Task SetRemoteUrlAsync(string name, string url, CancellationToken ct = default) =>
+        WriteOpAsync("remote.set_url", new() { ["name"] = name, ["url"] = url }, ct);
 
     // Clone.
 
@@ -149,12 +123,12 @@ public sealed partial class GitOperations
     // Validation.
 
     /// <summary>A new remote name: <c>[A-Za-z0-9._-]+</c>, no leading <c>-</c>, and
-    /// <c>refs/remotes/&lt;name&gt;/x</c> passes <c>git check-ref-format</c> (no <c>..</c>, no leading <c>.</c>, no
-    /// <c>.lock</c> suffix); else <see cref="GitOperationErrorKind.InvalidRemoteName"/>.</summary>
+    /// <c>refs/remotes/&lt;name&gt;/x</c> is one that <c>git check-ref-format</c> takes (no <c>..</c>, no leading
+    /// <c>.</c>, no <c>.lock</c> suffix); else <see cref="GitOperationErrorKind.InvalidRemoteName"/>. Runs no
+    /// git.</summary>
     public async Task ValidateRemoteNameAsync(string name)
     {
-        var allowed = name.All(character => char.IsAsciiLetterOrDigit(character) || character is '.' or '_' or '-');
-        if (!IsSafeName(name) || !allowed || !await CheckRefFormatAsync($"refs/remotes/{name}/x").ConfigureAwait(false))
+        if (!await IsValidNameAsync("remote", name).ConfigureAwait(false))
         {
             throw new GitOperationError(GitOperationErrorKind.InvalidRemoteName, name);
         }

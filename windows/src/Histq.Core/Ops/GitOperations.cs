@@ -1,8 +1,9 @@
 // The user-initiated writes of a worktree: commit, amend, edit HEAD's message, stage, unstage, discard, remove
 // untracked files, ignore, and undo and redo (checkout, branches and tags are in GitOperations.Refs.cs, the stash
 // operations in GitOperations.Stash.cs, merge, rebase, cherry-pick, revert, reset and continue/abort/skip in
-// GitOperations.History.cs). Commit, amend, edit message, stage, unstage, undo, redo and all of GitOperations.Refs.cs
-// are ops of the Rust core (OPERATIONS and UNDO in histq_core.h), which also records them; the others still run here.
+// GitOperations.History.cs). Commit, amend, edit message, stage, unstage, undo, redo and the public operations of
+// GitOperations.Refs.cs and GitOperations.History.cs are ops of the Rust core (OPERATIONS and UNDO in histq_core.h),
+// which also records them; the others still run here.
 // Each public operation takes the runner's write lane (GitRunner.MutateAsync) exactly once; a lane body only calls
 // ExecAsync, never another public operation or PatchBuilder.ApplyAsync (a nested MutateAsync deadlocks), so hunk and
 // line apply are called by the session directly.
@@ -1063,19 +1064,18 @@ public sealed partial class GitOperations
 
     /// <summary>
     /// Runs an undoable operation in the lane between the journal's before- and after-snapshots (when there is a
-    /// journal). <paramref name="completesOperation"/>: it may complete a merge, rebase, cherry-pick or revert that
-    /// stopped earlier. A stopped pull's auto-stash that git puts in <c>refs/stash</c> meanwhile throws
+    /// journal). A stopped pull's auto-stash that git puts in <c>refs/stash</c> meanwhile throws
     /// <see cref="GitErrorKind.AutostashKept"/>. <paramref name="guard"/> runs first in the lane and may refuse the
     /// operation before anything happens, so every refusal belongs there. <paramref name="before"/> runs after the
-    /// auto-stash read and before the before-snapshot (an auto-stash push) and returns a value (the saved stash's hash)
-    /// for <paramref name="after"/>, which runs once the entry is recorded (with the body's error when it threw, which
-    /// is then rethrown unless <paramref name="after"/> throws its own); both also run without a journal.
+    /// auto-stash read and before the before-snapshot and returns a value (the newest stash's hash) for
+    /// <paramref name="after"/>, which runs once the entry is recorded (with the body's error when it threw, which is
+    /// then rethrown unless <paramref name="after"/> throws its own); both also run without a journal.
     /// </summary>
     internal Task JournaledAsync(
         UndoJournal.Kind kind, string title, UndoJournal.Mode mode, Func<GitOperations, Task> body,
-        UndoJournal.ContentScope? content = null, bool completesOperation = false,
-        Func<GitOperations, string?, Exception?, Task>? after = null, Func<GitOperations, Task>? guard = null,
-        Func<GitOperations, Task<string?>>? before = null, CancellationToken ct = default)
+        UndoJournal.ContentScope? content = null, Func<GitOperations, string?, Exception?, Task>? after = null,
+        Func<GitOperations, Task>? guard = null, Func<GitOperations, Task<string?>>? before = null,
+        CancellationToken ct = default)
     {
         return LaneAsync(async ops =>
         {
@@ -1099,7 +1099,7 @@ public sealed partial class GitOperations
             var top = held ? await ops.StashTopAsync().ConfigureAwait(false) : null;
             var saved = before is null ? null : await before(ops).ConfigureAwait(false);
             var start = ops.Journal is { } journal
-                ? await journal.BeginAsync(ops, [], content, completesOperation, noOperation).ConfigureAwait(false)
+                ? await journal.BeginAsync(ops, [], content, completesOperation: false, noOperation).ConfigureAwait(false)
                 : null;
             try
             {

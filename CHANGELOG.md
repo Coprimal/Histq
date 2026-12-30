@@ -9,7 +9,7 @@ All notable changes to Histq are listed here. `scripts/publish-release.sh` uses 
 - Undo and redo of a discard also work when a file had become a folder, or a folder a file, and when a file was removed from the index but kept.
 - Redo refuses when the branch it goes to has moved since, instead of going to another commit.
 - A tab opened on a folder inside a repository now also knows of the conflicts outside that folder.
-- Stopping a checkout with stashed changes puts them back, or names the stash that holds them.
+- Stash & Rebase and Stash & Checkout are refused while a merge, rebase, cherry-pick, revert or patch is stopped. Before, they could lose the state of a resolved merge or abort the stopped rebase.
 - When a checkout with stashed changes stops halfway, for example because a large file cannot be downloaded, the changes stay in the stash, and the error names it. They were mixed into the half-done checkout.
 - Staging or unstaging a very large number of files at once no longer fails because the list is too long.
 - Commit messages and the author's name keep their letters when git's `i18n.commitEncoding` or `i18n.logOutputEncoding` is not UTF-8.
