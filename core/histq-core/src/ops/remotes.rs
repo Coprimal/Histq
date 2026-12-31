@@ -38,10 +38,15 @@ pub fn set_upstream(repo: &mut Repo, branch: &str, upstream: &str) -> Result<(),
 }
 
 /// When the rules say so, `name` must be one that git lists: it also takes a URL or a path for a remote.
-fn require_listed(repo: &mut Repo, name: &str) -> Result<(), OpsError> {
-    if !repo.rules.listed_remotes {
-        return Ok(());
+pub(super) fn require_listed(repo: &mut Repo, name: &str) -> Result<(), OpsError> {
+    if repo.rules.listed_remotes {
+        require_remote(repo, name)?;
     }
+    Ok(())
+}
+
+/// The same whatever the rules say.
+pub(super) fn require_remote(repo: &mut Repo, name: &str) -> Result<(), OpsError> {
     let is_listed = !name.starts_with('-')
         && remote_names(&mut repo.gits)?
             .iter()

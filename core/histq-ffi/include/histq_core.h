@@ -20,6 +20,8 @@
  *   {"ops.stash_push": ...} and seven more stash, apply patches and rebase interactively, see OPERATIONS
  *   {"ops.resolve": ...} and three more write files and optimize, {"worktree.add": ...} and two more change
  *                                   worktrees, see OPERATIONS
+ *   {"fetch.all": ...} and four more fetch, {"remote_tags.read": ...} and one more list the tags of a remote, and
+ *   {"push.branch": ...} and four more push, see OPERATIONS
  *   {"undo.load": ...}              final: the history, and {"undo.step": ...} undoes or redoes, see UNDO
  *   {"search.add_log": ...}         also for hc_call, see THE COMMIT SEARCH
  *   {"paths.first_link_in": ...}    final: {"link":null}, see PATH GUARDS
@@ -364,7 +366,8 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  * command may carry an account's token.
  *
  * SECRETS. A request holds tokens. No reply, error or panic does: a reply names the variables that need one, and the
- * host puts it there. A host never logs such a request.
+ * host puts it there. The ops of OPERATIONS that go to a remote do all of this themselves. A host never logs such a
+ * request.
  *
  * For hc_call. None looks at the disk or runs anything:
  *
@@ -1358,7 +1361,7 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *                    "autostash_config": true,          whether merge.autoStash and rebase.autoStash count in a merge, a
  *                                                       rebase and a pull
  *                    "listed_remotes": false,           whether a remote must be one that git lists, or may be written
- *                                                       as git takes it
+ *                                                       as git takes it; for a fetch and a list of tags it always must
  *                    "protocol_from_user": true}        whether git may use the protocols that it allows only a user
  *          These four stand beside the keys of the op itself. Every key must be there, also one that is null.
  *   LIMITS = {"file": 8388608, "entry": 2097152, "content_paths": 20000, "entries": 50}
@@ -1369,7 +1372,8 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  * THE LANE. An op that writes needs the turn in THE WRITE LANE: enter before hc_start, and release after the final
  * event. One that only reads needs none.
  *
- * TIME. "timeout_ms" is for each git that only reads; one that writes gets 600 s when it says less.
+ * TIME. "timeout_ms" is for each git that only reads; one that writes gets 600 s when it says less. Those that go to a
+ * remote have the limit of NETWORK instead.
  *
  * AFTER A CANCEL the op still puts back what it had moved and records what it did. The gits for that are not stopped:
  * each has 30 s when it reads and 600 s when it writes, whatever "timeout_ms" says. So the final event can come late,
@@ -1503,6 +1507,72 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *   {"remote.set_url": {REPO, "name": "origin", "url": "https://example.com/a.git"}}
  *   {"ops.set_upstream": {REPO, "branch": "main", "upstream": "origin/main"}}
  *
+ * What goes to a remote. None of these is recorded.
+ *
+ *   NETWORK = "network": {"env": {...},                  the environment of a write, for a git without a token: no
+ *                                                        variable of it may carry one
+ *                         "base": {...},                 as in "git_env.build", which the core uses itself
+ *                         "profile": PROFILE,            or null
+ *                         "credentials": [CREDENTIAL],   all accounts of the profile, or []
+ *                         "platform": PLATFORM,          PROFILE, CREDENTIAL and PLATFORM as in THE GIT ENVIRONMENT
+ *                         "timeout_ms": 600000,          for all gits of the op that go to a remote together, with
+ *                                                        what the gate takes. 0 is no time at all.
+ *                         "hooks_folder": "/tmp/HistqHooks-1"}      for a push, see there; null in other ops
+ *          Every key must be there. The core asks the gate of "git_env.network_token" right before each git that goes
+ *          to a remote, and gives this one git the tokens of the hosts that it reaches. Every other git, and all when
+ *          the gate says no, gets none. No trace that "base" asks for (GIT_TRACE*, GIT_CURL_VERBOSE), or the config of
+ *          the user (trace2.*), is written with a token, and "stderr_tail" has "***" for each. "ask_pass_missing": with
+ *          a token, and in what nobody clicked, when PLATFORM has no "ask_pass". No git goes to the remote then.
+ *
+ *   {"fetch.all": {REPO, NETWORK, "prune": true}}
+ *       Fetches the remotes of "fetch.remotes", one after the other. One that fails does not stop the others:
+ *       "remotes_failed", or the error itself when the repository has only this one. After a cancel, or an
+ *       "ask_pass_missing", the remotes before stay fetched.
+ *   {"fetch.remote": {REPO, NETWORK, "remote": "origin", "prune": true}}
+ *       For both: "remote_group_loop" when the config has a group of remotes with such a name (remotes.<name>) that
+ *       leads back to itself. Then nothing was fetched.
+ *   {"fetch.tag": {REPO, NETWORK, "remote": "origin", "tag": "v1"}}
+ *       Fetches this tag and nothing else. "git_failed" with "non_fast_forward" when another one has the name here.
+ *   {"fetch.background": {REPO, NETWORK, "prune": true}}
+ *       final: {"tags":TAGS}, and TAGS = {"origin":{"v1":"<hash>"}}. As "fetch.all", for a fetch that nobody clicked:
+ *       only over ssh, https and git, without hooks, and with no helper but the user's own. Then the tags that each
+ *       remote has, by name, with the commit of an annotated one. A remote is missing there when it did not say in
+ *       time, or when a push to it goes elsewhere.
+ *       A remote with the name of a group is left out. Every failure is a "remotes_failed", also that of the only
+ *       remote, and the error in it is always one of a git. "repo_sets_network_config" as in
+ *       "git_env.credential_helpers": nothing was fetched.
+ *   {"fetch.remotes": {REPO}}
+ *       final: {"remotes":["origin"]}, all but those with "skipFetchAll" in the config. Without NETWORK: only reads.
+ *   {"remote_tags.read": {REPO, NETWORK, "remote": "origin"}}
+ *       final: {"tags":{"v1":"<hash>"}}, or null when a push to this remote goes elsewhere: then nobody asked it.
+ *       Changes nothing here, so it needs no turn in the lane.
+ *   {"remote_tags.background": {REPO, NETWORK}}
+ *       final: {"tags":TAGS}, what "fetch.background" gives, without a fetch. A remote that fails is only missing.
+ *       Needs no turn either.
+ *
+ *   A push needs a "hooks_folder" as soon as there is a credential, else it is an "invalid_message". With a token the
+ *   hook of "git_env.pre_push" goes there. On Unix it is an absolute path where nothing is: the core makes the folder
+ *   and removes it before the final event. On Windows the host makes it, empty, no link, and with what is made in it
+ *   for the user alone, a new one for each op, and removes it after the final event. "disk" when this is not so, and
+ *   then git did not start.
+ *   A push that git ended well is done, also when a cancel or the end of the time came before the op ended: the final
+ *   event says so. After an error, above all a "cancelled" or a "timeout", the remote can have it all the same: fetch
+ *   to see.
+ *
+ *   {"push.branch": {REPO, NETWORK, "remote": "origin", "branch": "main", "remote_branch": "topic" | null,
+ *                    "set_upstream": true, "lease": "<hash>" | null}}
+ *       "remote_branch" null: the same name. With "lease" the branch there is replaced, whatever it is, but only while
+ *       it is on this commit: a whole hash, else "invalid_name" with "object_id". "git_failed" with "non_fast_forward"
+ *       when the remote has other commits.
+ *   {"push.mirror": {REPO, NETWORK, "remote": "origin"}}
+ *       Makes every ref there what it is here, and deletes those that are not here. Only when the user said so.
+ *   {"push.tag": {REPO, NETWORK, "remote": "origin", "tag": "v1"}}
+ *   {"push.delete": {REPO, NETWORK, "remote": "origin", "kind": "branch" | "tag", "name": "topic"}}
+ *       Also ends with {} when the remote has none by now.
+ *   {"push.rename_branch": {REPO, NETWORK, "remote": "origin", "name": "topic", "new_name": "other"}}
+ *       Two pushes: "other" there becomes what the last fetch found on "topic", then "topic" there is deleted. After an
+ *       error, also a "cancelled", both can be there. "invalid_name" when the names are the same.
+ *
  *   {"ops.check_name": {REPO, "kind": "branch" | "tag" | "remote", "name": "topic"}}
  *       final: {"valid":true}, whether a new one may have this name. Runs no git, needs no turn, and records nothing.
  *
@@ -1599,7 +1669,18 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *                                when git did not say which: unless they are in the worktree, it is the newest one
  *   "undo_failed" {reason, path}    see UNDO
  *   "disk" {path, error}         the core could not write or delete this file, and why
- * A journal or a "folder" that is not absolute is an "invalid_message" with the field "journal" or "folder".
+ *   "token_withheld" {reason, error}    git could not sign in, and this is why it had no token. "error" is a whole
+ *                                error of this table, that of git. Each "reason" has one more field:
+ *                                "repo_network_config" and "submodule_recursion" {keys}, "remote_group" {name}, all as
+ *                                "git_env.network_token" says them, and "no_account" {host}: no CREDENTIAL is for
+ *                                this host
+ *   "remotes_failed" {failures, tags}    [{"remote":"origin","error":{"kind":"timeout","fields":{}}}], each with a
+ *                                whole error of this table. All others were fetched. "tags" is TAGS, {} but for
+ *                                "fetch.background"
+ *   "remote_group_loop" {name}   a fetch of this group of remotes would never end
+ *   "ask_pass_missing"           see NETWORK
+ * A journal or a "folder" that is not absolute is an "invalid_message" with the field "journal" or "folder". So are a
+ * "hooks_folder" and a "root_folder".
  */
 
 /*

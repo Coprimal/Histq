@@ -2,7 +2,7 @@
 //!
 //! These lists guard something, so they are complete or an error: what git wrote must be whole records.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::Path;
 use std::str;
@@ -269,6 +269,54 @@ pub fn remote_groups(gits: &mut Gits) -> Result<Vec<Vec<u8>>, ListingError> {
     Ok(names.map(<[u8]>::to_vec).collect())
 }
 
+/// The group to which a fetch of one of `names` would come back, or with `None` that of any name. Git starts a fetch
+/// for each member of a group of two or more, which is such a group again when one has that name. The name of a smaller
+/// group it takes for that of a remote.
+pub fn remote_group_loop(
+    gits: &mut Gits,
+    names: Option<&[String]>,
+) -> Result<Option<String>, ListingError> {
+    let output = gits.run_allowing(&["config", "-z", "--get-regexp", r"^remotes\."], &NO_MATCH)?;
+    let mut groups: BTreeMap<&[u8], Vec<&[u8]>> = BTreeMap::new();
+    for record in records(&output)? {
+        let (key, value) = entry(record);
+        if let Some(name) = key.strip_prefix(b"remotes.") {
+            let members = value
+                .unwrap_or_default()
+                .split(|byte| b" \t\n".contains(byte));
+            let members = members.filter(|member| !member.is_empty());
+            groups.entry(name).or_default().extend(members);
+        }
+    }
+    groups.retain(|_, members| members.len() > 1);
+    let starts: Vec<&[u8]> = match names {
+        Some(names) => names.iter().map(String::as_bytes).collect(),
+        None => groups.keys().copied().collect(),
+    };
+    let mut seen = BTreeSet::new();
+    for start in starts {
+        let start = [start];
+        // The groups on the way, each with the members that are still to follow.
+        let mut way = vec![(&b""[..], start.iter())];
+        while let Some((_, members)) = way.last_mut() {
+            let Some(&member) = members.next() else {
+                way.pop();
+                continue;
+            };
+            let Some(next) = groups.get(member) else {
+                continue;
+            };
+            if way.iter().any(|(name, _)| *name == member) {
+                return Ok(Some(text(member)));
+            }
+            if seen.insert(member) {
+                way.push((member, next.iter()));
+            }
+        }
+    }
+    Ok(None)
+}
+
 pub fn remote_names(gits: &mut Gits) -> Result<Vec<String>, ListingError> {
     let output = gits.run(&["remote"])?;
     Ok(lines(&output)?.into_iter().map(text).collect())
@@ -287,4 +335,29 @@ pub fn remote_urls(
     args.extend(["--all", "--end-of-options", remote]);
     let output = gits.run(&args)?;
     Ok(lines(&output)?.into_iter().map(text).collect())
+}
+
+/// The remotes of `git fetch --all`, in the order of `git remote`: those that do not say otherwise.
+pub fn fetch_all_remotes(gits: &mut Gits) -> Result<Vec<String>, ListingError> {
+    let mut remotes = remote_names(gits)?;
+    let pattern = r"^remote\..*\.(skipfetchall|skipdefaultupdate)$";
+    let args = ["config", "-z", "--type=bool", "--get-regexp", pattern];
+    let output = gits.run_allowing(&args, &NO_MATCH)?;
+    // One setting with two names. The last one counts.
+    let mut is_skipped = BTreeMap::new();
+    for record in records(&output)? {
+        let (key, value) = entry(record);
+        if let Some(name) = subsection(key, b"remote.") {
+            is_skipped.insert(text(name), value == Some(b"true"));
+        }
+    }
+    remotes.retain(|remote| is_skipped.get(remote) != Some(&true));
+    Ok(remotes)
+}
+
+/// Whether a push to `remote` goes where a fetch comes from.
+pub fn pushes_where_it_fetches(gits: &mut Gits, remote: &str) -> Result<bool, ListingError> {
+    let fetches: BTreeSet<_> = remote_urls(gits, remote, false)?.into_iter().collect();
+    let pushes = remote_urls(gits, remote, true)?.into_iter().collect();
+    Ok(fetches == pushes)
 }

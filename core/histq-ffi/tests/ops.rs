@@ -4,6 +4,7 @@
 
 mod host;
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -12,6 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use histq_core::diff::patch_file::PatchFileError;
 use histq_core::git_env::listings::ListingError;
 use histq_core::ops::journal::step::UndoError;
+use histq_core::ops::network::{RemoteFailure, Withheld};
 use histq_core::ops::rebase_todo::TodoError;
 use histq_core::ops::{NameKind, OpsError};
 use histq_core::process::GitError;
@@ -1100,6 +1102,306 @@ fn an_operation_with_something_else_is_refused() {
     assert_eq!(fixture.everything(), before);
 }
 
+// MARK: - Remotes that are asked
+
+impl Fixture {
+    /// The `NETWORK` of the header, with an account that is on no remote here.
+    fn network(&self) -> Value {
+        let env = environment(&self.repo);
+        json!({
+            "env": env, "base": env, "profile": null,
+            "credentials": [{"kind": "github", "host": "git.histq.invalid", "username": "ada", "token": TOKEN}],
+            "platform": {
+                "hooks_off": if cfg!(windows) { "NUL" } else { "/dev/null" }, "ssh_program": "ssh",
+                "ask_pass": "/usr/bin/false", "unc_rules": "posix", "path_rules": "posix",
+                "ignore_env_case": cfg!(windows), "clone_protocols": null,
+                "root_folder": if cfg!(windows) { r"C:\" } else { "/" }, "git_folder": null,
+            },
+            "timeout_ms": 600_000,
+            "hooks_folder": self.journal.with_file_name("hooks"),
+        })
+    }
+}
+
+/// Of each op that goes to a remote a request that is right, with the ops before it done, and its reply. The remote is
+/// a path. `id` is what its `main` and the tag `v1` there are on.
+fn remote_operations(id: &str) -> Vec<(&'static str, Value, Value)> {
+    let tags = json!({"tags": {"v1": id}});
+    let tag = json!({"remote": "origin", "tag": "v1"});
+    let delete = |kind: &str, name: &str| json!({"remote": "origin", "kind": kind, "name": name});
+    let push = |branch: Option<&str>, lease: Option<&str>| {
+        json!({"remote": "origin", "branch": "main", "remote_branch": branch,
+            "set_upstream": lease.is_some(), "lease": lease})
+    };
+    let rename = json!({"remote": "origin", "name": "old", "new_name": "new"});
+    vec![
+        ("fetch.remotes", json!({}), json!({"remotes": ["origin"]})),
+        ("remote_tags.read", json!({"remote": "origin"}), tags),
+        ("fetch.all", json!({"prune": false}), json!({})),
+        (
+            "fetch.remote",
+            json!({"remote": "origin", "prune": true}),
+            json!({}),
+        ),
+        ("fetch.tag", tag.clone(), json!({})),
+        ("push.delete", delete("tag", "v1"), json!({})),
+        ("push.tag", tag, json!({})),
+        ("push.branch", push(None, Some(id)), json!({})),
+        ("push.branch", push(Some("old"), None), json!({})),
+        ("push.rename_branch", rename, json!({})),
+        ("push.delete", delete("branch", "new"), json!({})),
+        ("push.mirror", json!({"remote": "origin"}), json!({})),
+    ]
+}
+
+/// Those that nobody clicked, for a repository without a remote.
+fn background_operations() -> [(&'static str, Value, Value); 2] {
+    let nothing = json!({"tags": {}});
+    [
+        ("fetch.background", json!({"prune": true}), nothing.clone()),
+        ("remote_tags.background", json!({}), nothing),
+    ]
+}
+
+impl Fixture {
+    fn remote_request(&self, name: &str, fields: &Value) -> Value {
+        let mut request = self.request(name, fields);
+        if name != "fetch.remotes" {
+            request[name]["network"] = self.network();
+        }
+        request
+    }
+
+    /// The bare repository `origin` with the commit before `main`, on which this gives the tag `v1`.
+    fn add_origin(&self) -> String {
+        let origin = self.repo.with_file_name("origin.git");
+        let path = origin.to_str().unwrap();
+        git(&self.repo, &["init", "-q", "--bare", "-b", "main", path]);
+        let refs = ["HEAD~1:refs/heads/main", "HEAD~1:refs/tags/v1"];
+        git(&self.repo, &["push", "-q", path, refs[0], refs[1]]);
+        git(&self.repo, &["remote", "add", "origin", path]);
+        git(&self.repo, &["rev-parse", "HEAD~1"])
+    }
+}
+
+#[test]
+fn each_operation_on_a_remote_has_its_reply() {
+    let fixture = Fixture::new("remote");
+    for (name, fields, expected) in background_operations() {
+        let reply = done(&fixture.remote_request(name, &fields));
+        assert_eq!(reply, expected, "{name}");
+    }
+    let id = fixture.add_origin();
+    for (name, fields, expected) in remote_operations(&id) {
+        let reply = done(&fixture.remote_request(name, &fields));
+        assert_eq!(reply, expected, "{name} {fields}");
+        if name == "push.rename_branch" {
+            let names = git(&fixture.repo, &["ls-remote", "--heads", "origin"]);
+            assert!(names.contains("refs/heads/new") && !names.contains("refs/heads/old"));
+        }
+    }
+    let upstream = ["rev-parse", "--symbolic-full-name", "main@{u}"];
+    assert_eq!(git(&fixture.repo, &upstream), "refs/remotes/origin/main");
+    // A push goes elsewhere, so they say nothing.
+    let elsewhere = ["config", "remote.origin.pushurl", "./elsewhere"];
+    git(&fixture.repo, &elsewhere);
+    let read = fixture.remote_request("remote_tags.read", &json!({"remote": "origin"}));
+    assert_eq!(done(&read), json!({"tags": null}));
+}
+
+#[test]
+fn an_operation_on_a_remote_that_is_refused_says_why() {
+    let fixture = Fixture::new("remote-why");
+    let id = fixture.add_origin();
+    let before = fixture.everything();
+    let invalid = |what: &str, value: &str| {
+        let fields = json!({"what": what, "value": value});
+        error("invalid_name", &fields)
+    };
+    let push = |branch: &str, lease: Option<&str>| {
+        json!({"remote": "origin", "branch": branch, "remote_branch": null,
+            "set_upstream": false, "lease": lease})
+    };
+    for (name, fields, expected) in [
+        (
+            "fetch.remote",
+            json!({"remote": "--all", "prune": true}),
+            invalid("remote", "--all"),
+        ),
+        (
+            "fetch.tag",
+            json!({"remote": "origin", "tag": "-d"}),
+            invalid("tag", "-d"),
+        ),
+        (
+            "remote_tags.read",
+            json!({"remote": "other"}),
+            invalid("remote", "other"),
+        ),
+        ("push.branch", push("-f", None), invalid("branch", "-f")),
+        (
+            "push.branch",
+            push("main", Some(&id[..12])),
+            invalid("object_id", &id[..12]),
+        ),
+    ] {
+        let failure = failure(&fixture.remote_request(name, &fields));
+        assert_eq!(failure, expected, "{name}");
+    }
+
+    let rejected =
+        failure(&fixture.remote_request("push.branch", &push("main", Some(&"1".repeat(40)))));
+    assert_eq!(rejected["kind"], "git_failed");
+    assert_eq!(rejected["fields"]["class"], "non_fast_forward");
+
+    // A path is none of the transports of what nobody clicked.
+    let background = fixture.remote_request("fetch.background", &json!({"prune": true}));
+    let failed = failure(&background);
+    assert_eq!(failed["kind"], "remotes_failed");
+    assert_eq!(failed["fields"]["tags"], json!({}));
+    let failures = failed["fields"]["failures"].as_array().unwrap();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0]["remote"], "origin");
+    assert_eq!(failures[0]["error"]["kind"], "git_failed");
+    git(&fixture.repo, &["config", "http.proxy", "x"]);
+    let expected = json!({"keys": ["http.proxy"]});
+    assert_eq!(
+        failure(&background),
+        error("repo_sets_network_config", &expected)
+    );
+    git(&fixture.repo, &["config", "--unset", "http.proxy"]);
+    assert_eq!(fixture.everything(), before);
+}
+
+/// Nothing of the request is in the error: serde's own quotes what it stumbles over.
+#[test]
+fn an_operation_on_a_remote_with_something_else_is_refused() {
+    let fixture = Fixture::new("remote-invalid");
+    let id = fixture.add_origin();
+    let before = fixture.everything();
+    let refused = |request: &Value| {
+        let error = failure(request);
+        assert_eq!(error["kind"], "invalid_message", "{request} {error}");
+        error
+    };
+    let rows = remote_operations(&id).into_iter();
+    for (name, fields, _) in rows.chain(background_operations()) {
+        let right = fixture.remote_request(name, &fields);
+        let mut with_other = right.clone();
+        with_other[name]["other"] = json!(1);
+        refused(&with_other);
+        let network = (name != "fetch.remotes").then_some("network");
+        let own = fields.as_object().unwrap().keys().map(String::as_str);
+        for field in own.chain(network) {
+            let mut request = right.clone();
+            request[name][field] = json!(1);
+            refused(&request);
+            request[name].as_object_mut().unwrap().remove(field);
+            refused(&request);
+        }
+    }
+
+    let fields = json!({"remote": "origin", "tag": "v1"});
+    let right = fixture.remote_request("push.tag", &fields);
+    let own = fixture.network();
+    for field in own.as_object().unwrap().keys() {
+        let mut request = right.clone();
+        let network = request["push.tag"]["network"].as_object_mut().unwrap();
+        network.remove(field).unwrap();
+        refused(&request);
+    }
+    for (place, wrong) in [
+        ("credentials", json!(TOKEN)),
+        ("credentials/0", json!({TOKEN: TOKEN})),
+        ("credentials/0/kind", json!(TOKEN)),
+        ("credentials/0/token", json!([TOKEN])),
+        ("timeout_ms", json!(TOKEN)),
+        ("timeout_ms", json!(-1)),
+        ("profile", json!(TOKEN)),
+        ("env", json!([TOKEN])),
+    ] {
+        let mut request = right.clone();
+        let place = format!("/push.tag/network/{place}");
+        *request.pointer_mut(&place).unwrap() = wrong;
+        refused(&request);
+    }
+    for (place, wrong, field) in [
+        ("hooks_folder", json!("hooks"), "hooks_folder"),
+        // The hook of the repository could not run without the token.
+        ("hooks_folder", json!(null), "hooks_folder"),
+        ("platform/root_folder", json!("."), "root_folder"),
+    ] {
+        let mut request = right.clone();
+        let place = format!("/push.tag/network/{place}");
+        *request.pointer_mut(&place).unwrap() = wrong;
+        assert_eq!(refused(&request)["fields"], json!({"field": field}));
+    }
+    assert_eq!(fixture.everything(), before);
+
+    // Without an account no push has a token.
+    let mut request = right;
+    request["push.tag"]["network"]["hooks_folder"] = json!(null);
+    request["push.tag"]["network"]["credentials"] = json!([]);
+    git(&fixture.repo, &["tag", "v1", &id]);
+    assert_eq!(done(&request), json!({}));
+}
+
+/// A git of our own says that it could not sign in, with a token in the URL.
+#[cfg(unix)]
+#[test]
+fn a_token_that_is_withheld_is_told_with_its_reason() {
+    let fixture = Fixture::new("withheld");
+    let failed = format!(
+        "echo \"fatal: Authentication failed for 'https://ada:{TOKEN}@a.invalid/x'\" >&2; exit 128"
+    );
+    let fetch = |script: &str| {
+        let script =
+            format!("case \"$*\" in {script} remote) echo origin;; fetch*) {failed};; esac");
+        let mut request = fixture.remote_request("fetch.all", &json!({"prune": true}));
+        let git = &mut request["fetch.all"]["git"];
+        git["program"] = "/bin/sh".into();
+        git["args"] = json!(["-c", script, "sh"]);
+        failure(&request)
+    };
+    let stderr = "fatal: Authentication failed for 'https://a.invalid/x'\n";
+    let own = error(
+        "git_failed",
+        &json!({"class": "auth", "exit_code": 128, "signal": null, "stderr_tail": stderr}),
+    );
+    let urls = "remote\\ get-url*) echo https://git.histq.invalid/x;;";
+    let config = r"config\ -z\ --show-scope*) printf 'local\0http.proxy\nx\0';;";
+    let unknown = "remote\\ get-url*) echo https://a.invalid/x;;";
+    for (script, reason) in [
+        (
+            [urls, config].concat(),
+            json!({"reason": "repo_network_config", "keys": ["http.proxy"]}),
+        ),
+        (
+            unknown.into(),
+            json!({"reason": "no_account", "host": "a.invalid"}),
+        ),
+    ] {
+        let mut fields = reason;
+        fields["error"] = own.clone();
+        assert_eq!(fetch(&script), error("token_withheld", &fields));
+    }
+    // No real git here: it would never end.
+    let group = r"config\ -z\ --get-regexp\ *remotes*) printf 'remotes.origin\norigin x\0';;";
+    let expected = error("remote_group_loop", &json!({"name": "origin"}));
+    assert_eq!(fetch(group), expected);
+    // One of two remotes.
+    let two = "remote) echo gone; echo origin;; fetch*gone) echo x >&2; exit 1;;";
+    let gone = json!({"class": "other", "exit_code": 1, "signal": null, "stderr_tail": "x\n"});
+    let failures = json!([
+        {"remote": "gone", "error": error("git_failed", &gone)},
+        {"remote": "origin", "error": error("token_withheld", &json!({
+            "reason": "no_account", "host": "a.invalid", "error": own}))},
+    ]);
+    let expected = json!({"failures": failures, "tags": {}});
+    let result = fetch(&[two, unknown].concat());
+    assert_eq!(result, error("remotes_failed", &expected));
+}
+
 #[test]
 fn a_name_is_checked_without_git() {
     let fixture = Fixture::new("check-name");
@@ -1513,6 +1815,10 @@ fn every_error_has_its_kind() {
             OpsError::CurrentWorktree(_) => "current_worktree",
             OpsError::WorktreeInside(_) => "worktree_inside",
             OpsError::Disk { .. } => "disk",
+            OpsError::TokenWithheld { .. } => "token_withheld",
+            OpsError::RemotesFailed { .. } => "remotes_failed",
+            OpsError::RemoteGroupLoop(_) => "remote_group_loop",
+            OpsError::AskPassMissing => "ask_pass_missing",
         }
     }
     fn reason_of(error: &UndoError) -> &'static str {
@@ -1585,8 +1891,46 @@ fn every_error_has_its_kind() {
             },
             json!({"path": "a/b", "error": "x"}),
         ),
+        (OpsError::RemoteGroupLoop("-".into()), json!({"name": "-"})),
+        (OpsError::AskPassMissing, json!({})),
+        (
+            OpsError::RemotesFailed {
+                failures: vec![RemoteFailure {
+                    remote: "a".into(),
+                    error: OpsError::Git(GitError::Timeout),
+                }],
+                tags: BTreeMap::from([("b".into(), BTreeMap::from([("v1".into(), "ab".into())]))]),
+            },
+            json!({"failures": [{"remote": "a", "error": error("timeout", &json!({}))}],
+                "tags": {"b": {"v1": "ab"}}}),
+        ),
     ];
-    for (row, fields) in rows {
+    let keys = || vec!["a.b".to_owned()];
+    let name = || "a".to_owned();
+    let reasons = [
+        (
+            Withheld::RepoNetworkConfig { keys: keys() },
+            json!({"reason": "repo_network_config", "keys": ["a.b"]}),
+        ),
+        (
+            Withheld::SubmoduleRecursion { keys: keys() },
+            json!({"reason": "submodule_recursion", "keys": ["a.b"]}),
+        ),
+        (
+            Withheld::RemoteGroup { name: name() },
+            json!({"reason": "remote_group", "name": "a"}),
+        ),
+        (
+            Withheld::NoAccount { host: name() },
+            json!({"reason": "no_account", "host": "a"}),
+        ),
+    ];
+    let withheld = reasons.map(|(reason, mut fields)| {
+        fields["error"] = error("timeout", &json!({}));
+        let error = Box::new(OpsError::Git(GitError::Timeout));
+        (OpsError::TokenWithheld { reason, error }, fields)
+    });
+    for (row, fields) in rows.into_iter().chain(withheld) {
         let expected = error(kind_of(&row), &fields);
         assert_eq!(json!(Error::from(row)), expected);
     }

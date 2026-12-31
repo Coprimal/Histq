@@ -5,13 +5,14 @@ use std::path::{Path, PathBuf};
 
 use histq_core::base::paths::PathRules;
 use histq_core::git_env::listings::Gits;
-use histq_core::git_env::nullable;
+use histq_core::git_env::{AskPassMissing, nullable};
 use histq_core::ops::files::{self, IgnoreFile, Ignored};
 use histq_core::ops::history::{self, MergeMode, ResetMode, Step as SequencerStep};
 use histq_core::ops::index::{self, Signing};
 use histq_core::ops::journal::file::Limits;
 use histq_core::ops::journal::step::{self, Direction, UndoError};
 use histq_core::ops::journal::{Date, Kind, State};
+use histq_core::ops::network::{self, BranchPush, Network, RefKind, RemoteFailure};
 use histq_core::ops::rebase_todo::{self, Source};
 use histq_core::ops::refs::{self, Changes, Target};
 use histq_core::ops::remotes;
@@ -71,8 +72,30 @@ impl From<OpsError> for Error {
             OpsError::Disk { path, error } => {
                 Self::new("disk").with("path", path).with("error", error)
             }
+            OpsError::TokenWithheld { reason, error } => {
+                let mut all = Self::new("token_withheld").with("error", nested(*error));
+                if let Value::Object(reason) = json!(reason) {
+                    all.fields.extend(reason);
+                }
+                all
+            }
+            OpsError::RemotesFailed { failures, tags } => {
+                let failures = failures.into_iter().map(|RemoteFailure { remote, error }| {
+                    json!({"remote": remote, "error": nested(error)})
+                });
+                Self::new("remotes_failed")
+                    .with("failures", failures.collect::<Vec<_>>())
+                    .with("tags", json!(tags))
+            }
+            OpsError::RemoteGroupLoop(name) => Self::new("remote_group_loop").with("name", name),
+            OpsError::AskPassMissing => AskPassMissing.into(),
         }
     }
+}
+
+/// A whole error of the table inside another one.
+fn nested(error: OpsError) -> Value {
+    json!(Error::from(error))
 }
 
 impl From<UndoError> for Error {
@@ -155,14 +178,14 @@ pub(crate) struct InRepo<T> {
     fields: T,
 }
 
+/// The text of the error can quote a value. `from_json` does not pass it on.
+fn part<T: DeserializeOwned, E: serde::de::Error>(fields: Map<String, Value>) -> Result<T, E> {
+    serde_json::from_value(Value::Object(fields)).map_err(E::custom)
+}
+
 /// By hand, because serde's `flatten` does not go together with `deny_unknown_fields`.
 impl<'de, T: DeserializeOwned> Deserialize<'de> for InRepo<T> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        fn part<T: DeserializeOwned, E: serde::de::Error>(
-            fields: Map<String, Value>,
-        ) -> Result<T, E> {
-            serde_json::from_value(Value::Object(fields)).map_err(E::custom)
-        }
         let all = Map::deserialize(deserializer)?.into_iter();
         let is_of_repo =
             |(name, _): &(String, Value)| ["git", "journal", "limits", "rules"].contains(&&**name);
@@ -886,6 +909,238 @@ impl CheckPath<'_> {
             PathKind::Worktree => is_worktree_path(&self.path, self.rules),
         };
         Message::new(&Checked { valid }, Vec::new())
+    }
+}
+
+// MARK: - Remotes that are asked
+
+/// The fields of an op that goes to a remote: `NETWORK`, and beside it those of the op itself.
+pub(crate) struct OnRemote<T> {
+    network: Network,
+    fields: T,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OnlyNetwork {
+    network: Network,
+}
+
+/// As that of `InRepo`.
+impl<'de, T: DeserializeOwned> Deserialize<'de> for OnRemote<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let all = Map::deserialize(deserializer)?.into_iter();
+        let (network, fields) = all.partition(|(name, _): &(String, Value)| name == "network");
+        let OnlyNetwork { network } = part(network)?;
+        let fields = part(fields)?;
+        Ok(Self { network, fields })
+    }
+}
+
+impl<T> InRepo<OnRemote<T>> {
+    fn reach<R>(
+        self,
+        op: &Op,
+        request: &Message,
+        work: impl FnOnce(&mut ops::Repo, &Network, &T) -> Result<R, OpsError>,
+    ) -> Result<R, Error> {
+        let OnRemote { network, fields } = &self.fields;
+        // Both would count from the folder of this process.
+        require_absolute(network.platform.root_folder.as_ref(), "root_folder")?;
+        if let Some(folder) = &network.hooks_folder {
+            require_absolute(folder.as_ref(), "hooks_folder")?;
+        }
+        self.repo
+            .run(op, request, |repo| work(repo, network, fields))
+    }
+
+    fn fetch(
+        self,
+        op: &Op,
+        request: &Message,
+        work: impl FnOnce(&mut ops::Repo, &Network, &T) -> Result<(), OpsError>,
+    ) -> Result<Message, Error> {
+        self.reach(op, request, work)?;
+        Ok(Message::new(&Done {}, Vec::new()))
+    }
+
+    fn push(
+        self,
+        op: &Op,
+        request: &Message,
+        work: impl FnOnce(&mut ops::Repo, &Network, &T) -> Result<(), OpsError>,
+    ) -> Result<Message, Error> {
+        let network = &self.fields.network;
+        // Not only once the gate gives a token.
+        if network.hooks_folder.is_none() && !network.credentials.is_empty() {
+            return Err(Error::invalid_field("hooks_folder"));
+        }
+        self.fetch(op, request, work)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FetchAll {
+    prune: bool,
+}
+
+/// `T` is `None` when they would say nothing.
+#[derive(Serialize)]
+struct ListedTags<T> {
+    tags: T,
+}
+
+impl InRepo<OnRemote<FetchAll>> {
+    pub fn fetch_all(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        self.fetch(op, request, |repo, network, fields| {
+            network::fetch_all(repo, network, fields.prune)
+        })
+    }
+
+    pub fn background_fetch(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        let tags = self.reach(op, request, |repo, network, fields| {
+            network::background_fetch(repo, network, fields.prune)
+        })?;
+        Ok(Message::new(&ListedTags { tags }, Vec::new()))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FetchRemote {
+    remote: String,
+    prune: bool,
+}
+
+impl InRepo<OnRemote<FetchRemote>> {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        self.fetch(op, request, |repo, network, fields| {
+            network::fetch(repo, network, &fields.remote, fields.prune)
+        })
+    }
+}
+
+#[derive(Serialize)]
+struct FetchedRemotes {
+    remotes: Vec<String>,
+}
+
+impl InRepo<Whole> {
+    pub fn fetch_remotes(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        let remotes = self.repo.run(op, request, network::fetch_remotes)?;
+        Ok(Message::new(&FetchedRemotes { remotes }, Vec::new()))
+    }
+}
+
+impl InRepo<OnRemote<Whole>> {
+    pub fn background_tags(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        let tags = self.reach(op, request, |repo, network, _| {
+            network::background_tags(repo, network)
+        })?;
+        Ok(Message::new(&ListedTags { tags }, Vec::new()))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WholeRemote {
+    remote: String,
+}
+
+impl InRepo<OnRemote<WholeRemote>> {
+    pub fn read_tags(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        let tags = self.reach(op, request, |repo, network, fields| {
+            network::remote_tags(repo, network, &fields.remote)
+        })?;
+        Ok(Message::new(&ListedTags { tags }, Vec::new()))
+    }
+
+    pub fn push_mirror(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        self.push(op, request, |repo, network, fields| {
+            network::push_mirror(repo, network, &fields.remote)
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TagOfRemote {
+    remote: String,
+    tag: String,
+}
+
+impl InRepo<OnRemote<TagOfRemote>> {
+    pub fn fetch_tag(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        self.fetch(op, request, |repo, network, fields| {
+            network::fetch_tag(repo, network, &fields.remote, &fields.tag)
+        })
+    }
+
+    pub fn push_tag(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        self.push(op, request, |repo, network, fields| {
+            network::push_tag(repo, network, &fields.remote, &fields.tag)
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PushBranch {
+    remote: String,
+    branch: String,
+    #[serde(deserialize_with = "nullable")]
+    remote_branch: Option<String>,
+    set_upstream: bool,
+    #[serde(deserialize_with = "nullable")]
+    lease: Option<String>,
+}
+
+impl InRepo<OnRemote<PushBranch>> {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        self.push(op, request, |repo, network, fields| {
+            let push = BranchPush {
+                remote: &fields.remote,
+                branch: &fields.branch,
+                remote_branch: fields.remote_branch.as_deref(),
+                set_upstream: fields.set_upstream,
+                lease: fields.lease.as_deref(),
+            };
+            network::push_branch(repo, network, &push)
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DeleteOnRemote {
+    remote: String,
+    kind: RefKind,
+    name: String,
+}
+
+impl InRepo<OnRemote<DeleteOnRemote>> {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        self.push(op, request, |repo, network, fields| {
+            network::delete(repo, network, &fields.remote, fields.kind, &fields.name)
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RenameOnRemote {
+    remote: String,
+    name: String,
+    new_name: String,
+}
+
+impl InRepo<OnRemote<RenameOnRemote>> {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        self.push(op, request, |repo, network, fields| {
+            let (name, new_name) = (&fields.name, &fields.new_name);
+            network::rename_branch(repo, network, &fields.remote, name, new_name)
+        })
     }
 }
 

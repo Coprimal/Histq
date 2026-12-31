@@ -131,11 +131,8 @@ pub struct Credential<'a> {
     #[serde(deserialize_with = "read_kind")]
     pub kind: HostingKind,
     /// With its port, if it has one.
-    #[serde(borrow)]
     pub host: Cow<'a, str>,
-    #[serde(borrow)]
     pub username: Cow<'a, str>,
-    #[serde(borrow)]
     pub token: Cow<'a, str>,
 }
 
@@ -145,6 +142,17 @@ impl Credential<'_> {
     fn usable_host(&self) -> Option<String> {
         let is_named = self.kind == HostingKind::AzureDevOps || is_safe_username(&self.username);
         validated_host(&self.host).filter(|_| is_named && is_usable_token(&self.token))
+    }
+
+    /// What the variable of a `Secret` holds.
+    pub(crate) fn secret(&self, form: SecretForm) -> String {
+        match (form, self.kind) {
+            (SecretForm::Token, _) => self.token.clone().into_owned(),
+            (SecretForm::Username, HostingKind::GitHub) => "x-access-token".into(),
+            (SecretForm::Username, HostingKind::BitbucketCloud) => "x-token-auth".into(),
+            (SecretForm::Username, _) => self.username.clone().into_owned(),
+            (SecretForm::Bearer, _) => format!("Authorization: Bearer {}", self.token),
+        }
     }
 }
 
@@ -168,7 +176,7 @@ pub fn usable_credentials(credentials: &[Credential]) -> Vec<(usize, String)> {
     usable
 }
 
-/// A variable that the host fills.
+/// A variable that is still to fill: by the host, or by the operation that runs the git.
 #[derive(Serialize)]
 pub struct Secret {
     pub name: String,

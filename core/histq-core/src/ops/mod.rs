@@ -11,6 +11,7 @@ pub mod guards;
 pub mod history;
 pub mod index;
 pub mod journal;
+pub mod network;
 pub mod patch;
 pub mod rebase_todo;
 pub mod refs;
@@ -30,10 +31,12 @@ use crate::base::paths::PathRules;
 use crate::base::redact;
 use crate::diff;
 use crate::diff::patch_file::PatchFileError;
+use crate::git_env::AskPassMissing;
 use crate::git_env::guard::add_config;
 use crate::git_env::listings::{Gits, ListingError};
 use crate::ops::journal::file::Limits;
 use crate::ops::journal::step::UndoError;
+use crate::ops::network::{RemoteFailure, Tags, Withheld};
 use crate::ops::rebase_todo::TodoError;
 use crate::ops::worktrees::is_worktree_path;
 use crate::process::{GitCommand, GitError};
@@ -181,6 +184,22 @@ pub enum OpsError {
         path: String,
         error: String,
     },
+    /// Git got no token although the profile may have one, and could not sign in.
+    TokenWithheld {
+        reason: Withheld,
+        /// Git's own.
+        error: Box<OpsError>,
+    },
+    /// These remotes failed, and all others were fetched.
+    RemotesFailed {
+        failures: Vec<RemoteFailure>,
+        /// Of the others, as a fetch in the background gives them.
+        tags: Tags,
+    },
+    /// A fetch would come back to this group of remotes without an end. Nothing was fetched.
+    RemoteGroupLoop(String),
+    /// There is no program that refuses to ask, so git could ask the user for a password.
+    AskPassMissing,
 }
 
 impl From<UndoError> for OpsError {
@@ -198,6 +217,12 @@ impl From<PatchFileError> for OpsError {
 impl From<TodoError> for OpsError {
     fn from(error: TodoError) -> Self {
         Self::Todo(error)
+    }
+}
+
+impl From<AskPassMissing> for OpsError {
+    fn from(_: AskPassMissing) -> Self {
+        Self::AskPassMissing
     }
 }
 

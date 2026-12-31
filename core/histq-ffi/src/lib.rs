@@ -670,6 +670,30 @@ enum StartRequest<'a> {
     WorktreeRemove(ops::InRepo<ops::RemoveWorktree>),
     #[serde(rename = "worktree.prune")]
     WorktreePrune(ops::InRepo<ops::Whole>),
+    #[serde(rename = "fetch.all")]
+    FetchAll(ops::InRepo<ops::OnRemote<ops::FetchAll>>),
+    #[serde(rename = "fetch.remote")]
+    FetchRemote(ops::InRepo<ops::OnRemote<ops::FetchRemote>>),
+    #[serde(rename = "fetch.tag")]
+    FetchTag(ops::InRepo<ops::OnRemote<ops::TagOfRemote>>),
+    #[serde(rename = "fetch.background")]
+    FetchBackground(ops::InRepo<ops::OnRemote<ops::FetchAll>>),
+    #[serde(rename = "fetch.remotes")]
+    FetchRemotes(ops::InRepo<ops::Whole>),
+    #[serde(rename = "remote_tags.read")]
+    RemoteTagsRead(ops::InRepo<ops::OnRemote<ops::WholeRemote>>),
+    #[serde(rename = "remote_tags.background")]
+    RemoteTagsBackground(ops::InRepo<ops::OnRemote<ops::Whole>>),
+    #[serde(rename = "push.branch")]
+    PushBranch(ops::InRepo<ops::OnRemote<ops::PushBranch>>),
+    #[serde(rename = "push.mirror")]
+    PushMirror(ops::InRepo<ops::OnRemote<ops::WholeRemote>>),
+    #[serde(rename = "push.tag")]
+    PushTag(ops::InRepo<ops::OnRemote<ops::TagOfRemote>>),
+    #[serde(rename = "push.delete")]
+    PushDelete(ops::InRepo<ops::OnRemote<ops::DeleteOnRemote>>),
+    #[serde(rename = "push.rename_branch")]
+    PushRenameBranch(ops::InRepo<ops::OnRemote<ops::RenameOnRemote>>),
     #[serde(rename = "undo.load")]
     UndoLoad(ops::InRepo<ops::LoadHistory>),
     #[serde(rename = "undo.step")]
@@ -779,6 +803,18 @@ pub fn run_op(op: &Op, request: Message) -> Result<Message, Error> {
         StartRequest::WorktreeAdd(add) => add.run(op, &request),
         StartRequest::WorktreeRemove(remove) => remove.run(op, &request),
         StartRequest::WorktreePrune(prune) => prune.prune_worktrees(op, &request),
+        StartRequest::FetchAll(fetch) => fetch.fetch_all(op, &request),
+        StartRequest::FetchRemote(fetch) => fetch.run(op, &request),
+        StartRequest::FetchTag(fetch) => fetch.fetch_tag(op, &request),
+        StartRequest::FetchBackground(fetch) => fetch.background_fetch(op, &request),
+        StartRequest::FetchRemotes(read) => read.fetch_remotes(op, &request),
+        StartRequest::RemoteTagsRead(read) => read.read_tags(op, &request),
+        StartRequest::RemoteTagsBackground(read) => read.background_tags(op, &request),
+        StartRequest::PushBranch(push) => push.run(op, &request),
+        StartRequest::PushMirror(push) => push.push_mirror(op, &request),
+        StartRequest::PushTag(push) => push.push_tag(op, &request),
+        StartRequest::PushDelete(push) => push.run(op, &request),
+        StartRequest::PushRenameBranch(push) => push.run(op, &request),
         StartRequest::UndoLoad(load) => load.run(op, &request),
         StartRequest::UndoStep(step) => step.run(op, &request),
     }

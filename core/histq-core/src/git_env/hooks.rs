@@ -8,7 +8,7 @@
 
 use std::fmt::Write as _;
 use std::fs::{self, File};
-use std::io::{self, Read as _};
+use std::io::{self, Read as _, Write as _};
 use std::path::Path;
 use std::str;
 
@@ -95,7 +95,6 @@ fn hook_script(hook: &str, env: Variables, credentials: u32, platform: &Platform
 /// even a link.
 #[cfg(unix)]
 pub fn write_hooks_folder(folder: &Path, script: &str) -> io::Result<()> {
-    use std::io::Write as _;
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 
     fs::DirBuilder::new().mode(0o700).create(folder)?;
@@ -107,6 +106,29 @@ pub fn write_hooks_folder(folder: &Path, script: &str) -> io::Result<()> {
         let _ = fs::remove_dir_all(folder);
     }
     written
+}
+
+/// Writes the script into `folder`, which the host made for the user alone: Windows has no modes. The second push of an
+/// operation finds the script of the first one there. All else is refused.
+pub fn fill_hooks_folder(folder: &Path, script: &str) -> io::Result<()> {
+    // Of the folder itself: that of a link says that it is none.
+    if !fs::symlink_metadata(folder)?.is_dir() {
+        return Err(io::Error::other("the folder for the hook is a link"));
+    }
+    let names = fs::read_dir(folder)?.map(|entry| entry.map(|entry| entry.file_name()));
+    let names = names.collect::<io::Result<Vec<_>>>()?;
+    let file = folder.join("pre-push");
+    if names.is_empty() {
+        let mut file = File::options().write(true).create_new(true).open(file)?;
+        return file.write_all(script.as_bytes());
+    }
+    let is_ours = names == ["pre-push"]
+        && fs::symlink_metadata(&file)?.is_file()
+        && fs::read(&file)? == script.as_bytes();
+    if is_ours {
+        return Ok(());
+    }
+    Err(io::Error::other("the folder for the hook is not empty"))
 }
 
 /// Whether the repository's hook is git-lfs's: any doubt is a no.
