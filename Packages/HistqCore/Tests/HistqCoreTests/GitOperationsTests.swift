@@ -6,6 +6,7 @@
 // of a stash comes back.
 import Foundation
 import HistqCore
+import Synchronization
 import Testing
 
 struct GitOperationsTests {
@@ -439,5 +440,103 @@ struct GitOperationsTests {
         try fm.createSymbolicLink(atPath: info.path, withDestinationPath: elsewhere.path)
         await #expect(throws: UndoError.self) { try await fx.ops.ignore(pattern: "/x", in: .infoExclude) }
         #expect(try fm.contentsOfDirectory(atPath: elsewhere.path).isEmpty)
+    }
+
+    // MARK: - Clone
+
+    /// Clones from nowhere with the git `script` (`$5` is the folder of the clone), in a folder of its own.
+    private func clone(
+        _ script: String, parent: URL, progress: @escaping @Sendable (String) -> Void
+    ) async throws {
+        let git = parent.appending(path: "git")
+        try Fixtures.writeScript(script, to: git)
+        try await GitOperations.clone(
+            url: "https://h.invalid/a.git", into: parent.appending(path: "new"), runner: GitRunner(executable: git),
+            env: Fixtures.hermeticEnvironment(home: parent), progress: progress)
+    }
+
+    @Test("a clone hands on git's progress alone, all of it before it ends; a failed one says why, and git's rest stays")
+    func cloneProgress() async throws {
+        let parent = try Fixtures.makeTempDirectory()
+        defer { Fixtures.removeTempDirectory(parent) }
+        let script = """
+            mkdir "$5"
+            echo "not progress"
+            printf 'Cloning\\nReceiving 1%%\\rReceiving 2%%\\rfatal: no' >&2
+            """
+        let expected = ["Cloning", "Receiving 1%", "Receiving 2%", "fatal: no"]
+        for exit in [0, 128] {
+            let folder = parent.appending(path: "\(exit)", directoryHint: .isDirectory)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            let lines = Mutex<[String]>([])
+            let result: Result<Void, any Error>
+            do {
+                try await clone("\(script)\nexit \(exit)", parent: folder) { line in lines.withLock { $0.append(line) } }
+                result = .success(())
+            } catch {
+                result = .failure(error)
+            }
+            #expect(lines.withLock { $0 } == expected)
+            if exit == 0 {
+                try result.get()
+            } else {
+                #expect {
+                    try result.get()
+                } throws: { error in
+                    if case GitError.other(128, let tail) = error { tail.contains("fatal: no") } else { false }
+                }
+            }
+            #expect(FileManager.default.fileExists(atPath: folder.appending(path: "new").path))
+        }
+    }
+
+    @Test("a cancelled clone stops git and throws CancellationError, also when git leaves its folder")
+    func cancelClone() async throws {
+        let parent = try Fixtures.makeTempDirectory()
+        defer { Fixtures.removeTempDirectory(parent) }
+        let (started, start) = AsyncStream.makeStream(of: Void.self)
+        let task = Task {
+            try await clone("mkdir \"$5\"\necho started >&2\nexec sleep 60", parent: parent) { _ in start.finish() }
+        }
+        for await _ in started {}
+        let clock = ContinuousClock()
+        let cancelled = clock.now
+        task.cancel()
+        await #expect(throws: CancellationError.self) { try await task.value }
+        // Not only the wait for it: git would sleep on.
+        #expect(clock.now - cancelled < .seconds(30))
+    }
+
+    @Test("a clone goes into an empty folder; what is in another one stays, and without a parent no git starts")
+    func cloneDestination() async throws {
+        let fx = try await Repo("graph")
+        defer { fx.copy.remove() }
+        let clone = { (name: String) in
+            let folder = fx.copy.folder.appending(path: name)
+            try await GitOperations.clone(
+                url: fx.repo.path, into: folder, runner: fx.copy.runner, env: fx.copy.base) { _ in }
+        }
+        let empty = fx.copy.folder.appending(path: "empty")
+        try FileManager.default.createDirectory(at: empty, withIntermediateDirectories: false)
+        try await clone("empty")
+        #expect(FileManager.default.fileExists(atPath: empty.appending(path: ".git").path))
+
+        try FileManager.default.removeItem(at: empty.appending(path: ".git"))
+        let before = try FileManager.default.contentsOfDirectory(atPath: empty.path)
+        await #expect {
+            try await clone("empty")
+        } throws: { error in
+            if case GitError.other(128, let tail) = error { tail.contains("already exists") } else { false }
+        }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: empty.path) == before)
+        await #expect {
+            try await clone("missing/new")
+        } throws: { error in
+            if case GitError.launchFailed = error { true } else { false }
+        }
+        await #expect(throws: GitOperationError.invalidRemoteURL("--upload-pack=x")) {
+            try await GitOperations.clone(
+                url: "--upload-pack=x", into: empty, runner: fx.copy.runner, env: fx.copy.base) { _ in }
+        }
     }
 }

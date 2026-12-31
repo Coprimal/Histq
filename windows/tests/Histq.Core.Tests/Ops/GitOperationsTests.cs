@@ -23,7 +23,8 @@
 // force-with-lease push is refused once the origin moved (and accepted with the right sha), a lease that is not an
 // object id and a remote `git remote` does not list (an option-like name too) are refused before git runs. Pull (M6):
 // one without the auto-stash never lets git auto-stash from config, and its merge or rebase is refused when a file it
-// writes lies below a folder link. Remotes (M6): add, rename, set URL and remove round-trip; a bad new name or URL, and
+// writes lies below a folder link; strategy options of the config lead no merge or pull through a junction (Windows).
+// Remotes (M6): add, rename, set URL and remove round-trip; a bad new name or URL, and
 // a remove, rename or set URL of a remote `git remote` does not list, are refused before git runs. Checkout files (M6):
 // a changed file takes a commit's version in the index and the working tree, a stash's untracked file comes back from
 // `<hash>^3`, a leading-dash, glob or pathspec-magic path and an option-like revision stay literal, a previous-branch
@@ -1651,6 +1652,63 @@ public sealed class GitOperationsTests
         Assert.False(File.Exists(fx.PathOf("moved/incoming.txt")));
     }
 
+    // `branch.main.mergeOptions=-Xsubtree=j` puts d/new at j/d/new, which no listing names. Git for Windows would write
+    // it through the junction j/d, and status does not show that one. Without the option it stays at d/new.
+    [Fact]
+    public async Task MergeOptionsOfTheConfigWriteNothingThroughAJunction()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), "Only Git for Windows writes through a folder link.");
+        using var fx = await Repo.CreateAsync();
+        await fx.CleanAsync();
+        await BranchAddingAsync(fx, "other", "d/new");
+        await fx.GitAsync("push", "-q", "origin", "other:main");
+        var files = await fx.LinesAsync("ls-tree", "--name-only", "HEAD");
+        Directory.CreateDirectory(fx.PathOf("j"));
+        await fx.GitAsync(["mv", .. files, "j"]);
+        await fx.GitAsync("commit", "-q", "-m", "Move all files");
+        var outside = Path.GetDirectoryName(await LinkOutsideAsync(fx, Path.Combine("j", "d"), "keep.txt"))!;
+        Directory.CreateDirectory(fx.PathOf(".git/info"));
+        await File.AppendAllTextAsync(fx.PathOf(".git/info/exclude"), "\n/j/d\n", Token);
+        Assert.Empty(await fx.GitAsync("status", "--porcelain"));
+        await fx.GitAsync("config", "branch.main.mergeOptions", "-Xsubtree=j");
+        var head = await fx.GitAsync("rev-parse", "HEAD");
+        var kept = Fixtures.Snapshot(outside);
+
+        async Task AssertUntouchedAsync()
+        {
+            Assert.Equal(kept, Fixtures.Snapshot(outside));
+            Assert.Equal(RepoPath.EntryKind.Link, RepoPath.Lstat(fx.PathOf("j/d")));
+            Assert.Equal(RepoState.Operation.None, (await fx.StateAsync()).Operation);
+        }
+
+        Func<Task>[] writes =
+        [
+            () => fx.Ops.MergeAsync("other", ct: Token),
+            () => fx.Ops.MergeAsync("other", GitOperations.MergeMode.FastForward, Token),
+            () => fx.Ops.MergeAsync("other", GitOperations.MergeMode.FastForwardOnly, Token),
+            () => fx.Ops.MergeAsync("other", GitOperations.MergeMode.NoFastForward, Token),
+            () => fx.Ops.PullAsync(GitOperations.PullMode.FastForward, ct: Token),
+            () => fx.Ops.PullAsync(GitOperations.PullMode.FastForwardOnly, ct: Token),
+        ];
+        foreach (var write in writes)
+        {
+            var error = await Assert.ThrowsAsync<GitOperationError>(write);
+            Assert.Equal(GitOperationErrorKind.Unsupported, error.Kind);
+            Assert.Equal(head, await fx.GitAsync("rev-parse", "HEAD"));
+            await AssertUntouchedAsync();
+        }
+
+        await fx.GitAsync("config", "--unset", "branch.main.mergeOptions");
+        await fx.Ops.PullAsync(GitOperations.PullMode.FastForward, ct: Token);
+        Assert.Equal(head, await fx.GitAsync("rev-parse", "HEAD^1"));
+        Assert.Equal("TRACKED\n", await File.ReadAllTextAsync(fx.PathOf("d/new"), Token));
+        await AssertUntouchedAsync();
+        await fx.GitAsync("reset", "-q", "--hard", head);
+        await fx.Ops.MergeAsync("other", ct: Token);
+        Assert.Equal("TRACKED\n", await File.ReadAllTextAsync(fx.PathOf("d/new"), Token));
+        await AssertUntouchedAsync();
+    }
+
     // A pull (merge or rebase) of an upstream that adds j/x: the fetch runs, then the merge or rebase is refused.
     [Theory]
     [InlineData(GitOperations.PullMode.FastForward)]
@@ -2148,7 +2206,7 @@ public sealed class GitOperationsTests
             Directory.Delete(fx.PathOf(name), recursive: true);
         }
 
-        var outside = Path.Combine(fx.Copy.Folder, $"outside-{name}");
+        var outside = Path.Combine(fx.Copy.Folder, $"outside-{Path.GetFileName(name)}");
         Directory.CreateDirectory(outside);
         var full = Path.Combine(outside, file);
         await File.WriteAllTextAsync(full, "OUTSIDE\n", Token);

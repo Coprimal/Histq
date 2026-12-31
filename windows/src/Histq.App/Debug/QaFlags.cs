@@ -10017,8 +10017,8 @@ namespace Histq.App
     /// <c>-HistqSshKey</c> (a fully qualified path of an existing private key, never read here) replaces that profile by
     /// a QA one whose ssh key is that file and which has no accounts, so an ssh clone runs without a prompt (host keys
     /// from the user's real known_hosts). <c>-HistqStateDir</c> is not required (nothing in the state folder changes);
-    /// give it to read a QA state's profiles and preferences. The clone is given <see cref="CloneLimit"/>; a clone that
-    /// fails or is stopped leaves the folder as git left it (delete it before the next run). clone.json: <c>name</c>,
+    /// give it to read a QA state's profiles and preferences. The clone is given <see cref="CloneLimit"/>; one that
+    /// fails or is stopped leaves no folder, or one to delete before the next run. clone.json: <c>name</c>,
     /// <c>url</c> (URL credentials removed, sanitized), <c>dest</c> (sanitized), <c>profile</c> (<c>sshKey</c>,
     /// <c>default</c> or <c>none</c>), <c>credentialCount</c> (tokens handed to the gate, never their values),
     /// <c>cloned</c>, <c>elapsedMs</c> (the clone call alone), <c>progressLines</c> (non-blank stderr lines handed to the
@@ -10124,8 +10124,10 @@ namespace Histq.App
             {
                 await ProbeAsync(paths, result).ConfigureAwait(false);
             }
-            catch (Exception error)
+            catch (Exception failure)
             {
+                // What ended the clone, also when its folder is still there.
+                Exception error = (failure as CloneLeftError)?.Error ?? failure;
                 result.FailedStep = _step;
                 result.ErrorType = error.GetType().Name;
                 result.ErrorKind = error switch

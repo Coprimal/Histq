@@ -5,14 +5,11 @@
 // percentage of git's line: 426-432), clone and cloneSubmodules (the default profile's git, environment and tokens:
 // 441-480), message(for:) (632-645) and the CloneCard's rows (840-1000), and File › Clone… (App/HistqApp.swift 1766).
 // Windows deviations: a dialog of the window (Repository › Clone…) in place of the Welcome page's card, with the URL
-// source only (the GitHub list comes with M8); a clone that git failed, or Cancel stopped, after CloneAsync was entered
-// removes the unfinished folder at its destination when nothing was there right before that call and the folder was
-// made since (Core never deletes: a killed git leaves it, and CloneAsync refuses a retry into it); a stop or a refusal
-// before git ran removes nothing (CloneFlow.RunAsync); a failed clone keeps the form open with its error under the
-// fields and the fields back on, as the Mac's (clone = .failed, WelcomeView.swift 362-365 at d4ecc67; M6 follow-up),
-// once its unfinished folder was removed; a failure while the dialog closes still shows as a toast; every progress
-// line is redacted (URL userinfo removed) and sanitized before it shows, since git's live stderr never becomes a
-// GitError.
+// source only (the GitHub list comes with M8); a clone that git failed, or Cancel stopped, leaves no unfinished folder
+// (the Rust core removes it, or CloneLeftError says why it is still there); a failed clone keeps the form open with its
+// error under the fields and the fields back on, as the Mac's (clone = .failed, WelcomeView.swift 362-365 at d4ecc67;
+// M6 follow-up); a failure while the dialog closes still shows as a toast; every progress line is redacted (URL userinfo
+// removed) and sanitized before it shows, since git's live stderr never becomes a GitError.
 //
 // The GitHub source (M8) is ported from App/Welcome/WelcomeView.swift at 76522de: CloneSource, CloneAccount and
 // RepoList (48-68), the cloneSource switch that loads the list (90-99), the connected account made the default source
@@ -81,24 +78,14 @@ internal static partial class CloneFlow
     /// <summary>The most text elements of a progress line shown.</summary>
     private const int ProgressLength = 200;
 
-    /// <summary>The tries to remove an unfinished folder: a killed git's children may hold a file for a moment.</summary>
-    private const int RemoveTries = 5;
-
-    /// <summary>How much older than the clone's start an unfinished folder's creation time may read and still be the
-    /// clone's (the clock and the file system's timestamps may disagree a little).</summary>
-    private static readonly TimeSpan CreationSlack = TimeSpan.FromSeconds(2);
-
     /// <summary>
     /// Clones <paramref name="url"/> into <paramref name="destination"/> as <paramref name="context"/> says (resolved
     /// here), handing git's progress lines (raw) to <paramref name="progress"/>, then, with
     /// <paramref name="withSubmodules"/>, its submodules at every level. <paramref name="ct"/> (Cancel, the window's
     /// close) stops git: during the clone it ends in <see cref="CloneOutcome.Stopped"/>; during the submodule step only
-    /// that step stops and the clone is <see cref="CloneOutcome.Cloned"/> without a warning (the Mac's cancelClone). A
-    /// stopped or failed clone removes its unfinished folder (<see cref="RemoveUnfinished"/>) only when git may have
-    /// made it: nothing was at the destination right before <see cref="GitOperations.CloneAsync"/> was entered, and the
-    /// clone then ended in a <see cref="GitError"/> or in a cancellation by <paramref name="ct"/>. A stop or a failure
-    /// before that call (the context, the environment) or Core's refusal of the destination (an
-    /// <see cref="IOException"/>) never removes anything. Never throws. Any thread.
+    /// that step stops and the clone is <see cref="CloneOutcome.Cloned"/> without a warning (the Mac's cancelClone), as
+    /// when the clone was done just before the stop. A stopped or failed clone removes its unfinished folder
+    /// (<see cref="GitOperations.CloneAsync"/>). Never throws. Any thread.
     /// </summary>
     public static async Task<CloneOutcome> RunAsync(
         string url, string destination, bool withSubmodules, Func<CancellationToken, Task<CloneContext>> context,
@@ -106,36 +93,21 @@ internal static partial class CloneFlow
     {
         string folder = Path.TrimEndingDirectorySeparator(destination);
         CloneContext resolved;
-        // Set right before CloneAsync is entered: until then git has not run, so no folder is this clone's.
-        bool entered = false;
-        bool existed = true;
-        DateTime enteredAt = default;
         try
         {
             resolved = await context(ct).ConfigureAwait(false);
             Dictionary<string, string> env = await GitInvocation.CloneEnvironmentAsync(
                 url, resolved.Profile, resolved.Base, resolved.Credentials, resolved.Runner, ct).ConfigureAwait(false);
-            // Read as late as possible: something at the destination now is never this clone's to remove (Core then
-            // refuses it with an IOException before git runs).
-            existed = Exists(folder);
-            enteredAt = DateTime.UtcNow;
-            entered = true;
             await GitOperations.CloneAsync(url, folder, resolved.Runner, env, progress, ct: ct).ConfigureAwait(false);
         }
         catch (Exception error)
         {
+            var left = error as CloneLeftError;
             // As the Mac's (a cancelled task): whatever a stopped git ends with, Cancel stopped it.
-            bool stopped = ct.IsCancellationRequested;
-            // Only once git may have run (the destination was free when CloneAsync was entered, and git failed, timed
-            // out or was stopped): a stop before that call, a refusal (IOException, GitOperationError) or a failure to
-            // start made nothing. RemoveUnfinished also leaves a folder made before the clone started.
-            bool gitMayHaveRun = entered && !existed
-                && (error is GitError || (stopped && error is OperationCanceledException));
-            string? leftover = gitMayHaveRun ? RemoveUnfinished(folder, enteredAt - CreationSlack) : null;
-            if (stopped)
-                return new CloneOutcome.Stopped(leftover);
-            string raw = RawFailureText(error);
-            return new CloneOutcome.Failed(RepoTabSession.CappedLines(raw), leftover, raw);
+            if (ct.IsCancellationRequested)
+                return new CloneOutcome.Stopped(left?.Message);
+            string raw = RawFailureText(left?.Error ?? error);
+            return new CloneOutcome.Failed(RepoTabSession.CappedLines(raw), left?.Message, raw);
         }
 
         if (!withSubmodules)
@@ -295,103 +267,6 @@ internal static partial class CloneFlow
         if (RepoTabSession.SubmoduleHint(error) is { } hint)
             text = text.TrimEnd() + "\n" + hint;
         return RepoTabSession.CappedLines(text, 6, 200);
-    }
-
-    /// <summary>
-    /// Removes the folder a stopped or failed clone left at <paramref name="folder"/> (git may have made it: the caller
-    /// saw nothing there right before git was started): null when it is gone or was never made; else what was left and
-    /// why (raw), for the toast. It is removed only when it is a real folder holding no folder link anywhere
-    /// (<see cref="RepoPath.FirstLinkIn"/>), it was created at or after <paramref name="notBefore"/> (UTC: the clone's
-    /// start, less a slack; an older one came from elsewhere), and it is either empty or has git's <c>.git</c> folder at
-    /// its top (what a clone makes first); nothing is followed out of it (<see cref="DeleteTree"/>). Off the UI thread.
-    /// </summary>
-    internal static string? RemoveUnfinished(string folder, DateTime notBefore)
-    {
-        try
-        {
-            if (RepoPath.FirstLinkIn(folder) is { } link)
-            {
-                return string.Equals(link, folder, StringComparison.Ordinal)
-                    ? Left(folder, "it is a link or not a folder")
-                    : Left(folder, "it holds a link: " + link);
-            }
-
-            // One snapshot of the entry itself (a link is refused, never followed to read a target's time).
-            var entry = new DirectoryInfo(folder);
-            if (!entry.Exists)
-                return null;
-            if (entry.Attributes.HasFlag(FileAttributes.ReparsePoint))
-                return Left(folder, "it is a link or not a folder");
-            if (entry.CreationTimeUtc < notBefore)
-                return Left(folder, "it was there before the clone started");
-            bool empty = !Directory.EnumerateFileSystemEntries(folder).Any();
-            if (!empty && !Directory.Exists(Path.Combine(folder, ".git")))
-                return Left(folder, "it does not look like the clone's");
-        }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException
-                                          or NotSupportedException)
-        {
-            return Left(folder, error.Message);
-        }
-
-        for (int attempt = 1; ; attempt++)
-        {
-            try
-            {
-                DeleteTree(folder);
-                return null;
-            }
-            catch (Exception error) when (attempt < RemoveTries && error is IOException or UnauthorizedAccessException)
-            {
-                Thread.Sleep(TimeSpan.FromMilliseconds(200 * attempt));
-            }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException
-                                              or NotSupportedException)
-            {
-                return Left(folder, error.Message);
-            }
-        }
-    }
-
-    private static string Left(string folder, string why) =>
-        $"The unfinished folder {folder} was not removed ({why}). Delete it before cloning there again.";
-
-    /// <summary>
-    /// Deletes <paramref name="folder"/> and everything in it without following a link: a folder below it that is a
-    /// reparse point stops the delete (<see cref="IOException"/>; the caller checked there was none, so one now is
-    /// odd), a file's read-only flag (git's objects and packs) is cleared first, then the tree goes.
-    /// </summary>
-    private static void DeleteTree(string folder)
-    {
-        if (!Directory.Exists(folder))
-            return;
-        var options = new EnumerationOptions
-        {
-            AttributesToSkip = 0,
-            IgnoreInaccessible = false,
-            RecurseSubdirectories = false,
-            ReturnSpecialDirectories = false,
-        };
-        var pending = new Stack<string>([folder]);
-        while (pending.TryPop(out string? current))
-        {
-            foreach (FileSystemInfo entry in new DirectoryInfo(current).EnumerateFileSystemInfos("*", options))
-            {
-                if (entry.Attributes.HasFlag(FileAttributes.ReparsePoint))
-                {
-                    if (entry.Attributes.HasFlag(FileAttributes.Directory))
-                        throw new IOException("a folder link appeared in it: " + entry.FullName);
-                    continue;
-                }
-
-                if (entry.Attributes.HasFlag(FileAttributes.Directory))
-                    pending.Push(entry.FullName);
-                else if (entry.Attributes.HasFlag(FileAttributes.ReadOnly))
-                    entry.Attributes &= ~FileAttributes.ReadOnly;
-            }
-        }
-
-        Directory.Delete(folder, recursive: true);
     }
 
     [GeneratedRegex(@"(\d{1,3})%")]

@@ -251,9 +251,6 @@ public sealed class GitRunner
     /// Windows it lets everything through.</summary>
     private readonly PathFlavor _rules;
 
-    /// <summary>The git's version for the guard; null counts as an old one, which makes some commands slower.</summary>
-    private readonly GitVersion? _version;
-
     private readonly Lock _guardLock = new();
 
     /// <summary>The guard, made with the first command or <see cref="Watch"/>. Under <see cref="_guardLock"/>.</summary>
@@ -279,7 +276,7 @@ public sealed class GitRunner
     public GitRunner(GitExecutable git, Action<Process>? onStarted = null, PathFlavor? rules = null)
         : this(git.ExecutablePath, onStarted)
     {
-        _version = git.Version;
+        Version = git.Version;
         _rules = rules ?? PathFlavor.Host;
     }
 
@@ -297,6 +294,10 @@ public sealed class GitRunner
     }
 
     public string Executable { get; }
+
+    /// <summary>The git's version; null = not known. For the guard that counts as an old one, which makes some commands
+    /// slower.</summary>
+    internal GitVersion? Version { get; }
 
     /// <summary>For tests: called with the arguments and the environment of each command before git starts, but not for
     /// a <see cref="LogRequest"/>, whose arguments the core makes.</summary>
@@ -373,7 +374,7 @@ public sealed class GitRunner
             {
                 // Every line has a header, so only the report has no bytes.
                 if (!item.Bytes.IsEmpty)
-                    ReadLines(item.Bytes, writer);
+                    ReadLines(item.Bytes, writer.TryWrite);
                 else if (observer is not null)
                     Report(item, observer);
             },
@@ -395,8 +396,8 @@ public sealed class GitRunner
     /// <paramref name="ct"/>, which cancels only a write still waiting in the lane. A write that finds another git's
     /// <c>index.lock</c> fails with <see cref="GitErrorKind.IndexLock"/>, which is reported to the user; Histq never
     /// deletes <c>index.lock</c> (its owner may still be writing). The one exception: a network command inside the lane
-    /// (a fetch, <see cref="GitOperations.NetworkExecAsync"/>, or a background fetch) carries the network timeout and
-    /// is stopped after it, since a dead host would otherwise hold the lane forever.
+    /// (such as a fetch, a pull or a push) carries the network timeout and is stopped after it, since a dead host would
+    /// otherwise hold the lane forever.
     /// </remarks>
     public async Task<T> MutateAsync<T>(Func<CancellationToken, Task<T>> body, CancellationToken ct = default)
     {
@@ -552,7 +553,7 @@ public sealed class GitRunner
             new
             {
                 rules = RepoPath.Rules(_rules),
-                git = _version is { } version ? new[] { version.Major, version.Minor, version.Patch } : null,
+                git = Version is { } version ? new[] { version.Major, version.Minor, version.Patch } : null,
             }),
         reply => new CoreHandle(reply.Decode<MadeGuard>().Guard));
 
@@ -607,7 +608,8 @@ public sealed class GitRunner
     /// <summary>All of <paramref name="stdin"/>: it is the request's byte section.</summary>
     private static int[]? Span(byte[]? stdin) => stdin is null ? null : [0, stdin.Length];
 
-    private static long? Milliseconds(TimeSpan? timeout) =>
+    /// <summary>A time limit as the core takes it; null = none.</summary>
+    internal static long? Milliseconds(TimeSpan? timeout) =>
         timeout is { } limit && limit != Timeout.InfiniteTimeSpan
             ? (long)Math.Ceiling(Math.Max(limit.TotalMilliseconds, 0))
             : null;
@@ -631,8 +633,8 @@ public sealed class GitRunner
     private sealed record Done(int ExitCode, string StderrTail);
 
     /// <summary>Decodes <c>LINES</c> of histq_core.h right from the core's memory: a log has a million of them. Stops once
-    /// nobody reads them.</summary>
-    private static void ReadLines(ReadOnlySpan<byte> bytes, ChannelWriter<Line> lines)
+    /// <paramref name="take"/> wants no more.</summary>
+    internal static void ReadLines(ReadOnlySpan<byte> bytes, Func<Line, bool> take)
     {
         const int header = 8;
         while (!bytes.IsEmpty)
@@ -641,7 +643,7 @@ public sealed class GitRunner
             var line = new Line(
                 bytes[4] == 0 ? LineSource.Stdout : LineSource.Stderr, Encoding.UTF8.GetString(bytes[header..end]),
                 Truncated: bytes[5] != 0);
-            if (!lines.TryWrite(line))
+            if (!take(line))
             {
                 return;
             }

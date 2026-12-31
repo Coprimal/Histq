@@ -263,6 +263,9 @@ struct CoreBridgeTests {
          SubmoduleOperationError.notItsOwnRepository("v")),
         ("pull_request_changed", "{}", PullRequestDiffError.changed),
         ("no_common_history", "{}", PullRequestDiffError.noCommonHistory),
+        // Why the clone failed, not that git left something.
+        ("clone_left", #"{"path":"/c","reason":"by_git","error":\#(auth)}"#, GitError.auth(exit: 128, stderrTail: "no")),
+        ("clone_left", #"{"path":"/c","reason":"by_git","error":{"kind":"cancelled","fields":{}}}"#, CancellationError()),
         ("invalid_todo", #"{"reason":"invalid_object_id","value":"v"}"#, RebaseTodoError.invalidObjectID("v")),
         ("invalid_todo", #"{"reason":"not_a_commit","value":"v"}"#, RebaseTodoError.notACommit("v")),
         ("invalid_todo", #"{"reason":"not_ancestor_of_head","value":"v"}"#, RebaseTodoError.notAncestorOfHead("v")),

@@ -252,14 +252,14 @@ public enum DiffReader {
     // MARK: Arguments
 
     /// Pins the output format against the repo's config (`color.*`, `diff.noprefix`, `diff.mnemonicPrefix`,
-    /// `diff.relative`, `diff.renames`). The core has its own copy; this and the arguments below are for the commands
-    /// that still run from here.
+    /// `diff.relative`, `diff.renames`). The core has its own copy; this one is for the AI tools, whose git still runs
+    /// from here.
     static let formatOptions = [
         "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "--no-relative", "-M",
     ]
 
-    /// `head` nil passes `base` only: git diffs it against the working tree, but not a submodule's, where the filters of
-    /// its own config would run.
+    /// No command uses it any more; it goes with `formatOptions`. `head` nil passes `base` only: git diffs it against
+    /// the working tree, but not a submodule's, where the filters of its own config would run.
     public static func compareArguments(
         base: String, head: String?, paths: [String], context: Int?, ignoringWhitespace: Bool = false
     ) -> [String] {

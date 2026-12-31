@@ -5,7 +5,7 @@ All notable changes to Histq are listed here. `scripts/publish-release.sh` uses 
 ## [Unreleased]
 
 ### Fixed
-- Security: applying a patch could write outside the repository through a linked folder in it. This is now refused, also for Continue and Skip of a stopped patch, and for a rebase with git's `rebase.backend` set to `apply`.
+- Security: applying a patch could write outside the repository through a linked folder in it. This is now refused, also for Continue and Skip of a stopped patch, and for a rebase or a pull with rebase when git's `rebase.backend` is set to `apply`.
 - Undo of a discard no longer overwrites a file that changed since, such as one that was removed from the index and edited: it refuses, or leaves the file alone.
 - Undo and redo of a discard also work when a file had become a folder, or a folder a file, and when a file was removed from the index but kept.
 - Redo refuses when the branch it goes to has moved since, instead of going to another commit.
@@ -22,8 +22,10 @@ All notable changes to Histq are listed here. `scripts/publish-release.sh` uses 
 - Removing a worktree is refused when another worktree, or the repository itself, is inside its folder. Before, git could delete that one with all its files.
 - Removing a worktree whose folder was replaced by a link is refused. Before, git emptied the folder that the link leads to.
 - Ignoring a file no longer overwrites a change that another program makes to the ignore file at the same moment: it shows an error, and you can try again.
-- Fetching a remote group that contains itself is refused, and the error names the group. Before, git started more and more processes and never ended.
+- Fetching or pulling a remote group that contains itself is refused, and the error names the group. Before, git started more and more processes and never ended.
 - Staging, committing and other actions no longer wait while Histq lists the tags of a remote, for example after a fetch.
+- Pulling a branch that has the same name as a tag now signs in with the account of your profile. Before, the pull could fail to sign in.
+- The files of an Azure DevOps pull request also show when the repository's `.gitmodules` file is damaged.
 
 ## [0.9.1] - 2026-12-29
 

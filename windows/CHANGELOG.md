@@ -20,7 +20,13 @@ All notable changes to Histq for Windows are listed here. Windows ships in the s
 - Removing a worktree is refused when another worktree, or the repository itself, is inside its folder. Before, git could delete that one with all its files.
 - Ignoring a file no longer overwrites a change that another program makes to the ignore file at the same moment: it shows an error, and you can try again.
 - Resolving a conflict or ignoring a file is refused on a network drive where Windows cannot tell where the file really is, as saving in the file editor already is.
-- Fetching a remote group that contains itself is refused, and the error names the group. Before, git started more and more processes and never ended.
+- Fetching or pulling a remote group that contains itself is refused, and the error names the group. Before, git started more and more processes and never ended.
+- Security: strategy options in a repository's config could make a merge or a pull write files outside of the repository, through a link in it. A merge, a fast-forward and a pull are now refused while `branch.<name>.mergeOptions` names another strategy, a strategy option or an auto-stash, and a pull of more than one branch while `pull.octopus` names another strategy. Remove that setting, for example with `git config --unset-all branch.main.mergeOptions`, and try again. `--no-ff`, `--log` and `--signoff` still work.
+- Security: with git's `rebase.backend` set to `apply`, a rebase or a pull with rebase could write outside of the repository through a linked folder in it. This is now refused.
+- Pulling with rebase also works on a branch that has no commit yet.
+- A clone that is already complete when you cancel it now opens instead of being deleted.
+- A clone that fails or is cancelled removes only the folder that it made itself, never one that took its place meanwhile.
+- The Files tab of an Azure DevOps pull request also shows the files when git cannot read the repository's `.gitmodules`.
 
 ## [0.9.1] - 2026-12-29
 

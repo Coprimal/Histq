@@ -154,6 +154,29 @@ public sealed class OperationErrorsTests
         Assert.Equal("abcd", Assert.Single(Assert.Single(failure.Tags).Value).Value);
     }
 
+    // What a clone left is named with the reason, and the error that ended the clone is there too, also a cancel.
+    [Theory]
+    [InlineData("\"not_a_folder\"", "it is a link or not a folder")]
+    [InlineData("\"holds_link\",\"link\":\"/f/l\"", "it holds a link: /f/l")]
+    [InlineData("\"replaced\"", "another folder may have taken its place")]
+    [InlineData("\"not_a_clone\"", "it does not look like the clone's")]
+    [InlineData("\"disk\",\"text\":\"denied\"", "denied")]
+    public void WhatACloneLeftIsNamed(string reason, string why)
+    {
+        foreach (var (error, expected) in new (string, Exception)[]
+                 {
+                     (Auth, GitAuth), ("""{"kind":"cancelled","fields":{}}""", new OperationCanceledException()),
+                 })
+        {
+            var fields = $$"""{"path":"/f","reason":{{reason}},"error":{{error}}}""";
+            var left = Assert.IsType<CloneLeftError>(
+                OperationErrors.From(new CoreException("clone_left", Json("clone_left", fields))));
+            Assert.Equal(
+                $"The unfinished folder /f was not removed ({why}). Delete it before cloning there again.", left.Message);
+            Assert.Equal((expected.GetType(), expected.Message), (left.Error.GetType(), left.Error.Message));
+        }
+    }
+
     private static string Json(string kind, string fields) => "{\"kind\":\"" + kind + "\",\"fields\":" + fields + "}";
 
     private static GitOperationError Refused(GitOperationErrorKind kind, string value = "") => new(kind, value);

@@ -152,18 +152,19 @@ extension GitRunner {
     }
 
     /// Runs the op `name`, whose gits run in `cwd` with `env`, to its end. `fields`: what its request has besides the
-    /// GIT; `bytes`: its byte section; `writes`: see `RustCore.write`. An error of the core comes as it is, a
-    /// `CoreFailure`.
+    /// GIT; `bytes`: its byte section; `writes`: see `RustCore.write`; `onLine` gets the lines of an op that has some,
+    /// all before this returns. An error of the core comes as it is, a `CoreFailure`.
     nonisolated func runOp(
         _ name: String, _ fields: some Encodable = [String: String](), bytes: Data = Data(), cwd: URL,
-        env: [String: String], timeout: Duration? = nil, writes: Bool = false
+        env: [String: String], timeout: Duration? = nil, writes: Bool = false,
+        onLine: @escaping @Sendable (Line) -> Void = { _ in }
     ) async throws -> CoreMessage {
         let observer = Self.processObserver
         let git = logRequest(cwd: cwd, env: env, observed: observer != nil, timeout: timeout)
         let request = try CoreMessage(name, ReaderRequest(git: git, fields: fields), bytes: bytes)
-        let report: @Sendable (CoreView) throws -> Void = { try Self.report($0, to: observer) }
+        let onItem: @Sendable (CoreView) throws -> Void = { try Self.read($0, observer: observer, onLine: onLine) }
         return writes
-            ? try await RustCore.write(request, onItem: report) : try await RustCore.run(request, onItem: report)
+            ? try await RustCore.write(request, onItem: onItem) : try await RustCore.run(request, onItem: onItem)
     }
 }
 

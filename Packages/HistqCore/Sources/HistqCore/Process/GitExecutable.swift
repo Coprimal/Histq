@@ -17,17 +17,6 @@ public struct GitVersion: Comparable, Sendable, CustomStringConvertible {
         self.patch = patch
     }
 
-    /// Parses `git --version` output: `git version 2.39.5 (Apple Git-154)`, `git version 2.47.0.rc1`,
-    /// `git version 2.45.0.windows.1`.
-    public init?(parsing output: String) {
-        struct Reply: Decodable { let version: [Int]? }
-        let reply = RustCore.must {
-            try RustCore.call(CoreMessage("git.version", ["output": output])) { try $0.decode(Reply.self) }
-        }
-        guard let version = reply.version else { return nil }
-        self.init(version)
-    }
-
     /// Major, minor and patch, as the core sends a version.
     fileprivate init(_ numbers: [Int]) {
         self.init(numbers[0], numbers[1], numbers[2])

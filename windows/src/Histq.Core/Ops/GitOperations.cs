@@ -3,14 +3,14 @@
 // operations in GitOperations.Stash.cs, merge, rebase, cherry-pick, revert, reset and continue/abort/skip in
 // GitOperations.History.cs). Commit, amend, edit message, stage, unstage, ignore, optimize, undo, redo and the public
 // operations of GitOperations.Refs.cs, .History.cs, .Stash.cs, .Patch.cs, .Rebase.cs, .Conflicts.cs, .Worktrees.cs,
-// .Network.cs and .Push.cs are ops of the Rust core (OPERATIONS and UNDO in histq_core.h), which also records what undo
-// can take back; the others still run here.
+// .Network.cs, .Pull.cs, .Push.cs and .Remotes.cs are ops of the Rust core (OPERATIONS and UNDO in histq_core.h), which
+// also records what undo can take back; the others still run here.
 // Each public operation takes the runner's write lane (GitRunner.MutateAsync) exactly once; a lane body only calls
 // ExecAsync, never another public operation or PatchBuilder.ApplyAsync (a nested MutateAsync deadlocks), so hunk and
 // line apply are called by the session directly.
 // As every write, a lane command has no timeout and is never killed: the token only cancels a write still waiting in
 // the lane, and a write that meets another git's index.lock fails with GitErrorKind.IndexLock (never deleted here).
-// Network commands alone (the ops that go to a remote, NetworkExecAsync) stop after the network timeout.
+// Network commands alone (the ops that go to a remote) stop after the network timeout.
 //
 // Safety: a user string never becomes an option. Paths go after `--` with `--literal-pathspecs` (no pathspec magic),
 // revisions after `--end-of-options` or as checked object ids, messages through stdin; a new branch or tag name is
@@ -30,8 +30,8 @@
 // Token: ported from GitOperations.swift at 24127bc (NetworkTokenWithheld 59-79, RemoteFetchFailure 81-103,
 // NetworkCredential and init 150-204, network exec 1977-2059). With a credential, the gate is asked right before each
 // git that goes to a remote, and gives it the tokens of the hosts it reaches, or none: in the core for the ops of
-// OnRemote, else in NetworkExecAsync. The fetch family is in GitOperations.Network.cs, the push
-// family in GitOperations.Push.cs, pull, pullBranch, fetchRefspec, pruneRemoteBranchIfDeleted and pullRequestFiles in
+// OnRemote, else in TokenDecisionAsync. The fetch family is in GitOperations.Network.cs, the push family in
+// GitOperations.Push.cs, pull, pullBranch, fetchRefspec, pruneRemoteBranchIfDeleted and pullRequestFiles in
 // GitOperations.Pull.cs, the remotes in GitOperations.Remotes.cs and the worktrees in GitOperations.Worktrees.cs; their
 // error cases are all here (GitOperationErrorKind, the M6 cases ported from GitOperations.swift at 888c259 23-59 with
 // their messages from RepoSession.swift 7161-7192).
@@ -382,8 +382,7 @@ public sealed partial class GitOperations
     /// identity, signing, ssh.</param>
     /// <param name="journal">Records the undoable operations of this worktree; null = no undo.</param>
     /// <param name="networkEnv">The environment of network commands that do not get a token; null = <paramref name="env"/>.</param>
-    /// <param name="credential">The tokens for network commands that pass the gate (<see cref="NetworkExecAsync"/>);
-    /// null = never a token.</param>
+    /// <param name="credential">The tokens for network commands that pass the gate; null = never a token.</param>
     /// <param name="networkTimeout">The time limit of one network operation (git is stopped after it); null =
     /// <see cref="DefaultNetworkTimeout"/>. Local writes never get one.</param>
     /// <remarks>Ported from GitOperations.swift at 24127bc (init 180-191).</remarks>
@@ -427,8 +426,7 @@ public sealed partial class GitOperations
     /// token: the user's own helpers, ssh allowed. Defaults to <see cref="Env"/>.</summary>
     public IReadOnlyDictionary<string, string> NetworkEnv { get; }
 
-    /// <summary>The tokens for network commands that pass the gate (<see cref="NetworkExecAsync"/>); null = never a
-    /// token.</summary>
+    /// <summary>The tokens for network commands that pass the gate; null = never a token.</summary>
     public NetworkCredential? Credential { get; }
 
     /// <summary>The time limit of one network operation of the core, or of one network command that
@@ -793,13 +791,12 @@ public sealed partial class GitOperations
     /// <summary>Inside the lane: refuses with <see cref="GitOperationErrorKind.PathInsideLink"/> when a path that
     /// <paramref name="listing"/> (a <c>git diff --name-only -z --no-relative</c>, so top-level relative whatever
     /// <c>diff.relative</c> says) prints lies below a link: a folder pathspec may hold a junction the explicit paths do
-    /// not show. <paramref name="stdin"/>: the listing's input (a <c>diff-tree --stdin</c>'s commits). The listing is
-    /// decoded strictly (<see cref="RepoPath.ListedPaths"/>: a path that is not UTF-8 is refused with
-    /// <see cref="GitOperationErrorKind.UnreadablePath"/>).</summary>
-    internal async Task RequireWritesInsideAsync(IReadOnlyList<string> listing, byte[]? stdin = null)
+    /// not show. The listing is decoded strictly (<see cref="RepoPath.ListedPaths"/>: a path that is not UTF-8 is refused
+    /// with <see cref="GitOperationErrorKind.UnreadablePath"/>).</summary>
+    internal async Task RequireWritesInsideAsync(IReadOnlyList<string> listing)
     {
         var top = (await UndoJournal.TopLevelAsync(this).ConfigureAwait(false)).Ops.Cwd;
-        var output = (await ExecAsync(listing, stdin).ConfigureAwait(false)).Stdout;
+        var output = (await ExecAsync(listing).ConfigureAwait(false)).Stdout;
         RequireInside(top, RepoPath.ListedPaths(output));
     }
 
@@ -908,28 +905,6 @@ public sealed partial class GitOperations
         CommitSigning.NoSign => "no_sign",
         _ => "default",
     };
-
-    private static string[] SigningFlags(CommitSigning signing) => signing switch
-    {
-        CommitSigning.Sign => ["--gpg-sign"],
-        CommitSigning.NoSign => ["--no-gpg-sign"],
-        _ => [],
-    };
-
-    /// <summary>SigningFlags for <c>commit-tree</c>, which ignores <c>commit.gpgSign</c>: with
-    /// <see cref="CommitSigning.ProfileDefault"/> it is read here (the profile's config included), <c>--gpg-sign</c> when
-    /// it is true. Inside the lane.</summary>
-    private async Task<string[]> ProfileSigningFlagsAsync(CommitSigning signing)
-    {
-        if (signing != CommitSigning.ProfileDefault)
-        {
-            return SigningFlags(signing);
-        }
-
-        var gpgSign = (await ExecAsync(["config", "--type=bool", "--get", "commit.gpgSign"], allowedExitCodes: [0, 1])
-            .ConfigureAwait(false)).Text.Trim();
-        return gpgSign == "true" ? ["--gpg-sign"] : [];
-    }
 
     /// <summary>
     /// Runs an undoable operation in the lane between the journal's before- and after-snapshots (when there is a
@@ -1059,37 +1034,8 @@ public sealed partial class GitOperations
     /// ssh work as always.</summary>
     private static readonly Dictionary<string, string> NotFromUser = new() { ["GIT_PROTOCOL_FROM_USER"] = "0" };
 
-    // Network: ported from GitOperations.swift at 24127bc (networkExec, tokenDecision, tokenEnvironment, withheldExec),
-    // for pull, pull requests and submodules. The fetch and push families are ops of the
-    // core, which has the same gate.
-
-    /// <summary>
-    /// Runs one network command. It does not take the lane: a command that changes refs runs inside the caller's
-    /// single <see cref="LaneAsync{T}"/> (one per public operation, never nested); a read-only listing
-    /// (<c>ls-remote</c>) may run outside it. The gate decides first: with <see cref="GitInvocation.TokenDecision.Attach"/>
-    /// (every URL <paramref name="target"/> contacts is <c>https://&lt;account host&gt;/...</c> and the repo sets no
-    /// network key) git gets the attached credentials alone in the hardened <see cref="GitInvocation.Access.Network"/>
-    /// environment, with no hook at all. Anything else runs with <see cref="NetworkEnv"/> and no token
-    /// (<see cref="WithheldExecAsync{T}"/>). With <paramref name="isAsked"/> false the user did not choose the remote,
-    /// and one that is a path is refused (<see cref="NotFromUser"/>). A push is never one of these: it needs the wrapper
-    /// of the pre-push hook, which the core writes (GitOperations.Push.cs).
-    /// </summary>
-    /// <exception cref="AskPassMissingError">A token-carrying command on Windows without histq-askpass.exe.</exception>
-    internal async Task<GitResult> NetworkExecAsync(
-        IReadOnlyList<string> args, GitInvocation.NetworkTarget.Fetch target, bool isAsked = true)
-    {
-        var extraEnv = isAsked ? null : NotFromUser;
-        var decision = await TokenDecisionAsync(target).ConfigureAwait(false);
-        if (decision is not GitInvocation.TokenDecision.Attach attach || Credential is not { } credential)
-        {
-            return await WithheldExecAsync(decision, () => ExecAsync(args, network: true, extraEnv: extraEnv))
-                .ConfigureAwait(false);
-        }
-
-        return await ExecAsync(args, network: true, extraEnv: extraEnv,
-            environment: TokenEnvironment(new GitInvocation.NetworkKind.Fetch(), credential, attach.Credentials))
-            .ConfigureAwait(false);
-    }
+    // Network: ported from GitOperations.swift at 24127bc (tokenDecision, tokenEnvironment, withheldExec), for the
+    // submodules. All else that goes to a remote is an op of the core, which has the same gate.
 
     /// <summary>The gate's decision for <paramref name="target"/>: no credential is
     /// <see cref="GitInvocation.TokenDecision.NoToken"/>.</summary>

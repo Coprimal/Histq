@@ -185,12 +185,7 @@ public actor GitRunner {
         // Strings and numbers always encode.
         let message = RustCore.must { try CoreMessage("git.stream", request, bytes: stdin ?? Data()) }
         return RustCore.stream(message, of: Line.self, mapError: GitError.from) { item, lines in
-            // Every line has a header, so only the report has no bytes.
-            if !item.bytes.isEmpty {
-                Self.forEachLine(in: item) { lines.yield($0) }
-            } else {
-                try Self.report(item, to: observer)
-            }
+            try Self.read(item, observer: observer) { lines.yield($0) }
         }
     }
 
@@ -242,6 +237,18 @@ public actor GitRunner {
     /// Any timeout fits after the cut: it is 30,000 years.
     static func milliseconds(_ timeout: Duration) -> UInt64 {
         UInt64(min(max(timeout / .milliseconds(1), 0), 1e15).rounded(.up))
+    }
+
+    /// Reads an item of an op with lines: `LINES` or the `FINISHED` of histq_core.h.
+    static func read(
+        _ item: CoreView, observer: (@Sendable (String, Double, String, Int32, Int32?) -> Void)?, onLine: (Line) -> Void
+    ) throws {
+        // Every line has a header, so only the report has no bytes.
+        if item.bytes.isEmpty {
+            try report(item, to: observer)
+        } else {
+            forEachLine(in: item, onLine)
+        }
     }
 
     /// Decodes `LINES` of histq_core.h right from the core's memory: a log has a million of them.

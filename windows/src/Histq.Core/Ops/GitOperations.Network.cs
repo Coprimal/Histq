@@ -5,8 +5,8 @@
 // write lane exactly once; the listings change nothing locally and run outside it. The background ops run nothing that
 // the repo configures, and not at all in a repo that sets http.* or a remote proxy (GitInvocation.BackgroundFetchError).
 //
-// Pull, pullBranch, fetchRefspec, pruneRemoteBranchIfDeleted and pullRequestFiles are in GitOperations.Pull.cs and
-// still run here. The Swift side is GitOperations.swift; its remoteTags(on:) takes no lane either.
+// Pull, pullBranch, fetchRefspec, pruneRemoteBranchIfDeleted and pullRequestFiles are in GitOperations.Pull.cs. The
+// Swift side is GitOperations.swift; its remoteTags(on:) takes no lane either.
 namespace Histq.Core;
 
 public sealed partial class GitOperations
@@ -148,16 +148,5 @@ public sealed partial class GitOperations
     {
         fields["network"] = GitInvocation.Network(NetworkEnv, Credential, timeout ?? NetworkTimeout, hooksFolder);
         return fields;
-    }
-
-    /// <summary>Refuses <paramref name="remote"/> with <see cref="GitOperationErrorKind.InvalidRemoteName"/> unless
-    /// it does not start with <c>-</c> and <c>git remote</c> lists it. A read: runs before the lane.</summary>
-    private async Task RequireRemoteAsync(string remote, CancellationToken ct)
-    {
-        var remotes = await GitInvocation.RemoteNamesAsync(Runner, Cwd, Env, ct).ConfigureAwait(false);
-        if (remote.StartsWith('-') || !remotes.Contains(remote, StringComparer.Ordinal))
-        {
-            throw new GitOperationError(GitOperationErrorKind.InvalidRemoteName, remote);
-        }
     }
 }

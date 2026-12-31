@@ -12,7 +12,7 @@
 // a stash is named by its commit hash. Git never waits for an editor: a pull passes `--no-edit`.
 //
 // Token: with a `credential`, the gate is asked right before each git that goes to a remote, and gives it the tokens of
-// the hosts it reaches, or none: in the core for a fetch, a push and a list of tags (`onRemote`), else in `networkExec`.
+// the hosts it reaches, or none: in the core (`onRemote`), or here for a submodule (`tokenDecision`).
 //
 // Undo: with a `journal`, the operations the journal can take back (commit, amend, checkout, reset, merge, rebase,
 // cherry-pick, revert, am, local branch create/delete/rename, discard) are snapshotted before and after inside their
@@ -121,6 +121,8 @@ extension CoreFailure {
             }
             guard let reason, let error = error as? GitError else { return error }
             return NetworkTokenWithheld(reason: reason, error: error)
+        // The app shows why the clone failed. What is still there is git's, which it leaves alone.
+        case "clone_left": return Self.nested(fields["error"])
         case "remotes_failed":
             return RemoteFetchFailure(
                 failures: objects("failures").map {
@@ -150,6 +152,8 @@ extension CoreFailure {
     /// The whole error that a field of another one holds.
     private static func nested(_ value: Any?) -> any Error {
         let object = value as? [String: Any] ?? [:]
+        // As `CoreFailure.error`.
+        if object["kind"] as? String == "cancelled" { return CancellationError() }
         // It came out of JSON, so it goes back into it.
         let json = (try? JSONSerialization.data(withJSONObject: object)) ?? Data()
         return GitError.from(CoreFailure(kind: object["kind"] as? String ?? "unreadable", json: json))
@@ -298,6 +302,15 @@ public struct GitOperations: Sendable {
         case fastForwardOnly
         /// `--rebase`.
         case rebase
+
+        /// The MODE of a pull in histq_core.h.
+        fileprivate var request: String {
+            switch self {
+            case .fastForward: "fast_forward"
+            case .fastForwardOnly: "fast_forward_only"
+            case .rebase: "rebase"
+            }
+        }
     }
 
     public enum MergeMode: Sendable {
@@ -344,7 +357,7 @@ public struct GitOperations: Sendable {
     /// The environment of network operations (fetch, pull, push and their compound steps) that do not get the
     /// token. Defaults to `env`.
     public let networkEnv: [String: String]
-    /// The tokens for network operations that pass the gate (`networkExec`); nil = never a token.
+    /// The tokens for network operations that pass the gate; nil = never a token.
     public let credential: NetworkCredential?
     /// The time limit of one network operation, or of one network command that `exec` runs (git is stopped after it).
     public let networkTimeout: Duration
@@ -543,23 +556,9 @@ public struct GitOperations: Sendable {
     /// it; false when the remote still has the branch or there was no such ref. The names are checked as Fetch and
     /// `fetchRefspec` check them.
     public func pruneRemoteBranchIfDeleted(remote: String, branch: String) async throws -> Bool {
-        let remotes = try await GitInvocation.remoteNames(runner: runner, cwd: cwd, env: env)
-        guard !remote.hasPrefix("-"), remotes.contains(remote) else {
-            throw GitOperationError.invalidRemoteName(remote)
-        }
-        try await validateBranchName(branch)
-        return try await lane { ops in
-            let listed = try await ops.networkExec(
-                ["ls-remote", "--end-of-options", remote, "refs/heads/\(branch)"], from: remote)
-            // `<oid> TAB refs/heads/<branch>`: only an exact match counts (a pattern would also match `x/<branch>`).
-            let stillThere = listed.text.split(separator: "\n").contains { $0.hasSuffix("\trefs/heads/\(branch)") }
-            let tracking = "refs/remotes/\(remote)/\(branch)"
-            guard !stillThere,
-                  (try? await ops.exec(["rev-parse", "--verify", "--quiet", "--end-of-options", tracking])) != nil
-            else { return false }
-            try await ops.exec(["update-ref", "-d", "--end-of-options", tracking])
-            return true
-        }
+        struct Reply: Decodable { let pruned: Bool }
+        return try await change("fetch.prune_branch", onRemote(["remote": remote, "branch": branch]))
+            .decode(Reply.self).pruned
     }
 
     /// The tags `remote` has (`ls-remote --tags <remote>`, through the gate like a fetch of that remote), name to
@@ -634,19 +633,7 @@ public struct GitOperations: Sendable {
     /// remote must be a remote name (not a URL or an option). An existing branch is only fast-forwarded (git refuses
     /// anything else, and a branch checked out anywhere). The token goes through the gate like every network command.
     public func fetchRefspec(remote: String, refspec: String) async throws {
-        let parts = refspec.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
-        guard parts.count == 2, let source = parts.first, let branch = parts.last,
-              !source.hasPrefix("-"), !source.hasPrefix("+"), !branch.hasPrefix("+"),
-              !refspec.unicodeScalars.contains(where: { CharacterSet.whitespacesAndNewlines.contains($0) })
-        else { throw GitOperationError.invalidRefspec(refspec) }
-        let sourceRef = source.hasPrefix("refs/") ? source : "refs/\(source)"
-        guard !source.isEmpty, await checkRefFormat(sourceRef) else { throw GitOperationError.invalidRefspec(refspec) }
-        try await validateRemoteName(remote)
-        try await validateBranchName(branch)
-        try await lane { ops in
-            try await ops.networkExec(
-                ["fetch", "--end-of-options", remote, "\(sourceRef):refs/heads/\(branch)"], from: remote)
-        }
+        try await change("fetch.refspec", onRemote(["remote": remote, "refspec": refspec]))
     }
 
     /// Pulls `remoteBranch` of `remote` into the local `branch` without checking it out (no worktree may have it
@@ -662,123 +649,16 @@ public struct GitOperations: Sendable {
     /// commits are signed, which `replay` cannot do), both with nothing changed but the fetch; `GitError.other` when
     /// a worktree has the branch checked out.
     public func pullBranch(_ branch: String, remote: String, remoteBranch: String, mode: PullMode) async throws {
-        try await validateRemoteName(remote)
-        try await validateBranchName(branch)
-        try await validateBranchName(remoteBranch)
-        let ref = "refs/heads/\(branch)"
-        try await lane { ops in
-            let worktrees = try await ops.exec(["worktree", "list", "--porcelain", "-z"]).text
-            var path: String?
-            for line in worktrees.split(separator: "\0") {
-                if line.hasPrefix("worktree ") { path = String(line.dropFirst("worktree ".count)) }
-                if line == "branch \(ref)" {
-                    throw GitError.other(exit: 1, stderrTail: "\(branch) is checked out in \(path ?? "a worktree"). "
-                        + "Pull it there.")
-                }
-            }
-            // As `pull`, before the fetch moves the tracking ref.
-            let forkPoint = mode == .rebase ? await ops.forkPoint(of: branch) : nil
-            try await ops.networkExec(
-                ["fetch", "--end-of-options", remote, "refs/heads/\(remoteBranch)"], from: remote)
-            let fetched = try await ops.commitID("FETCH_HEAD")
-            let local = try await ops.commitID(ref)
-            let isAncestor = { (a: String, b: String) in
-                try await ops.exec(["merge-base", "--is-ancestor", a, b], allowedExitCodes: [0, 1]).exitCode == 0
-            }
-            if try await isAncestor(fetched, local) { return }
-            let tracking = "\(remote)/\(remoteBranch)"
-            var new = fetched
-            var reflog = "pull: fast-forward"
-            if try await !isAncestor(local, fetched) {
-                let version = GitVersion(parsing: try await ops.exec(["version"]).text) ?? GitVersion(0, 0)
-                switch mode {
-                case .fastForwardOnly:
-                    throw GitError.nonFastForward(exit: 1, stderrTail: "\(branch) and \(tracking) have diverged, so "
-                        + "\(branch) cannot be fast-forwarded.")
-                case .fastForward:
-                    guard version >= GitVersion(2, 38) else {
-                        throw GitOperationError.pullNeedsCheckout(
-                            branch: branch, reason: "git \(version) cannot merge without a checkout (2.38 or later can)")
-                    }
-                    new = try await ops.mergeInMemory(branch, local: local, fetched: fetched, tracking: tracking)
-                    reflog = "pull: merge \(tracking)"
-                case .rebase:
-                    guard version >= GitVersion(2, 44) else {
-                        throw GitOperationError.pullNeedsCheckout(
-                            branch: branch, reason: "git \(version) cannot rebase without a checkout (2.44 or later can)")
-                    }
-                    new = try await ops.rebaseInMemory(branch, ref: ref, onto: fetched, from: forkPoint ?? fetched)
-                    reflog = "pull: rebase onto \(tracking)"
-                }
-            }
-            try await ops.exec(["update-ref", "-m", reflog, ref, new, local])
+        struct Fields: Encodable {
+            let branch: String
+            let remote: String
+            let remote_branch: String
+            let mode: String
+            // The core asks git when it counts.
+            let git_version = GitInvocation.OrNull<[Int]>(value: nil)
         }
-    }
-
-    /// `revision`'s commit id (inside the lane).
-    private func commitID(_ revision: String) async throws -> String {
-        try await exec(["rev-parse", "--verify", "--end-of-options", "\(revision)^{commit}"]).text
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    /// `pullBranch`'s merge of `fetched` into `branch` at `local`, written without a working tree: the merge commit's
-    /// id. Its message is `fmt-merge-msg`'s of FETCH_HEAD, as pull's ("Merge branch 'x' of <url> into y"), else one
-    /// naming `tracking`.
-    private func mergeInMemory(_ branch: String, local: String, fetched: String, tracking: String) async throws -> String {
-        let merged = try await exec(["merge-tree", "--write-tree", "--name-only", "-z", local, fetched],
-                                    allowedExitCodes: [0, 1])
-        // `<tree>\0<conflicted path>\0…\0\0<messages>`.
-        let fields = merged.text.split(separator: "\0", omittingEmptySubsequences: false).map(String.init)
-        guard merged.exitCode == 0 else {
-            let paths = fields.dropFirst().prefix { !$0.isEmpty }
-            throw GitOperationError.pullWouldConflict(
-                branch: branch, paths: paths.reduce(into: []) { if !$0.contains($1) { $0.append($1) } })
-        }
-        guard let tree = fields.first, Self.isObjectID(tree) else {
-            throw GitError.other(exit: 1, stderrTail: "git merge-tree did not write a tree.")
-        }
-        let fetchHead = try await exec(["rev-parse", "--path-format=absolute", "--git-path", "FETCH_HEAD"]).text
-            .trimmingCharacters(in: .newlines)
-        var message = ""
-        if let data = try? Data(contentsOf: URL(filePath: fetchHead)) {
-            message = (try? await exec(["fmt-merge-msg", "--into-name", branch], stdin: data).text) ?? ""
-        }
-        if message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            message = "Merge remote-tracking branch '\(tracking)' into \(branch)\n"
-        }
-        return try await exec(
-            ["commit-tree"] + (try await profileSigningFlags(.profileDefault)) + ["-p", local, "-p", fetched, "-F", "-", tree],
-            stdin: Data(message.utf8)
-        ).text.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    /// `pullBranch`'s rebase of `ref`'s commits after `base` (the fork point, as `pull --rebase`'s) onto `fetched`,
-    /// written without a working tree: the new tip.
-    private func rebaseInMemory(_ branch: String, ref: String, onto fetched: String, from base: String) async throws
-        -> String
-    {
-        guard try await profileSigningFlags(.profileDefault).isEmpty else {
-            throw GitOperationError.pullNeedsCheckout(
-                branch: branch, reason: "commits are signed here, and only a checked-out rebase signs them")
-        }
-        // `print`: the ref update comes on stdout (an older replay's only way) and `update-ref` makes it here.
-        let result = try await exec(
-            ["-c", "replay.refAction=print", "replay", "--onto", fetched, "\(base)..\(ref)"],
-            allowedExitCodes: Set(0...255))
-        switch result.exitCode {
-        case 0: break
-        case 1: throw GitOperationError.pullWouldConflict(branch: branch, paths: [])
-        default:
-            let reason = result.stderrTail.trimmingCharacters(in: .whitespacesAndNewlines)
-                .replacingOccurrences(of: "fatal: ", with: "")
-            throw GitOperationError.pullNeedsCheckout(branch: branch, reason: reason.isEmpty ? "git replay failed" : reason)
-        }
-        // `update <ref> <new> <old>`.
-        for line in result.text.split(separator: "\n") {
-            let words = line.split(separator: " ").map(String.init)
-            if words.count == 4, words[0] == "update", words[1] == ref, Self.isObjectID(words[2]) { return words[2] }
-        }
-        throw GitOperationError.pullNeedsCheckout(branch: branch, reason: "git replay did not rebase \(branch)")
+        let fields = Fields(branch: branch, remote: remote, remote_branch: remoteBranch, mode: mode.request)
+        try await change("pull.branch", onRemote(fields))
     }
 
     /// The files of a pull request whose host has no diff API, diffed here: in the lane, `remote`'s branches
@@ -796,141 +676,44 @@ public struct GitOperations: Sendable {
         fromFork: Bool
     ) async throws -> [HostedPullRequestFile] {
         if fromFork { throw PullRequestDiffError.fromFork }
-        for sha in [sourceCommit, targetCommit] where ![40, 64].contains(sha.utf8.count) || !Self.isObjectID(sha) {
-            throw GitOperationError.invalidObjectID(sha)
-        }
-        let remotes = try await GitInvocation.remoteNames(runner: runner, cwd: cwd, env: env)
-        guard !remote.hasPrefix("-"), remotes.contains(remote) else {
-            throw GitOperationError.invalidRemoteName(remote)
-        }
-        try await validateBranchName(sourceBranch)
-        try await validateBranchName(targetBranch)
-        return try await lane { ops in
-            try await ops.networkExec(
-                ["fetch", "--refmap=", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
-                 "--end-of-options", remote, "refs/heads/\(sourceBranch)", "refs/heads/\(targetBranch)"], from: remote)
-            for sha in [sourceCommit, targetCommit] {
-                // `^{commit}`: a bare full-length id passes `--verify` even when its object is missing.
-                let found = try await ops.exec(
-                    ["rev-parse", "--verify", "--quiet", "--end-of-options", "\(sha)^{commit}"],
-                    allowedExitCodes: [0, 1])
-                if found.exitCode != 0 { throw PullRequestDiffError.changed }
-            }
-            let mergeBase = try await ops.exec(
-                ["merge-base", "--end-of-options", targetCommit, sourceCommit], allowedExitCodes: [0, 1])
-            if mergeBase.exitCode != 0 { throw PullRequestDiffError.noCommonHistory }
-            let base = mergeBase.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            var arguments = DiffReader.compareArguments(base: base, head: sourceCommit, paths: [], context: nil)
-            if let options = arguments.firstIndex(of: "--end-of-options") {
-                arguments.insert("--submodule=short", at: options)
-            }
-            let diff = try await ops.exec(arguments)
-            return BitbucketCloudClient.files(fromDiff: diff.stdout)
-        }
+        let fields = [
+            "remote": remote, "source_branch": sourceBranch, "target_branch": targetBranch,
+            "source_commit": sourceCommit, "target_commit": targetCommit,
+        ]
+        let diff = try await change("fetch.pull_request", onRemote(fields)).bytes
+        return BitbucketCloudClient.files(fromDiff: diff)
     }
 
-    /// Pulls the current branch's upstream. With the token, it is split so that only the fetch carries it: a
-    /// hardened `fetch <remote>` (which marks the upstream for merge in FETCH_HEAD, as `pull` does), then, with the
-    /// write environment and the repo's hooks as usual, `merge FETCH_HEAD` with the mode's flags (pull's own merge
-    /// message), or for a rebase what `pull --rebase` runs: `rebase --onto <fetched> <fork point>`, the fetched
-    /// commit being FETCH_HEAD's for-merge one (not `@{upstream}`, which a refspec may not map, as for a
-    /// `refs/pull/<n>/head` checkout, or may leave stale) and the fork point `merge-base --fork-point @{upstream}
-    /// HEAD` taken before the fetch, else the fetched commit itself. Without the token (an upstream on another
-    /// host, a local one, none at all) it is one `git pull`, as before.
+    /// Pulls the current branch's upstream. With the token, only the fetch carries it: then a merge with pull's own
+    /// message, or the rebase that `pull --rebase` runs (from the fork point, taken before the fetch), in the write
+    /// environment and with the repo's hooks as usual. What was fetched counts, not `@{upstream}`, which a refspec may
+    /// not map, as for a `refs/pull/<n>/head` checkout, or may leave stale. Without the token (an upstream on another
+    /// host, a local one, none at all) it is one `git pull`, but for a rebase with `rebase.backend` = `apply`, which
+    /// git does not keep from writing through a link.
     ///
     /// `autostash` adds `--autostash` (git stashes the local changes and puts them back after). git exits 0 even when
     /// putting them back conflicts and keeps them in `refs/stash`: a new stash top throws `GitError.autostashKept`.
-    /// A merge or rebase that stops on conflicts keeps them in `MERGE_AUTOSTASH` / `rebase-*/autostash` instead and
-    /// puts them back on continue or abort: that returns `.autostashPending` (the conflict is not thrown).
+    /// A merge or rebase that stops, on conflicts or by a cancel, keeps them in `MERGE_AUTOSTASH` /
+    /// `rebase-*/autostash` instead and puts them back on continue or abort: that returns `.autostashPending` (neither
+    /// the conflict nor the cancel is thrown).
     @discardableResult
     public func pull(_ mode: PullMode, autostash: Bool = false) async throws -> PullOutcome {
-        let flags: [String] = switch mode {
-        case .fastForward: ["--no-rebase", "--ff", "--no-edit"]
-        case .fastForwardOnly: ["--no-rebase", "--ff-only"]
-        case .rebase: ["--rebase"]
+        struct Fields: Encodable {
+            let mode: String
+            let autostash: Bool
+            let plain_pull = true
         }
-        let auto = autostash ? ["--autostash"] : []
-        return try await lane { ops in
-            let top = autostash ? try await ops.stashTop() : nil
-            // One already there belongs to an earlier stopped pull: this one's failure is its own.
-            let pending = autostash ? await ops.autostashPending() : false
-            do {
-                let remote = ops.credential == nil ? nil : try? await ops.upstreamRemote()
-                let decision = await ops.tokenDecision(for: remote.map { .fetch(remotes: [$0]) })
-                if case .attach(let matched) = decision, let remote, let credential = ops.credential {
-                    // As `pull`, before the fetch moves the tracking ref; nil without one or without a fork point.
-                    let forkPoint = mode == .rebase ? await ops.forkPoint() : nil
-                    try await ops.exec(
-                        ["fetch", "--end-of-options", remote], network: true,
-                        environment: ops.tokenEnvironment(.fetch, credential, matched))
-                    let candidates = try await ops.mergeCandidates()
-                    switch mode {
-                    case .fastForward: try await ops.exec(["merge"] + auto + ["--ff", "--no-edit", "FETCH_HEAD"])
-                    case .fastForwardOnly: try await ops.exec(["merge"] + auto + ["--ff-only", "FETCH_HEAD"])
-                    case .rebase:
-                        guard candidates.count == 1, let fetched = candidates.first else {
-                            throw GitError.other(exit: 1, stderrTail: "Cannot rebase onto multiple branches.")
-                        }
-                        try await ops.exec(["rebase"] + auto + ["--onto", fetched, forkPoint ?? fetched])
-                    }
-                } else {
-                    try await ops.withheldExec(decision) { try await ops.exec(["pull"] + flags + auto, network: true) }
-                }
-            } catch {
-                guard autostash else { throw error }
-                if let now = try await ops.stashTop(), now != top { throw GitError.autostashKept(now) }
-                guard !pending, await ops.autostashPending() else { throw error }
-                return .autostashPending
-            }
-            if autostash, let now = try await ops.stashTop(), now != top { throw GitError.autostashKept(now) }
-            return .done
-        }
+        struct Reply: Decodable { let outcome: PullOutcome }
+        return try await change("pull.run", onRemote(Fields(mode: mode.request, autostash: autostash)))
+            .decode(Reply.self).outcome
     }
 
     /// What `pull` did with an auto-stash that did not simply come back.
-    public enum PullOutcome: Sendable, Equatable {
+    public enum PullOutcome: String, Sendable, Decodable {
         /// Pulled; the local changes (if any were stashed) are back.
         case done
-        /// The merge or rebase stopped on conflicts; git holds the local changes until it is continued or aborted.
-        case autostashPending
-    }
-
-    /// The object ids the fetch marked for merge in FETCH_HEAD. Fails as `git pull` does when there is none (the
-    /// upstream branch was deleted on the remote, or no `branch.<name>.merge`).
-    private func mergeCandidates() async throws -> [String] {
-        let path = try await runner.run(
-            ["rev-parse", "--path-format=absolute", "--git-path", "FETCH_HEAD"], cwd: cwd, env: env).text
-        let fetchHead = (try? String(contentsOfFile: path.trimmingCharacters(in: .newlines), encoding: .utf8)) ?? ""
-        // `<oid>\t<empty or not-for-merge>\t<description>` per line.
-        let candidates = fetchHead.split(separator: "\n").compactMap { line -> String? in
-            let fields = line.split(separator: "\t", omittingEmptySubsequences: false)
-            guard fields.count >= 2, fields[1].isEmpty, Self.isObjectID(String(fields[0])) else { return nil }
-            return String(fields[0])
-        }
-        guard candidates.isEmpty else { return candidates }
-        throw GitError.other(
-            exit: 1, stderrTail: "Your configuration specifies a branch to merge from the remote, but no such ref "
-                + "was fetched.")
-    }
-
-    /// `merge-base --fork-point @{upstream} HEAD` (with `branch`: its upstream and it), as `pull --rebase` computes
-    /// it; nil when the upstream is not a tracking ref (git cannot resolve `@{upstream}`) or has no fork point, and
-    /// `pull` then rebases from the fetched commit too.
-    private func forkPoint(of branch: String? = nil) async -> String? {
-        let upstream = branch.map { "\($0)@{upstream}" } ?? "@{upstream}"
-        let result = try? await runner.run(
-            ["merge-base", "--fork-point", upstream, branch.map { "refs/heads/\($0)" } ?? "HEAD"], cwd: cwd, env: env,
-            allowedExitCodes: [0, 1, 128])
-        let text = result?.exitCode == 0 ? result?.text.trimmingCharacters(in: .newlines) : nil
-        return text.flatMap { Self.isObjectID($0) ? $0 : nil }
-    }
-
-    /// The remote `pull` fetches from: `branch.<current branch>.remote`. Throws on a detached HEAD or without one.
-    private func upstreamRemote() async throws -> String {
-        let branch = try await runner.run(["symbolic-ref", "--short", "-q", "HEAD"], cwd: cwd, env: env).text
-            .trimmingCharacters(in: .newlines)
-        return try await runner.run(["config", "--get", "branch.\(branch).remote"], cwd: cwd, env: env).text
-            .trimmingCharacters(in: .newlines)
+        /// The merge or rebase stopped; git holds the local changes until it is continued or aborted.
+        case autostashPending = "autostash_pending"
     }
 
     /// Pushes the local `branch` to `remoteBranch` (default: the same name) on `remote`. `setUpstream`
@@ -1387,7 +1170,7 @@ public struct GitOperations: Sendable {
     // MARK: - Clone and init
 
     /// Clones `url` into `destination` (which must not exist; its parent must), reporting git's
-    /// `--progress` lines (stderr, split on `\r` and `\n`) as they arrive. `env` is
+    /// `--progress` lines (stderr, split on `\r` and `\n`) as they arrive, on a thread of the core. `env` is
     /// `GitInvocation.cloneEnvironment(url:profile:base:credentials:runner:)`. Cancelling the task stops git, and so does
     /// `timeout` (1 h by default; nil = no limit, for huge repos).
     public static func clone(
@@ -1395,16 +1178,26 @@ public struct GitOperations: Sendable {
         timeout: Duration? = .seconds(3600),
         progress: @escaping @Sendable (String) -> Void
     ) async throws {
-        try validateRemoteURL(url)
-        let parent = destination.deletingLastPathComponent()
+        struct Fields: Encodable {
+            let url: String
+            let folder: String
+            // Git decides, and takes an empty folder.
+            let refuse_existing = false
+            let timeout_ms: GitInvocation.OrNull<UInt64>
+        }
+        let fields = Fields(
+            url: url, folder: destination.path, timeout_ms: .init(value: timeout.map(GitRunner.milliseconds)))
         try await runner.mutate {
-            let lines = await runner.stream(
-                ["clone", "--progress", "--", url, destination.path], cwd: parent, env: env, timeout: timeout)
-            for try await line in lines where line.source == .stderr {
-                progress(line.text)
+            do {
+                // Not as a write: a cancel counts also when git was done already.
+                _ = try await runner.runOp(
+                    "clone.run", fields, cwd: destination.deletingLastPathComponent(), env: env
+                ) { line in
+                    if line.source == .stderr { progress(line.text) }
+                }
+            } catch {
+                throw GitError.from(error)
             }
-            // A cancelled stream finishes without an error.
-            try Task.checkCancellation()
         }
     }
 
@@ -1509,23 +1302,6 @@ public struct GitOperations: Sendable {
         guard report.failures.isEmpty else { throw report }
     }
 
-    private static func signingFlags(_ signing: CommitSigning) -> [String] {
-        switch signing {
-        case .profileDefault: []
-        case .sign: ["--gpg-sign"]
-        case .noSign: ["--no-gpg-sign"]
-        }
-    }
-
-    /// `signingFlags` for `commit-tree`, which ignores `commit.gpgSign`: with `.profileDefault` it is read here (the
-    /// profile's config included), `--gpg-sign` when it is true. Inside the lane.
-    private func profileSigningFlags(_ signing: CommitSigning) async throws -> [String] {
-        guard case .profileDefault = signing else { return Self.signingFlags(signing) }
-        let gpgSign = try await exec(["config", "--type=bool", "--get", "commit.gpgSign"], allowedExitCodes: [0, 1])
-            .text.trimmingCharacters(in: .whitespacesAndNewlines)
-        return gpgSign == "true" ? ["--gpg-sign"] : []
-    }
-
     /// Runs an undoable operation in the lane between the journal's before- and after-snapshots (when there is a
     /// journal). `refs` are the branches or tags it creates, deletes or renames (the journal adds HEAD's branch itself).
     /// A stopped pull's auto-stash that git keeps in `refs/stash` during the operation throws `GitError.autostashKept`.
@@ -1622,18 +1398,6 @@ public struct GitOperations: Sendable {
 
     // MARK: - Token
 
-    /// Runs one command that fetches from `remote` or lists it (inside the lane). The gate decides first: with `.attach`
-    /// (every URL of `remote` is `https://<profile host>/…` and the repo sets no network key) git gets the token in the
-    /// hardened `.network` environment, with no hook at all. Anything else runs with `networkEnv` and no token.
-    @discardableResult
-    func networkExec(_ args: [String], from remote: String) async throws -> GitResult {
-        let decision = await tokenDecision(for: .fetch(remotes: [remote]))
-        guard case .attach(let matched) = decision, let credential else {
-            return try await withheldExec(decision) { try await exec(args, network: true) }
-        }
-        return try await exec(args, network: true, environment: tokenEnvironment(.fetch, credential, matched))
-    }
-
     /// How an op reaches a remote, within `timeout` for all its gits (nil: `networkTimeout`). A push needs a folder for
     /// the hook that stands for the repo's own: the core makes it and removes it, and nothing may be there before.
     func network(timeout: Duration? = nil, isPush: Bool = false) -> GitInvocation.Network {
@@ -1650,9 +1414,8 @@ public struct GitOperations: Sendable {
         RemoteRequest(network: network(timeout: timeout, isPush: isPush), fields: fields)
     }
 
-    func tokenDecision(for target: GitInvocation.NetworkTarget?) async -> GitInvocation.TokenDecision {
+    func tokenDecision(for target: GitInvocation.NetworkTarget) async -> GitInvocation.TokenDecision {
         guard let credential else { return .noToken }
-        guard let target else { return .lookupFailed }
         return await GitInvocation.networkToken(
             for: target, credentials: credential.credentials, base: credential.base, runner: runner, cwd: cwd)
     }

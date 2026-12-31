@@ -1,6 +1,6 @@
 // The app's error for each one of an op on a repository, whose kinds and fields histq_core.h has at OPERATIONS and
-// UNDO. Those of the ops that C# still runs itself are here already. The Swift side is GitOperations.swift
-// (CoreFailure.operationError).
+// UNDO. Those of the submodules and the demo, which C# still runs itself, are here already. The Swift side is
+// GitOperations.swift (CoreFailure.operationError).
 using System.Text;
 using System.Text.Json;
 
@@ -54,6 +54,7 @@ internal static class OperationErrors
             "undo_failed" => UndoFailed(reason, fields.Path),
             "disk" => new IOException($"{path} could not be written or deleted: {Text(fields.Error)}."),
             "folder_exists" => new IOException($"{path} already exists, so nothing was cloned into it."),
+            "clone_left" => new CloneLeftError(path, WhyLeft(reason, fields), Ended(fields.Error)),
             "ask_pass_missing" => new AskPassMissingError(GitInvocation.AskPassPath),
             "token_withheld" => TokenWithheld(fields),
             "remotes_failed" => new RemoteFetchFailure(
@@ -129,6 +130,20 @@ internal static class OperationErrors
         _ => null,
     };
 
+    private static string WhyLeft(string reason, Fields fields) => reason switch
+    {
+        "not_a_folder" => "it is a link or not a folder",
+        "holds_link" => "it holds a link: " + fields.Link,
+        "replaced" => "another folder may have taken its place",
+        "not_a_clone" => "it does not look like the clone's",
+        "disk" => fields.Text ?? "",
+        _ => "git left it there",
+    };
+
+    /// <summary>What ended a clone, also a cancel.</summary>
+    private static Exception Ended(JsonElement? error) =>
+        KindOf(error) == "cancelled" ? new OperationCanceledException() : Nested(error);
+
     private static RebaseTodoError? InvalidTodo(string reason, string value) => reason switch
     {
         "invalid_object_id" => new(RebaseTodoErrorKind.InvalidObjectID, value),
@@ -155,12 +170,12 @@ internal static class OperationErrors
     };
 
     /// <summary>The whole error that a field of another one holds.</summary>
-    private static Exception Nested(JsonElement? error)
-    {
-        var kind = error is { ValueKind: JsonValueKind.Object } whole && whole.TryGetProperty("kind", out var name)
+    private static Exception Nested(JsonElement? error) =>
+        From(new CoreException(KindOf(error), error?.GetRawText() ?? ""));
+
+    private static string KindOf(JsonElement? error) =>
+        error is { ValueKind: JsonValueKind.Object } whole && whole.TryGetProperty("kind", out var name)
             ? Text(name) : "unreadable";
-        return From(new CoreException(kind, error?.GetRawText() ?? ""));
-    }
 
     private static string Text(JsonElement? text) => text is { ValueKind: JsonValueKind.String } value
         ? value.GetString()! : "";
@@ -171,6 +186,7 @@ internal static class OperationErrors
     private sealed record Fields(
         string? What = null, string? Value = null, string? Hash = null, string? Path = null, string? Name = null,
         string? Host = null, string? Branch = null, string? Expected = null, string? Reason = null,
+        string? Link = null, string? Text = null,
         IReadOnlyList<string>? Paths = null, IReadOnlyList<string>? Keys = null, bool? LocalChanges = null,
         JsonElement? Error = null, IReadOnlyList<Failure>? Failures = null,
         Dictionary<string, Dictionary<string, string>>? Tags = null, IReadOnlyList<SkippedSubmodule>? Skipped = null);

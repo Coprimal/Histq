@@ -142,8 +142,9 @@ public static class DiffReader
     internal static IReadOnlyList<string> FormatOptions { get; } =
         ["--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "--no-relative", "-M"];
 
-    /// <summary><paramref name="head"/> null passes <paramref name="base"/> only: git diffs it against the working tree,
-    /// but not a submodule's, where the filters of its own config would run.</summary>
+    /// <summary>No command uses it any more; it goes with <see cref="FormatOptions"/>. <paramref name="head"/> null
+    /// passes <paramref name="base"/> only: git diffs it against the working tree, but not a submodule's,
+    /// where the filters of its own config would run.</summary>
     public static List<string> CompareArguments(
         string @base, string? head, IReadOnlyList<string> paths, int? context, bool ignoringWhitespace = false) =>
     [
