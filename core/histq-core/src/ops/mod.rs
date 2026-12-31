@@ -20,6 +20,7 @@ pub mod refs;
 pub mod remotes;
 pub mod repo_state;
 pub mod stash;
+pub mod submodules;
 pub mod worktrees;
 
 use std::path::Path;
@@ -42,6 +43,7 @@ use crate::ops::journal::step::UndoError;
 use crate::ops::network::{RemoteFailure, Tags, Withheld};
 use crate::ops::pull::source_and_branch;
 use crate::ops::rebase_todo::TodoError;
+use crate::ops::submodules::{Failure, Invalid, Skipped};
 use crate::ops::worktrees::is_worktree_path;
 use crate::process::{FailureClass, GitCommand, GitError};
 use crate::read::log::is_ref_name;
@@ -225,6 +227,17 @@ pub enum OpsError {
     },
     /// A fetch would come back to this group of remotes without an end. Nothing was fetched.
     RemoteGroupLoop(String),
+    /// These submodules could not be updated. All others were, but for those that were left alone.
+    SubmodulesFailed {
+        failures: Vec<Failure>,
+        skipped: Vec<Skipped>,
+    },
+    /// Something about a submodule is not fit for git, or not what it should be.
+    InvalidSubmodule {
+        what: Invalid,
+        /// A URL without its password.
+        value: String,
+    },
     /// There is no program that refuses to ask, so git could ask the user for a password.
     AskPassMissing,
 }

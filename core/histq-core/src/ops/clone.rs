@@ -3,8 +3,7 @@
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::Path;
-use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use serde::Serialize;
 
@@ -12,10 +11,7 @@ use super::autostash::never_ran;
 use super::{NameKind, OpsError, require_name};
 use crate::git_env::signature::{EntryKind, identity};
 use crate::process::{CancelToken, GitCommand, GitError, GitOutput};
-use crate::repo_paths::{first_link_in, kind};
-
-/// Another program, such as one that looks for viruses, can have a new file open for a moment.
-const TRIES: u32 = 5;
+use crate::repo_paths::{first_link_in, kind, remove_tree};
 
 /// Why what a clone has made is still there.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -133,39 +129,5 @@ fn remove_unfinished(folder: &str, made: Made) -> Result<(), Left> {
     if !is_empty && !fs::symlink_metadata(git_folder).is_ok_and(|entry| entry.is_dir()) {
         return Err(Left::NotAClone);
     }
-    for attempt in 1.. {
-        #[cfg(windows)]
-        let _ = make_writable(path);
-        match fs::remove_dir_all(path) {
-            Err(error) if error.kind() == ErrorKind::NotFound => break,
-            Err(_) if attempt < TRIES => thread::sleep(Duration::from_millis(200) * attempt),
-            result => return result.map_err(disk),
-        }
-    }
-    Ok(())
-}
-
-/// Git's objects are read-only, and not every drive lets such a file go.
-#[cfg(windows)]
-fn make_writable(folder: &Path) -> io::Result<()> {
-    for entry in fs::read_dir(folder)? {
-        let entry = entry?;
-        // Of the entry itself.
-        let found = entry.metadata()?;
-        if found.is_symlink() {
-            continue;
-        }
-        let mut permissions = found.permissions();
-        if found.is_dir() {
-            make_writable(&entry.path())?;
-        } else if permissions.readonly() {
-            #[expect(
-                clippy::permissions_set_readonly_false,
-                reason = "only Unix would let everybody write"
-            )]
-            permissions.set_readonly(false);
-            fs::set_permissions(entry.path(), permissions)?;
-        }
-    }
-    Ok(())
+    remove_tree(path, None).map_err(disk)
 }

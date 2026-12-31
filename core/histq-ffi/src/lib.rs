@@ -32,6 +32,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Once, OnceLock, PoisonError};
 use std::{ptr, slice, thread};
 
 use histq_core::log_store::LogStore;
+use histq_core::ops::submodules::Update;
 use histq_core::process::CancelToken;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -678,6 +679,20 @@ enum StartRequest<'a> {
     WorktreeRemove(ops::InRepo<ops::RemoveWorktree>),
     #[serde(rename = "worktree.prune")]
     WorktreePrune(ops::InRepo<ops::Whole>),
+    #[serde(rename = "submodule.update")]
+    SubmoduleUpdate(ops::InRepo<ops::OnRemote<Update>>),
+    #[serde(rename = "submodule.auto_update")]
+    SubmoduleAutoUpdate(ops::InRepo<ops::OnRemote<ops::AutoUpdate>>),
+    #[serde(rename = "submodule.sync")]
+    SubmoduleSync(ops::InRepo<ops::SyncSubmodules>),
+    #[serde(rename = "submodule.add")]
+    SubmoduleAdd(ops::InRepo<ops::OnRemote<ops::AddSubmodule>>),
+    #[serde(rename = "submodule.remove")]
+    SubmoduleRemove(ops::InRepo<ops::RemoveSubmodule>),
+    #[serde(rename = "submodule.set_url")]
+    SubmoduleSetUrl(ops::InRepo<ops::SetSubmoduleUrl>),
+    #[serde(rename = "submodule.set_branch")]
+    SubmoduleSetBranch(ops::InRepo<ops::SetSubmoduleBranch>),
     #[serde(rename = "fetch.all")]
     FetchAll(ops::InRepo<ops::OnRemote<ops::FetchAll>>),
     #[serde(rename = "fetch.remote")]
@@ -823,6 +838,13 @@ pub fn run_op(op: &Op, request: Message) -> Result<Message, Error> {
         StartRequest::WorktreeAdd(add) => add.run(op, &request),
         StartRequest::WorktreeRemove(remove) => remove.run(op, &request),
         StartRequest::WorktreePrune(prune) => prune.prune_worktrees(op, &request),
+        StartRequest::SubmoduleUpdate(update) => update.run(op, &request),
+        StartRequest::SubmoduleAutoUpdate(update) => update.run(op, &request),
+        StartRequest::SubmoduleSync(sync) => sync.run(op, &request),
+        StartRequest::SubmoduleAdd(add) => add.run(op, &request),
+        StartRequest::SubmoduleRemove(remove) => remove.run(op, &request),
+        StartRequest::SubmoduleSetUrl(change) => change.run(op, &request),
+        StartRequest::SubmoduleSetBranch(change) => change.run(op, &request),
         StartRequest::FetchAll(fetch) => fetch.fetch_all(op, &request),
         StartRequest::FetchRemote(fetch) => fetch.run(op, &request),
         StartRequest::FetchTag(fetch) => fetch.fetch_tag(op, &request),
@@ -1037,6 +1059,8 @@ enum CallRequest<'a> {
     OpsIgnorePattern(histq_core::ops::files::Ignored),
     #[serde(rename = "ops.check_path", borrow)]
     OpsCheckPath(ops::CheckPath<'a>),
+    #[serde(rename = "ops.check_url", borrow)]
+    OpsCheckUrl(ops::CheckUrl<'a>),
     #[serde(rename = "undo.read")]
     UndoRead(ops::ReadJournal),
     #[serde(rename = "read_env.cache")]
@@ -1166,6 +1190,7 @@ fn run_call_on(json: &[u8], bytes: &[u8]) -> Result<Message, Error> {
         CallRequest::OpsWriteConflict(request) => request.run(bytes),
         CallRequest::OpsIgnorePattern(ignored) => Ok(ops::ignore_pattern(&ignored)),
         CallRequest::OpsCheckPath(request) => Ok(request.run()),
+        CallRequest::OpsCheckUrl(request) => Ok(request.run()),
         CallRequest::UndoRead(request) => request.run(),
         CallRequest::ReadEnvCache {} => Ok(git_env::new_driver_cache()),
         CallRequest::GuardNew(request) => Ok(request.run()),

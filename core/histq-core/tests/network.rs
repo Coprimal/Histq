@@ -15,62 +15,14 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use histq_core::base::paths::PathRules;
 use histq_core::git_env::hooks::fill_hooks_folder;
-use histq_core::git_env::{Access, Platform, Variables, build};
 use histq_core::ops::network::{self, BranchPush, Network, RefKind, RemoteFailure};
 use histq_core::ops::{NameKind, OpsError, Repo, Rules};
 use histq_core::process::{FailureClass, GitError};
 
-use repository::Fixture;
+use repository::{Fixture, network};
 
 type Change<'a> = &'a dyn Fn(&mut Repo, &Network) -> Result<(), OpsError>;
-
-/// What a host sends for `fixture`, without an account.
-fn network(fixture: &Fixture) -> Network {
-    let variables = fixture.git().env.into_iter();
-    let text = |text: std::ffi::OsString| text.into_string().unwrap();
-    let mut base: Variables = variables
-        .map(|(name, value)| (text(name), text(value)))
-        .collect();
-    // Clears also the helper that Apple's git has in a config of its own: no test may ask the keychain.
-    for (name, value) in [
-        ("GIT_CONFIG_COUNT", "1"),
-        ("GIT_CONFIG_KEY_0", "credential.helper"),
-        ("GIT_CONFIG_VALUE_0", ""),
-    ] {
-        base.insert(name.into(), value.into());
-    }
-    let platform = Platform {
-        hooks_off: if cfg!(windows) { "NUL" } else { "/dev/null" }.into(),
-        ssh_program: "ssh".into(),
-        ask_pass: Some("/usr/bin/false".into()),
-        unc_rules: PathRules::HOST,
-        path_rules: PathRules::HOST,
-        ignore_env_case: cfg!(windows),
-        clone_protocols: None,
-        root_folder: if cfg!(windows) { r"C:\" } else { "/" }.into(),
-        git_folder: None,
-    };
-    let mut network = Network {
-        env: Variables::new(),
-        base,
-        profile: None,
-        credentials: Vec::new(),
-        platform,
-        timeout_ms: 600_000,
-        hooks_folder: Some(text(fixture.folder.join("hooks").into())),
-    };
-    use_base(&mut network);
-    network
-}
-
-/// Makes the environment without a token new, after a change of the base.
-fn use_base(network: &mut Network) {
-    let base = network.base.clone();
-    let built = build(None, base, &Access::Write, &[], &network.platform);
-    network.env = built.ok().unwrap().env;
-}
 
 /// A bare repository beside that of `fixture`, with its `main`, and a remote that names it.
 fn add_remote(fixture: &Fixture, name: &str) -> PathBuf {

@@ -23,6 +23,7 @@
  *   {"fetch.all": ...} and seven more fetch, {"pull.run": ...} and one more pull, {"remote_tags.read": ...} and one
  *                                   more list the tags of a remote, and {"push.branch": ...} and four more push, see
  *                                   OPERATIONS
+ *   {"submodule.update": ...} and six more change submodules, see OPERATIONS
  *   {"clone.run": ...}      items: as those of "git.stream", see OPERATIONS
  *   {"undo.load": ...}              final: the history, and {"undo.step": ...} undoes or redoes, see UNDO
  *   {"search.add_log": ...}         also for hc_call, see THE COMMIT SEARCH
@@ -82,8 +83,8 @@
  *   an "env" at THE GIT ENVIRONMENT, those on the log and its graph at THE LOG and THE GRAPH, those on other output of
  *   git at THE READERS, those on diffs at DIFFS AND PATCHES, the one on merges at MERGES, those that find commits at
  *   THE COMMIT SEARCH, those on the paths of a worktree at PATH GUARDS, those on a file in the editor at EDITABLE
- *   FILES, those on files in conflict, ignore patterns and the paths of worktrees at OPERATIONS, and the one on the
- *   undo history at UNDO.
+ *   FILES, those on files in conflict, ignore patterns, and the paths and URLs of worktrees and submodules at
+ *   OPERATIONS, and the one on the undo history at UNDO.
  *
  * An unknown key is an error, so a misspelled option cannot go unnoticed.
  *
@@ -1051,7 +1052,8 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *       when the file cannot be read for certain, as a config with a mistake. Both come from the repository, for one
  *       line of a message: without the user part of a URL and control characters, and cut when they are very long.
  *       "file" is the name of a variable when "env" leads git to another repository (GIT_DIR, GIT_WORK_TREE,
- *       GIT_COMMON_DIR, GIT_OBJECT_DIRECTORY, GIT_ALTERNATE_OBJECT_DIRECTORIES).
+ *       GIT_COMMON_DIR, GIT_OBJECT_DIRECTORY, GIT_ALTERNATE_OBJECT_DIRECTORIES). A GIT_WORK_TREE of "." passes when
+ *       "cwd" itself is a git folder.
  *       It is "arguments" for a remote in "args", and then "place" is null.
  * Not checked: a path in the middle of a command, "-C" and "--git-dir" in "args", and the user's own config.
  *
@@ -1523,7 +1525,8 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *                         "credentials": [CREDENTIAL],   all accounts of the profile, or []
  *                         "platform": PLATFORM,          PROFILE, CREDENTIAL and PLATFORM as in THE GIT ENVIRONMENT
  *                         "timeout_ms": 600000,          for all gits of the op that go to a remote together, with
- *                                                        what the gate takes. 0 is no time at all.
+ *                                                        what the gate takes; for submodules see there. 0 is no
+ *                                                        time at all.
  *                         "hooks_folder": "/tmp/HistqHooks-1"}      for a push, see there; null in other ops
  *          Every key must be there. The remote is one that git lists; without "listed_remotes" in the rules only for a
  *          fetch but "fetch.refspec", and for a list of tags. The core asks the gate of "git_env.network_token" right
@@ -1693,6 +1696,86 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *       "refuse" also one further below. Through one git would delete a worktree of another repository, or what that one
  *       knows of it.
  *
+ * Submodules. None of these is recorded. "cwd" is the top of the worktree, and each path is that of a submodule from
+ * there, with "/" on Windows too. What .gitmodules says comes with the repository: a name, path or URL of it that git
+ * could misuse is refused before git sees it.
+ *
+ *   {"submodule.update": {REPO, NETWORK, "paths": ["libs/a"], "initialize": true, "recursive": true,
+ *                         "restoring": false}}
+ *       final: {"skipped":[{"path":"libs/a","mode":"rebase"}]}
+ *       Checks out the commits that the index has, and first clones or fetches what is missing. "paths" []: all; one
+ *       in conflict is left out. "initialize": puts those that are not in the config there; false: leaves them alone.
+ *       "recursive": also the submodules in them. "skipped" are those with another update mode than a checkout:
+ *       "rebase", "merge", "none" or "!" and a command. They stay as they are. "restoring" is for a discard: the mode
+ *       does not count, and one that is not in the config and on another commit is a failure.
+ *       A failure does not stop the others: "submodules_failed" says all of them at the end. With "links" "refuse" a
+ *       link does stop it: "path_inside_link". After that and after a cancel the ones before stay updated.
+ *       A checkout loses no change: git refuses. Where there is none yet git would force it, so a folder with anything in
+ *       it but a .DS_Store is a failure then. A commit that is only in a submodule and on no branch there stays only in
+ *       its reflog.
+ *       One that is on another commit after git ended with 0 is a failure, as with "submodule.<name>.active" "false".
+ *       So is one whose git folder the config places: "submodule.<name>.gitdir" or "extensions.submodulePathConfig".
+ *       One that is not checked out is a failure too when the git folder of its name is that of another checkout of the
+ *       index: names can change between branches.
+ *   {"submodule.auto_update": {REPO, NETWORK, "before": {"libs/a": "<hash>"}}}
+ *       final: {"updated":["libs/a"],"skipped":[SKIPPED],"failed":[{"path":"libs/b","message":"..."}]}
+ *       SKIPPED = {"path":"libs/c","reason":REASON}
+ *       REASON = "not_recorded_before" | "update_mode", with one more field "mode" as above | "moved" (it was not on
+ *                the commit in "before") | "on_branch", with "branch" | "dirty" (changes or untracked files)
+ *       For after an op that moved the commits in the index. "before" has the ones from before, as
+ *       "submodules.recorded" reads them. Updates each submodule that is now another one and that nobody has touched,
+ *       and those in it. One that is not in the config or not checked out is not named, nor is one whose .git is a
+ *       folder without a repository; another one that git cannot open is in "failed". Only a cancel, or a request that
+ *       is wrong, is an error: another one that stops it is in "failed", with the path "" when it is about "cwd" itself.
+ *   {"submodule.add": {REPO, NETWORK, "url": "https://example.com/a.git", "path": "libs/a", "branch": "main" | null,
+ *                      "recursive": true}}
+ *       Clones it, and stages it and .gitmodules. "branch": the one to follow; null: that of the remote. The submodule
+ *       is on no branch, as after an update. With "recursive" those in it are cloned too. The clone gets no token of
+ *       "credentials", because the same git runs the filters of this repository: only the helpers of the user can sign
+ *       in. When a git after it fails the submodule stays added. "unsupported" when the config places its git folder, as
+ *       above.
+ *   {"submodule.sync": {REPO, "paths": []}}
+ *       Copies the URLs of .gitmodules to the config and to the remotes of the submodules, and in those in them. []: all.
+ *       Does nothing without a .gitmodules in the worktree. It goes level by level, and looks at the folders and the URLs
+ *       of one before git changes it: the first error stops it, and the levels above are done by then.
+ *   {"submodule.set_url": {REPO, "path": "libs/a", "url": "../a.git"}}
+ *   {"submodule.set_branch": {REPO, "path": "libs/a", "branch": "main" | null}}      null: that of the remote
+ *       Both change .gitmodules and do not stage it; the first one also does what a sync does for it, but not for those
+ *       in it.
+ *   {"submodule.remove": {REPO, "path": "libs/a", "force": false}}
+ *       Removes it from the worktree, the index and .gitmodules, stages that, and deletes its folder in "modules" of
+ *       git's folder, with all commits that are only there. "force" also deletes changes and untracked files: only when
+ *       the user said so. Without it git refuses those. What git refuses, as also changes of .gitmodules that are not
+ *       staged, it refuses before the submodule has changed; only "core.worktree" can be corrected by then, see below.
+ *       When it fails later, as when another git holds the index, the submodule can be left not checked out. After a
+ *       cancel it is the same; once it is gone from the index a cancel stops nothing. After "disk" and
+ *       "path_inside_link" the folder in "modules", or a part of it, can be there still.
+ *       That folder stays, and it is no error, when somebody else can use it: the .git of the submodule does not lead
+ *       there; that of another path of the index or of .gitmodules, of the folder in its "core.worktree" or of any other
+ *       folder in the worktree does, such as one that git left behind when the submodule moved, or it leads nowhere
+ *       and has "modules/<name>" in it, on Windows also any other that leads nowhere or to a server; the disk takes the
+ *       name of another submodule for it; it has a linked worktree that is still there or locked. Not looked at: folders
+ *       in another repository or submodule, and those outside of the worktree.
+ *       "invalid_submodule" with "name" when that folder could be the one of another submodule, or have it in it, also
+ *       when the disk finds it by another name than the one it has. "unsupported" when the config places the git folder.
+ *
+ *   A path must be that of a submodule in the index, also one in conflict: "not_a_submodule" for a folder with some in
+ *   it, or for what only .gitmodules has. "submodule.update" has a failure for it, also for one in conflict. A name with
+ *   two paths in .gitmodules is that of no submodule, but the URL and the branch can be set at the path that git takes.
+ *   A submodule that is checked out must have a repository of its own, or "not_own_repository" comes before git changes
+ *   anything there: git takes the one around it for it. With "initialize" an update has put it in the config by then.
+ *   Only "submodule.set_branch" and "submodule.remove" do not ask, because git changes nothing in that one for them. A
+ *   .git that is a folder without a repository does not stop a sync.
+ *   A submodule can have another path on another branch, and its git folder names only one of them ("core.worktree"). For
+ *   the one at the other path all of these but "submodule.set_branch" correct that first, as an update of git does, when
+ *   its .git leads to its own git folder and that of no other path of the index does. The gate takes it only after that.
+ *
+ *   For all of them: "path_inside_link" for a submodule behind a link, or with one in it, as "links" says, but for
+ *   "submodule.set_branch", which does not go there. Also when .gitmodules is a link: only "submodule.update",
+ *   "submodule.auto_update" and "submodule.sync" take that for none. The time of NETWORK is for each submodule. No
+ *   clone and no fetch here may use a protocol that git allows only to a user, whatever "protocol_from_user" says: so
+ *   none from a folder, unless the config of the user allows that.
+ *
  * For hc_call, without git:
  *
  *   {"ops.write_conflict": {"cwd": "/repo", "path": "src/a.c", "rules": the "rules" of REPO}}      bytes: the file
@@ -1705,6 +1788,11 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *       reply: {"valid":true}, whether a new worktree may have this path by its text: absolute, no root, no separator
  *       at its end, no empty name, "." or "..", and no control or format character; on Windows with a drive, and only
  *       names that Windows keeps as they are. Looks at no disk.
+ *       With the "kind" "submodule" whether a submodule may be at this path, such as "libs/a", from the top of the
+ *       worktree: with no "-" in front, no ".git" in it, and no "\\" on Windows.
+ *   {"ops.check_url": {"kind": "submodule" | "remote", "url": "../a.git", "rules": RULES}}
+ *       reply: {"valid":true}. For "submodule": "https://", "ssh://", "[user@]host:path", "./" or "../", and nothing
+ *       that git or ssh would run or take for an option. For "remote" as in "remote.add"; the rules mean nothing then.
  *
  * The errors of all ops with a REPO, beside those of a git and "listing_malformed":
  *   "invalid_name" {what, value}    "what" is "branch", "tag", "remote", "object_id", "remote_url", "refspec",
@@ -1755,6 +1843,14 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *                                to remove it), "not_a_folder", "holds_link" with one more field {link}, "replaced"
  *                                (it can be another folder by now), "not_a_clone" (it has files, but no .git), "disk" with
  *                                one more field {text}: the system did not let it go, and a part can be gone
+ *   "submodules_failed" {failures, skipped}    [{"path":"libs/a","message":"..."}]: each with what git said, or a
+ *                                sentence in English, for the user. "skipped" as in the reply of "submodule.update". All
+ *                                others were updated
+ *   "invalid_submodule" {what, value}    "what" is "url" (the value is without a password), "path", "name" (its folder
+ *                                in "modules" would be outside of it, behind a link, or in the one of another submodule),
+ *                                "not_a_submodule" (.gitmodules has none at this path, or more than one, or
+ *                                another path for the same name) or
+ *                                "not_own_repository" (in its folder is no repository, or the one around it)
  *   "remote_group_loop" {name}   a fetch of this group of remotes would never end
  *   "ask_pass_missing"           see NETWORK
  * A journal or a "folder" that is not absolute is an "invalid_message" with the field "journal" or "folder". So are a

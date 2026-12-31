@@ -9,13 +9,18 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io;
-use std::path::MAIN_SEPARATOR_STR;
+use std::io::{self, ErrorKind};
+use std::path::{MAIN_SEPARATOR_STR, Path};
+use std::thread;
+use std::time::Duration;
 
 use crate::base::paths::{self, PathRules, is_safe_path, is_separator};
 use crate::git_env::signature::{EntryKind, entry_kind};
 use crate::graph::reach::Cancelled;
 use crate::process::CancelToken;
+
+/// Another program, such as one that looks for viruses, can have a new file open for a moment.
+const TRIES: u32 = 5;
 
 fn rules_of_disk(rules: PathRules) -> PathRules {
     if cfg!(windows) {
@@ -157,6 +162,16 @@ pub fn first_link_in(
     allow_true_symlinks: bool,
     cancel: &CancelToken,
 ) -> Result<Option<String>, Cancelled> {
+    first_link_or(folder, allow_true_symlinks, cancel, &mut |_| false)
+}
+
+/// As `first_link_in`, or the first folder below `folder` that `is_sought`: what comes first.
+pub fn first_link_or(
+    folder: &str,
+    allow_true_symlinks: bool,
+    cancel: &CancelToken,
+    is_sought: &mut dyn FnMut(&str) -> bool,
+) -> Result<Option<String>, Cancelled> {
     match kind(folder) {
         EntryKind::Missing => return Ok(None),
         EntryKind::Folder => {}
@@ -174,6 +189,7 @@ pub fn first_link_in(
                 return Err(Cancelled);
             }
             match kind(&path) {
+                EntryKind::Folder if is_sought(&path) => return Ok(Some(path)),
                 EntryKind::Folder => pending.push(path),
                 EntryKind::Link {
                     is_windows_symlink,
@@ -209,4 +225,86 @@ fn folders_and_links(folder: &str, cancel: &CancelToken) -> io::Result<Vec<Strin
         }
     }
     Ok(paths)
+}
+
+/// Removes `folder` with all in it, or does nothing when it is gone. A link in there goes itself, and what it leads to
+/// stays. The file `last` in `folder` goes after everything else, so it is still there when something could not be
+/// removed. Who wants no link to be there looks with `first_link_in` before.
+pub fn remove_tree(folder: &Path, last: Option<&str>) -> io::Result<()> {
+    for attempt in 1.. {
+        // Before a link could be followed.
+        match fs::symlink_metadata(folder) {
+            Err(error) if is_missing(&error) => break,
+            Err(error) => return Err(error),
+            Ok(found) if !found.is_dir() => return Err(ErrorKind::NotADirectory.into()),
+            Ok(_) => {}
+        }
+        #[cfg(windows)]
+        let _ = make_writable(folder);
+        match remove_once(folder, last) {
+            Err(_) if attempt < TRIES => thread::sleep(Duration::from_millis(200) * attempt),
+            result => return result,
+        }
+    }
+    Ok(())
+}
+
+fn is_missing(error: &io::Error) -> bool {
+    error.kind() == ErrorKind::NotFound
+}
+
+fn remove_once(folder: &Path, last: Option<&str>) -> io::Result<()> {
+    let Some(last) = last else {
+        return fs::remove_dir_all(folder);
+    };
+    // The disk can give the name back in another form.
+    let key = |name: &str| paths::key(name, PathRules::HOST);
+    let last = key(last);
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| key(name) == last)
+        {
+            continue;
+        }
+        let path = entry.path();
+        let removed = if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(&path)
+        } else {
+            // The second one is for the link of a folder on Windows.
+            fs::remove_file(&path).or_else(|_| fs::remove_dir(&path))
+        };
+        match removed {
+            Err(error) if !is_missing(&error) => return Err(error),
+            _ => {}
+        }
+    }
+    fs::remove_dir_all(folder)
+}
+
+/// Git's objects are read-only, and not every drive lets such a file go.
+#[cfg(windows)]
+fn make_writable(folder: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        // Of the entry itself.
+        let found = entry.metadata()?;
+        if found.is_symlink() {
+            continue;
+        }
+        let mut permissions = found.permissions();
+        if found.is_dir() {
+            make_writable(&entry.path())?;
+        } else if permissions.readonly() {
+            #[expect(
+                clippy::permissions_set_readonly_false,
+                reason = "only Unix would let everybody write"
+            )]
+            permissions.set_readonly(false);
+            fs::set_permissions(entry.path(), permissions)?;
+        }
+    }
+    Ok(())
 }

@@ -257,6 +257,48 @@ pub fn credential_helpers(gits: &mut Gits) -> Result<Vec<(String, String)>, List
     Ok(entries)
 }
 
+// MARK: - Submodules
+
+/// What the config says about submodules. That is what an init, an add or somebody by hand wrote, not `.gitmodules`.
+pub struct Submodules {
+    /// Each with its name, in git's order.
+    pub urls: Vec<(Vec<u8>, Vec<u8>)>,
+    placed: BTreeSet<Vec<u8>>,
+    /// Whether `extensions.submodulePathConfig` is there: then git places all of them so.
+    has_extension: bool,
+}
+
+impl Submodules {
+    pub fn read(gits: &mut Gits) -> Result<Self, ListingError> {
+        let pattern = r"^(extensions\.submodulepathconfig|submodule\..*\.(url|gitdir))$";
+        let output = gits.run_allowing(&["config", "-z", "--get-regexp", pattern], &NO_MATCH)?;
+        let (mut urls, mut placed, mut has_extension) = (Vec::new(), BTreeSet::new(), false);
+        for record in records(&output)? {
+            let (key, value) = entry(record);
+            let Some(name) = subsection(key, b"submodule.") else {
+                has_extension = true;
+                continue;
+            };
+            if key.ends_with(b".url") {
+                urls.push((name.into(), value.unwrap_or_default().into()));
+            } else {
+                placed.insert(name.into());
+            }
+        }
+        Ok(Self {
+            urls,
+            placed,
+            has_extension,
+        })
+    }
+
+    /// Whether the config says where the git folder of the submodule `name` is, so that it can be another one than
+    /// `modules/<name>`. From 2.54 on git goes there.
+    pub fn places(&self, name: &str) -> bool {
+        self.has_extension || self.placed.contains(name.as_bytes())
+    }
+}
+
 // MARK: - Remotes
 
 /// The names of the remote groups of every config that git reads there, as git compares them with the name of a fetch:

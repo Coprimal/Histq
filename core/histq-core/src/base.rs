@@ -489,7 +489,75 @@ pub mod redact {
     /// `text` without the user part of every URL, so that no password or token in one is shown. It ends at the last `@`
     /// before white space: a password may hold an `@` or a `/`, and a URL without a user part but with an `@` in its
     /// path loses the text before that. `file:///a@b` and `git@host:path` have no secret and stay.
+    ///
+    /// The same for what is written like one without a scheme: `//user@host` and `user:password@host:path`, also behind
+    /// a `=`.
     pub fn url_credentials(text: &str) -> String {
+        let mut shown = String::with_capacity(text.len());
+        for word in text.split_inclusive(char::is_whitespace) {
+            if word.contains("://") {
+                shown.push_str(&with_scheme(word));
+            } else {
+                let (before, address) = without_scheme(word);
+                shown.push_str(before);
+                shown.push_str(address);
+            }
+        }
+        shown
+    }
+
+    /// `word` in two parts, without the user part that was between them.
+    fn without_scheme(word: &str) -> (&str, &str) {
+        // Each one looks at the rest of the word, and a repository can bring a very long one.
+        let values = word.match_indices('=').map(|(at, _)| at + 1).take(64);
+        for start in [0].into_iter().chain(values) {
+            let text = word[start..].trim_start_matches(['\'', '"', '(', '<']);
+            if let Some((slashes, shown)) = without_user(text) {
+                let before = word.len() - text.len() + slashes.len();
+                return (&word[..before], shown);
+            }
+        }
+        (word, "")
+    }
+
+    /// What comes before the user part at the start of `text` and behind it; `None` when there is none.
+    fn without_user(text: &str) -> Option<(&str, &str)> {
+        if let Some(address) = text.strip_prefix("//") {
+            let host = address.split('/').next().unwrap_or_default();
+            if let Some((user, _)) = host.rsplit_once('@') {
+                // A password may hold an `@` and a `/`.
+                let end = address.rfind('@').filter(|_| user.contains(':'));
+                return Some(("//", &address[end.unwrap_or(user.len()) + 1..]));
+            }
+            // Behind the colon comes a port, or a password with a `/` in it.
+            let (_, port) = host.split_once(':')?;
+            let is_port = !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit());
+            let (_, host) = address.rsplit_once('@').filter(|_| !is_port)?;
+            return Some(("//", host));
+        }
+        let (user, rest) = text.split_once(':')?;
+        // `C:\x` is a path.
+        let is_drive = user.len() == 1 && rest.starts_with(['/', '\\']);
+        if user.is_empty() || user.contains(['@', '/']) || is_drive {
+            return None;
+        }
+        let mut ends = rest.rmatch_indices('@').map(|(at, _)| at);
+        let end = ends.find(|&at| at > 0 && is_host_and_path(&rest[at + 1..]))?;
+        Some(("", &rest[end + 1..]))
+    }
+
+    /// Whether `text` is `host:path`, and not a host alone with a colon behind it, as in a message.
+    fn is_host_and_path(text: &str) -> bool {
+        let is_name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_');
+        let rest = match text.strip_prefix('[') {
+            Some(address) => address.split_once(']').map(|(_, rest)| rest),
+            None => Some(text.trim_start_matches(is_name)).filter(|rest| rest.len() < text.len()),
+        };
+        let path = rest.and_then(|rest| rest.strip_prefix(':'));
+        path.is_some_and(|path| path.starts_with(|c: char| !c.is_whitespace()))
+    }
+
+    fn with_scheme(text: &str) -> String {
         let mut shown = String::with_capacity(text.len());
         let mut rest = text;
         while let Some(at) = rest.find("://") {
@@ -513,7 +581,9 @@ pub mod redact {
     pub fn one_line(text: &str) -> String {
         const LONGEST: usize = 1000;
         let is_harmful = |c: char| {
-            c.is_control() || matches!(c, '\u{2028}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+            c.is_control()
+                || matches!(c, '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{2028}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}')
         };
         let shown = url_credentials(text).replace(is_harmful, "\u{FFFD}");
         match shown.char_indices().nth(LONGEST) {

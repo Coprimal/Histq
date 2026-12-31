@@ -541,6 +541,35 @@ impl Network {
         Instant::now() + Duration::from_millis(self.timeout_ms).min(LONGEST)
     }
 
+    /// The same for gits with these `variables` and no other value for one of them.
+    pub(super) fn with(&self, variables: &[(&str, &str)]) -> Self {
+        let with = |all: &Variables| {
+            let mut all = all.clone();
+            for (name, value) in variables {
+                if self.platform.ignore_env_case {
+                    all.retain(|other, _| !other.eq_ignore_ascii_case(name));
+                }
+                all.insert((*name).into(), (*value).into());
+            }
+            all
+        };
+        let credentials = self.credentials.iter().map(|credential| Credential {
+            kind: credential.kind,
+            host: credential.host.to_string().into(),
+            username: credential.username.to_string().into(),
+            token: credential.token.to_string().into(),
+        });
+        Self {
+            env: with(&self.env),
+            base: with(&self.base),
+            profile: self.profile.clone(),
+            credentials: credentials.collect(),
+            platform: self.platform.clone(),
+            timeout_ms: self.timeout_ms,
+            hooks_folder: self.hooks_folder.clone(),
+        }
+    }
+
     /// What the gate says for a git that goes to `target`.
     pub(super) fn decide(&self, repo: &mut Repo, target: &Target) -> Result<Decision, GitError> {
         let base = self.base.clone();
@@ -606,7 +635,7 @@ pub(super) fn run_gated(
 }
 
 /// Whether the user asked for what a git gets. One that nobody asked for uses no protocol that git allows only to a
-/// user, when the rules say so.
+/// user, when the rules say so. That of a submodule never does: its URL comes with the repository.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Asked {
     ByUser,
@@ -623,7 +652,8 @@ pub(super) fn run_decided(
     asked: Asked,
     deadline: Instant,
 ) -> Result<Vec<u8>, OpsError> {
-    let is_limited = asked == Asked::ByNobody && !repo.rules.protocol_from_user;
+    let is_limited = matches!(target, Some(Target::Submodule { .. }))
+        || (asked == Asked::ByNobody && !repo.rules.protocol_from_user);
     let limit = |mut env: Variables| {
         if is_limited {
             env.insert("GIT_PROTOCOL_FROM_USER".into(), "0".into());

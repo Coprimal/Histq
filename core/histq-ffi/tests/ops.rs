@@ -16,6 +16,7 @@ use histq_core::ops::clone::Left;
 use histq_core::ops::journal::step::UndoError;
 use histq_core::ops::network::{RemoteFailure, Withheld};
 use histq_core::ops::rebase_todo::TodoError;
+use histq_core::ops::submodules::{Failure, Invalid, Skipped};
 use histq_core::ops::{NameKind, OpsError};
 use histq_core::process::GitError;
 use histq_ffi::{Error, hc_cancel};
@@ -843,10 +844,52 @@ fn files_are_written_and_checked_without_git() {
         let request = json!({"ops.check_path": fields});
         assert_eq!(call(&request, b""), (0, json!({"valid": valid})));
     }
+    for (name, field, kind, value, rules, valid) in [
+        (
+            "ops.check_path",
+            "path",
+            "submodule",
+            "libs/a",
+            "posix",
+            true,
+        ),
+        (
+            "ops.check_path",
+            "path",
+            "submodule",
+            "../a",
+            "posix",
+            false,
+        ),
+        ("ops.check_path", "path", "submodule", "a\\b", "posix", true),
+        (
+            "ops.check_path",
+            "path",
+            "submodule",
+            "a\\b",
+            "windows",
+            false,
+        ),
+        ("ops.check_url", "url", "submodule", "../a", "posix", true),
+        ("ops.check_url", "url", "submodule", "/a", "posix", false),
+        ("ops.check_url", "url", "submodule", "c:a", "posix", true),
+        ("ops.check_url", "url", "submodule", "c:a", "windows", false),
+        ("ops.check_url", "url", "remote", "/a", "posix", true),
+        ("ops.check_url", "url", "remote", "-a", "posix", false),
+    ] {
+        let request = json!({ name: {"kind": kind, field: value, "rules": rules} });
+        let reply = (0, json!({"valid": valid}));
+        assert_eq!(call(&request, b""), reply, "{request}");
+    }
 
     // What another version of a host could send.
     let check = json!({"kind": "worktree", "path": "/a", "rules": host});
-    for (name, fields) in [("ops.write_conflict", write), ("ops.check_path", check)] {
+    let check_url = json!({"kind": "submodule", "url": "./a", "rules": host});
+    for (name, fields) in [
+        ("ops.write_conflict", write),
+        ("ops.check_path", check),
+        ("ops.check_url", check_url),
+    ] {
         let fails = |fields: &Value| {
             let (code, json) = call(&json!({ name: fields }), b"");
             assert_eq!(
@@ -1031,6 +1074,7 @@ fn an_operation_with_something_else_is_refused() {
     let folder = fixture.journal.with_file_name("rows");
     let others = other_operations(&id, folder.to_str().unwrap());
     let history = history.chain(others).chain(file_operations("/new"));
+    let history = history.chain(submodule_operations());
     rows.extend(history.map(|(name, fields)| (name, fields, String::new())));
     for (name, fields, _) in rows {
         let with = |field: &str, value: Value| {
@@ -1314,6 +1358,7 @@ fn an_operation_on_a_remote_with_something_else_is_refused() {
         error
     };
     let rows = remote_operations(&id).into_iter();
+    let rows = rows.chain(submodule_remote_operations(&id));
     for (name, fields, _) in rows.chain(background_operations()) {
         let right = fixture.remote_request(name, &fields);
         let mut with_other = right.clone();
@@ -1376,6 +1421,153 @@ fn an_operation_on_a_remote_with_something_else_is_refused() {
     request["push.tag"]["network"]["credentials"] = json!([]);
     git(&fixture.repo, &["tag", "v1", &id]);
     assert_eq!(done(&request), json!({}));
+}
+
+// MARK: - Submodules
+
+impl Fixture {
+    /// The submodule `lib`, which rebases by itself, on the commit before the one in the index. Gives both.
+    fn add_submodule(&self) -> [String; 2] {
+        let source = self.repo.with_file_name("lib");
+        fs::create_dir(&source).unwrap();
+        git(&source, &["init", "-q", "-b", "main"]);
+        fs::write(source.join("file"), "1\n").unwrap();
+        let old = commit(&source, "One");
+        let allowed = ["-c", "protocol.file.allow=always", "submodule", "add", "-q"];
+        git(&self.repo, &[&allowed[..], &["../lib", "lib"]].concat());
+        git(&self.repo.join("lib"), &["checkout", "-q", "--detach"]);
+        fs::write(source.join("file"), "2\n").unwrap();
+        let new = commit(&source, "Two");
+        let pointer = format!("160000,{new},lib");
+        git(&self.repo, &["update-index", "--cacheinfo", &pointer]);
+        git(&self.repo, &["config", "submodule.lib.update", "rebase"]);
+        [old, new]
+    }
+
+    /// Git may use a path as a submodule only when the user says so.
+    fn submodule_request(&self, name: &str, fields: &Value) -> Value {
+        let mut request = self.remote_request(name, fields);
+        for env in ["env", "base"] {
+            let env = &mut request[name]["network"][env];
+            env["GIT_CONFIG_COUNT"] = "1".into();
+            env["GIT_CONFIG_KEY_0"] = "protocol.file.allow".into();
+            env["GIT_CONFIG_VALUE_0"] = "always".into();
+        }
+        request
+    }
+}
+
+/// As `remote_operations`, with `lib` as `add_submodule` leaves it, on `old`.
+fn submodule_remote_operations(old: &str) -> Vec<(&'static str, Value, Value)> {
+    let update = |restoring: bool| {
+        json!({"paths": ["lib"], "initialize": !restoring, "recursive": true,
+            "restoring": restoring})
+    };
+    vec![
+        (
+            "submodule.update",
+            update(false),
+            json!({"skipped": [{"path": "lib", "mode": "rebase"}]}),
+        ),
+        (
+            "submodule.auto_update",
+            json!({"before": {"lib": old}}),
+            json!({"updated": [], "failed": [],
+                "skipped": [{"path": "lib", "reason": "update_mode", "mode": "rebase"}]}),
+        ),
+        ("submodule.update", update(true), json!({"skipped": []})),
+        (
+            "submodule.add",
+            json!({"url": "../lib", "path": "more", "branch": "main", "recursive": true}),
+            json!({}),
+        ),
+    ]
+}
+
+fn submodule_operations() -> Vec<(&'static str, Value)> {
+    vec![
+        ("submodule.remove", json!({"path": "more", "force": true})),
+        ("submodule.sync", json!({"paths": ["lib"]})),
+        (
+            "submodule.set_url",
+            json!({"path": "lib", "url": "./other"}),
+        ),
+        (
+            "submodule.set_branch",
+            json!({"path": "lib", "branch": "main"}),
+        ),
+    ]
+}
+
+#[test]
+fn each_operation_on_submodules_has_its_reply() {
+    let fixture = Fixture::new("submodules");
+    let [old, new] = fixture.add_submodule();
+    let now = |args: &[&str]| git(&fixture.repo, args);
+    for (name, fields, expected) in submodule_remote_operations(&old) {
+        let reply = done(&fixture.submodule_request(name, &fields));
+        assert_eq!(reply, expected, "{name} {fields}");
+    }
+    let head = git(&fixture.repo.join("lib"), &["rev-parse", "HEAD"]);
+    assert_eq!(head, new);
+    let entry = |key: &str| now(&["config", "--file", ".gitmodules", key]);
+    assert_eq!(entry("submodule.more.branch"), "main");
+    assert!(now(&["ls-files", "-s", "more"]).starts_with("160000 "));
+
+    for (name, fields) in submodule_operations() {
+        let reply = done(&fixture.request(name, &fields));
+        assert_eq!(reply, json!({}), "{name} {fields}");
+    }
+    assert_eq!(now(&["ls-files", "-s", "more"]), "");
+    assert_eq!(entry("submodule.lib.url"), "./other");
+    assert_eq!(entry("submodule.lib.branch"), "main");
+    let default = json!({"path": "lib", "branch": null});
+    let default = fixture.request("submodule.set_branch", &default);
+    assert_eq!(done(&default), json!({}));
+    assert!(!now(&["config", "--file", ".gitmodules", "--list"]).contains("branch"));
+    // None of these is recorded.
+    assert_eq!(
+        state(&fs::read(&fixture.journal).unwrap())["undo"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn an_operation_on_submodules_that_is_refused_says_why() {
+    let fixture = Fixture::new("submodules-why");
+    let before = fixture.everything();
+    let invalid = |what: &str, value: &str| {
+        let fields = json!({"what": what, "value": value});
+        error("invalid_submodule", &fields)
+    };
+    let url = format!("https://ada:{TOKEN}@histq.invalid/\n");
+    let update = |path: &str| json!({"paths": [path], "initialize": true, "recursive": true, "restoring": false});
+    let missing = json!({"path": "lib", "message": "No submodule at lib."});
+    for (name, fields, expected) in [
+        (
+            "submodule.add",
+            json!({"url": url, "path": "lib", "branch": null, "recursive": true}),
+            invalid("url", "https://histq.invalid/\n"),
+        ),
+        ("submodule.update", update("../a"), invalid("path", "../a")),
+        (
+            "submodule.update",
+            update("lib"),
+            error(
+                "submodules_failed",
+                &json!({"failures": [missing], "skipped": []}),
+            ),
+        ),
+    ] {
+        let failure = failure(&fixture.submodule_request(name, &fields));
+        assert_eq!(failure, expected, "{name}");
+    }
+    let remove = fixture.request("submodule.remove", &json!({"path": "lib", "force": true}));
+    assert_eq!(failure(&remove), invalid("not_a_submodule", "lib"));
+    assert_eq!(fixture.everything(), before);
 }
 
 // MARK: - Clone
@@ -1961,6 +2153,8 @@ fn every_error_has_its_kind() {
             OpsError::TokenWithheld { .. } => "token_withheld",
             OpsError::RemotesFailed { .. } => "remotes_failed",
             OpsError::RemoteGroupLoop(_) => "remote_group_loop",
+            OpsError::SubmodulesFailed { .. } => "submodules_failed",
+            OpsError::InvalidSubmodule { .. } => "invalid_submodule",
             OpsError::AskPassMissing => "ask_pass_missing",
         }
     }
@@ -2065,7 +2259,32 @@ fn every_error_has_its_kind() {
             json!({"failures": [{"remote": "a", "error": error("timeout", &json!({}))}],
                 "tags": {"b": {"v1": "ab"}}}),
         ),
+        (
+            OpsError::SubmodulesFailed {
+                failures: vec![Failure {
+                    path: path(),
+                    message: "x".into(),
+                }],
+                skipped: vec![Skipped {
+                    path: "c".into(),
+                    mode: "none".into(),
+                }],
+            },
+            json!({"failures": [{"path": "a/b", "message": "x"}],
+                "skipped": [{"path": "c", "mode": "none"}]}),
+        ),
     ];
+    let submodules = [
+        (Invalid::Url, "url"),
+        (Invalid::Path, "path"),
+        (Invalid::Name, "name"),
+        (Invalid::NotASubmodule, "not_a_submodule"),
+        (Invalid::NotOwnRepository, "not_own_repository"),
+    ];
+    let submodules = submodules.map(|(what, name)| {
+        let value = "-".into();
+        (OpsError::InvalidSubmodule { what, value }, named(name))
+    });
     let keys = || vec!["a.b".to_owned()];
     let name = || "a".to_owned();
     let reasons = [
@@ -2112,7 +2331,8 @@ fn every_error_has_its_kind() {
         let path = path();
         (OpsError::CloneLeft { path, left, error }, fields)
     });
-    for (row, fields) in rows.into_iter().chain(withheld).chain(left) {
+    let rows = rows.into_iter().chain(submodules);
+    for (row, fields) in rows.chain(withheld).chain(left) {
         let expected = error(kind_of(&row), &fields);
         assert_eq!(json!(Error::from(row)), expected);
     }

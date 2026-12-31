@@ -53,7 +53,7 @@ use crate::state::profile::{Profile, Signing, SshKey, read_kind};
 pub type Variables = BTreeMap<String, String>;
 
 /// What differs between the systems. The host always says it, so that every system's rules run on every system.
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Platform {
     /// A `core.hooksPath` where no hook can be: `/dev/null` or `NUL`.

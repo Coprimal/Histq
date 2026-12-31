@@ -2,7 +2,7 @@
 
 #![allow(dead_code, reason = "each test file uses only a part")]
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -11,12 +11,14 @@ use std::{env, fs, process};
 
 use histq_core::base::paths::PathRules;
 use histq_core::git_env::listings::Gits;
+use histq_core::git_env::{Access, Platform, Variables, build};
 use histq_core::ops::journal::file::{Limits, load};
 use histq_core::ops::journal::record::{Plan, Scope};
 use histq_core::ops::journal::stash::{begin_apply, begin_save, finish_apply, finish_save};
 use histq_core::ops::journal::{Entry, Kind, Mode, State};
+use histq_core::ops::network::Network;
 use histq_core::ops::{OpsError, Repo, Rules};
-use histq_core::process::{CancelToken, GitCommand, GitError, StopMode};
+use histq_core::process::{CancelToken, FinishedHook, GitCommand, GitError, StopMode};
 use histq_core::read::submodules::Links;
 
 pub const RULES: Rules = Rules {
@@ -36,6 +38,8 @@ pub struct Fixture {
     pub program: PathBuf,
     /// The git that also runs after a cancel, when it is another one.
     pub late_program: Option<PathBuf>,
+    /// What happens once the next one of these has ended.
+    pub after_late: RefCell<Option<FinishedHook>>,
     pub limits: Limits,
     pub rules: Rules,
     pub cancel: CancelToken,
@@ -75,6 +79,7 @@ impl Fixture {
             folder,
             program: git_program(),
             late_program: None,
+            after_late: RefCell::new(None),
             limits: Limits {
                 file: None,
                 entry: None,
@@ -199,6 +204,7 @@ impl Fixture {
             let mut git = self.git();
             git.program
                 .clone_from(self.late_program.as_ref().unwrap_or(&self.program));
+            git.on_finished = self.after_late.take();
             git
         };
         work(&mut Repo {
@@ -332,6 +338,52 @@ pub fn whole_worktree() -> Scope {
         untracked: Some(vec![".".into()]),
         is_whole_worktree: true,
     }
+}
+
+/// What a host sends for `fixture`, without an account.
+pub fn network(fixture: &Fixture) -> Network {
+    let variables = fixture.git().env.into_iter();
+    let text = |text: std::ffi::OsString| text.into_string().unwrap();
+    let mut base: Variables = variables
+        .map(|(name, value)| (text(name), text(value)))
+        .collect();
+    // Clears also the helper that Apple's git has in a config of its own: no test may ask the keychain.
+    for (name, value) in [
+        ("GIT_CONFIG_COUNT", "1"),
+        ("GIT_CONFIG_KEY_0", "credential.helper"),
+        ("GIT_CONFIG_VALUE_0", ""),
+    ] {
+        base.insert(name.into(), value.into());
+    }
+    let platform = Platform {
+        hooks_off: if cfg!(windows) { "NUL" } else { "/dev/null" }.into(),
+        ssh_program: "ssh".into(),
+        ask_pass: Some("/usr/bin/false".into()),
+        unc_rules: PathRules::HOST,
+        path_rules: PathRules::HOST,
+        ignore_env_case: cfg!(windows),
+        clone_protocols: None,
+        root_folder: if cfg!(windows) { r"C:\" } else { "/" }.into(),
+        git_folder: None,
+    };
+    let mut network = Network {
+        env: Variables::new(),
+        base,
+        profile: None,
+        credentials: Vec::new(),
+        platform,
+        timeout_ms: 600_000,
+        hooks_folder: Some(text(fixture.folder.join("hooks").into())),
+    };
+    use_base(&mut network);
+    network
+}
+
+/// Makes the environment without a token new, after a change of the base.
+pub fn use_base(network: &mut Network) {
+    let base = network.base.clone();
+    let built = build(None, base, &Access::Write, &[], &network.platform);
+    network.env = built.ok().unwrap().env;
 }
 
 /// Runs `gits` as the body of an operation, up to the first one that fails.

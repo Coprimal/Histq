@@ -39,7 +39,7 @@ pub(super) fn listed_path(path: &[u8]) -> Result<String, OpsError> {
 }
 
 /// `\ooo` for all but printable ASCII.
-fn escaped(path: &[u8]) -> String {
+pub(super) fn escaped(path: &[u8]) -> String {
     let escaped = path.iter().map(|&byte| match byte {
         b'\\' => r"\\".into(),
         b' '..=b'~' => char::from(byte).to_string(),

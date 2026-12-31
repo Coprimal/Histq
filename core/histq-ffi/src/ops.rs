@@ -1,6 +1,7 @@
 //! The ops on what Histq does to a repository: what it is in the middle of, its undo history, undo and redo. The header
 //! has their messages.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -20,6 +21,7 @@ use histq_core::ops::rebase_todo::{self, Source};
 use histq_core::ops::refs::{self, Changes, Target};
 use histq_core::ops::remotes;
 use histq_core::ops::repo_state::{self, Operation};
+use histq_core::ops::submodules::{self, Skipped, Update, is_submodule_path, is_submodule_url};
 use histq_core::ops::worktrees::{self, is_worktree_path};
 use histq_core::ops::{self, NameKind, OpsError, Rules, is_valid_name, patch, stash};
 use histq_core::process::LineSplitter;
@@ -103,6 +105,12 @@ impl From<OpsError> for Error {
                     .with("tags", json!(tags))
             }
             OpsError::RemoteGroupLoop(name) => Self::new("remote_group_loop").with("name", name),
+            OpsError::SubmodulesFailed { failures, skipped } => Self::new("submodules_failed")
+                .with("failures", json!(failures))
+                .with("skipped", json!(skipped)),
+            OpsError::InvalidSubmodule { what, value } => Self::new("invalid_submodule")
+                .with("what", json!(what))
+                .with("value", value),
             OpsError::AskPassMissing => AskPassMissing.into(),
         }
     }
@@ -907,6 +915,7 @@ impl InRepo<RemoveWorktree> {
 #[serde(rename_all = "snake_case")]
 enum PathKind {
     Worktree,
+    Submodule,
 }
 
 #[derive(Deserialize)]
@@ -922,8 +931,148 @@ impl CheckPath<'_> {
     pub fn run(&self) -> Message {
         let valid = match self.kind {
             PathKind::Worktree => is_worktree_path(&self.path, self.rules),
+            PathKind::Submodule => is_submodule_path(&self.path, self.rules),
         };
         Message::new(&Checked { valid }, Vec::new())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum UrlKind {
+    Remote,
+    Submodule,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CheckUrl<'a> {
+    kind: UrlKind,
+    #[serde(borrow)]
+    url: Text<'a>,
+    rules: PathRules,
+}
+
+impl CheckUrl<'_> {
+    pub fn run(&self) -> Message {
+        let valid = match self.kind {
+            UrlKind::Remote => is_valid_name(NameKind::RemoteUrl, &self.url),
+            UrlKind::Submodule => is_submodule_url(&self.url, self.rules),
+        };
+        Message::new(&Checked { valid }, Vec::new())
+    }
+}
+
+// MARK: - Submodules
+
+#[derive(Serialize)]
+struct Updated {
+    skipped: Vec<Skipped>,
+}
+
+impl InRepo<OnRemote<Update>> {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        let skipped = self.reach(op, request, submodules::update)?;
+        Ok(Message::new(&Updated { skipped }, Vec::new()))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AutoUpdate {
+    before: BTreeMap<String, String>,
+}
+
+impl InRepo<OnRemote<AutoUpdate>> {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        let report = self.reach(op, request, |repo, network, fields| {
+            submodules::auto_update(repo, network, &fields.before)
+        })?;
+        Ok(Message::new(&report, Vec::new()))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AddSubmodule {
+    url: String,
+    path: String,
+    #[serde(deserialize_with = "nullable")]
+    branch: Option<String>,
+    recursive: bool,
+}
+
+impl InRepo<OnRemote<AddSubmodule>> {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        self.fetch(op, request, |repo, network, fields| {
+            let AddSubmodule {
+                url,
+                path,
+                branch,
+                recursive,
+            } = fields;
+            submodules::add(repo, network, url, path, branch.as_deref(), *recursive)
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SyncSubmodules {
+    paths: Vec<String>,
+}
+
+impl InRepo<SyncSubmodules> {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        self.change(op, request, |repo, fields| {
+            submodules::sync(repo, &fields.paths)
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RemoveSubmodule {
+    path: String,
+    force: bool,
+}
+
+impl InRepo<RemoveSubmodule> {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        self.change(op, request, |repo, fields| {
+            submodules::remove(repo, &fields.path, fields.force)
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SetSubmoduleUrl {
+    path: String,
+    url: String,
+}
+
+impl InRepo<SetSubmoduleUrl> {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        self.change(op, request, |repo, fields| {
+            submodules::set_url(repo, &fields.path, &fields.url)
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SetSubmoduleBranch {
+    path: String,
+    #[serde(deserialize_with = "nullable")]
+    branch: Option<String>,
+}
+
+impl InRepo<SetSubmoduleBranch> {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        self.change(op, request, |repo, fields| {
+            submodules::set_branch(repo, &fields.path, fields.branch.as_deref())
+        })
     }
 }
 

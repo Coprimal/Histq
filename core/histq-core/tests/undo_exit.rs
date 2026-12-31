@@ -24,6 +24,7 @@ use histq_core::ops::refs::{
 };
 use histq_core::ops::repo_state::Operation as Stopped;
 use histq_core::ops::stash::{Applied, apply, drop_stash, push};
+use histq_core::ops::submodules::auto_update;
 use histq_core::ops::{OpsError, Repo, Rules};
 #[cfg(unix)]
 use histq_core::process::{CancelToken, GitCommand, GitError};
@@ -31,7 +32,9 @@ use histq_core::read::log::is_ref_name;
 use histq_core::read::submodules::Links;
 use serde_json::{Value, json};
 
-use repository::{Everything, Fixture, RULES, continuing, discard, plan, run_all, whole_worktree};
+use repository::{
+    Everything, Fixture, RULES, continuing, discard, network, plan, run_all, whole_worktree,
+};
 
 fn go(fixture: &Fixture, direction: Direction) -> Result<Entry, OpsError> {
     fixture.with(|repo| step(repo, direction))
@@ -601,6 +604,58 @@ fn a_submodule_is_undone_and_redone() {
         discard_all(&fixture, ALL, with_untracked);
         let after = fixture.everything();
         assert_steps_keep(&fixture, "nothing", &before, &after);
+    }
+}
+
+/// A step moves only the pointer, and nothing records the update after it. So whoever steps updates again, and then the
+/// checkout is back too.
+#[test]
+fn an_update_after_each_step_brings_the_checkout_of_a_submodule_back() {
+    let fixture = with_history("exit-submodule-update");
+    let network = network(&fixture);
+    let lib = fixture.folder.join("lib");
+    let lib = lib.to_str().unwrap();
+    fixture.run(&["init", "-q", "-b", "main", lib]);
+    fixture.run(&["-C", lib, "commit", "-q", "--allow-empty", "-m", "Old"]);
+    let allowed = ["-c", "protocol.file.allow=always"];
+    let add = ["submodule", "add", "-q", "--", lib, "sub"];
+    fixture.run(&[&allowed[..], &add].concat());
+    fixture.commit("other", "1\n", "Add sub");
+    let sub = fixture.repo.join("sub");
+    let sub = |args: &[&str]| fixture.run(&[&["-C", sub.to_str().unwrap()], args].concat());
+    sub(&["checkout", "-q", "--detach"]);
+    let old = sub(&["rev-parse", "HEAD"]);
+    fixture.run(&["checkout", "-q", "-b", "newer"]);
+    fixture.write("sub/new", "1\n");
+    sub(&["add", "-A"]);
+    sub(&["commit", "-q", "-m", "New"]);
+    fixture.commit("other", "2\n", "Move sub");
+    fixture.run(&["checkout", "-q", "main"]);
+    sub(&["checkout", "-q", &old]);
+
+    let followed = |work: &dyn Fn()| {
+        let pointer = fixture.run(&["rev-parse", "HEAD:sub"]);
+        work();
+        let before = [("sub".to_owned(), pointer)].into();
+        let updated = fixture.with(|repo| auto_update(repo, &network, &before).unwrap());
+        assert_eq!(updated.updated, ["sub"]);
+        fixture.everything()
+    };
+    let before = fixture.everything();
+    let after = followed(&|| {
+        let result = fixture.with(|repo| merge(repo, "newer", None, None));
+        assert_eq!(result, Ok(()));
+    });
+    assert!(after.files.contains_key("sub/new"));
+    for (direction, expected) in [
+        (Direction::Undo, &before),
+        (Direction::Redo, &after),
+        (Direction::Undo, &before),
+    ] {
+        let now = followed(&|| {
+            go(&fixture, direction).unwrap();
+        });
+        assert_eq!(&now, expected, "{direction:?}");
     }
 }
 

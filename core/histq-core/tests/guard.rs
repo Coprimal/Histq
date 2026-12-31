@@ -466,6 +466,19 @@ fn what_people_have_in_a_repository_passes() {
     let refused = guard.check(Path::new(&folder.at("repo")), &own, &elsewhere, &cancel);
     let (file, place) = ("GIT_DIR".into(), None);
     assert_eq!(refused, Err(GitError::RefusedPlace { file, place }));
+    // Only git's own folder may be the worktree, for a git that runs in there: then git opens nothing else.
+    for (opened, tree, is_open) in [
+        ("repo/.git", ".", true),
+        ("repo/.git", "..", false),
+        ("repo", ".", false),
+        ("repo/src", ".", false),
+        ("plain", ".", false),
+    ] {
+        let mut here = folder.env.clone();
+        here.push(("GIT_WORK_TREE".into(), tree.into()));
+        let checked = guard.check(Path::new(&folder.at(opened)), &own, &here, &cancel);
+        assert_eq!(checked.is_ok(), is_open, "{opened} {tree}: {checked:?}");
+    }
     cancel.cancel();
     let cancelled = guard.check(Path::new(&plain), &own, &folder.env, &cancel);
     assert_eq!(cancelled, Err(GitError::Cancelled));

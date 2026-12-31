@@ -14,10 +14,11 @@ use histq_core::ops::pull::{
     PullMode, PullRequest, Pulled, fetch_refspec, prune_branch, pull_branch, pull_request_diff,
     run_pull,
 };
+use histq_core::ops::submodules::{self, Update};
 use histq_core::process::{CancelToken, GitCommand};
 
 use super::*;
-use crate::repository::git_program;
+use crate::repository::{git_program, use_base};
 use crate::script;
 
 const HOST: &str = "git.histq.invalid";
@@ -1103,4 +1104,310 @@ fn a_background_fetch_says_what_failed_and_which_tags_there_are() {
     hosts.network.timeout_ms = 0;
     let (failures, _) = failure(&hosts);
     assert_eq!(failures[0].error, OpsError::Git(GitError::Timeout));
+}
+
+// MARK: - Submodules
+
+/// Sees the environment of what a submodule can make git run.
+const SPY: &str = r#"echo "RUN $0" >> "$FOLDER/spied"; env >> "$FOLDER/spied""#;
+
+/// A bare repository, its URL and the commit of its `main`.
+type Source = (PathBuf, String, String);
+
+impl Hosts {
+    /// One on `host` with a commit that nobody here has.
+    fn source(&self, name: &str, host: &str) -> Source {
+        let folder = add_bare(&self.fixture, name);
+        let url = format!("https://{host}{}", folder.to_str().unwrap());
+        // As the usual servers.
+        let allowed = ["config", "uploadpack.allowAnySHA1InWant", "true"];
+        in_bare(&self.fixture, &folder, &allowed).unwrap();
+        let commit = commit_there(&self.fixture, &folder, "main");
+        (folder, url, commit)
+    }
+
+    /// A submodule that is not cloned.
+    fn write_submodule(&self, path: &str, url: &str, commit: &str) {
+        for (variable, value) in [("path", path), ("url", url)] {
+            let key = format!("submodule.{path}.{variable}");
+            self.git(&["config", "-f", ".gitmodules", &key, value]);
+        }
+        let entry = format!("160000,{commit},{path}");
+        self.git(&["update-index", "--add", "--cacheinfo", &entry]);
+    }
+
+    /// One that is checked out, with hooks and a filter of its own. Gives its folder.
+    fn check_out_submodule(&self, path: &str, source: &Source) -> PathBuf {
+        let (folder, url, commit) = source;
+        self.write_submodule(path, url, commit);
+        let sub = self.fixture.repo.join(path);
+        let at = sub.to_str().unwrap().to_owned();
+        let own = |args: &[&str]| self.git(&[&["-C", &*at], args].concat());
+        self.git(&["clone", "-q", folder.to_str().unwrap(), &at]);
+        self.git(&["submodule", "-q", "absorbgitdirs", path]);
+        self.git(&["config", &format!("submodule.{path}.url"), url]);
+        own(&["remote", "set-url", "origin", url]);
+        own(&["checkout", "-q", "--detach"]);
+
+        let to = self.fixture.folder.to_str().unwrap();
+        let spy = self.fixture.folder.join("spy");
+        script::write(&spy, &format!("FOLDER='{to}'\n{SPY}\ncat"));
+        own(&["config", "filter.spy.smudge", spy.to_str().unwrap()]);
+        let modules = self.fixture.repo.join(".git/modules").join(path);
+        for folder in ["hooks", "info"] {
+            fs::create_dir_all(modules.join(folder)).unwrap();
+        }
+        for hook in ["post-checkout", "reference-transaction"] {
+            let hook = modules.join("hooks").join(hook);
+            script::write(&hook, &format!("FOLDER='{to}'\n{SPY}"));
+        }
+        fs::write(modules.join("info/attributes"), "* filter=spy\n").unwrap();
+        sub
+    }
+
+    /// Another commit there, which changes a file. Gives its id.
+    fn change_there(&self, source: &Source, text: &str) -> String {
+        let work = self.fixture.folder.join("work");
+        let _ = fs::remove_dir_all(&work);
+        let at = work.to_str().unwrap();
+        self.git(&["clone", "-q", source.0.to_str().unwrap(), at]);
+        fs::write(work.join("file"), text).unwrap();
+        self.git(&["-C", at, "commit", "-q", "-a", "-m", "Edit"]);
+        self.git(&["-C", at, "push", "-q", "origin", "main"]);
+        self.fixture.run(&["-C", at, "rev-parse", "HEAD"])
+    }
+
+    /// Only a fetch and a clone had a token, and no protocol that is for users alone. What the submodules ran saw none.
+    fn assert_only_fetches_have_a_token(&self, what: &str) {
+        for git in self.gits() {
+            let args = &git.args;
+            assert!(!args.concat().contains("planted-"), "{what}: {args:?}");
+            let is_fetch = goes_to_a_submodule(&git);
+            assert_eq!(git.has_token(), is_fetch, "{what}: {args:?}");
+            let is_limited = git.env.contains("env GIT_PROTOCOL_FROM_USER=0\n");
+            assert!(is_limited || !is_fetch, "{what}: {args:?}");
+        }
+        // The log of the spy is one of the files.
+        assert_no_token_in(&self.fixture.folder, what);
+    }
+
+    /// The arguments of each git that goes to a remote or writes a file.
+    fn steps(&self) -> Vec<String> {
+        let gits = self.gits().into_iter().filter(|git| {
+            let has = |arg: &str| git.args.iter().any(|other| other == arg);
+            goes_to_a_submodule(git) || (has("submodule") && !has("init"))
+        });
+        gits.map(|git| git.args.join(" ")).collect()
+    }
+}
+
+fn goes_to_a_submodule(git: &Ran) -> bool {
+    let has = |arg: &str| git.args.iter().any(|other| other == arg);
+    git.verb() == "fetch" || (has("update") && !has("--no-fetch"))
+}
+
+fn update_all(repo: &mut Repo, network: &Network) -> Done {
+    let request = Update {
+        paths: Vec::new(),
+        initialize: true,
+        recursive: true,
+        restoring: false,
+    };
+    submodules::update(repo, network, &request).map(drop)
+}
+
+/// The checkout runs programs that the submodule names. Each level gets the token of its own host.
+#[test]
+fn only_the_fetch_or_the_clone_of_a_submodule_gets_a_token() {
+    let hosts = Hosts::new("tokens-submodules");
+    assert!(hosts.fixture.rules.protocol_from_user);
+    let known = hosts.source("known", SECOND_HOST);
+    hosts.check_out_submodule("known", &known);
+    let old = hosts.change_there(&known, "2\n");
+    hosts.write_submodule("known", &known.1, &old);
+    let checkout = "--literal-pathspecs submodule update --checkout";
+    let fetch = "fetch --no-recurse-submodules";
+
+    assert_eq!(hosts.run(update_all), Ok(()));
+    // Those of the gate, and the check of the submodule before each step in it.
+    assert_eq!(hosts.gits().len(), 27);
+    let steps = [
+        format!("{fetch} --no-all"),
+        format!("{checkout} --no-fetch -- known"),
+    ];
+    assert_eq!(hosts.steps(), steps);
+    hosts.assert_only_fetches_have_a_token("a fetch");
+    let second = format!("{SECOND_HOST}: ada {SECOND_TOKEN} ");
+    assert_eq!(hosts.contacts(), [&*second]);
+    let spied = hosts.read("spied");
+    for program in ["spy", "post-checkout", "reference-transaction"] {
+        let has_run = |line: &str| line.starts_with("RUN ") && line.ends_with(program);
+        assert!(spied.lines().any(has_run), "{program}");
+    }
+
+    // One that is on no branch there any more.
+    let gone = hosts.change_there(&known, "3\n");
+    set_there(&hosts.fixture, &known.0, "refs/heads/main", &old);
+    hosts.write_submodule("known", &known.1, &gone);
+    assert_eq!(hosts.run(update_all), Ok(()));
+    let steps = [
+        format!("{fetch} --no-all"),
+        format!("{fetch} --end-of-options origin {gone}"),
+        format!("{checkout} --no-fetch -- known"),
+    ];
+    assert_eq!(hosts.steps(), steps);
+    hosts.assert_only_fetches_have_a_token("a fetch by id");
+    assert_eq!(hosts.contacts(), [&*second, &*second]);
+
+    // A clone, and one in it from another host.
+    let inner = hosts.source("inner", HOST);
+    let outer = hosts.source("outer", SECOND_HOST);
+    let work = hosts.fixture.folder.join("outer-work");
+    let at = work.to_str().unwrap();
+    hosts.git(&["clone", "-q", outer.0.to_str().unwrap(), at]);
+    let entry = format!("[submodule \"in\"]\n\tpath = in\n\turl = {}\n", inner.1);
+    fs::write(work.join(".gitmodules"), entry).unwrap();
+    let entry = format!("160000,{},in", inner.2);
+    hosts.git(&["-C", at, "add", ".gitmodules"]);
+    hosts.git(&["-C", at, "update-index", "--add", "--cacheinfo", &entry]);
+    hosts.git(&["-C", at, "commit", "-q", "-m", "Add in"]);
+    hosts.git(&["-C", at, "push", "-q", "origin", "main"]);
+    let commit = hosts.fixture.run(&["-C", at, "rev-parse", "HEAD"]);
+    hosts.write_submodule("outer", &outer.1, &commit);
+    assert_eq!(hosts.run(update_all), Ok(()));
+    let steps = [
+        format!("{checkout} --no-fetch -- known"),
+        format!("{checkout} -- outer"),
+        format!("{checkout} -- in"),
+    ];
+    assert_eq!(hosts.steps(), steps);
+    hosts.assert_only_fetches_have_a_token("a clone");
+    assert_eq!(
+        hosts.contacts(),
+        [second, format!("{HOST}: x-access-token {TOKEN} ")]
+    );
+    for git in hosts.gits().iter().filter(|git| git.has_token()) {
+        let is_inner = git.args.last().unwrap() == "in";
+        let other = if is_inner { SECOND_TOKEN } else { TOKEN };
+        assert!(!git.env.contains(other), "{:?}", git.args);
+    }
+    let cloned = hosts.fixture.repo.join("outer/in");
+    let head = ["-C", cloned.to_str().unwrap(), "rev-parse", "HEAD"];
+    assert_eq!(hosts.fixture.run(&head), inner.2);
+}
+
+/// Its git folder names a folder that is gone, so git needs another one there, and nowhere else.
+#[test]
+fn a_submodule_that_moved_between_branches_gets_its_token() {
+    let hosts = Hosts::new("tokens-moved");
+    let known = hosts.source("known", SECOND_HOST);
+    let sub = hosts.check_out_submodule("known", &known);
+    let new = hosts.change_there(&known, "2\n");
+    hosts.write_submodule("known", &known.1, &new);
+    fs::remove_dir_all(sub).unwrap();
+    let config = hosts.fixture.repo.join(".git/modules/known/config");
+    let file = config.to_str().unwrap();
+    hosts.git(&["config", "-f", file, "core.worktree", "../../../gone/known"]);
+    assert_eq!(hosts.run(update_all), Ok(()));
+    let second = format!("{SECOND_HOST}: ada {SECOND_TOKEN} ");
+    assert_eq!(hosts.contacts(), [second]);
+    hosts.assert_only_fetches_have_a_token("moved");
+    let is_there = |git: &Ran| git.env.contains("env GIT_WORK_TREE=.\n");
+    for git in hosts.gits() {
+        let has = |arg: &str| git.args.iter().any(|other| other == arg);
+        let is_look = has("--git-dir") && !has("--is-bare-repository") && !has("--show-cdup");
+        if git.verb() == "fetch" || is_look {
+            assert!(is_there(&git), "{:?}", git.args);
+        }
+        let is_elsewhere = [
+            "submodule",
+            "ls-files",
+            "--is-bare-repository",
+            "--show-cdup",
+        ];
+        if is_elsewhere.into_iter().any(has) {
+            assert!(!is_there(&git), "{:?}", git.args);
+        }
+    }
+}
+
+/// Its git folder names the other place, where it was in between.
+#[test]
+fn a_submodule_that_moved_back_gets_its_token() {
+    let hosts = Hosts::new("tokens-moved-back");
+    let known = hosts.source("known", SECOND_HOST);
+    hosts.check_out_submodule("known", &known);
+    let new = hosts.change_there(&known, "2\n");
+    hosts.write_submodule("known", &known.1, &new);
+    let config = hosts.fixture.repo.join(".git/modules/known/config");
+    let file = config.to_str().unwrap();
+    hosts.git(&["config", "-f", file, "core.worktree", "../../../gone/known"]);
+    assert_eq!(hosts.run(update_all), Ok(()));
+    let second = format!("{SECOND_HOST}: ada {SECOND_TOKEN} ");
+    assert_eq!(hosts.contacts(), [second]);
+    hosts.assert_only_fetches_have_a_token("moved back");
+}
+
+/// Its `.git` can name the repository around it, whose remote has an account.
+#[test]
+fn a_submodule_without_a_repository_of_its_own_gets_no_token() {
+    let hosts = Hosts::new("tokens-not-own");
+    let known = hosts.source("known", SECOND_HOST);
+    let sub = hosts.check_out_submodule("known", &known);
+    hosts.write_submodule("known", &known.1, &hosts.change_there(&known, "2\n"));
+    fs::write(sub.join(".git"), "gitdir: ../.git\n").unwrap();
+    let failure = submodules::Failure {
+        path: "known".into(),
+        message: "known has no usable repository of its own.".into(),
+    };
+    let expected = OpsError::SubmodulesFailed {
+        failures: vec![failure],
+        skipped: Vec::new(),
+    };
+    assert_eq!(hosts.run(update_all), Err(expected));
+    hosts.assert_no_token("around");
+    assert!(hosts.steps().is_empty());
+}
+
+/// The gate is asked anew before each fetch, and no error says a token.
+#[test]
+fn a_submodule_that_changes_between_two_fetches_gets_no_token() {
+    let hosts = Hosts::new("tokens-between");
+    let known = hosts.source("known", SECOND_HOST);
+    hosts.check_out_submodule("known", &known);
+    let gone = hosts.change_there(&known, "2\n");
+    set_there(&hosts.fixture, &known.0, "refs/heads/main", &known.2);
+    hosts.write_submodule("known", &known.1, &gone);
+
+    let file = hosts.fixture.repo.join(".git/modules/known/config");
+    let config = fs::read_to_string(&file).unwrap();
+    // It would run beside a token.
+    let changed = format!("{config}[core]\n\tsshCommand = false\n[http]\n\tproxy = http://x\n");
+    hosts.start();
+    let result = hosts.run_prepared(
+        &mut |git| {
+            let (file, changed) = (file.clone(), changed.clone());
+            git.on_finished = Some(Box::new(move |finished| {
+                if finished.verb == "fetch" {
+                    fs::write(file, changed).unwrap();
+                }
+            }));
+        },
+        |repo| update_all(repo, &hosts.network),
+    );
+    let said = format!("{:?}", result.unwrap_err());
+    assert!(said.contains("Authentication failed"), "{said}");
+    assert!(!said.contains("planted-"), "{said}");
+    let gits = hosts.gits();
+    let fetches = gits.iter().filter(|git| git.verb() == "fetch");
+    let had_token: Vec<_> = fetches.map(Ran::has_token).collect();
+    assert_eq!(had_token, [true, false]);
+
+    // A refusal says all that the transport got.
+    fs::write(&file, config).unwrap();
+    hosts.write("refuses", "");
+    let said = format!("{:?}", hosts.run(update_all).unwrap_err());
+    assert!(said.contains("Authentication failed"), "{said}");
+    assert!(!said.contains("planted-"), "{said}");
+    hosts.assert_only_fetches_have_a_token("a refusal");
 }

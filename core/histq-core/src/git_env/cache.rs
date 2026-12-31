@@ -446,7 +446,7 @@ fn watched(
 }
 
 /// The folder that git reads in `file`, as it is written there.
-fn named_folder(file: &str, prefix: &str) -> Option<String> {
+pub(crate) fn named_folder(file: &str, prefix: &str) -> Option<String> {
     let text = String::from_utf8(read_small(file)?).ok()?;
     let path = text.strip_prefix(prefix)?.trim_end_matches(['\n', '\r']);
     include_target(path, Some(file), None, HOST)
