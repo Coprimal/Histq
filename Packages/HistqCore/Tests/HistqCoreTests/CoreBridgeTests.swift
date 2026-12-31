@@ -220,7 +220,10 @@ struct CoreBridgeTests {
         ("current_worktree", #"{"path":"/w"}"#, GitOperationError.currentWorktree("/w")),
         ("worktree_inside", #"{"path":"/w"}"#, GitOperationError.worktreeInside("/w")),
         ("remote_group_loop", #"{"name":"all"}"#,
-         GitOperationError.unsupported("the remote group all, which contains itself")),
+         GitOperationError.remoteGroupLoop("all")),
+        ("repo_sets_network_config", #"{"keys":["http.proxy"]}"#,
+         GitInvocation.BackgroundFetchError.repoSetsNetworkConfig(keys: ["http.proxy"])),
+        ("credential_helper_not_utf8", "{}", GitInvocation.ReadSafetyError.credentialHelperNotUTF8),
         ("rebase_would_conflict", #"{"paths":["a"],"local_changes":true}"#,
          GitOperationError.rebaseWouldConflict(paths: ["a"], localChanges: true)),
         ("pull_would_conflict", #"{"branch":"b","paths":["a"]}"#,
@@ -312,6 +315,31 @@ struct CoreBridgeTests {
 
     private static func failure(_ kind: String, _ fields: String) -> String {
         #"{"kind":"\#(kind)","fields":\#(fields)}"#
+    }
+
+    // MARK: - What goes to a remote
+
+    @Test("a token goes into the credentials of a request and nowhere else in it, and nothing prints it")
+    func tokenStaysInCredentials() throws {
+        let credentials = NetworkTokenTests.credentials
+        let ops = GitOperations(
+            runner: GitRunner(executable: Fixtures.git), cwd: URL(filePath: "/"), profile: NetworkTokenTests.profile,
+            base: ["PATH": "/usr/bin"], credentials: credentials)
+        let network = ops.network(timeout: .seconds(20), isPush: true)
+        var request = try #require(
+            JSONSerialization.jsonObject(with: JSONEncoder().encode(network)) as? [String: Any])
+        let sent = try #require(request.removeValue(forKey: "credentials") as? [[String: String]])
+        // Compared first, so a failure never prints a token.
+        let isWhole = sent.map { $0["token"] } == credentials.map(\.token)
+        #expect(isWhole, "not all accounts are in the request, in their order")
+        var dumped = ""
+        dump(network, to: &dumped)
+        let rest = String(decoding: try JSONSerialization.data(withJSONObject: request), as: UTF8.self)
+        for (name, text) in [("the rest of the request", rest), ("a dump", dumped)] {
+            let leaked = credentials.contains { text.contains($0.token) }
+            #expect(!leaked, "\(name) has a token")
+        }
+        #expect(request["timeout_ms"] as? Int == 20_000)
     }
 
     // MARK: - Handles and host requests

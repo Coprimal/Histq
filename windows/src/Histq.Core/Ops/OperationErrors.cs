@@ -36,8 +36,10 @@ internal static class OperationErrors
             "main_worktree" => Refused(GitOperationErrorKind.MainWorktree, path),
             "current_worktree" => Refused(GitOperationErrorKind.CurrentWorktree, path),
             "worktree_inside" => Refused(GitOperationErrorKind.WorktreeInside, path),
-            "remote_group_loop" => Refused(
-                GitOperationErrorKind.Unsupported, $"the remote group {fields.Name}, which contains itself"),
+            "remote_group_loop" => Refused(GitOperationErrorKind.RemoteGroupLoop, fields.Name),
+            "repo_sets_network_config" => new GitInvocation.BackgroundFetchError(fields.Keys ?? []),
+            "credential_helper_not_utf8" => new GitInvocation.ReadSafetyError(
+                GitInvocation.ReadSafetyErrorKind.CredentialHelperNotUTF8),
             "rebase_would_conflict" => GitOperationError.RebaseWouldConflict(
                 fields.Paths ?? [], fields.LocalChanges == true),
             "pull_would_conflict" => GitOperationError.PullWouldConflict(fields.Branch ?? "", fields.Paths ?? []),

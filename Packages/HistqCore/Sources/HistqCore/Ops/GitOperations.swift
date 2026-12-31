@@ -11,8 +11,8 @@
 // `[A-Za-z0-9._-]+`), push refspecs are full refs (`refs/heads/x`, so a name can never mean `+force`), and
 // a stash is named by its commit hash. Git never waits for an editor: a pull passes `--no-edit`.
 //
-// Token: with a `credential`, each network operation asks `GitInvocation.networkToken` first (inside its lane, for
-// the remotes it contacts) and gets the tokens of the hosts it reaches only when the gate lets it; see `networkExec`.
+// Token: with a `credential`, the gate is asked right before each git that goes to a remote, and gives it the tokens of
+// the hosts it reaches, or none: in the core for a fetch, a push and a list of tags (`onRemote`), else in `networkExec`.
 //
 // Undo: with a `journal`, the operations the journal can take back (commit, amend, checkout, reset, merge, rebase,
 // cherry-pick, revert, am, local branch create/delete/rename, discard) are snapshotted before and after inside their
@@ -24,7 +24,7 @@ public enum GitOperationError: Error, Equatable, Sendable {
     case invalidTagName(String)
     case invalidRemoteName(String)
     case invalidRemoteURL(String)
-    /// An expected object id (force-with-lease) that is not 4 to 64 hex digits.
+    /// An object id that is not one, or not a whole one where it has to be (force-with-lease).
     case invalidObjectID(String)
     /// A path operation got no paths (`clean --`/`reset --` without paths would touch everything).
     case noPaths
@@ -55,6 +55,8 @@ public enum GitOperationError: Error, Equatable, Sendable {
     case pullWouldConflict(branch: String, paths: [String])
     /// `pullBranch` cannot merge or rebase `branch` without checking it out, for `reason`; `branch` was not changed.
     case pullNeedsCheckout(branch: String, reason: String)
+    /// This remote group (`remotes.<name>`) leads back to itself, so git would never end a fetch of it.
+    case remoteGroupLoop(String)
     /// Git could leave the worktree through this path: a folder on the way is a link.
     case pathInsideLink(String)
     /// The system did not let Histq write or delete the file at `path`; `error` says why. After an undo or a redo it
@@ -89,8 +91,10 @@ extension CoreFailure {
         case "main_worktree": return GitOperationError.mainWorktree(text("path"))
         case "current_worktree": return GitOperationError.currentWorktree(text("path"))
         case "worktree_inside": return GitOperationError.worktreeInside(text("path"))
-        case "remote_group_loop":
-            return GitOperationError.unsupported("the remote group \(text("name")), which contains itself")
+        case "remote_group_loop": return GitOperationError.remoteGroupLoop(text("name"))
+        case "repo_sets_network_config":
+            return GitInvocation.BackgroundFetchError.repoSetsNetworkConfig(keys: texts("keys"))
+        case "credential_helper_not_utf8": return GitInvocation.ReadSafetyError.credentialHelperNotUTF8
         case "rebase_would_conflict":
             return GitOperationError.rebaseWouldConflict(
                 paths: texts("paths"), localChanges: fields["local_changes"] as? Bool ?? false)
@@ -342,10 +346,8 @@ public struct GitOperations: Sendable {
     public let networkEnv: [String: String]
     /// The tokens for network operations that pass the gate (`networkExec`); nil = never a token.
     public let credential: NetworkCredential?
-    /// The time limit of one network command (git is stopped after it).
+    /// The time limit of one network operation, or of one network command that `exec` runs (git is stopped after it).
     public let networkTimeout: Duration
-    /// When set, network commands stop at this instant instead (`withNetworkDeadline`).
-    private var networkDeadline: ContinuousClock.Instant?
     /// Records the undoable operations of this worktree; nil = no undo.
     public let journal: UndoJournal?
 
@@ -514,50 +516,25 @@ public struct GitOperations: Sendable {
 
     // MARK: - Fetch, pull, push
 
-    /// Fetches every remote `fetch --all` goes through (`fetchAllRemotes`), one `fetch [--prune] <remote>` each in
-    /// `git remote` order, so the gate decides for each remote on its own: a remote on an account's host gets that
-    /// host's token, any other runs with the user's own helpers. A remote that fails does not stop the others; then the
-    /// repo's one remote throws its error as is, several throw `RemoteFetchFailure` naming each failed remote. All the
-    /// remotes share one `networkTimeout`, as the single `fetch --all` did: each git fetch gets the time left once its
-    /// remote passed the gate, and a remote reached after it fails with `GitError.timeout`. A remote named like a remote
-    /// group (`remotes.<name>`) runs without the token, as git runs it (the group's members). Git failing to list the
-    /// remotes falls back to one `fetch --all` without the token.
+    /// Fetches every remote `fetch --all` goes through (`fetchAllRemotes`), each through the gate on its own: a remote
+    /// on an account's host gets that host's token, any other runs with the user's own helpers. A remote that fails does
+    /// not stop the others; then the repo's one remote throws its error as is, several throw `RemoteFetchFailure`
+    /// naming each failed remote. All of them share one `networkTimeout`: a remote reached after it fails with
+    /// `GitError.timeout`. A remote named like a remote group (`remotes.<name>`) runs without the token, as git runs it
+    /// (the group's members); a group that leads back to itself throws `GitOperationError.remoteGroupLoop` and nothing
+    /// is fetched.
     public func fetchAll(prune: Bool = true) async throws {
-        try await lane { ops in
-            let deadline = ContinuousClock.now + ops.networkTimeout
-            guard let remotes = try? await Self.fetchAllRemotes(runner: ops.runner, cwd: ops.cwd, env: ops.env) else {
-                try await ops.networkExec(["fetch", "--all"] + (prune ? ["--prune"] : []), target: nil)
-                return
-            }
-            var failures: [RemoteFetchFailure.Failure] = []
-            for remote in remotes {
-                guard deadline - .now > .zero else {
-                    failures.append(.init(remote: remote, error: GitError.timeout))
-                    continue
-                }
-                do {
-                    try await ops.withNetworkDeadline(deadline).fetchRemote(remote, prune: prune)
-                } catch let error as GitError {
-                    failures.append(.init(remote: remote, error: error))
-                } catch let error as NetworkTokenWithheld {
-                    failures.append(.init(remote: remote, error: error))
-                }
-            }
-            guard let first = failures.first else { return }
-            if remotes.count == 1 { throw first.error }
-            throw RemoteFetchFailure(failures: failures)
-        }
+        try await change("fetch.all", onRemote(["prune": prune]))
     }
 
-    /// Fetches the existing remote `remote` alone (`fetch [--prune] <remote>`), through the gate like every network
-    /// command. The name must be one `git remote` lists (`team/fork` too) and not start with `-`, else
-    /// `GitOperationError.invalidRemoteName`.
+    /// Fetches the existing remote `remote` alone, as `fetchAll` does. The name must be one `git remote` lists
+    /// (`team/fork` too) and not start with `-`, else `GitOperationError.invalidRemoteName`.
     public func fetch(remote: String, prune: Bool = true) async throws {
-        let remotes = try await GitInvocation.remoteNames(runner: runner, cwd: cwd, env: env)
-        guard !remote.hasPrefix("-"), remotes.contains(remote) else {
-            throw GitOperationError.invalidRemoteName(remote)
+        struct Fields: Encodable {
+            let remote: String
+            let prune: Bool
         }
-        try await lane { ops in try await ops.fetchRemote(remote, prune: prune) }
+        try await change("fetch.remote", onRemote(Fields(remote: remote, prune: prune)))
     }
 
     /// After a pull request of `branch` was merged on the host: asks `remote` whether it still has `branch`
@@ -573,8 +550,7 @@ public struct GitOperations: Sendable {
         try await validateBranchName(branch)
         return try await lane { ops in
             let listed = try await ops.networkExec(
-                ["ls-remote", "--end-of-options", remote, "refs/heads/\(branch)"],
-                target: .fetch(remotes: [remote]))
+                ["ls-remote", "--end-of-options", remote, "refs/heads/\(branch)"], from: remote)
             // `<oid> TAB refs/heads/<branch>`: only an exact match counts (a pattern would also match `x/<branch>`).
             let stillThere = listed.text.split(separator: "\n").contains { $0.hasSuffix("\trefs/heads/\(branch)") }
             let tracking = "refs/remotes/\(remote)/\(branch)"
@@ -587,194 +563,69 @@ public struct GitOperations: Sendable {
     }
 
     /// The tags `remote` has (`ls-remote --tags <remote>`, through the gate like a fetch of that remote), name to
-    /// peeled object id (`remoteTagObjects`). Git keeps no local ref for a remote's tags, so this asks the remote
-    /// itself, within `timeout`. The name is checked as Fetch checks it. nil: the remote pushes elsewhere than it
-    /// fetches, so its listing would not say what a push or delete there finds (the network is not asked).
+    /// peeled object id. Git keeps no local ref for a remote's tags, so this asks the remote itself, within `timeout`.
+    /// It changes nothing locally, so it does not take the write lane. The name is checked as Fetch checks it. nil: the
+    /// remote pushes elsewhere than it fetches, so its listing would not say what a push or delete there finds (the
+    /// network is not asked).
     public func remoteTags(on remote: String, timeout: Duration = .seconds(20)) async throws -> [String: String]? {
-        let remotes = try await GitInvocation.remoteNames(runner: runner, cwd: cwd, env: env)
-        guard !remote.hasPrefix("-"), remotes.contains(remote) else {
-            throw GitOperationError.invalidRemoteName(remote)
-        }
-        guard try await Self.pushesWhereItFetches(remote, runner: runner, cwd: cwd, env: env) else { return nil }
-        let listed = try await lane { ops in
-            try await ops.withNetworkDeadline(ContinuousClock.now + timeout).networkExec(
-                ["ls-remote", "--tags", "--end-of-options", remote], target: .fetch(remotes: [remote]))
-        }
-        return Self.remoteTagObjects(fromListing: listed.text)
+        struct Reply: Decodable { let tags: [String: String]? }
+        return try await runOp("remote_tags.read", onRemote(["remote": remote], timeout: timeout))
+            .decode(Reply.self).tags
     }
 
-    /// Whether `remote`'s push URLs (`remote get-url --push --all`: `pushurl`, `pushInsteadOf`) are its fetch URLs
-    /// (`remote get-url --all`), as git rewrites both.
-    static func pushesWhereItFetches(
-        _ remote: String, runner: GitRunner, cwd: URL, env: [String: String]
-    ) async throws -> Bool {
-        let urls = { (push: Bool) async throws -> Set<Substring> in
-            let args = ["remote", "get-url"] + (push ? ["--push"] : []) + ["--all", "--end-of-options", remote]
-            let listed = try await runner.run(args, cwd: cwd, env: env, timeout: .seconds(10))
-            return Set(listed.text.split(separator: "\n"))
-        }
-        return try await urls(false) == urls(true)
-    }
-
-    /// The tags of an `ls-remote --tags` listing, name to peeled object id: `<oid> TAB refs/tags/<name>` per line,
-    /// and for an annotated tag `<peeled oid> TAB refs/tags/<name>^{}` too, which wins wherever it comes in the
-    /// listing (a server that leaves it out gives the tag object). Other lines are skipped.
-    static func remoteTagObjects(fromListing text: String) -> [String: String] {
-        var objects: [String: String] = [:]
-        var peeled: [String: String] = [:]
-        for line in text.split(separator: "\n") {
-            guard let tab = line.range(of: "\trefs/tags/") else { continue }
-            let oid = String(line[..<tab.lowerBound])
-            let ref = line[tab.upperBound...]
-            if ref.hasSuffix("^{}") { peeled[String(ref.dropLast(3))] = oid } else { objects[String(ref)] = oid }
-        }
-        return objects.merging(peeled) { $1 }
-    }
-
-    /// A fetch nobody clicked (auto-fetch) of every remote `fetch --all` goes through (`fetchAllRemotes`), one
-    /// `fetch [--prune] <remote>` each in the runner's write lane, with the background fetch environment and `profile`
-    /// (a fetch is network: its SSH key). The repo may be downloaded, so its config, hooks and credential helpers run
-    /// nothing (see `GitInvocation.Access.backgroundFetch`) and no gc or maintenance runs after it. The gate decides for
-    /// each remote on its own: a remote on the host of one of `credentials` gets that host's token, any other the
-    /// user's own helpers. A remote that fails does not stop the others; then `RemoteFetchFailure` names each failed
-    /// remote with git's error, even in a repo with one remote. Listing the user's credential helpers, the remotes or
-    /// the remote groups throws before anything runs, and so does a repo with its own network config
-    /// (`GitInvocation.BackgroundFetchError.repoSetsNetworkConfig`, see `GitInvocation.credentialHelpers`): it is not
-    /// fetched until the user asks. A remote named like a remote group of any config scope (`remotes.<name>`) is left
-    /// out without a failure, since `git fetch <name>` would fetch the group's members, URLs nobody checked; a click
-    /// on Fetch still fetches it. `timeout` bounds all the remotes together, from the moment the lane is free, so a
-    /// fetch never holds the lane long: each git fetch gets the time left once its remote passed the gate, and a
-    /// remote reached after it fails with `GitError.timeout`. Returns the tags of each remote that fetched, name to
-    /// peeled object id, listed right after its fetch (`ls-remote --tags`) with the same environment, in the time
-    /// left; a remote whose listing failed or got no time, or that pushes elsewhere than it fetches, is missing from
-    /// it (a `RemoteFetchFailure` carries them too).
+    /// A fetch nobody clicked (auto-fetch) of every remote `fetch --all` goes through, in the runner's write lane. The
+    /// repo may be downloaded, so its config, hooks and credential helpers run nothing. The gate decides for each remote
+    /// on its own: a remote on the host of one of `credentials` gets that host's token, any other the user's own
+    /// helpers. A remote that fails does not stop the others; then `RemoteFetchFailure` names each failed remote with
+    /// git's error, even in a repo with one remote. A repo with its own network config throws
+    /// `GitInvocation.BackgroundFetchError.repoSetsNetworkConfig` before anything runs: it is not fetched until the user
+    /// asks. A remote named like a remote group (`remotes.<name>`) is left out without a failure, since git would fetch
+    /// the group's members, URLs nobody checked; a click on Fetch still fetches it. `timeout` bounds all the remotes
+    /// together, from the moment the lane is free, so a fetch never holds it long. Returns the tags of each remote that
+    /// fetched, name to peeled object id; a remote whose listing failed or got no time, or that pushes elsewhere than it
+    /// fetches, is missing (a `RemoteFetchFailure` carries them too).
     @discardableResult
     public static func backgroundFetchAll(
         prune: Bool, profile: Profile?, base: [String: String], runner: GitRunner, cwd: URL,
         credentials: [GitCredential] = [], timeout: Duration = .seconds(120)
     ) async throws -> [String: [String: String]] {
-        // A read environment, so a token helper is never listed and replayed as one of the user's helpers.
-        let listingEnv = GitInvocation.environment(profile: nil, base: base, access: .read(filterDrivers: []))
-        let helpers = try await GitInvocation.credentialHelpers(runner: runner, cwd: cwd, env: listingEnv)
-        let groups = try await GitInvocation.remoteGroups(runner: runner, cwd: cwd, env: listingEnv)
-        let remotes = try await fetchAllRemotes(runner: runner, cwd: cwd, env: listingEnv).filter { !groups.contains($0) }
-        return try await runner.mutate {
-            let deadline = ContinuousClock.now + timeout
-            var failures: [RemoteFetchFailure.Failure] = []
-            var tags: [String: [String: String]] = [:]
-            for remote in remotes {
-                guard deadline - .now > .zero else {
-                    failures.append(.init(remote: remote, error: GitError.timeout))
-                    continue
-                }
-                let environment = await backgroundEnvironment(
-                    for: remote, profile: profile, base: base, helpers: helpers, credentials: credentials,
-                    runner: runner, cwd: cwd)
-                let args = ["fetch"] + (prune ? ["--prune"] : []) + ["--end-of-options", remote]
-                // Measured after the gate, so the remotes together stay within `timeout`.
-                let remaining = deadline - .now
-                guard remaining > .zero else {
-                    failures.append(.init(remote: remote, error: GitError.timeout))
-                    continue
-                }
-                do {
-                    _ = try await runner.run(args, cwd: cwd, env: environment, timeout: remaining)
-                } catch let error as GitError {
-                    failures.append(.init(remote: remote, error: error))
-                    continue
-                }
-                // Its tags, for the tag menu; a listing that fails or gets no time only leaves the remote unknown, as
-                // does a remote that pushes elsewhere than it fetches (or whose URLs could not be read).
-                guard (try? await Self.pushesWhereItFetches(remote, runner: runner, cwd: cwd, env: listingEnv)) == true
-                else { continue }
-                tags[remote] = try await backgroundTagListing(
-                    of: remote, env: environment, deadline: deadline, runner: runner, cwd: cwd)
-            }
-            if !failures.isEmpty { throw RemoteFetchFailure(failures: failures, tags: tags) }
-            return tags
-        }
+        let ops = background(profile: profile, base: base, runner: runner, cwd: cwd, credentials: credentials)
+        return try await ops.change("fetch.background", ops.onRemote(["prune": prune], timeout: timeout))
+            .decode(TagsReply.self).tags
     }
 
-    /// The tags of every remote `fetch --all` goes through (`fetchAllRemotes`), name to peeled object id, listed in
-    /// the background as a repo opens (`ls-remote --tags <remote>`, one remote after the other) with what
-    /// `backgroundFetchAll` fetches a remote with: the background fetch environment, `profile`, and each remote gated
-    /// on its own. It changes nothing locally, so it does not take the write lane. A remote named like a remote group,
-    /// or that pushes elsewhere than it fetches (or whose URLs could not be read), is left out, and so is a remote
-    /// whose listing failed or got no time: `timeout` bounds all the remotes together. Listing the user's credential
-    /// helpers, the remotes or the remote groups throws before anything runs, and so does a repo with its own network
-    /// config (`GitInvocation.BackgroundFetchError.repoSetsNetworkConfig`).
+    /// The tags of every remote, as `backgroundFetchAll` gives them but without a fetch, listed in the background as a
+    /// repo opens. It changes nothing locally, so it does not take the write lane. A remote that fails is only missing.
     public static func backgroundRemoteTags(
         profile: Profile?, base: [String: String], runner: GitRunner, cwd: URL,
         credentials: [GitCredential] = [], timeout: Duration = .seconds(30)
     ) async throws -> [String: [String: String]] {
-        // A read environment, so a token helper is never listed and replayed as one of the user's helpers.
-        let listingEnv = GitInvocation.environment(profile: nil, base: base, access: .read(filterDrivers: []))
-        let helpers = try await GitInvocation.credentialHelpers(runner: runner, cwd: cwd, env: listingEnv)
-        let groups = try await GitInvocation.remoteGroups(runner: runner, cwd: cwd, env: listingEnv)
-        let remotes = try await fetchAllRemotes(runner: runner, cwd: cwd, env: listingEnv).filter { !groups.contains($0) }
-        let deadline = ContinuousClock.now + timeout
-        var tags: [String: [String: String]] = [:]
-        for remote in remotes {
-            guard deadline - .now > .zero else { break }
-            guard (try? await pushesWhereItFetches(remote, runner: runner, cwd: cwd, env: listingEnv)) == true
-            else { continue }
-            let environment = await backgroundEnvironment(
-                for: remote, profile: profile, base: base, helpers: helpers, credentials: credentials,
-                runner: runner, cwd: cwd)
-            tags[remote] = try await backgroundTagListing(
-                of: remote, env: environment, deadline: deadline, runner: runner, cwd: cwd)
-        }
-        return tags
+        let ops = background(profile: profile, base: base, runner: runner, cwd: cwd, credentials: credentials)
+        return try await ops.runOp("remote_tags.background", ops.onRemote([String: String](), timeout: timeout))
+            .decode(TagsReply.self).tags
     }
 
-    /// The environment of a background network command to `remote`: the background fetch access with the user's own
-    /// `helpers`, `profile`, and the tokens of `credentials` the gate gives that remote (none off an account's host).
-    private static func backgroundEnvironment(
-        for remote: String, profile: Profile?, base: [String: String], helpers: [GitInvocation.ConfigEntry],
-        credentials: [GitCredential], runner: GitRunner, cwd: URL
-    ) async -> [String: String] {
-        var matched: [GitCredential] = []
-        if !credentials.isEmpty, case .attach(let gated) = await GitInvocation.networkToken(
-            for: .fetch(remotes: [remote]), credentials: credentials, base: base, runner: runner, cwd: cwd)
-        {
-            matched = gated
-        }
-        return GitInvocation.environment(
-            profile: profile, base: base, access: .backgroundFetch(credentialHelpers: helpers), credentials: matched)
-    }
+    private struct TagsReply: Decodable { let tags: [String: [String: String]] }
 
-    /// `remote`'s tags (`ls-remote --tags`, `remoteTagObjects`) with `env`, in the time left before `deadline`; nil
-    /// when no time is left or git fails.
-    private static func backgroundTagListing(
-        of remote: String, env: [String: String], deadline: ContinuousClock.Instant, runner: GitRunner, cwd: URL
-    ) async throws -> [String: String]? {
-        let left = deadline - .now
-        guard left > .zero else { return nil }
-        do {
-            let listed = try await runner.run(
-                ["ls-remote", "--tags", "--end-of-options", remote], cwd: cwd, env: env, timeout: left)
-            return remoteTagObjects(fromListing: listed.text)
-        } catch is GitError {
-            return nil
-        }
+    /// The operations of what nobody clicked. Their `env` is that of a read, so no git of theirs can run what the repo
+    /// configures, also one that the core gives no environment of its own.
+    private static func background(
+        profile: Profile?, base: [String: String], runner: GitRunner, cwd: URL, credentials: [GitCredential]
+    ) -> GitOperations {
+        GitOperations(
+            runner: runner, cwd: cwd,
+            env: GitInvocation.environment(profile: nil, base: base, access: .read(filterDrivers: [])),
+            networkEnv: GitInvocation.environment(profile: profile, base: base),
+            // Also without an account: the profile and the base count for the fetch itself.
+            credential: NetworkCredential(profile: profile, base: base, credentials: credentials))
     }
 
     /// The remotes `git fetch --all` goes through: `git remote`, but those whose `remote.<name>.skipFetchAll` (or its
     /// older name `skipDefaultUpdate`) is true.
     public static func fetchAllRemotes(runner: GitRunner, cwd: URL, env: [String: String]) async throws -> [String] {
-        let remotes = try await GitInvocation.remoteNames(runner: runner, cwd: cwd, env: env)
-        let result = try await runner.run(
-            ["config", "-z", "--type=bool", "--get-regexp", #"^remote\..*\.(skipfetchall|skipdefaultupdate)$"#],
-            cwd: cwd, env: env, timeout: .seconds(10), allowedExitCodes: [0, 1])
-        var skipped: [String: Bool] = [:]
-        // `remote.<name>.<key>\n<true|false>\0` per entry, in git's order: the last one wins.
-        for entry in result.stdout.split(separator: 0) {
-            let parts = String(decoding: entry, as: UTF8.self).split(separator: "\n", maxSplits: 1)
-            guard parts.count == 2, let dot = parts[0].lastIndex(of: ".") else { continue }
-            let name = parts[0][parts[0].index(parts[0].startIndex, offsetBy: "remote.".count)..<dot]
-            skipped[String(name)] = parts[1] == "true"
-        }
-        return remotes.filter { skipped[$0] != true }
+        struct Reply: Decodable { let remotes: [String] }
+        return try await GitOperations(runner: runner, cwd: cwd, env: env).runOp("fetch.remotes", [String: String]())
+            .decode(Reply.self).remotes
     }
 
     /// Fetches one ref of `remote` into a local branch, never forced: `refspec` is `<ref>:<branch>`, e.g.
@@ -794,8 +645,7 @@ public struct GitOperations: Sendable {
         try await validateBranchName(branch)
         try await lane { ops in
             try await ops.networkExec(
-                ["fetch", "--end-of-options", remote, "\(sourceRef):refs/heads/\(branch)"],
-                target: .fetch(remotes: [remote]))
+                ["fetch", "--end-of-options", remote, "\(sourceRef):refs/heads/\(branch)"], from: remote)
         }
     }
 
@@ -829,7 +679,7 @@ public struct GitOperations: Sendable {
             // As `pull`, before the fetch moves the tracking ref.
             let forkPoint = mode == .rebase ? await ops.forkPoint(of: branch) : nil
             try await ops.networkExec(
-                ["fetch", "--end-of-options", remote, "refs/heads/\(remoteBranch)"], target: .fetch(remotes: [remote]))
+                ["fetch", "--end-of-options", remote, "refs/heads/\(remoteBranch)"], from: remote)
             let fetched = try await ops.commitID("FETCH_HEAD")
             let local = try await ops.commitID(ref)
             let isAncestor = { (a: String, b: String) in
@@ -958,8 +808,7 @@ public struct GitOperations: Sendable {
         return try await lane { ops in
             try await ops.networkExec(
                 ["fetch", "--refmap=", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
-                 "--end-of-options", remote, "refs/heads/\(sourceBranch)", "refs/heads/\(targetBranch)"],
-                target: .fetch(remotes: [remote]))
+                 "--end-of-options", remote, "refs/heads/\(sourceBranch)", "refs/heads/\(targetBranch)"], from: remote)
             for sha in [sourceCommit, targetCommit] {
                 // `^{commit}`: a bare full-length id passes `--verify` even when its object is missing.
                 let found = try await ops.exec(
@@ -1086,30 +935,35 @@ public struct GitOperations: Sendable {
 
     /// Pushes the local `branch` to `remoteBranch` (default: the same name) on `remote`. `setUpstream`
     /// adds `-u`. `forceWithLease` is the sha the remote branch must still have
-    /// (`--force-with-lease=refs/heads/<remoteBranch>:<sha>`); otherwise the push is refused
-    /// (`GitError.nonFastForward`).
+    /// (`--force-with-lease=refs/heads/<remoteBranch>:<sha>`), a whole one; otherwise the push is refused
+    /// (`GitError.nonFastForward`). This and every other push refuses a name that git would not take, and one that went
+    /// through counts as done after a cancel too.
     public func push(
         branch: String, to remote: String, as remoteBranch: String? = nil, setUpstream: Bool = false,
         forceWithLease expected: String? = nil
     ) async throws {
-        let target = "refs/heads/" + (remoteBranch ?? branch)
-        var args = ["push"]
-        if setUpstream { args.append("-u") }
-        if let expected {
-            guard Self.isObjectID(expected) else { throw GitOperationError.invalidObjectID(expected) }
-            args.append("--force-with-lease=\(target):\(expected)")
+        struct Fields: Encodable {
+            let remote: String
+            let branch: String
+            let remote_branch: GitInvocation.OrNull<String>
+            let set_upstream: Bool
+            let lease: GitInvocation.OrNull<String>
         }
-        try await push(args + ["--end-of-options", remote, "refs/heads/\(branch):\(target)"], to: remote)
+        let fields = Fields(
+            remote: remote, branch: branch, remote_branch: .init(value: remoteBranch), set_upstream: setUpstream,
+            lease: .init(value: expected))
+        try await push("push.branch", fields)
     }
 
     /// Mirrors every ref to `remote` (`push --mirror`: deletes remote refs missing here). The caller confirms.
     public func pushMirror(to remote: String) async throws {
-        try await push(["push", "--mirror", "--end-of-options", remote], to: remote)
+        try await push("push.mirror", ["remote": remote])
     }
 
-    /// One push to `remote` in the lane, through the token gate.
-    private func push(_ args: [String], to remote: String) async throws {
-        try await lane { ops in try await ops.networkExec(args, target: .push(remote: remote)) }
+    /// Runs the push op `name` in the lane, through the token gate. With the token it runs the repo's own pre-push hook
+    /// without it, but for git-lfs's stub, whose upload needs it, and no other hook.
+    private func push(_ name: String, _ fields: some Encodable & Sendable) async throws {
+        try await change(name, onRemote(fields, isPush: true))
     }
 
     // MARK: - Branches
@@ -1137,20 +991,8 @@ public struct GitOperations: Sendable {
         try await change("ops.delete_branch", Fields(name: name, force: force))
     }
 
-    /// Renames a branch on `remote`: pushes `<remote>/<name>` as `newName`, then deletes `name` there.
-    public func renameRemoteBranch(_ name: String, to newName: String, on remote: String) async throws {
-        try await validateBranchName(newName)
-        try await lane { ops in
-            try await ops.networkExec(
-                ["push", "--end-of-options", remote, "refs/remotes/\(remote)/\(name):refs/heads/\(newName)"],
-                target: .push(remote: remote))
-            try await ops.networkExec(
-                ["push", "--end-of-options", remote, ":refs/heads/\(name)"], target: .push(remote: remote))
-        }
-    }
-
     public func deleteRemoteBranch(_ name: String, on remote: String) async throws {
-        try await push(["push", "--end-of-options", remote, ":refs/heads/\(name)"], to: remote)
+        try await push("push.delete", ["remote": remote, "kind": "branch", "name": name])
     }
 
     /// Sets the upstream of `branch` to `upstream` (e.g. `origin/main`).
@@ -1528,29 +1370,18 @@ public struct GitOperations: Sendable {
     }
 
     public func pushTag(_ name: String, to remote: String) async throws {
-        try await push(["push", "--end-of-options", remote, "refs/tags/\(name):refs/tags/\(name)"], to: remote)
+        try await push("push.tag", ["remote": remote, "tag": name])
     }
 
     public func deleteRemoteTag(_ name: String, on remote: String) async throws {
-        try await validateTagName(name)
-        try await push(["push", "--end-of-options", remote, ":refs/tags/\(name)"], to: remote)
+        try await push("push.delete", ["remote": remote, "kind": "tag", "name": name])
     }
 
     /// Fetches the tag `name` alone from `remote` into `refs/tags/<name>`, through the gate like every fetch. Never
     /// forced: git refuses to overwrite a local tag of that name that points elsewhere. The remote name is checked as
     /// Fetch checks it.
     public func fetchTag(_ name: String, from remote: String) async throws {
-        try await validateTagName(name)
-        let remotes = try await GitInvocation.remoteNames(runner: runner, cwd: cwd, env: env)
-        guard !remote.hasPrefix("-"), remotes.contains(remote) else {
-            throw GitOperationError.invalidRemoteName(remote)
-        }
-        try await lane { ops in
-            try await ops.networkExec(
-                ["fetch", "--no-tags", "--no-write-fetch-head", "--end-of-options", remote,
-                 "refs/tags/\(name):refs/tags/\(name)"],
-                target: .fetch(remotes: [remote]))
-        }
+        try await change("fetch.tag", onRemote(["remote": remote, "tag": name]))
     }
 
     // MARK: - Clone and init
@@ -1784,40 +1615,39 @@ public struct GitOperations: Sendable {
         _ args: [String], stdin: Data? = nil, network: Bool = false, allowedExitCodes: Set<Int32> = [0],
         extraEnv: [String: String] = [:], environment: [String: String]? = nil
     ) async throws -> GitResult {
-        var timeout = network ? networkTimeout : nil
-        if network, let networkDeadline {
-            timeout = networkDeadline - .now
-            guard let left = timeout, left > .zero else { throw GitError.timeout }
-        }
-        return try await runner.run(
+        try await runner.run(
             args, cwd: cwd, env: (environment ?? (network ? networkEnv : env)).merging(extraEnv) { $1 }, stdin: stdin,
-            timeout: timeout, allowedExitCodes: allowedExitCodes)
+            timeout: network ? networkTimeout : nil, allowedExitCodes: allowedExitCodes)
     }
 
     // MARK: - Token
 
-    /// Runs one network command (inside the lane). The gate decides first: with `.attach` (every URL `target`
-    /// contacts is `https://<profile host>/…` and the repo sets no network key) git gets the token in the hardened
-    /// `.network` environment, with no hook at all for a fetch. A push keeps the repo's pre-push hook, run without
-    /// the token by a wrapper (`GitInvocation.prePushHooksFolder`), unless it is git-lfs's stub, whose upload needs
-    /// it. Anything else runs with `networkEnv` and no token. A nil `target` (git could not list the remotes) is no
-    /// token.
+    /// Runs one command that fetches from `remote` or lists it (inside the lane). The gate decides first: with `.attach`
+    /// (every URL of `remote` is `https://<profile host>/…` and the repo sets no network key) git gets the token in the
+    /// hardened `.network` environment, with no hook at all. Anything else runs with `networkEnv` and no token.
     @discardableResult
-    func networkExec(_ args: [String], target: GitInvocation.NetworkTarget?) async throws -> GitResult {
-        let decision = await tokenDecision(for: target)
+    func networkExec(_ args: [String], from remote: String) async throws -> GitResult {
+        let decision = await tokenDecision(for: .fetch(remotes: [remote]))
         guard case .attach(let matched) = decision, let credential else {
             return try await withheldExec(decision) { try await exec(args, network: true) }
         }
-        guard case .push = target else {
-            return try await exec(args, network: true, environment: tokenEnvironment(.fetch, credential, matched))
-        }
-        // The write environment of the credential's profile: where git finds the hook, and what the hook sees.
-        let hookEnv = GitInvocation.environment(profile: credential.profile, base: credential.base, access: .write)
-        let hooks = try await GitInvocation.prePushHooksFolder(
-            runner: runner, cwd: cwd, env: hookEnv, credentials: matched)
-        defer { try? FileManager.default.removeItem(at: hooks) }
-        return try await exec(
-            args, network: true, environment: tokenEnvironment(.push(hooksPath: hooks.path), credential, matched))
+        return try await exec(args, network: true, environment: tokenEnvironment(.fetch, credential, matched))
+    }
+
+    /// How an op reaches a remote, within `timeout` for all its gits (nil: `networkTimeout`). A push needs a folder for
+    /// the hook that stands for the repo's own: the core makes it and removes it, and nothing may be there before.
+    func network(timeout: Duration? = nil, isPush: Bool = false) -> GitInvocation.Network {
+        let hooks = FileManager.default.temporaryDirectory.appending(path: "HistqHooks-\(UUID().uuidString)")
+        return GitInvocation.Network(
+            env: networkEnv, credential: credential, timeout: timeout ?? networkTimeout,
+            hooksFolder: isPush ? hooks.path : nil)
+    }
+
+    /// The `fields` of an op beside its `network`.
+    private func onRemote<Fields: Encodable & Sendable>(
+        _ fields: Fields, timeout: Duration? = nil, isPush: Bool = false
+    ) -> RemoteRequest<Fields> {
+        RemoteRequest(network: network(timeout: timeout, isPush: isPush), fields: fields)
     }
 
     func tokenDecision(for target: GitInvocation.NetworkTarget?) async -> GitInvocation.TokenDecision {
@@ -1855,47 +1685,6 @@ public struct GitOperations: Sendable {
             }
         }
     }
-
-    /// A copy whose network commands stop at `deadline` (one remote of a Fetch All, within the shared limit): each
-    /// gets the time left when git starts, after the gate, and none starts once it passed (`GitError.timeout`).
-    private func withNetworkDeadline(_ deadline: ContinuousClock.Instant) -> GitOperations {
-        var copy = self
-        copy.networkDeadline = deadline
-        return copy
-    }
-
-    /// `fetch [--prune] <remote>` through the gate (inside the lane). When git could not sign in to a remote whose
-    /// fetch URL is `https://<host>/…` on a host the profile has no account for, throws `NetworkTokenWithheld` with
-    /// `.noAccount`, so the message can say so.
-    func fetchRemote(_ remote: String, prune: Bool) async throws {
-        do {
-            try await networkExec(
-                ["fetch"] + (prune ? ["--prune"] : []) + ["--end-of-options", remote],
-                target: .fetch(remotes: [remote]))
-        } catch let error as GitError {
-            guard case .auth = error, let host = await hostWithoutAccount(remote) else { throw error }
-            throw NetworkTokenWithheld(reason: .noAccount(host: host), error: error)
-        }
-    }
-
-    /// The host of the first fetch URL of `remote` (as git rewrites it) that is https on a host none of the profile's
-    /// accounts has (a usable token or not: an account whose token is unusable is still an account); nil when there
-    /// is none or git cannot list them.
-    private func hostWithoutAccount(_ remote: String) async -> String? {
-        let accountHosts = Set((credential?.credentials ?? []).compactMap { HostingHTTP.validatedHost($0.host) })
-        guard let urls = try? await runner.run(
-            ["remote", "get-url", "--all", "--end-of-options", remote], cwd: cwd, env: env, timeout: .seconds(10)).text
-        else { return nil }
-        for url in urls.split(separator: "\n") where url.hasPrefix("https://") {
-            let authority = url.dropFirst("https://".count).prefix { $0 != "/" }
-            // A userinfo part (`user@`) is not the host.
-            guard let host = authority.split(separator: "@").last.flatMap({ HostingHTTP.validatedHost(String($0)) }),
-                  !accountHosts.contains(host)
-            else { continue }
-            return host
-        }
-        return nil
-    }
 }
 
 private struct CheckoutFields<Target: Encodable & Sendable>: Encodable {
@@ -1912,6 +1701,20 @@ private struct RepoRules: Encodable {
     let autostash_config = true
     let listed_remotes = false
     let protocol_from_user = true
+}
+
+/// The NETWORK of histq_core.h beside the `fields` of the op itself.
+private struct RemoteRequest<Fields: Encodable & Sendable>: Encodable, Sendable {
+    let network: GitInvocation.Network
+    let fields: Fields
+
+    private enum Key: CodingKey { case network }
+
+    func encode(to encoder: any Encoder) throws {
+        try fields.encode(to: encoder)
+        var container = encoder.container(keyedBy: Key.self)
+        try container.encode(network, forKey: .network)
+    }
 }
 
 /// The REPO of histq_core.h but for its GIT, beside the `fields` of the op itself.

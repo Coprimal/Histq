@@ -20,6 +20,7 @@ All notable changes to Histq for Windows are listed here. Windows ships in the s
 - Removing a worktree is refused when another worktree, or the repository itself, is inside its folder. Before, git could delete that one with all its files.
 - Ignoring a file no longer overwrites a change that another program makes to the ignore file at the same moment: it shows an error, and you can try again.
 - Resolving a conflict or ignoring a file is refused on a network drive where Windows cannot tell where the file really is, as saving in the file editor already is.
+- Fetching a remote group that contains itself is refused, and the error names the group. Before, git started more and more processes and never ended.
 
 ## [0.9.1] - 2026-12-29
 

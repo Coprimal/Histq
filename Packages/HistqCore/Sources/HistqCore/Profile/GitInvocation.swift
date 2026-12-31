@@ -27,14 +27,10 @@ public enum GitInvocation {
         case backgroundFetch(credentialHelpers: [ConfigEntry])
     }
 
-    /// What a token-carrying command runs as.
+    /// What a token-carrying command runs as. (A push runs in the core alone.)
     public enum NetworkKind: Sendable, Equatable {
         /// A fetch or a clone: no hook runs.
         case fetch
-        /// A push: `core.hooksPath` is `hooksPath`, a folder whose only hook runs the repo's own pre-push hook
-        /// without the token (`prePushHooksFolder(runner:cwd:env:)`), so the
-        /// reference-transaction hook git runs as it updates `refs/remotes/...` stays off.
-        case push(hooksPath: String)
     }
 
     /// One config entry as git lists it: `credential.https://github.com.helper` and its value.
@@ -75,8 +71,8 @@ public enum GitInvocation {
     ///
     /// `credentials` are the tokens git may use. Only `.network` and `.backgroundFetch` use them, and of those only the
     /// ones that are nothing more than a host, a name and a token; every other access drops them. They do not check the
-    /// URLs: pass only the set the gate matched (`networkToken(for:...)`, `.attach`), as `GitOperations`
-    /// (`backgroundFetchAll` too) and `cloneEnvironment` do.
+    /// URLs: pass only the set the gate matched (`networkToken(for:...)`, `.attach`), as `GitOperations` and
+    /// `cloneEnvironment` do.
     public static func environment(
         profile: Profile?, base: [String: String], access: Access = .write, credentials: [GitCredential] = []
     ) -> [String: String] {
@@ -185,7 +181,7 @@ public enum GitInvocation {
     /// (`http.<url>.*` too) or a `remote.<name>.proxy`: a repo's proxy, `sslVerify=false`, `sslCAInfo` or `extraHeader`
     /// could make a fetch nobody clicked hand the user's stored credentials to a third party. A fetch the user clicks
     /// still runs with them. Remote groups do not block it: `GitOperations.backgroundFetchAll` leaves out only the
-    /// remotes named like a group (`remoteGroups(runner:cwd:env:)`).
+    /// remotes named like a group.
     public static func credentialHelpers(runner: GitRunner, cwd: URL, env: [String: String]) async throws
         -> [ConfigEntry]
     {
@@ -310,15 +306,6 @@ public enum GitInvocation {
         return call("git_env.is_token_url", request, Valid.self).valid
     }
 
-    /// The names of the remote groups git reads in `cwd`, from every config scope (system, global, the repo's, the
-    /// files they include, command): `<name>` of each `remotes.<name>` key, valueless ones too, as git canonicalizes it
-    /// (the variable part lowercase). `git fetch <name>` compares the same key with the name it is given, so a remote
-    /// whose name is in this set is fetched as the group (two members or more) instead of as the remote.
-    static func remoteGroups(runner: GitRunner, cwd: URL, env: [String: String]) async throws -> Set<String> {
-        struct Reply: Decodable { let groups: Set<String> }
-        return try await run("git_env.remote_groups", runner: runner, cwd: cwd, env: env, Reply.self).groups
-    }
-
     /// The remotes of the repo in `cwd` (`git remote`), as `git fetch --all` goes through them.
     public static func remoteNames(runner: GitRunner, cwd: URL, env: [String: String]) async throws -> [String] {
         struct Reply: Decodable { let remotes: [String] }
@@ -326,37 +313,6 @@ public enum GitInvocation {
     }
 
     // MARK: - Pre-push hook
-
-    /// A new folder for `core.hooksPath` during a token-carrying push. Its only hook, `pre-push`, stands for the
-    /// repo's own pre-push hook (found where git finds it with `env`, the write environment: the repo's
-    /// `core.hooksPath` or `.git/hooks`), so no other hook runs: the reference-transaction hook that a push runs as
-    /// it updates `refs/remotes/...` stays off. The caller removes the folder after the push.
-    ///
-    /// The repo's hook never sees a token: it runs with the same arguments and input, and with `env` again, as in a
-    /// push without the tokens. Only git-lfs's generated stub (`isLFSPrePushStub(_:)`, in a repo whose own config names
-    /// no program git-lfs would run) gets them, for git-lfs's upload: the wrapper then runs the stub's two commands
-    /// itself. `credentials` is the set the push runs with.
-    public static func prePushHooksFolder(
-        runner: GitRunner, cwd: URL, env: [String: String], credentials: [GitCredential]
-    ) async throws -> URL {
-        struct Request: Encodable {
-            let credentials: Int
-            let platform = Platform()
-            let folder: String
-        }
-        struct Reply: Decodable { let script: String }
-        let folder = FileManager.default.temporaryDirectory
-            .appending(path: "HistqHooks-\(UUID().uuidString)", directoryHint: .isDirectory)
-        do {
-            let request = Request(credentials: credentials.count, folder: folder.path)
-            _ = try await run("git_env.pre_push", request, runner: runner, cwd: cwd, env: env, Reply.self)
-        } catch {
-            // The core may have made it just before a cancel.
-            try? FileManager.default.removeItem(at: folder)
-            throw error
-        }
-        return folder
-    }
 
     /// Whether `contents` is the pre-push hook `git lfs install` writes, once lines are trimmed of spaces and tabs
     /// and blank and `#` lines (the shebang too) dropped. What is left must be exactly `git lfs pre-push "$@"`,
@@ -468,8 +424,6 @@ public enum GitInvocation {
             case .read(let filterDrivers, let diffDrivers):
                 try container.encode(["read": ["filter_drivers": filterDrivers, "diff_drivers": diffDrivers]])
             case .network(.fetch): try container.encode(["network": "fetch"])
-            case .network(.push(let hooksPath)):
-                try container.encode(["network": ["push": ["hooks_path": hooksPath]]])
             case .backgroundFetch(let entries):
                 try container.encode(
                     ["background_fetch": ["credential_helpers": entries.map { [$0.key, $0.value] }]])
@@ -478,7 +432,7 @@ public enum GitInvocation {
     }
 
     /// The CREDENTIAL of histq_core.h. Printed, it shows what `GitCredential` does: no token.
-    private struct SentCredential: Encodable {
+    private struct SentCredential: Encodable, Sendable {
         private enum Key: CodingKey { case kind, host, username, token }
 
         let credential: GitCredential
@@ -489,6 +443,30 @@ public enum GitInvocation {
             try container.encode(credential.host, forKey: .host)
             try container.encode(credential.username, forKey: .username)
             try container.encode(credential.token, forKey: .token)
+        }
+    }
+
+    /// The NETWORK of histq_core.h. The tokens are in `credentials` and nowhere else: `env` is that of a git without one,
+    /// and the core fills them in, for each git that its gate lets have them. Printed, it shows none.
+    struct Network: Encodable, Sendable {
+        private let env: [String: String]
+        private let base: [String: String]
+        private let profile: OrNull<Profile>
+        private let credentials: [SentCredential]
+        private let platform = Platform()
+        private let timeout_ms: UInt64
+        private let hooks_folder: OrNull<String>
+
+        /// `credential` nil: never a token.
+        init(
+            env: [String: String], credential: GitOperations.NetworkCredential?, timeout: Duration, hooksFolder: String?
+        ) {
+            self.env = env
+            base = credential?.base ?? [:]
+            profile = sent(credential?.profile)
+            credentials = (credential?.credentials ?? []).map(SentCredential.init)
+            timeout_ms = GitRunner.milliseconds(timeout)
+            hooks_folder = OrNull(value: hooksFolder)
         }
     }
 
@@ -515,23 +493,10 @@ public enum GitInvocation {
     }
 
     private static func error(from failure: CoreFailure) -> any Error {
-        struct Reply: Decodable {
-            struct Fields: Decodable {
-                let keys: [String]?
-                let message: String?
-            }
-            let fields: Fields
-        }
-        let fields = (try? JSONDecoder().decode(Reply.self, from: failure.json))?.fields
-        return switch failure.kind {
+        switch failure.kind {
         case "filter_driver_not_utf8": ReadSafetyError.filterDriverNotUTF8
         case "diff_driver_not_utf8": ReadSafetyError.diffDriverNotUTF8
-        case "credential_helper_not_utf8": ReadSafetyError.credentialHelperNotUTF8
         case "listing_malformed": ReadSafetyError.configListingMalformed
-        case "repo_sets_network_config": BackgroundFetchError.repoSetsNetworkConfig(keys: fields?.keys ?? [])
-        // The pre-push hook's file.
-        case "write_failed":
-            CocoaError(.fileWriteUnknown, userInfo: [NSLocalizedDescriptionKey: fields?.message ?? failure.kind])
         default: GitError.from(failure)
         }
     }

@@ -240,7 +240,7 @@ public actor GitRunner {
     }
 
     /// Any timeout fits after the cut: it is 30,000 years.
-    private static func milliseconds(_ timeout: Duration) -> UInt64 {
+    static func milliseconds(_ timeout: Duration) -> UInt64 {
         UInt64(min(max(timeout / .milliseconds(1), 0), 1e15).rounded(.up))
     }
 

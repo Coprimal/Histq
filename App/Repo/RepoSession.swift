@@ -1079,9 +1079,10 @@ final class RepoSession: Identifiable {
     /// `listRemoteTags` last found: the Tags card decides "Local only" over the other remotes. A remote leaves it once
     /// a listing of it comes back, or once it is removed, renamed or repointed.
     private(set) var remoteTagsUnlistable: Set<String> = []
-    /// Bumped when this tab changed `remoteTags` itself (a tag pushed or deleted, a remote removed or renamed): an
-    /// older listing that ends after it is dropped.
-    @ObservationIgnored private var remoteTagsGeneration = 0
+    /// For each remote, bumped when a listing of it starts and when this tab changed its `remoteTags` itself (a tag
+    /// pushed or deleted, a remote removed or renamed): an older listing that ends after it is dropped. Listings do not
+    /// wait for each other in the write lane.
+    @ObservationIgnored private var remoteTagsGeneration: [String: Int] = [:]
     /// Set on the tab's first refs read, which lists the remotes' tags once while auto-fetch is on
     /// (`listRemoteTagsOnOpen`).
     @ObservationIgnored private var listedRemoteTagsOnOpen = false
@@ -1844,10 +1845,7 @@ final class RepoSession: Identifiable {
             let backend = try await backend()
             let profile = await writeProfile()
             let tags = try await Self.autoFetch(prune: prune, profile: profile, backend: backend, cwd: url)
-            if generation == remoteTagsGeneration {
-                remoteTags.merge(tags) { $1 }
-                remoteTagsUnlistable.subtract(tags.keys)
-            }
+            mergeRemoteTags(tags, since: generation)
         } catch {
             if !Self.isCancellation(error) {
                 Self.logger.notice("auto-fetch failed: \(Self.message(for: error), privacy: .public)")
@@ -1855,10 +1853,7 @@ final class RepoSession: Identifiable {
             }
             // The other remotes were fetched.
             guard let fetch = error as? RemoteFetchFailure else { return }
-            if generation == remoteTagsGeneration {
-                remoteTags.merge(fetch.tags) { $1 }
-                remoteTagsUnlistable.subtract(fetch.tags.keys)
-            }
+            mergeRemoteTags(fetch.tags, since: generation)
         }
         refresh(scope: [.status, .refs])
         // A pull request opened meanwhile gets its graph badge; only the shown tab reads the host (a hidden one
@@ -1895,7 +1890,6 @@ final class RepoSession: Identifiable {
         _ names: [String]?, skipped: Set<String> = []
     ) -> Task<[RemoteFetchFailure.Failure], Never>? {
         guard names?.isEmpty != true else { return nil }
-        let generation = remoteTagsGeneration
         return Task { [weak self] in
             guard let self, let backend = try? await backend() else { return [] }
             let listed: [String]? = if let names { names } else {
@@ -1905,6 +1899,7 @@ final class RepoSession: Identifiable {
             let profile = await writeProfile()
             var failures: [RemoteFetchFailure.Failure] = []
             for name in listed where !skipped.contains(name) {
+                let generation = bumpRemoteTags(name)
                 let tags: [String: String]?
                 var unlistable = false
                 do {
@@ -1915,8 +1910,8 @@ final class RepoSession: Identifiable {
                     failures.append(.init(remote: name, error: error))
                     tags = nil
                 }
-                guard generation == remoteTagsGeneration else { return failures }
-                guard remotes.contains(where: { $0.name == name }) else { continue }
+                guard generation == remoteTagsGeneration[name], remotes.contains(where: { $0.name == name })
+                else { continue }
                 remoteTags[name] = tags
                 if unlistable {
                     remoteTagsUnlistable.insert(name)
@@ -1926,6 +1921,20 @@ final class RepoSession: Identifiable {
             }
             return failures
         }
+    }
+
+    /// Bumps the generation of `remote` and returns the new one.
+    @discardableResult
+    private func bumpRemoteTags(_ remote: String) -> Int {
+        remoteTagsGeneration[remote, default: 0] += 1
+        return remoteTagsGeneration[remote, default: 0]
+    }
+
+    /// Stores what a background listing of all remotes found, but for those that moved on since `generation`.
+    private func mergeRemoteTags(_ tags: [String: [String: String]], since generation: [String: Int]) {
+        let kept = tags.filter { remoteTagsGeneration[$0.key] == generation[$0.key] }
+        remoteTags.merge(kept) { $1 }
+        remoteTagsUnlistable.subtract(kept.keys)
     }
 
     /// Check Remote Tags (the Tags card's menu): lists the tags of every remote as a click does (those Fetch All
@@ -1959,11 +1968,8 @@ final class RepoSession: Identifiable {
                 let backend = try await backend()
                 let profile = await writeProfile()
                 let tags = try await Self.backgroundRemoteTags(profile: profile, backend: backend, cwd: url)
-                guard generation == remoteTagsGeneration else { return }
                 let names = Set(remotes.map(\.name))
-                let kept = tags.filter { names.contains($0.key) }
-                remoteTags.merge(kept) { $1 }
-                remoteTagsUnlistable.subtract(kept.keys)
+                mergeRemoteTags(tags.filter { names.contains($0.key) }, since: generation)
             } catch {
                 if !Self.isCancellation(error) {
                     Self.logger.notice("remote tags on open failed: \(Self.message(for: error), privacy: .public)")
@@ -2010,13 +2016,13 @@ final class RepoSession: Identifiable {
         switch write {
         case .deleteRemoteTag(let name, let remote):
             remoteTags[remote]?.removeValue(forKey: name)
-            remoteTagsGeneration += 1
+            bumpRemoteTags(remote)
             listRemoteTags([remote])
         case .pushTag(let name, let remote):
             if let tag = refs.value?.tags.first(where: { $0.name == name }) {
                 remoteTags[remote]?[name] = tag.commit ?? tag.target
             }
-            remoteTagsGeneration += 1
+            bumpRemoteTags(remote)
             listRemoteTags([remote])
         case .fetchRemote(let remote, _), .pushMirror(let remote): listRemoteTags([remote])
         case .fetchAll: listRemoteTags(nil)
@@ -2031,12 +2037,13 @@ final class RepoSession: Identifiable {
         case .removeRemote(let name), .setRemoteURL(let name, _):
             remoteTags[name] = nil
             remoteTagsUnlistable.remove(name)
-            remoteTagsGeneration += 1
+            bumpRemoteTags(name)
         case .renameRemote(let old, let new):
             remoteTags[old] = nil
             remoteTags[new] = nil
             remoteTagsUnlistable.subtract([old, new])
-            remoteTagsGeneration += 1
+            bumpRemoteTags(old)
+            bumpRemoteTags(new)
         default: break
         }
     }
@@ -7287,6 +7294,8 @@ final class RepoSession: Identifiable {
                     + ", so nothing was changed: \(branch) is as it was."
             case .pullNeedsCheckout(let branch, let reason):
                 "\(branch) can only be pulled once it is checked out (\(reason)), so nothing was changed."
+            case .remoteGroupLoop(let name):
+                "The remote group \(name) contains itself, so a fetch would never end. Fix it in the git config."
             case .pathInsideLink(let path):
                 "\"\(path)\" is behind a link in the working tree, which can lead out of the repository. "
                     + "Remove the link first."

@@ -42,7 +42,7 @@ public static partial class GitInvocation
 
         /// <summary>
         /// A push: <c>core.hooksPath</c> is <paramref name="HooksPath"/>, a folder whose only hook runs the repo's own
-        /// pre-push hook without the token (<see cref="PrePushHooksFolderAsync"/>), so the reference-transaction hook git
+        /// pre-push hook without the token (<see cref="HooksFolder"/>), so the reference-transaction hook git
         /// runs as it updates <c>refs/remotes/...</c> stays off.
         /// </summary>
         public sealed record Push(string HooksPath) : NetworkKind;
@@ -344,17 +344,6 @@ public static partial class GitInvocation
         }).Valid;
 
     /// <summary>
-    /// The names of the remote groups git reads in <paramref name="cwd"/>, from every config scope: <c>&lt;name&gt;</c>
-    /// of each <c>remotes.&lt;name&gt;</c> key, valueless ones too, as git canonicalizes it.
-    /// </summary>
-    internal static async Task<HashSet<string>> RemoteGroupsAsync(
-        GitRunner runner, string cwd, IReadOnlyDictionary<string, string> env, CancellationToken ct = default) =>
-        (await RunAsync<GroupsReply>("git_env.remote_groups", [], runner, cwd, env, ct).ConfigureAwait(false))
-            .Groups.ToHashSet(StringComparer.Ordinal);
-
-    private sealed record GroupsReply(IReadOnlyList<string> Groups);
-
-    /// <summary>
     /// The remotes of the repo in <paramref name="cwd"/> (<c>git remote</c>), as <c>git fetch --all</c> goes through
     /// them.
     /// </summary>
@@ -364,59 +353,29 @@ public static partial class GitInvocation
 
     private sealed record RemotesReply(IReadOnlyList<string> Remotes);
 
-    // MARK: - Pre-push hook
+    // MARK: - An op that goes to a remote
 
     /// <summary>
-    /// A new folder for <c>core.hooksPath</c> during a token-carrying push (<see cref="NetworkKind.Push"/>), under
-    /// <c>%TEMP%\Histq\hooks-&lt;random&gt;</c> (owner-only; a link there is refused). Its only hook, <c>pre-push</c>,
-    /// stands for the repo's own pre-push hook (found where git finds it with <paramref name="env"/>, the write
-    /// environment), so no other hook runs. The caller deletes the folder after the push.
-    /// <para>
-    /// The repo's hook never sees a token: it runs with the same arguments and input, and with <paramref name="env"/>
-    /// again, as in a push without the tokens. Only <c>GIT_CONFIG_PARAMETERS</c> stays as the push has it, with what the
-    /// guard adds for every git (never a token). Only git-lfs's generated stub (<see cref="IsLfsPrePushStub"/>, in a repo
-    /// whose own config names no program git-lfs would run) gets them, for git-lfs's upload: the hook then runs the
-    /// stub's two commands itself. <paramref name="credentials"/> is the set the push runs with.
-    /// </para>
+    /// The <c>NETWORK</c> of histq_core.h. The tokens are in its <c>credentials</c> and nowhere else:
+    /// <paramref name="env"/> is that of a git without one, and the core fills them in, for each git that its gate lets
+    /// have them. <paramref name="credential"/> null: never a token, and then the core reads neither the base nor the
+    /// profile.
     /// </summary>
-    /// <returns>The folder's path, to pass as <see cref="NetworkKind.Push"/>'s hooks path.</returns>
-    public static async Task<string> PrePushHooksFolderAsync(
-        GitRunner runner, string cwd, IReadOnlyDictionary<string, string> env, IReadOnlyList<GitCredential> credentials,
-        CancellationToken ct = default)
+    internal static Dictionary<string, object?> Network(
+        IReadOnlyDictionary<string, string> env, GitOperations.NetworkCredential? credential, TimeSpan timeout,
+        string? hooksFolder) => new()
     {
-        var reply = await RunAsync<ScriptReply>(
-            "git_env.pre_push",
-            new()
-            {
-                ["credentials"] = credentials.Count,
-                ["platform"] = Platform(IgnoresEnvironmentCase),
-                // The folder is made here, since the core sets no access list.
-                ["folder"] = null,
-            },
-            runner, cwd, env, ct).ConfigureAwait(false);
-        var folder = CreateHooksFolder();
-        try
-        {
-            WriteHookScript(System.IO.Path.Combine(folder, "pre-push"), Encoding.UTF8.GetBytes(reply.Script));
-        }
-        catch
-        {
-            try
-            {
-                Directory.Delete(folder, recursive: true);
-            }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-            {
-                // Left in %TEMP%: it holds no secret.
-            }
+        ["env"] = env,
+        ["base"] = credential?.Base ?? new Dictionary<string, string>(),
+        ["profile"] = Sent(credential?.Profile),
+        // Its four members are those of a CREDENTIAL.
+        ["credentials"] = credential?.Credentials ?? [],
+        ["platform"] = Platform(IgnoresEnvironmentCase),
+        ["timeout_ms"] = (long)Math.Ceiling(Math.Max(timeout.TotalMilliseconds, 0)),
+        ["hooks_folder"] = hooksFolder,
+    };
 
-            throw;
-        }
-
-        return folder;
-    }
-
-    private sealed record ScriptReply(string Script);
+    // MARK: - Pre-push hook
 
     /// <summary>
     /// Whether <paramref name="contents"/> is the pre-push hook <c>git lfs install</c> writes, once lines are trimmed of
@@ -431,39 +390,46 @@ public static partial class GitInvocation
             reply => reply.Decode<ValidReply>()).Valid;
 
     /// <summary>
-    /// A new, empty, owner-only <c>%TEMP%\Histq\hooks-&lt;random&gt;</c> folder (<c>$TMPDIR/Histq/...</c> off Windows,
-    /// mode 700). Throws <see cref="IOException"/> when <c>Histq</c> or the new folder is a link, or the folder exists.
+    /// The <c>hooks_folder</c> of a push that may get a token: the core puts one hook in it, <c>pre-push</c>, which
+    /// stands for the repo's own, and no other hook runs. On Windows a new, empty, owner-only
+    /// <c>%TEMP%\Histq\hooks-&lt;random&gt;</c>, since the core sets no access list; throws <see cref="IOException"/>
+    /// when <c>Histq</c> or the new folder is a link, or the folder exists. Elsewhere a path where nothing is: the core
+    /// makes that folder itself. Give it to <see cref="RemoveHooksFolder"/> after the push.
     /// </summary>
-    private static string CreateHooksFolder()
+    internal static string HooksFolder()
     {
-        var parent = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "Histq");
-        if (OperatingSystem.IsWindows())
+        var name = "hooks-" + Guid.NewGuid().ToString("N");
+        if (!OperatingSystem.IsWindows())
         {
-            Directory.CreateDirectory(parent);
-        }
-        else
-        {
-            Directory.CreateDirectory(parent, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            return System.IO.Path.Combine(System.IO.Path.GetTempPath(), "Histq-" + name);
         }
 
+        var parent = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "Histq");
+        Directory.CreateDirectory(parent);
         RefuseLink(parent);
-        var folder = System.IO.Path.Combine(parent, "hooks-" + Guid.NewGuid().ToString("N"));
+        var folder = System.IO.Path.Combine(parent, name);
         if (SshKeyGenerator.EntryExists(folder))
         {
             throw new IOException("The pre-push hooks folder already exists.");
         }
 
-        if (OperatingSystem.IsWindows())
-        {
-            new DirectoryInfo(folder).Create(OwnerOnlyFolderSecurity());
-        }
-        else
-        {
-            Directory.CreateDirectory(folder, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-        }
-
+        new DirectoryInfo(folder).Create(OwnerOnlyFolderSecurity());
         RefuseLink(folder);
         return folder;
+    }
+
+    /// <summary>Removes the <paramref name="folder"/> of <see cref="HooksFolder"/>; elsewhere than on Windows the core
+    /// already did.</summary>
+    internal static void RemoveHooksFolder(string folder)
+    {
+        try
+        {
+            Directory.Delete(folder, recursive: true);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            // Not there, or left in %TEMP%: it holds no secret.
+        }
     }
 
     /// <summary>Throws <see cref="IOException"/> when <paramref name="folder"/> is a link (a symlink or junction).</summary>
@@ -475,28 +441,8 @@ public static partial class GitInvocation
         }
     }
 
-    /// <summary>Writes the new <paramref name="path"/> owner-only (mode 700 off Windows, so git runs it).</summary>
-    private static void WriteHookScript(string path, byte[] bytes)
-    {
-        using var stream = OperatingSystem.IsWindows()
-            ? CreateOwnerOnlyWindows(path)
-            : new FileStream(path, new FileStreamOptions
-            {
-                Mode = FileMode.CreateNew,
-                Access = FileAccess.Write,
-                Share = FileShare.None,
-                UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute,
-            });
-        stream.Write(bytes);
-    }
-
-    [SupportedOSPlatform("windows")]
-    private static FileStream CreateOwnerOnlyWindows(string path) =>
-        new FileInfo(path).Create(
-            FileMode.CreateNew, FileSystemRights.Read | FileSystemRights.Write, FileShare.None, 4096, FileOptions.None,
-            OwnerOnlyFile.Security());
-
-    /// <summary>The owner-only access list of a folder: no inherited rules, the current user with full control, inherited by its files.</summary>
+    /// <summary>The owner-only access list of a folder: no inherited rules, the current user with full control. A file
+    /// made in it, as the core makes the hook, inherits that and nothing else.</summary>
     [SupportedOSPlatform("windows")]
     private static DirectorySecurity OwnerOnlyFolderSecurity()
     {

@@ -205,7 +205,7 @@ internal static class OwnerOnly
     {
         if (OperatingSystem.IsWindows())
         {
-            AssertWindowsAcl(path);
+            AssertWindowsAcl(path, isInherited: false);
         }
         else
         {
@@ -213,15 +213,25 @@ internal static class OwnerOnly
         }
     }
 
+    /// <summary>Windows only: the same one rule, from the access list of the file's folder.</summary>
+    public static void AssertInheritedFile(string path)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            AssertWindowsAcl(path, isInherited: true);
+        }
+    }
+
     [SupportedOSPlatform("windows")]
-    private static void AssertWindowsAcl(string path)
+    private static void AssertWindowsAcl(string path, bool isInherited)
     {
         var security = new FileInfo(path).GetAccessControl();
-        Assert.True(security.AreAccessRulesProtected);
+        Assert.Equal(!isInherited, security.AreAccessRulesProtected);
         var rule = Assert.Single(security.GetAccessRules(true, true, typeof(SecurityIdentifier)).Cast<FileSystemAccessRule>());
         using var identity = WindowsIdentity.GetCurrent();
         Assert.Equal(identity.User, rule.IdentityReference);
         Assert.Equal(AccessControlType.Allow, rule.AccessControlType);
         Assert.Equal(FileSystemRights.FullControl, rule.FileSystemRights);
+        Assert.Equal(isInherited, rule.IsInherited);
     }
 }

@@ -177,8 +177,26 @@ struct GitOperationsTests {
 
         try await fx.ops.push(branch: "main", to: "origin", forceWithLease: moved)
         #expect(try await fx.copy.git(["rev-parse", "refs/heads/main"], in: origin) == rewritten)
-        await #expect(throws: GitOperationError.invalidObjectID("main")) {
-            try await fx.ops.push(branch: "main", to: "origin", forceWithLease: "main")
+        // A short id could be of something else by now.
+        for lease in ["main", String(rewritten.prefix(7))] {
+            await #expect(throws: GitOperationError.invalidObjectID(lease)) {
+                try await fx.ops.push(branch: "main", to: "origin", forceWithLease: lease)
+            }
+        }
+    }
+
+    @Test("a push refuses what is no name of a branch or a tag before git runs")
+    func pushRefusesBadNames() async throws {
+        let fx = try await Repo("graph")
+        defer { fx.copy.remove() }
+        await #expect(throws: GitOperationError.invalidBranchName("a:b")) {
+            try await fx.ops.push(branch: "main", to: "origin", as: "a:b")
+        }
+        await #expect(throws: GitOperationError.invalidBranchName("-d")) {
+            try await fx.ops.deleteRemoteBranch("-d", on: "origin")
+        }
+        await #expect(throws: GitOperationError.invalidTagName("a b")) {
+            try await fx.ops.pushTag("a b", to: "origin")
         }
     }
 

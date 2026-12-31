@@ -1624,6 +1624,16 @@ public sealed class NetworkTokenTests
         var held = ops.Credential?.Credentials.SequenceEqual(GitInvocationTests.Credentials) == true;
         Assert.True(held, "the operations do not hold the profile's credentials for the gate");
 
+        // The request of an op that goes to a remote has the tokens in its credentials and nowhere else.
+        var request = ops.OnRemote(new() { ["remote"] = "origin" }, hooksFolder: "/tmp/hooks");
+        Assert.True(HoldsToken(request), "the request does not carry the credentials");
+        ((Dictionary<string, object?>)request["network"]!).Remove("credentials");
+        Assert.False(HoldsToken(request), "the request carries a token outside of its credentials");
+
+        static bool HoldsToken(Dictionary<string, object?> request) =>
+            Encoding.UTF8.GetString(CoreMessage.Request("push.mirror", request).Json)
+                .Contains(FakeToken, StringComparison.Ordinal);
+
         foreach (var (name, env) in new[] { ("operations write", ops.Env), ("operations network", ops.NetworkEnv) })
         {
             var carries = GitInvocationTests.HasCredentialVariable(env);

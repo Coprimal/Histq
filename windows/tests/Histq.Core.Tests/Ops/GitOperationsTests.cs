@@ -201,8 +201,8 @@ public sealed class GitOperationsTests
     }
 
     // Security: a push, mirror or remote rename to a remote `git remote` does not list (an option, a URL or path, an
-    // unknown name) is refused before git runs; the origin's refs stay. (Not a Mac case: the Mac passes the remote as
-    // given.)
+    // unknown name), and a remote rename to the same name, are refused before git runs; the origin's refs stay. (Not a Mac
+    // case: the Mac passes the remote as given.)
     [Fact]
     public async Task PushRefusesUnlistedRemotes()
     {
@@ -223,6 +223,12 @@ public sealed class GitOperationsTests
                 await Assert.ThrowsAsync<GitOperationError>(() =>
                     fx.Ops.RenameRemoteBranchAsync("feature", "renamed", remote, Token)));
         }
+
+        // The second push of a rename would delete the branch there.
+        Assert.Equal(
+            new GitOperationError(GitOperationErrorKind.InvalidBranchName, "feature"),
+            await Assert.ThrowsAsync<GitOperationError>(() =>
+                fx.Ops.RenameRemoteBranchAsync("feature", "feature", "origin", Token)));
 
         Assert.Equal(
             refsBefore, await fx.Copy.GitAsync(["for-each-ref", "--format=%(refname) %(objectname)"], origin, ct: Token));

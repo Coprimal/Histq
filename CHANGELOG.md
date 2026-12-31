@@ -22,6 +22,8 @@ All notable changes to Histq are listed here. `scripts/publish-release.sh` uses 
 - Removing a worktree is refused when another worktree, or the repository itself, is inside its folder. Before, git could delete that one with all its files.
 - Removing a worktree whose folder was replaced by a link is refused. Before, git emptied the folder that the link leads to.
 - Ignoring a file no longer overwrites a change that another program makes to the ignore file at the same moment: it shows an error, and you can try again.
+- Fetching a remote group that contains itself is refused, and the error names the group. Before, git started more and more processes and never ended.
+- Staging, committing and other actions no longer wait while Histq lists the tags of a remote, for example after a fetch.
 
 ## [0.9.1] - 2026-12-29
 
