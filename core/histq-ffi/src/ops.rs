@@ -10,10 +10,11 @@ use histq_core::ops::index::{self, Signing};
 use histq_core::ops::journal::file::Limits;
 use histq_core::ops::journal::step::{self, Direction, UndoError};
 use histq_core::ops::journal::{Date, Kind, State};
+use histq_core::ops::rebase_todo::{self, Source};
 use histq_core::ops::refs::{self, Changes, Target};
 use histq_core::ops::remotes;
 use histq_core::ops::repo_state::{self, Operation};
-use histq_core::ops::{self, NameKind, OpsError, Rules, is_valid_name};
+use histq_core::ops::{self, NameKind, OpsError, Rules, is_valid_name, patch, stash};
 use histq_core::state::Uuid;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -47,6 +48,14 @@ impl From<OpsError> for Error {
             } => Self::new("rebase_would_conflict")
                 .with("paths", paths)
                 .with("local_changes", local_changes),
+            OpsError::StashNotFound(hash) => Self::new("stash_not_found").with("hash", hash),
+            OpsError::Patch(error) => error.into(),
+            OpsError::Todo(error) => {
+                let error = json!(error);
+                Self::new("invalid_todo")
+                    .with("reason", error["reason"].clone())
+                    .with("value", error["value"].clone())
+            }
             OpsError::HeadMoved(expected) => Self::new("head_moved").with("expected", expected),
             OpsError::NoOperation => Self::new("no_operation"),
             OpsError::Unsupported(value) => Self::new("unsupported").with("value", value),
@@ -100,7 +109,7 @@ impl Repo {
     ) -> Result<T, Error> {
         self.git.refuse_all_but_log_options()?;
         if let Some(file) = &self.journal {
-            require_absolute(file)?;
+            require_absolute(file, "journal")?;
         }
         let folder = self.git.cwd.clone();
         self.git
@@ -124,11 +133,11 @@ impl Repo {
     }
 }
 
-fn require_absolute(journal: &Path) -> Result<(), Error> {
-    if journal.is_absolute() {
+fn require_absolute(path: &Path, field: &'static str) -> Result<(), Error> {
+    if path.is_absolute() {
         Ok(())
     } else {
-        Err(Error::invalid_field("journal"))
+        Err(Error::invalid_field(field))
     }
 }
 
@@ -528,6 +537,131 @@ impl InRepo<Sequencer> {
     }
 }
 
+// MARK: - Stashes
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PushStash {
+    #[serde(deserialize_with = "nullable")]
+    message: Option<String>,
+    #[serde(deserialize_with = "nullable")]
+    paths: Option<Vec<String>>,
+}
+
+impl InRepo<PushStash> {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        self.change(op, request, |repo, fields| {
+            stash::push(repo, fields.message.as_deref(), fields.paths.as_deref())
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ApplyStash {
+    hash: String,
+    pop: bool,
+}
+
+impl InRepo<ApplyStash> {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        let ApplyStash { hash, pop } = self.fields;
+        let applied = (self.repo).run(op, request, |repo| stash::apply(repo, &hash, pop))?;
+        Ok(Message::new(&applied, Vec::new()))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DropStash {
+    hash: String,
+}
+
+impl InRepo<DropStash> {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        self.change(op, request, |repo, fields| {
+            stash::drop_stash(repo, &fields.hash)
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RestoreStashed {
+    hash: String,
+    path: String,
+    untracked: bool,
+}
+
+impl InRepo<RestoreStashed> {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        self.change(op, request, |repo, fields| {
+            stash::restore_file(repo, &fields.hash, &fields.path, fields.untracked)
+        })
+    }
+}
+
+// MARK: - Patches
+
+/// How an op ended that can end well in more than one way.
+#[derive(Serialize)]
+struct Ended<T> {
+    outcome: T,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ApplyPatch {}
+
+impl InRepo<ApplyPatch> {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        let outcome = (self.repo).run(op, request, |repo| patch::apply(repo, &request.bytes))?;
+        Ok(Message::new(&Ended { outcome }, Vec::new()))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ApplyMail {
+    count: usize,
+}
+
+impl InRepo<ApplyMail> {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        self.change(op, request, |repo, fields| {
+            patch::apply_mails(repo, &request.bytes, fields.count)
+        })
+    }
+}
+
+// MARK: - Interactive rebases
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReadTodo {
+    commits: Source,
+}
+
+impl InRepo<ReadTodo> {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        let todo = self.repo.run(op, request, |repo| {
+            rebase_todo::todo(&mut repo.gits, &self.fields.commits)
+        })?;
+        Ok(Message::new(&todo, Vec::new()))
+    }
+}
+
+pub(crate) use rebase_todo::Request as RebaseRows;
+
+impl InRepo<RebaseRows> {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        require_absolute(&self.fields.folder, "folder")?;
+        let outcome =
+            (self.repo).run(op, request, |repo| rebase_todo::rebase(repo, &self.fields))?;
+        Ok(Message::new(&Ended { outcome }, Vec::new()))
+    }
+}
+
 // MARK: - Remotes
 
 #[derive(Deserialize)]
@@ -611,7 +745,7 @@ pub(crate) struct ReadJournal {
 
 impl ReadJournal {
     pub fn run(&self) -> Result<Message, Error> {
-        require_absolute(&self.journal)?;
+        require_absolute(&self.journal, "journal")?;
         Ok(history(&step::read(Some(&self.journal), self.limits)?))
     }
 }

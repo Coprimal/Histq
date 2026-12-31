@@ -7,26 +7,33 @@ mod script;
 
 use std::cell::{Cell, RefCell};
 use std::fs;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use histq_core::diff::patch_file::PatchFileError;
 use histq_core::ops::frame::journaled;
 use histq_core::ops::history::{
     MergeMode, ResetMode, Step, cherry_pick, fast_forward, is_ancestor, merge, rebase, reset,
     revert, sequencer,
 };
 use histq_core::ops::index::{Signing, amend, commit, edit_message, stage, unstage};
-use histq_core::ops::journal::step::{Direction, step};
+use histq_core::ops::journal::stash::stashes;
+use histq_core::ops::journal::step::{Direction, UndoError, step};
 use histq_core::ops::journal::{Entry, Kind, Mode};
+use histq_core::ops::patch::{self, Outcome};
+use histq_core::ops::rebase_todo::{self, Action, Request, Row, Source, Todo, TodoError};
 use histq_core::ops::refs::{
     Changes, Target, checkout, checkout_files, create_branch, create_tag, delete_branch,
     delete_tag, rename_branch,
 };
 use histq_core::ops::repo_state::{self, Operation as Stopped};
+use histq_core::ops::stash::{Applied, apply, drop_stash, push, restore_file};
 use histq_core::ops::{NameKind, OpsError, Repo, is_valid_name, remotes};
 #[cfg(unix)]
 use histq_core::process::StopMode;
 use histq_core::process::{FailureClass, GitError};
+use histq_core::read::submodules::Links;
 
-use repository::{Fixture, has_failed, run_all};
+use repository::{Everything, Fixture, has_failed, run_all};
 
 type Operation<'a> = &'a dyn Fn(&mut Repo) -> Result<(), OpsError>;
 /// The same for a constant.
@@ -238,7 +245,7 @@ fn a_list_of_paths_can_have_any_length() {
         fixture.write(&name, "2\n");
     }
     // The guard has to list them too.
-    fixture.rules.links = histq_core::read::submodules::Links::Refuse;
+    fixture.rules.links = Links::Refuse;
     let result = fixture.with(|repo| checkout_files(repo, &paths, "HEAD"));
     assert_eq!(result, Ok(()));
     let changed = ["diff", "--name-only", "-z"];
@@ -1869,6 +1876,7 @@ fn a_stopped_operation_goes_on_or_is_taken_back() {
 
 #[test]
 fn patches_that_stopped_go_on_or_are_taken_back() {
+    let _turn = one_at_a_time();
     for step in [Step::Continue, Step::Skip, Step::Abort] {
         let fixture = with_sequence("ops-am");
         let before = fixture.everything();
@@ -1966,6 +1974,1256 @@ fn cancel_at(fixture: &Fixture, ready: std::path::PathBuf) {
         }
         cancel.cancel();
     });
+}
+
+// MARK: - Stashes
+
+/// The hashes of the stashes, the newest first.
+fn stash_list(fixture: &Fixture) -> Vec<String> {
+    let list = fixture.run(&["stash", "list", "--format=%H"]);
+    list.lines().map(Into::into).collect()
+}
+
+/// What `with_changes` has changed.
+fn assert_holds_changes(fixture: &Fixture, stash: &str) {
+    for (file, text) in [("^2:staged", "2"), (":edited", "2"), ("^3:untracked", "x")] {
+        assert_eq!(fixture.run(&["show", &format!("{stash}{file}")]), text);
+    }
+}
+
+#[test]
+fn all_changes_are_stashed_and_come_back() {
+    let fixture = with_changes("ops-push");
+    fixture.write(".git/info/exclude", "ignored\n");
+    fixture.write("ignored", "x\n");
+    fixture.run(&["config", "i18n.commitEncoding", "ISO-8859-2"]);
+    let changes = status(&fixture);
+    // With a message that is no option, in one line for git.
+    let message = Some("-q \"Caf\u{E9}\"\nlater");
+    assert_eq!(fixture.with(|repo| push(repo, message, None)), Ok(()));
+    assert_eq!(status(&fixture), "");
+    assert!(fixture.repo.join("ignored").exists());
+    let list = ["stash", "list", "--encoding=UTF-8", "--format=%gs"];
+    assert_eq!(fixture.run(&list), "On main: -q \"Caf\u{E9}\" later");
+    let subject = ["log", "-1", "--encoding=UTF-8", "--format=%s", "stash@{0}"];
+    assert_eq!(fixture.run(&subject), fixture.run(&list));
+    let stash = fixture.last().stash.unwrap();
+    assert_eq!(stash.message, "On main: -q \"Caf\u{E9}\" later");
+    let title = "Stash changes".to_owned();
+    assert_eq!(recorded(&fixture), (Kind::StashSave, title, Mode::Index));
+    let hash = stash_list(&fixture).remove(0);
+    assert_holds_changes(&fixture, &hash);
+
+    // Nothing is left to stash.
+    assert_eq!(fixture.with(|repo| push(repo, None, None)), Ok(()));
+    assert_eq!((stash_list(&fixture).len(), fixture.kinds().len()), (1, 1));
+
+    // Git puts back what was staged as a plain change.
+    let done = Applied {
+        applied: true,
+        undoable: true,
+    };
+    for (is_pop, title) in [(false, "Apply stash"), (true, "Pop stash")] {
+        assert_eq!(fixture.with(|repo| apply(repo, &hash, is_pop)), Ok(done));
+        assert_eq!(status(&fixture), changes.replace("M  staged", " M staged"));
+        assert_eq!(fixture.last().title, title);
+        assert_eq!(stash_list(&fixture).len(), usize::from(!is_pop));
+        if !is_pop {
+            fixture.run(&["checkout", "-q", "."]);
+            fixture.run(&["clean", "-q", "-f"]);
+        }
+    }
+}
+
+/// From the folder of the tab, also when that is below the top. Git alone takes nothing out of the worktree there.
+#[test]
+fn some_files_are_stashed() {
+    let mut names = owned(&["-n", "[ab].md", "caf\u{E9}", "a file", "folder"]);
+    if cfg!(unix) {
+        names.extend(owned(&["a\nb", "*.md", ":(glob)*"]));
+    }
+    for links in [Links::Inside, Links::Refuse] {
+        // Nearly as many as a command line of Windows holds, and more.
+        for count in [1, 500, 6_000] {
+            let mut fixture = Fixture::new("ops-push-some");
+            fixture.rules.links = links;
+            fs::create_dir_all(fixture.repo.join("sub/folder")).unwrap();
+            let files = names.iter().filter(|name| *name != "folder");
+            let mut files: Vec<_> = files.map(|name| format!("sub/{name}")).collect();
+            files.push("sub/folder/x".into());
+            let others = ["sub/a.md", "a file", "staged"];
+            for file in files.iter().map(|file| &**file).chain(others) {
+                fixture.write(file, "1\n");
+            }
+            fixture.commit("sub/gone", "1\n", "Add");
+            for file in files.iter().map(|file| &**file).chain(others) {
+                fixture.write(file, "2\n");
+            }
+            fixture.run(&["add", "staged"]);
+            fs::remove_file(fixture.repo.join("sub/gone")).unwrap();
+            fixture.write("sub/new", "x\n");
+            fixture.write("sub/other", "x\n");
+            let top = fixture.repo.clone();
+            fixture.repo = top.join("sub");
+            let mut paths = vec![names.clone(); count].concat();
+            paths.extend(owned(&["new", "gone"]));
+            if cfg!(windows) && count == 6_000 {
+                let expected = OpsError::Unsupported("stashing so many files at once".into());
+                assert_refused(&fixture, &expected, &|repo| push(repo, None, Some(&paths)));
+                continue;
+            }
+            let result = fixture.with(|repo| push(repo, None, Some(&paths)));
+            fixture.repo = top;
+            assert_eq!(result, Ok(()), "{links:?} {count}");
+            let left = " M \"a file\"\nM  staged\n M sub/a.md\n?? sub/other";
+            assert_eq!(status(&fixture), left);
+            assert!(fixture.repo.join("sub/gone").exists());
+            assert_eq!(fixture.kinds(), [Kind::StashSave]);
+        }
+    }
+
+    let fixture = with_changes("ops-push-none");
+    assert_refused(&fixture, &OpsError::NoPaths, &|repo| {
+        push(repo, None, Some(&[]))
+    });
+    let before = fixture.everything();
+    let none = owned(&["no-such-file"]);
+    let result = fixture.with(|repo| push(repo, None, Some(&none)));
+    assert_eq!((result, fixture.everything()), (Ok(()), before));
+    assert!(fixture.kinds().is_empty());
+}
+
+#[test]
+fn nothing_is_stashed_before_the_first_commit() {
+    let fixture = Fixture::new("ops-push-unborn");
+    fixture.write("new", "x\n");
+    let result = fixture.with(|repo| push(repo, None, None));
+    assert!(has_failed(&result), "{result:?}");
+    assert!(fixture.repo.join("new").exists() && fixture.kinds().is_empty());
+}
+
+/// The push ends the merge, and git puts what it held for that on top of the new stash.
+#[test]
+fn a_stash_that_ends_a_merge_names_what_git_held() {
+    let fixture = Fixture::with_conflict("ops-push-held");
+    fixture.commit("own", "1\n", "Own");
+    fixture.write("own", "held\n");
+    assert!(
+        fixture
+            .try_run(&["merge", "-q", "--autostash", "other"])
+            .is_none()
+    );
+    fixture.write("file", "both\n");
+    fixture.run(&["add", "file"]);
+    let result = fixture.with(|repo| push(repo, None, None));
+    let stashes = stash_list(&fixture);
+    assert_eq!(stashes.len(), 2);
+    assert_eq!(
+        result,
+        Err(OpsError::AutostashKept(Some(stashes[0].clone())))
+    );
+    assert_eq!(fixture.run(&["show", "stash@{0}:own"]), "held");
+    assert_eq!(fixture.run(&["show", "stash@{1}:file"]), "both");
+}
+
+/// Cancels at each git of `operation` in turn, and gives each result to `check` until one runs without a cancel.
+fn cancel_everywhere<T>(
+    make: impl Fn() -> Fixture,
+    operation: impl Fn(&mut Repo) -> Result<T, OpsError>,
+    check: impl Fn(&Fixture, &Everything, Result<T, OpsError>, i32),
+) {
+    for last in 1.. {
+        let fixture = make();
+        let before = fixture.everything();
+        let gits = Cell::new(0);
+        let mut prepare = |_: &mut _| {
+            gits.set(gits.get() + 1);
+            if gits.get() == last {
+                fixture.cancel.cancel();
+            }
+        };
+        let result = fixture.with_prepared(&mut prepare, &operation);
+        check(&fixture, &before, result, last);
+        if gits.get() < last {
+            assert!(last > 3);
+            return;
+        }
+    }
+}
+
+const CANCELLED: OpsError = OpsError::Git(GitError::Cancelled);
+
+#[test]
+fn a_stash_cancelled_at_any_git_loses_nothing() {
+    let paths = owned(&["edited", "staged", "untracked"]);
+    for paths in [None, Some(&*paths)] {
+        for links in [Links::Inside, Links::Refuse] {
+            cancel_everywhere(
+                || {
+                    let mut fixture = with_changes("ops-push-cancel");
+                    fixture.rules.links = links;
+                    fixture
+                },
+                |repo| push(repo, None, paths),
+                |fixture, before, result, last| match result {
+                    Ok(()) => {
+                        assert_eq!(status(fixture), "", "{last}");
+                        assert_holds_changes(fixture, "stash@{0}");
+                        assert_eq!(fixture.kinds(), [Kind::StashSave]);
+                    }
+                    Err(OpsError::AutostashKept(Some(stash))) => {
+                        assert_holds_changes(fixture, &stash);
+                    }
+                    Err(error) => {
+                        assert_eq!(error, CANCELLED);
+                        assert_eq!(&fixture.everything(), before, "{last}");
+                    }
+                },
+            );
+        }
+    }
+    cancel_everywhere(
+        || {
+            let fixture = with_changes("ops-pop-cancel");
+            fixture.run(&["stash", "push", "-q", "-u"]);
+            fixture
+        },
+        |repo| {
+            let hash = find_top(repo);
+            apply(repo, &hash, true)
+        },
+        |fixture, before, result, last| match result {
+            Ok(done) => {
+                assert!(done.applied, "{last}");
+                let changes = " M edited\n M staged\n?? untracked";
+                assert_eq!(status(fixture), changes, "{last}");
+                assert_eq!(stash_list(fixture).len(), 0, "{last}");
+            }
+            Err(error) => {
+                assert_eq!(error, CANCELLED);
+                assert_eq!(&fixture.everything(), before, "{last}");
+            }
+        },
+    );
+}
+
+/// The hash of the newest stash, with a git that no cancel stops.
+fn find_top(repo: &mut Repo) -> String {
+    repo.without_cancel(|gits| stashes(gits).unwrap().remove(0).hash)
+}
+
+#[test]
+fn a_stash_that_conflicts_stays() {
+    for is_pop in [false, true] {
+        let fixture = Fixture::with_conflict("ops-apply-conflict");
+        fixture.write("file", "stashed\n");
+        fixture.run(&["stash", "push", "-q"]);
+        let hash = stash_list(&fixture).remove(0);
+        let run = || fixture.with(|repo| apply(repo, &hash, is_pop));
+        // Git refuses to write over a local change, and that is no conflict.
+        fixture.write("file", "local\n");
+        assert_fails(&fixture, &|repo| apply(repo, &hash, is_pop).map(drop));
+        fixture.commit("file", "main 2\n", "Main 2");
+        let conflicts = Applied {
+            applied: false,
+            undoable: false,
+        };
+        assert_eq!(run(), Ok(conflicts));
+        assert_eq!(status(&fixture), "UU file");
+        assert_eq!(stash_list(&fixture), [&*hash]);
+        assert!(fixture.kinds().is_empty());
+        // Those that are there already are not its own.
+        let again = run();
+        assert!(has_failed(&again), "{again:?}");
+    }
+}
+
+/// Another worktree can have dropped or made one since the list was shown.
+#[test]
+fn a_stash_is_found_by_its_commit() {
+    let fixture = Fixture::new("ops-drop");
+    fixture.commit("file", "1\n", "Add");
+    for number in ["a", "b", "c"] {
+        fixture.write("file", number);
+        fixture.run(&["stash", "push", "-q", "-m", number]);
+    }
+    let [c, b, a] = stash_list(&fixture).try_into().unwrap();
+    let run = |hash: &str| fixture.with(|repo| drop_stash(repo, hash));
+    assert_eq!((run(&c), run(&b)), (Ok(()), Ok(())));
+    assert_eq!(stash_list(&fixture), [&*a]);
+    let entry = fixture.last();
+    assert_eq!((entry.kind, &*entry.title), (Kind::StashDrop, "Drop stash"));
+    assert_eq!(entry.stash.unwrap().hash, b);
+
+    for gone in [&*c, "stash@{0}", "-q", &a[..7], ""] {
+        let expected = OpsError::StashNotFound(gone.into());
+        let operations: [Operation; 3] = [
+            &|repo| drop_stash(repo, gone),
+            &|repo| apply(repo, gone, false).map(drop),
+            &|repo| apply(repo, gone, true).map(drop),
+        ];
+        for operation in operations {
+            assert_refused(&fixture, &expected, operation);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn link(fixture: &Fixture, path: &str, target: &str) {
+    let path = fixture.repo.join(path);
+    let _ = fs::remove_file(&path);
+    std::os::unix::fs::symlink(target, path).unwrap();
+}
+
+#[test]
+fn one_file_of_a_stash_is_restored() {
+    let mut fixture = Fixture::new("ops-restore");
+    fs::create_dir(fixture.repo.join("sub")).unwrap();
+    let names = ["sub/-n", "sub/[ab].md", "sub/caf\u{E9}"];
+    names.iter().for_each(|name| fixture.write(name, "1\n"));
+    fixture.write("sub/a.md", "1\n");
+    #[cfg(unix)]
+    link(&fixture, "sub/link", "1");
+    fixture.commit("sub/gone", "1\n", "Add");
+    #[cfg(unix)]
+    link(&fixture, "sub/link", "2");
+    names.iter().for_each(|name| fixture.write(name, "2\n"));
+    let binary = [0, 159, 146, 150, 0];
+    fs::write(fixture.repo.join("sub/new"), binary).unwrap();
+    fs::remove_file(fixture.repo.join("sub/gone")).unwrap();
+    fixture.run(&["stash", "push", "-q", "-u"]);
+    let hash = stash_list(&fixture).remove(0);
+    fixture.write("sub/a.md", "local\n");
+    fixture.write("sub/new", "local\n");
+    fixture.run(&["add", "sub/a.md"]);
+    let index = fixture.run(&["ls-files", "-s"]);
+    let top = fixture.repo.clone();
+    for links in [Links::Inside, Links::Refuse] {
+        fixture.rules.links = links;
+        fixture.repo = top.join("sub");
+        let run = |path: &str, is_untracked| {
+            let path = path.to_owned();
+            fixture.with(|repo| restore_file(repo, &hash, &path, is_untracked))
+        };
+        for name in ["-n", "[ab].md", "caf\u{E9}"] {
+            fixture.write(name, "local\n");
+            assert_eq!(run(name, false), Ok(()), "{name}");
+            assert_eq!(fs::read(fixture.repo.join(name)).unwrap(), b"2\n");
+        }
+        assert_eq!(run("new", true), Ok(()));
+        assert_eq!(fs::read(fixture.repo.join("new")).unwrap(), binary);
+        #[cfg(unix)]
+        {
+            link(&fixture, "link", "local");
+            assert_eq!(run("link", false), Ok(()));
+            let target = fs::read_link(fixture.repo.join("link")).unwrap();
+            assert_eq!(target.to_str(), Some("2"));
+        }
+        for name in ["new", "none"] {
+            let result = run(name, false);
+            assert!(has_failed(&result), "{name} {result:?}");
+        }
+        assert_eq!(fs::read(fixture.repo.join("a.md")).unwrap(), b"local\n");
+        // The stash says that it is gone.
+        fixture.write("gone", "local\n");
+        assert_eq!(run("gone", false), Ok(()));
+        assert!(!fixture.repo.join("gone").exists());
+        fixture.repo.clone_from(&top);
+    }
+    assert_eq!(fixture.run(&["ls-files", "-s"]), index);
+    assert!(fixture.kinds().is_empty());
+    for id in ["HEAD", "-q", &hash[..7]] {
+        let expected = invalid(NameKind::ObjectId, id);
+        assert_refused(&fixture, &expected, &|repo| {
+            restore_file(repo, id, &"sub/-n".into(), false)
+        });
+    }
+}
+
+// MARK: - Patches
+
+/// What `side` has over `main`, as a diff.
+fn diff(fixture: &Fixture) -> String {
+    fixture.run(&["diff", "--binary", "main", "side"])
+}
+
+/// The commits of `range`, as mails.
+fn mails(fixture: &Fixture, range: &str) -> String {
+    fixture.run(&["format-patch", "--stdout", "--binary", range])
+}
+
+/// The check of patches that stopped leaves a folder there for a moment, and one test looks for those.
+static PATCHES: Mutex<()> = Mutex::new(());
+
+fn one_at_a_time() -> MutexGuard<'static, ()> {
+    PATCHES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// `side` has a change of `file` and new files with names that need care.
+fn with_patch(name: &str) -> Fixture {
+    let fixture = Fixture::new(name);
+    fs::create_dir(fixture.repo.join("sub")).unwrap();
+    fixture.commit("file", "1\n2\n3\n4\n5\n6\n7\n", "Add");
+    fixture.run(&["checkout", "-q", "-b", "side"]);
+    for file in ["-n", "sub/caf\u{E9}", "sub/a file"] {
+        fixture.write(file, "new\n");
+    }
+    fs::write(fixture.repo.join("binary"), [0, 159, 146, 150, 0]).unwrap();
+    fixture.commit("file", "1\n2\n3\n4\n5\n6\nside\n", "Side \u{1EEF}");
+    fixture.run(&["checkout", "-q", "main"]);
+    fs::create_dir_all(fixture.repo.join("sub")).unwrap();
+    fixture
+}
+
+#[test]
+fn a_patch_is_applied_merged_or_refused() {
+    let _turn = one_at_a_time();
+    for links in [Links::Inside, Links::Refuse] {
+        let mut fixture = with_patch("ops-patch");
+        fixture.rules.links = links;
+        let top = fixture.repo.clone();
+        // Without its last line feed, and from a folder that the patch goes beyond.
+        let patch = diff(&fixture);
+        fixture.repo = top.join("sub");
+        let run = |fixture: &Fixture, patch: &str| {
+            fixture.with(|repo| patch::apply(repo, patch.as_bytes()))
+        };
+        assert_eq!(run(&fixture, &patch), Ok(Outcome::Applied));
+        fixture.repo.clone_from(&top);
+        let applied = " M file\n?? -n\n?? binary\n?? \"sub/a file\"\n?? sub/caf\u{E9}";
+        let listed = [
+            "-c",
+            "core.quotePath=false",
+            "status",
+            "--porcelain",
+            "-uall",
+        ];
+        assert_eq!(fixture.run(&listed), applied);
+        assert_eq!(fs::read(top.join("binary")).unwrap(), [0, 159, 146, 150, 0]);
+        fixture.run(&["checkout", "-q", "."]);
+        fixture.run(&["clean", "-q", "-f", "-d"]);
+
+        fixture.commit("file", "1\n2\n3\n4\nmain\n6\n7\n", "Main");
+        assert_eq!(run(&fixture, &patch), Ok(Outcome::Merged));
+        assert!(status(&fixture).starts_with("A  -n\nA  binary\nM  file\n"));
+        let merged = b"1\n2\n3\n4\nmain\n6\nside\n";
+        assert_eq!(fs::read(top.join("file")).unwrap(), merged);
+        fixture.run(&["reset", "-q", "--hard"]);
+
+        fixture.commit("file", "1\n2\n3\n4\n5\n6\nmain\n", "Main 2");
+        assert_eq!(run(&fixture, &patch), Ok(Outcome::Conflicts));
+        assert!(status(&fixture).contains("UU file"));
+        // The conflict is not of the second patch, which git refuses.
+        let result = run(&fixture, &patch);
+        assert!(has_failed(&result), "{result:?}");
+        fixture.run(&["reset", "-q", "--hard"]);
+
+        let foreign = patch
+            .replace("7\n+side", "8\n+side")
+            .replace("index", "similarity");
+        let no_diff = || Some(OpsError::Patch(PatchFileError::NoDiff));
+        let no_text = Some(OpsError::Patch(PatchFileError::NotText));
+        let outside = Some(OpsError::PathInsideLink("../x".into()));
+        for (patch, expected) in [
+            ("", no_diff()),
+            ("no patch\n", no_diff()),
+            ("diff --git a/x b/x\0\n", no_text),
+            // Git knows nothing to merge it with.
+            (&foreign, None),
+            ("diff --git a/x b/x\n", None),
+            ("--- a/../x\n+++ b/../x\n@@ -0,0 +1 @@\n+x\n", outside),
+        ] {
+            let bytes = patch.as_bytes();
+            match &expected {
+                Some(error) => {
+                    assert_refused(&fixture, error, &|repo| patch::apply(repo, bytes).map(drop));
+                }
+                None => assert_fails(&fixture, &|repo| patch::apply(repo, bytes).map(drop)),
+            }
+            // Git takes one that is no mail for none at all.
+            let before = fixture.everything();
+            let result = fixture.with(|repo| patch::apply_mails(repo, bytes, 1));
+            assert!(result.is_err() && fixture.everything() == before, "{patch}");
+            assert_eq!(stopped(&fixture), None, "{patch}");
+        }
+        assert!(fixture.kinds().is_empty());
+    }
+}
+
+#[test]
+fn mails_become_commits() {
+    let _turn = one_at_a_time();
+    for links in [Links::Inside, Links::Refuse] {
+        let mut fixture = with_patch("ops-mails");
+        fixture.rules.links = links;
+        fixture.run(&["checkout", "-q", "side"]);
+        // One patch goes on with a file that the one before made.
+        fixture.commit("sub/caf\u{E9}", "more\n", "Side 2");
+        fixture.run(&["checkout", "-q", "main"]);
+        fixture.commit("own", "1\n", "Own");
+        fixture.write("own", "local\n");
+        let before = fixture.everything();
+        let top = fixture.repo.clone();
+        for (range, count, title) in [
+            ("side~2..side~1", 1, "Apply patch"),
+            ("side~2..side", 2, "Apply 2 patches"),
+        ] {
+            let mails = mails(&fixture, range);
+            fs::create_dir_all(top.join("sub")).unwrap();
+            fixture.repo = top.join("sub");
+            let result = fixture.with(|repo| patch::apply_mails(repo, mails.as_bytes(), count));
+            fixture.repo.clone_from(&top);
+            assert_eq!(result, Ok(()), "{title}");
+            assert_eq!(recorded(&fixture), (Kind::Am, title.into(), Mode::Carry));
+            let made = format!("{}..HEAD", before.head.lines().next().unwrap());
+            let made = fixture.run(&["rev-list", "--count", &made]);
+            assert_eq!(made, count.to_string());
+            assert_eq!(status(&fixture), " M own");
+            assert_eq!(
+                message_of(&fixture, &format!("main~{}", count - 1)),
+                "Side \u{1EEF}"
+            );
+            fixture.with(|repo| step(repo, Direction::Undo)).unwrap();
+            assert_eq!(fixture.everything(), before);
+        }
+    }
+}
+
+/// A series of which the second patch stops, on a conflict. Git keeps how it was begun.
+#[test]
+fn mails_that_stop_go_on_or_are_taken_back() {
+    let _turn = one_at_a_time();
+    for links in [Links::Inside, Links::Refuse] {
+        for step_taken in [Step::Continue, Step::Skip, Step::Abort] {
+            let mut fixture = Fixture::with_conflict("ops-mails-stop");
+            fixture.rules.links = links;
+            fixture.run(&["checkout", "-q", "-b", "series", "main~1"]);
+            fixture.commit("first", "1\n", "First");
+            fixture.commit("file", "series\n", "Second");
+            fixture.commit("third", "1\n", "Third");
+            let mails = mails(&fixture, "main~1..series");
+            fixture.run(&["checkout", "-q", "main"]);
+            let before = fixture.everything();
+            let result = fixture.with(|repo| patch::apply_mails(repo, mails.as_bytes(), 3));
+            assert!(has_class(&result, FailureClass::Conflict), "{result:?}");
+            assert_eq!(stopped(&fixture), Some(Stopped::Am));
+            assert_eq!(message_of(&fixture, "HEAD"), "First");
+            assert!(fixture.state().pending.is_some() && fixture.kinds().is_empty());
+            if step_taken == Step::Continue {
+                fixture.write("file", "both\n");
+                fixture.run(&["add", "file"]);
+            }
+            assert_eq!(
+                go_on(&fixture, Stopped::Am, step_taken),
+                Ok(()),
+                "{links:?}"
+            );
+            assert_eq!(stopped(&fixture), None);
+            if step_taken != Step::Abort {
+                let title = "Apply 3 patches".to_owned();
+                assert_eq!(recorded(&fixture), (Kind::Am, title, Mode::Carry));
+                assert!(fixture.repo.join("third").exists());
+                fixture.with(|repo| step(repo, Direction::Undo)).unwrap();
+            }
+            assert_eq!(fixture.everything(), before, "{step_taken:?}");
+        }
+    }
+}
+
+/// There is nothing to resolve then, so the patches before it go too. One that somebody else began stays.
+#[test]
+fn mails_that_do_not_fit_are_taken_back() {
+    let _turn = one_at_a_time();
+    let fixture = Fixture::with_conflict("ops-mails-foreign");
+    fixture.run(&["checkout", "-q", "-b", "series"]);
+    fixture.commit("first", "1\n", "First");
+    fixture.commit("second", "1\n", "Second");
+    fixture.commit("second", "2\n", "Third");
+    let series = mails(&fixture, "main..series");
+    // Without the second one, and with a blob that nobody has.
+    let (first, rest) = series.split_once("\nFrom ").unwrap();
+    let (_, third) = rest.split_once("\nFrom ").unwrap();
+    let mails = format!("{first}\nFrom {}", third.replace("index ", "index 0"));
+    fixture.run(&["checkout", "-q", "main"]);
+    fixture.write("own", "local\n");
+    let before = fixture.everything();
+    let result = fixture.with(|repo| patch::apply_mails(repo, mails.as_bytes(), 2));
+    let Err(OpsError::Git(GitError::Failed { stderr_tail, .. })) = &result else {
+        panic!("{result:?}");
+    };
+    // It does not say how to go on.
+    assert!(
+        stderr_tail.contains("second") && !stderr_tail.contains("hint:"),
+        "{stderr_tail}"
+    );
+    assert_eq!((stopped(&fixture), fixture.everything()), (None, before));
+    assert!(fixture.kinds().is_empty() && fixture.state().pending.is_none());
+
+    stop_patches(&fixture);
+    fixture.write("file", "main\n");
+    fixture.run(&["add", "file"]);
+    let result = fixture.with(|repo| patch::apply_mails(repo, mails.as_bytes(), 2));
+    assert!(has_failed(&result), "{result:?}");
+    assert_eq!(stopped(&fixture), Some(Stopped::Am));
+}
+
+/// Git takes the carriage returns out of a mail, unless the config says that they stay.
+#[test]
+fn mails_keep_their_carriage_returns_as_the_config_says() {
+    let _turn = one_at_a_time();
+    for (keeps, text) in [("false", "1\n"), ("true", "1\r\n")] {
+        let fixture = Fixture::new("ops-mails-cr");
+        fixture.commit("file", "1\n", "Add");
+        fixture.run(&["checkout", "-q", "-b", "side"]);
+        fixture.commit("new", "1\r\n", "Side");
+        let mails = mails(&fixture, "main..side").replace("+1\n", "+1\r\n");
+        fixture.run(&["checkout", "-q", "main"]);
+        fixture.run(&["config", "am.keepcr", keeps]);
+        let result = fixture.with(|repo| patch::apply_mails(repo, mails.as_bytes(), 1));
+        assert_eq!(result, Ok(()));
+        assert_eq!(fs::read(fixture.repo.join("new")).unwrap(), text.as_bytes());
+    }
+}
+
+#[test]
+fn mails_cancelled_at_any_git_lose_nothing() {
+    let _turn = one_at_a_time();
+    for conflicts in [false, true] {
+        cancel_everywhere(
+            || {
+                let fixture = with_sequence("ops-mails-cancel");
+                if !conflicts {
+                    fixture.run(&["reset", "-q", "--hard", "main~2"]);
+                }
+                fixture.write("own", "local\n");
+                let mails = mails(&fixture, "other~2..other");
+                fs::write(fixture.folder.join("mails"), mails).unwrap();
+                fixture
+            },
+            |repo| {
+                let mails = std::path::Path::new(repo.folder).join("../mails");
+                patch::apply_mails(repo, &fs::read(mails).unwrap(), 2)
+            },
+            |fixture, before, result, last| {
+                assert!(fixture.repo.join("own").exists());
+                if stopped(fixture).is_some() {
+                    assert!(conflicts && result.is_err(), "{last}");
+                    assert!(fixture.state().pending.is_some(), "{last}");
+                    return;
+                }
+                if result.is_ok() {
+                    assert_eq!(fixture.kinds(), [Kind::Am], "{last}");
+                    return;
+                }
+                assert_eq!(result, Err(CANCELLED), "{last}");
+                assert_eq!(&fixture.everything(), before, "{last}");
+            },
+        );
+    }
+}
+
+// MARK: - Interactive rebases
+
+/// Commits `a` to `e`, each with a file of its name, on top of `base`. `topic` has the same change as `c`, and one of
+/// its own.
+fn with_line(name: &str) -> Fixture {
+    let fixture = Fixture::new(name);
+    fixture.commit("base", "1\n", "Base");
+    fixture.run(&["branch", "topic"]);
+    for name in ["a", "b", "c", "d", "e"] {
+        fixture.commit(name, "1\n", &format!("Add {name}"));
+    }
+    fixture.run(&["checkout", "-q", "topic"]);
+    fixture.run(&["cherry-pick", "main~2"]);
+    fixture.commit("topic", "1\n", "Topic");
+    fixture.run(&["checkout", "-q", "main"]);
+    fixture
+}
+
+fn read_todo(fixture: &Fixture, source: &Source) -> Result<Todo, OpsError> {
+    fixture.with(|repo| rebase_todo::todo(&mut repo.gits, source))
+}
+
+fn id(fixture: &Fixture, revision: &str) -> String {
+    fixture.run(&["rev-parse", revision])
+}
+
+fn from(fixture: &Fixture, revision: &str) -> Todo {
+    read_todo(fixture, &Source::From(id(fixture, revision))).unwrap()
+}
+
+/// `todo` with the actions and messages of `steps`, a row each. They name the commits by the letter of `with_line`.
+fn request(fixture: &Fixture, todo: &Todo, steps: &[(&str, Action, Option<&str>)]) -> Request {
+    // A shell takes each of these for something. Windows has no such names.
+    let quotes = if cfg!(windows) { "" } else { "\"\\" };
+    let name = format!("it's a $HOME `x` & {quotes} folder");
+    let folder = fixture.folder.join(name);
+    let _ = fs::remove_dir_all(&folder);
+    fs::create_dir(&folder).unwrap();
+    let rows = steps.iter().map(|&(letter, action, message)| {
+        let subject = format!("Add {letter}");
+        let mut rows = todo.rows.iter();
+        rebase_todo::Step {
+            commit: rows
+                .find(|row| row.subject == subject)
+                .unwrap()
+                .commit
+                .clone(),
+            action,
+            new_message: message.map(Into::into),
+        }
+    });
+    Request {
+        base: todo.base.clone(),
+        title: todo.title.clone(),
+        folder,
+        rows: rows.collect(),
+    }
+}
+
+fn run_rows(fixture: &Fixture, request: &Request) -> Result<rebase_todo::Outcome, OpsError> {
+    fixture.with(|repo| rebase_todo::rebase(repo, request))
+}
+
+const DONE: Result<rebase_todo::Outcome, OpsError> = Ok(rebase_todo::Outcome::Done);
+const PENDING: Result<rebase_todo::Outcome, OpsError> = Ok(rebase_todo::Outcome::AutostashPending);
+
+fn subjects(fixture: &Fixture, range: &str) -> Vec<String> {
+    let log = ["log", "--reverse", "--encoding=UTF-8", "--format=%s", range];
+    fixture.run(&log).lines().map(Into::into).collect()
+}
+
+#[test]
+fn the_rows_of_an_interactive_rebase_are_read() {
+    let fixture = with_line("ops-todo");
+    let todo = from(&fixture, "main~2");
+    assert_eq!(todo.base, Some(id(&fixture, "main~3")));
+    assert_eq!(todo.title, "Interactive rebase");
+    let row = |revision: &str, letter: &str| Row {
+        commit: id(&fixture, revision),
+        subject: format!("Add {letter}"),
+        message: format!("Add {letter}\n"),
+        action: Action::Pick,
+        new_message: None,
+    };
+    let rows = [row("main~2", "c"), row("main~1", "d"), row("main", "e")];
+    assert_eq!(todo.rows, rows);
+    let all = from(&fixture, "main~5");
+    assert_eq!((all.base, all.rows.len()), (None, 6));
+    // A terminal can have another encoding.
+    let message = ["commit", "-q", "--amend", "-m", "Caf\u{E9}"];
+    fixture.run(&message);
+    fixture.run(&["config", "i18n.logOutputEncoding", "ISO-8859-1"]);
+    assert_eq!(from(&fixture, "main").rows[0].message, "Caf\u{E9}\n");
+    fixture.run(&["reset", "-q", "--hard", "main@{1}"]);
+
+    // Without `c`, whose change is there.
+    let onto = |commit: String| {
+        let name = "topic".into();
+        read_todo(&fixture, &Source::Onto { commit, name })
+    };
+    let todo = onto(id(&fixture, "topic")).unwrap();
+    assert_eq!(todo.base, Some(id(&fixture, "topic")));
+    assert_eq!(todo.title, "Interactive rebase onto topic");
+    let found: Vec<_> = todo.rows.iter().map(|row| &*row.subject).collect();
+    assert_eq!(found, ["Add a", "Add b", "Add d", "Add e"]);
+
+    // In any order, and one of them twice.
+    let squash = |revisions: &[&str]| {
+        let ids = revisions.iter().map(|revision| id(&fixture, revision));
+        read_todo(&fixture, &Source::Squash(ids.collect()))
+    };
+    let todo = squash(&["main~2", "main~3", "main~1", "main~2"]).unwrap();
+    assert_eq!(todo.base, Some(id(&fixture, "main~4")));
+    assert_eq!(todo.title, "Squash 3 commits");
+    use Action::{Pick, Squash};
+    let actions: Vec<_> = todo.rows.iter().map(|row| row.action).collect();
+    assert_eq!(actions, [Pick, Squash, Squash, Pick]);
+    let message = Some("Add b\n\nAdd c\n\nAdd d");
+    assert_eq!(todo.rows[0].new_message.as_deref(), message);
+
+    let from = |id: &str| read_todo(&fixture, &Source::From(id.into()));
+    let [main, topic] = ["main", "topic"].map(|name| id(&fixture, name));
+    let blob = id(&fixture, "main:a");
+    let refused = [
+        (from("-q"), TodoError::InvalidObjectId("-q".into())),
+        (from("main"), TodoError::InvalidObjectId("main".into())),
+        (from(&blob), TodoError::NotACommit(blob)),
+        (from("0123abcd"), TodoError::NotACommit("0123abcd".into())),
+        (from(&topic), TodoError::NotAncestorOfHead(topic.clone())),
+        (squash(&["main", "main"]), TodoError::SelectionTooSmall),
+        (
+            squash(&["main", "topic"]),
+            TodoError::NotAncestorOfHead(topic),
+        ),
+        (
+            squash(&["main", "main~2"]),
+            TodoError::NonContiguousSelection,
+        ),
+        (onto(main), TodoError::NothingToReplay("topic".into())),
+    ];
+    for (result, expected) in refused {
+        assert_eq!(result, Err(OpsError::Todo(expected)));
+    }
+
+    // Git would flatten a merge, whichever way the commits go.
+    fixture.run(&["merge", "-q", "topic"]);
+    let merge = id(&fixture, "main");
+    for source in [
+        Source::From(merge.clone()),
+        Source::From(id(&fixture, "main~1")),
+        Source::From(id(&fixture, "topic")),
+        Source::Onto {
+            commit: id(&fixture, "main~3"),
+            name: "x".into(),
+        },
+    ] {
+        let expected = OpsError::Todo(TodoError::MergeCommit(merge.clone()));
+        assert_eq!(read_todo(&fixture, &source), Err(expected), "{source:?}");
+    }
+}
+
+/// Every action, in another order, with messages that a command line or the list could not hold.
+#[test]
+fn commits_are_arranged_as_the_rows_say() {
+    use Action::{Drop, Edit, Fixup, Pick, Reword, Squash};
+    let mut fixture = with_line("ops-arrange");
+    // Git keeps the encoding of the old message with a commit.
+    fixture.run(&["config", "i18n.commitEncoding", "ISO-8859-1"]);
+    let before = fixture.everything();
+    let new = "Gi\u{1EEF} \"it's\" $HOME `x`\n\n-m other\nexec false\n";
+    for links in [Links::Inside, Links::Refuse] {
+        fixture.rules.links = links;
+        let todo = from(&fixture, "main~4");
+        let steps = [
+            ("d", Reword, Some(new)),
+            ("a", Pick, None),
+            ("b", Squash, Some("Not this one")),
+            ("e", Fixup, Some("A and more")),
+            ("c", Drop, None),
+        ];
+        assert_eq!(run_rows(&fixture, &request(&fixture, &todo, &steps)), DONE);
+        assert_eq!(stopped(&fixture), None);
+        let subject = "Gi\u{1EEF} \"it's\" $HOME `x`";
+        assert_eq!(subjects(&fixture, "main~2..main"), [subject, "A and more"]);
+        let encoded = ["log", "-1", "--encoding=UTF-8", "--format=%B", "main~1"];
+        assert_eq!(fixture.run(&encoded), new.trim_end());
+        let names = ["show", "--format=", "--name-only", "main"];
+        assert_eq!(fixture.run(&names), "a\nb\ne");
+        assert!(!fixture.repo.join("c").exists());
+        let title = "Interactive rebase".to_owned();
+        assert_eq!(recorded(&fixture), (Kind::Rebase, title, Mode::Carry));
+        fixture.with(|repo| step(repo, Direction::Undo)).unwrap();
+        assert_eq!(fixture.everything(), before);
+    }
+
+    // From the first commit of all on.
+    let all = from(&fixture, "main~5");
+    let mut steps = request(&fixture, &all, &[]);
+    steps.rows = (all.rows.iter().rev())
+        .map(|row| rebase_todo::Step {
+            commit: row.commit.clone(),
+            action: Pick,
+            new_message: None,
+        })
+        .collect();
+    assert_eq!(run_rows(&fixture, &steps), DONE);
+    assert_eq!(subjects(&fixture, "main").last().unwrap(), "Base");
+    fixture.with(|repo| step(repo, Direction::Undo)).unwrap();
+
+    // It stops where the user wants to change a commit, and the message comes when it goes on.
+    let todo = from(&fixture, "main~1");
+    let steps = [("d", Edit, Some("Edited")), ("e", Pick, None)];
+    let steps = request(&fixture, &todo, &steps);
+    assert_eq!(run_rows(&fixture, &steps), DONE);
+    assert_eq!(stopped(&fixture), Some(Stopped::Rebase));
+    assert_eq!(subjects(&fixture, "HEAD~1.."), ["Add d"]);
+    let expected = OpsError::UndoFailed(UndoError::OperationInProgress);
+    assert_refused(&fixture, &expected, &|repo| {
+        rebase_todo::rebase(repo, &steps).map(drop)
+    });
+    assert_eq!(go_on(&fixture, Stopped::Rebase, Step::Continue), Ok(()));
+    assert_eq!(subjects(&fixture, "main~2.."), ["Edited", "Add e"]);
+}
+
+/// Git goes on without the message when it cannot amend, and nobody would know.
+#[test]
+fn a_commit_without_changes_gets_its_message() {
+    let fixture = with_line("ops-arrange-empty");
+    fixture.run(&["commit", "-q", "--allow-empty", "-m", "Empty"]);
+    let todo = from(&fixture, "main");
+    let mut request = request(&fixture, &todo, &[]);
+    request.rows = vec![rebase_todo::Step {
+        commit: todo.rows[0].commit.clone(),
+        action: Action::Reword,
+        new_message: Some("Nothing yet".into()),
+    }];
+    assert_eq!(run_rows(&fixture, &request), DONE);
+    assert_eq!(subjects(&fixture, "main~1.."), ["Nothing yet"]);
+}
+
+/// Git puts them back without what was staged. When the files end as they began, the index does too.
+#[test]
+fn an_interactive_rebase_takes_the_changes_along() {
+    use Action::{Drop, Edit, Pick, Squash};
+    let change = |name: &str| {
+        let fixture = with_line(name);
+        fixture.write("a", "staged\n");
+        fixture.run(&["add", "a"]);
+        fixture.write("a", "edited\n");
+        fixture.write("untracked", "x\n");
+        fixture
+    };
+    let fixture = change("ops-arrange-changes");
+    let (before, changes) = (fixture.everything(), status(&fixture));
+    let todo = from(&fixture, "main~1");
+    let run = |fixture: &Fixture, steps| run_rows(fixture, &request(fixture, &todo, steps));
+    let squash = [("d", Pick, None), ("e", Squash, None)];
+    assert_eq!(run(&fixture, &squash), DONE);
+    assert_eq!(fixture.everything().index, before.index);
+    assert_eq!(
+        (status(&fixture), stash_list(&fixture).len()),
+        (changes.clone(), 0)
+    );
+    fixture.with(|repo| step(repo, Direction::Undo)).unwrap();
+    assert_eq!(fixture.everything(), before);
+
+    let drop = [("d", Pick, None), ("e", Drop, None)];
+    assert_eq!(run(&fixture, &drop), DONE);
+    assert_eq!(status(&fixture), " M a\n?? untracked");
+
+    // Git holds them while it has stopped.
+    let fixture = change("ops-arrange-held");
+    let edit = [("d", Edit, None), ("e", Pick, None)];
+    let todo = from(&fixture, "main~1");
+    let result = run_rows(&fixture, &request(&fixture, &todo, &edit));
+    assert_eq!((result, status(&fixture)), (PENDING, "?? untracked".into()));
+    assert_eq!(go_on(&fixture, Stopped::Rebase, Step::Continue), Ok(()));
+    assert_eq!(status(&fixture), " M a\n?? untracked");
+
+    // They do not fit any more.
+    let fixture = change("ops-arrange-kept");
+    let todo = from(&fixture, "main~4");
+    let mut steps: Vec<_> = ["a", "b", "c", "d", "e"]
+        .map(|name| (name, Pick, None))
+        .into();
+    steps[0].1 = Drop;
+    let result = run_rows(&fixture, &request(&fixture, &todo, &steps));
+    let stash = id(&fixture, "refs/stash");
+    assert_eq!(result, Err(OpsError::AutostashKept(Some(stash))));
+    assert_eq!(fixture.run(&["show", "stash@{0}:a"]), "edited");
+    assert_eq!(fixture.run(&["show", "stash@{0}^2:a"]), "staged");
+}
+
+/// The files that a sparse checkout leaves out are not deleted for git afterwards.
+#[test]
+fn an_interactive_rebase_keeps_a_sparse_checkout() {
+    let fixture = with_line("ops-arrange-sparse");
+    fs::create_dir(fixture.repo.join("left")).unwrap();
+    fixture.commit("left/x", "1\n", "Add left");
+    fixture.run(&["sparse-checkout", "set", "none"]);
+    fixture.write("a", "staged\n");
+    fixture.run(&["add", "a"]);
+    let todo = from(&fixture, "main~1");
+    let steps = [("left", Action::Pick, None), ("e", Action::Pick, None)];
+    assert_eq!(run_rows(&fixture, &request(&fixture, &todo, &steps)), DONE);
+    assert!(!fixture.repo.join("left").exists());
+    assert_eq!(status(&fixture), "M  a");
+}
+
+#[test]
+fn an_interactive_rebase_is_refused_before_it_changes_anything() {
+    use Action::{Pick, Reword, Squash};
+    let fixture = with_line("ops-arrange-refused");
+    fixture.write("a", "local\n");
+    let todo = from(&fixture, "main~1");
+    let good = request(&fixture, &todo, &[("d", Pick, None), ("e", Pick, None)]);
+    let [d, e] = [0, 1].map(|place: usize| good.rows[place].commit.clone());
+    let with = |change: &dyn Fn(&mut Request)| {
+        let mut request = good.clone();
+        change(&mut request);
+        request
+    };
+    let changed = || OpsError::Todo(TodoError::CommitsChanged);
+    let link = fixture.folder.join("link");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&good.folder, &link).unwrap();
+    let not_a_folder = |folder: &std::path::Path| OpsError::Disk {
+        path: folder.to_str().unwrap().into(),
+        error: std::io::Error::from(std::io::ErrorKind::NotADirectory).to_string(),
+    };
+    let broken = fixture.folder.join("a\nb");
+    let list = broken.join("git-rebase-todo");
+    for (request, expected) in [
+        (with(&|to| drop(to.rows.pop())), changed()),
+        (with(&|to| to.rows[1] = to.rows[0].clone()), changed()),
+        (with(&|to| to.rows[1].commit = e[..10].into()), changed()),
+        (
+            with(&|to| to.rows[1].commit = format!("{e}\nexec false")),
+            changed(),
+        ),
+        (with(&|to| to.base = None), changed()),
+        (
+            with(&|to| to.base = Some("--root".into())),
+            invalid(NameKind::ObjectId, "--root"),
+        ),
+        (
+            with(&|to| to.rows[0].action = Squash),
+            TodoError::NothingToFoldInto(d.clone()).into(),
+        ),
+        (
+            with(&|to| {
+                to.rows[1].action = Reword;
+                to.rows[1].new_message = Some(" \n".into());
+            }),
+            TodoError::EmptyMessage(e.clone()).into(),
+        ),
+        (
+            with(&|to| to.folder.clone_from(&broken)),
+            TodoError::UnsafePath(list.to_str().unwrap().into()).into(),
+        ),
+        (with(&|to| to.folder.clone_from(&link)), not_a_folder(&link)),
+    ] {
+        assert_refused(&fixture, &expected, &|repo| {
+            rebase_todo::rebase(repo, &request).map(drop)
+        });
+        assert_eq!(fs::read_dir(&good.folder).unwrap().count(), 0);
+    }
+
+    // One that is on top by now has no row, and git would drop it.
+    fixture.run(&["commit", "-q", "--allow-empty", "-m", "Later"]);
+    let run: Operation = &|repo| rebase_todo::rebase(repo, &good).map(drop);
+    assert_refused(&fixture, &changed(), run);
+    fixture.run(&["reset", "-q", "--soft", "main~1"]);
+
+    // A file of somebody else is not written over.
+    let list = good.folder.join("git-rebase-todo");
+    fs::write(&list, "x").unwrap();
+    let before = fixture.everything();
+    let result = fixture.with(run);
+    assert!(matches!(result, Err(OpsError::Disk { .. })), "{result:?}");
+    assert_eq!(
+        (fixture.everything(), fs::read(&list).unwrap()),
+        (before, b"x".into())
+    );
+}
+
+/// The changes are in the worktree then, or git holds them for a rebase that has stopped, or a stash is named.
+fn assert_holds_edit(fixture: &Fixture, result: &Result<rebase_todo::Outcome, OpsError>) {
+    let held = match result {
+        Ok(rebase_todo::Outcome::AutostashPending) => {
+            assert_eq!(stopped(fixture), Some(Stopped::Rebase));
+            let file = fixture.repo.join(".git/rebase-merge/autostash");
+            fs::read_to_string(file).unwrap().trim_end().to_owned()
+        }
+        Err(OpsError::AutostashKept(Some(stash))) => stash.clone(),
+        _ => {
+            assert!(matches!(result, Ok(_) | Err(CANCELLED)), "{result:?}");
+            assert_eq!(stopped(fixture), None);
+            assert_eq!(fs::read(fixture.repo.join("a")).unwrap(), b"edited\n");
+            return;
+        }
+    };
+    assert_eq!(fixture.run(&["show", &format!("{held}:a")]), "edited");
+}
+
+#[test]
+fn an_interactive_rebase_cancelled_at_any_git_loses_nothing() {
+    for links in [Links::Inside, Links::Refuse] {
+        cancel_everywhere(
+            || {
+                let mut fixture = with_line("ops-arrange-cancel");
+                fixture.write("a", "edited\n");
+                fixture.rules.links = links;
+                fixture
+            },
+            |repo| {
+                let source = Source::From(repo.without_cancel(|gits| {
+                    let mut git = (gits.new)();
+                    git.args = ["rev-parse", "main~1"].map(Into::into).into();
+                    let id = git.run(gits.cancel).unwrap().stdout;
+                    String::from_utf8(id).unwrap().trim_end().into()
+                }));
+                let todo = repo.without_cancel(|gits| rebase_todo::todo(gits, &source))?;
+                let folder = std::path::Path::new(repo.folder).join("../rows");
+                fs::create_dir(&folder).unwrap();
+                let rows = todo.rows.iter().rev().map(|row| rebase_todo::Step {
+                    commit: row.commit.clone(),
+                    action: Action::Reword,
+                    new_message: Some("New".into()),
+                });
+                let request = Request {
+                    base: todo.base,
+                    title: todo.title,
+                    folder,
+                    rows: rows.collect(),
+                };
+                rebase_todo::rebase(repo, &request)
+            },
+            |fixture, before, result, last| {
+                assert_holds_edit(fixture, &result);
+                if result == Err(CANCELLED) {
+                    assert_eq!(&fixture.everything(), before, "{last}");
+                }
+            },
+        );
+    }
+}
+
+/// A filter that waits stops git in the middle of what it writes: while it stashes the changes, in a pick, and while it
+/// puts them back.
+#[cfg(unix)]
+#[test]
+fn an_interactive_rebase_cancelled_while_it_writes_loses_nothing() {
+    for (file, count) in [("a", 1), ("d", 1), ("a", 2)] {
+        for mode in [StopMode::Interrupt, StopMode::KillTree] {
+            let fixture = with_line("ops-arrange-filter");
+            fixture.write("a", "edited\n");
+            let todo = from(&fixture, "main~1");
+            let steps = [("e", Action::Pick, None), ("d", Action::Pick, None)];
+            let request = request(&fixture, &todo, &steps);
+            let ready = wait_at(&fixture, file, count);
+            cancel_at(&fixture, ready.clone());
+            let result = fixture.with_prepared(&mut |git| git.stop_mode = mode, |repo| {
+                rebase_todo::rebase(repo, &request)
+            });
+            assert!(ready.exists(), "{file} {count}");
+            assert!(result.is_err() || result == PENDING, "{file} {result:?}");
+            assert_holds_edit(&fixture, &result);
+            if (file, count) == ("a", 1) {
+                // Git knows no rebase there, so nothing could lead back.
+                assert!(
+                    matches!(result, Err(OpsError::AutostashKept(_))),
+                    "{result:?}"
+                );
+                assert_eq!(stopped(&fixture), None);
+            }
+        }
+    }
+}
+
+/// Makes git wait when it writes `file` for the time `count`, but only once. Gives a file that is there from then on.
+#[cfg(unix)]
+fn wait_at(fixture: &Fixture, file: &str, count: usize) -> std::path::PathBuf {
+    let [ready, seen, filter] = ["ready", "seen", "filter"].map(|name| fixture.folder.join(name));
+    script::write(
+        &filter,
+        &format!(
+            "echo x >> '{seen}'\n\
+             if [ -e '{ready}' ] || [ \"$(grep -c x '{seen}')\" != {count} ]; then exec cat; fi\n\
+             : > '{ready}'; exec sleep 5",
+            ready = ready.display(),
+            seen = seen.display(),
+        ),
+    );
+    let attributes = fixture.repo.join(".git/info/attributes");
+    fs::create_dir_all(attributes.parent().unwrap()).unwrap();
+    fs::write(attributes, format!("{file} filter=wait\n")).unwrap();
+    fixture.run(&["config", "filter.wait.smudge", filter.to_str().unwrap()]);
+    fixture.run(&["config", "filter.wait.clean", "cat"]);
+    fixture.run(&["config", "filter.wait.required", "true"]);
+    ready
+}
+
+/// The user decides about what has stopped then, and the way back is known.
+#[cfg(unix)]
+#[test]
+fn mails_cancelled_while_git_writes_can_be_taken_back() {
+    let _turn = one_at_a_time();
+    for mode in [StopMode::Interrupt, StopMode::KillTree] {
+        let mut fixture = with_line("ops-mails-filter");
+        let mails = mails(&fixture, "main~2..main");
+        fixture.run(&["reset", "-q", "--hard", "main~2"]);
+        fixture.write("own", "local\n");
+        let before = fixture.everything();
+        let ready = wait_at(&fixture, "e", 1);
+        cancel_at(&fixture, ready);
+        let result = fixture.with_prepared(&mut |git| git.stop_mode = mode, |repo| {
+            patch::apply_mails(repo, mails.as_bytes(), 2)
+        });
+        assert_eq!(result, Err(CANCELLED));
+        assert_eq!(stopped(&fixture), Some(Stopped::Am), "{mode:?}");
+        assert!(fixture.state().pending.is_some());
+        // The lock of a killed git stays.
+        let _ = fs::remove_file(fixture.repo.join(".git/index.lock"));
+        fixture.cancel = histq_core::process::CancelToken::new();
+        assert_eq!(go_on(&fixture, Stopped::Am, Step::Abort), Ok(()));
+        let _ = fs::remove_file(fixture.repo.join("e"));
+        assert_eq!(fixture.everything(), before);
+    }
+}
+
+/// Git was killed after its work, before it could say so.
+#[cfg(unix)]
+#[test]
+fn a_stash_that_is_gone_was_dropped() {
+    let operations: [(Kind, Operation); 2] = [
+        (Kind::StashPop, &|repo| {
+            let hash = find_top(repo);
+            let done = apply(repo, &hash, true)?;
+            assert!(done.applied && done.undoable);
+            Ok(())
+        }),
+        (Kind::StashDrop, &|repo| {
+            let hash = find_top(repo);
+            drop_stash(repo, &hash)
+        }),
+    ];
+    for (kind, operation) in operations {
+        let mut fixture = with_changes("ops-stash-late");
+        fixture.run(&["stash", "push", "-q", "-u"]);
+        let git = fixture.program.clone();
+        let (program, ready) = (fixture.folder.join("git"), fixture.folder.join("ready"));
+        script::write(
+            &program,
+            &format!(
+                "case \"$*\" in *'stash pop'*|*'stash drop'*) '{git}' \"$@\"; : > '{}'; exec sleep 5;; esac\n\
+                 exec '{git}' \"$@\"",
+                ready.display(),
+                git = git.display()
+            ),
+        );
+        fixture.program = program;
+        cancel_at(&fixture, ready);
+        assert_eq!(fixture.with(operation), Ok(()), "{kind:?}");
+        assert_eq!(stash_list(&fixture).len(), 0);
+        assert_eq!(fixture.kinds(), [kind]);
+    }
+}
+
+/// The stash stays, whatever became of the worktree.
+#[cfg(unix)]
+#[test]
+fn a_stash_cancelled_while_git_writes_is_not_lost() {
+    for mode in [StopMode::Interrupt, StopMode::KillTree] {
+        for is_pop in [false, true] {
+            let fixture = with_changes("ops-stash-filter");
+            let mut hash = String::new();
+            if is_pop {
+                fixture.run(&["stash", "push", "-q", "-u"]);
+                hash = stash_list(&fixture).remove(0);
+            }
+            let ready = wait_at(&fixture, "edited", 1);
+            cancel_at(&fixture, ready.clone());
+            let result = fixture.with_prepared(&mut |git| git.stop_mode = mode, |repo| {
+                if is_pop {
+                    apply(repo, &hash, true).map(drop)
+                } else {
+                    push(repo, None, None)
+                }
+            });
+            assert!(ready.exists());
+            let stashes = stash_list(&fixture);
+            assert_eq!(stashes.len(), 1);
+            assert_holds_changes(&fixture, &stashes[0]);
+            let expected = if is_pop {
+                CANCELLED
+            } else {
+                OpsError::AutostashKept(Some(stashes[0].clone()))
+            };
+            assert_eq!(result, Err(expected), "{mode:?}");
+        }
+    }
 }
 
 // MARK: - Remotes
@@ -2096,10 +3354,7 @@ fn an_operation_starts_no_git_that_it_does_not_need() {
         ("delete tag", 2, 2, &|repo| delete_tag(repo, "v0")),
     ];
     for (name, inside, refuse, operation) in rows {
-        for (links, expected) in [
-            (histq_core::read::submodules::Links::Inside, inside),
-            (histq_core::read::submodules::Links::Refuse, refuse),
-        ] {
+        for (links, expected) in [(Links::Inside, inside), (Links::Refuse, refuse)] {
             drop(fixture);
             fixture = with_changes("ops-gits");
             fixture.run(&["tag", "v0"]);
@@ -2118,9 +3373,48 @@ fn an_operation_starts_no_git_that_it_does_not_need() {
     }
 }
 
+const NEW_FILE: &[u8] = b"diff --git a/new b/new\nnew file mode 100644\n--- /dev/null\n+++ b/new\n\
+    @@ -0,0 +1 @@\n+1\n";
+
+/// Each adds a file.
+fn mails_of(count: usize) -> Vec<u8> {
+    let patch = str::from_utf8(NEW_FILE).unwrap();
+    let mails = (0..count).map(|number| {
+        let patch = patch.replace("new\n", &format!("new{number}\n"));
+        let patch = patch.replace("/new ", &format!("/new{number} "));
+        let zeros = "0".repeat(40);
+        format!(
+            "From {zeros} Mon Sep 17 00:00:00 2001\nFrom: a <a@x>\nSubject: x\n\n---\n{patch}\n"
+        )
+    });
+    mails.collect::<String>().into()
+}
+
+/// Reads the rows from `commit` on, and turns them round.
+fn arrange(repo: &mut Repo, commit: String) -> Result<(), OpsError> {
+    let todo = rebase_todo::todo(&mut repo.gits, &Source::From(commit))?;
+    let folder = std::path::Path::new(repo.folder).join("../rows");
+    fs::create_dir(&folder).unwrap();
+    let rows = todo.rows.iter().rev().map(|row| rebase_todo::Step {
+        commit: row.commit.clone(),
+        action: Action::Pick,
+        new_message: None,
+    });
+    let request = Request {
+        base: todo.base,
+        title: todo.title,
+        folder,
+        rows: rows.collect(),
+    };
+    let result = rebase_todo::rebase(repo, &request)?;
+    assert_eq!(result, rebase_todo::Outcome::Done);
+    Ok(())
+}
+
 /// The same for what moves the branch, with those that a cancel does not stop.
 #[test]
 fn history_starts_no_git_that_it_does_not_need() {
+    let _turn = one_at_a_time();
     let stopped_by = |fixture: &Fixture, verb: &[&str]| {
         fixture.run(&["checkout", "-q", "-B", "other", "main~2"]);
         fixture.commit("file", "other\n", "Other");
@@ -2132,10 +3426,22 @@ fn history_starts_no_git_that_it_does_not_need() {
     let picks: &dyn Fn(&Fixture) = &|fixture| stopped_by(fixture, &picks);
     let merges: &dyn Fn(&Fixture) = &|fixture| stopped_by(fixture, &["merge", "other"]);
     let rebases: &dyn Fn(&Fixture) = &|fixture| stopped_by(fixture, &["rebase", "other"]);
+    let patches: &dyn Fn(&Fixture) = &|fixture| {
+        fixture.run(&["config", "rebase.backend", "apply"]);
+    };
+    let patches_stopped: &dyn Fn(&Fixture) =
+        &|fixture| stopped_by(fixture, &["rebase", "--apply", "other"]);
     let changes: &dyn Fn(&Fixture) = &|fixture| fixture.write("file", "changed\n");
+    let stashed: &dyn Fn(&Fixture) = &|fixture| {
+        fixture.write("file", "changed\n");
+        fixture.run(&["stash", "push", "-q"]);
+    };
+    let ids = RefCell::new((String::new(), String::new()));
+    let stash = || ids.borrow().0.clone();
+    let commit = || ids.borrow().1.clone();
     let go = |operation, step| move |repo: &mut Repo| sequencer(repo, Some(operation), step);
     type Row<'a> = (&'a str, usize, usize, &'a dyn Fn(&Fixture), Operation<'a>);
-    let rows: [Row; 22] = [
+    let rows: [Row; 35] = [
         ("merge", 2, 5, none, &|repo| merge(repo, "side", None, None)),
         ("merge here", 3, 6, none, &|repo| {
             merge(repo, "side", None, Some("refs/heads/main"))
@@ -2156,11 +3462,14 @@ fn history_starts_no_git_that_it_does_not_need() {
         ("hard reset", 2, 6, none, &|repo| {
             reset(repo, "side", ResetMode::Hard, None)
         }),
-        ("rebase", 2, 10, none, &|repo| rebase(repo, "side", false)),
-        ("rebase, nothing stashed", 5, 14, none, &|repo| {
+        ("rebase", 3, 10, none, &|repo| rebase(repo, "side", false)),
+        ("rebase of patches", 6, 10, patches, &|repo| {
+            rebase(repo, "side", false)
+        }),
+        ("rebase, nothing stashed", 6, 14, none, &|repo| {
             rebase(repo, "side", true)
         }),
-        ("rebase, stashed", 15, 24, changes, &|repo| {
+        ("rebase, stashed", 16, 24, changes, &|repo| {
             rebase(repo, "side", true)
         }),
         (
@@ -2186,9 +3495,16 @@ fn history_starts_no_git_that_it_does_not_need() {
         ),
         (
             "skip in a rebase",
-            2,
+            3,
             12,
             rebases,
+            &go(Stopped::Rebase, Step::Skip),
+        ),
+        (
+            "skip in a rebase of patches",
+            6,
+            12,
+            patches_stopped,
             &go(Stopped::Rebase, Step::Skip),
         ),
         (
@@ -2218,12 +3534,38 @@ fn history_starts_no_git_that_it_does_not_need() {
             assert_eq!(result, Err(OpsError::HeadMoved("HEAD".into())));
             Ok(())
         }),
+        ("stash", 3, 6, changes, &|repo| push(repo, None, None)),
+        ("stash a file", 4, 7, changes, &|repo| {
+            push(repo, None, Some(&owned(&["file"])))
+        }),
+        ("apply", 3, 7, stashed, &|repo| {
+            apply(repo, &stash(), false).map(drop)
+        }),
+        ("pop", 4, 8, stashed, &|repo| {
+            apply(repo, &stash(), true).map(drop)
+        }),
+        ("drop", 2, 2, stashed, &|repo| drop_stash(repo, &stash())),
+        ("restore", 1, 5, stashed, &|repo| {
+            restore_file(repo, &stash(), &"file".into(), false)
+        }),
+        ("patch", 6, 6, none, &|repo| {
+            patch::apply(repo, NEW_FILE).map(drop)
+        }),
+        ("mail", 10, 13, none, &|repo| {
+            patch::apply_mails(repo, &mails_of(1), 1)
+        }),
+        ("mails", 13, 16, none, &|repo| {
+            patch::apply_mails(repo, &mails_of(2), 2)
+        }),
+        ("rows", 5, 5, none, &|repo| {
+            rebase_todo::todo(&mut repo.gits, &Source::From(commit())).map(drop)
+        }),
+        ("rows and rebase", 15, 24, changes, &|repo| {
+            arrange(repo, commit())
+        }),
     ];
     for (name, inside, refuse, prepare, operation) in rows {
-        for (links, expected) in [
-            (histq_core::read::submodules::Links::Inside, inside),
-            (histq_core::read::submodules::Links::Refuse, refuse),
-        ] {
+        for (links, expected) in [(Links::Inside, inside), (Links::Refuse, refuse)] {
             let mut fixture = Fixture::new("ops-history-gits");
             fixture.commit("file", "1\n", "Add");
             fixture.run(&["checkout", "-q", "-b", "side"]);
@@ -2234,6 +3576,8 @@ fn history_starts_no_git_that_it_does_not_need() {
             fixture.commit("file", "2\n", "Main 2");
             fixture.run(&["remote", "add", "old", "x"]);
             prepare(&fixture);
+            let top = fixture.try_run(&["rev-parse", "-q", "--verify", "refs/stash"]);
+            ids.replace((top.unwrap_or_default(), id(&fixture, "main~1")));
             fixture.rules.links = links;
             let gits = Cell::new(0);
             let result = fixture.with_prepared(&mut |_| gits.set(gits.get() + 1), |repo| {
@@ -2254,7 +3598,7 @@ mod links {
     use std::os::unix::fs::symlink;
     use std::path::{Path, PathBuf};
 
-    use histq_core::read::submodules::Links;
+    use serde_json::json;
 
     use super::*;
 
@@ -2538,17 +3882,32 @@ mod links {
     /// `incoming` adds two files to a folder that has another name on `main`, and there `d/sub/deep` is a link.
     #[test]
     fn a_folder_that_was_renamed_leads_nothing_through_a_link() {
-        let operations: [Operation; 2] = [&|repo| merge(repo, "incoming", None, None), &|repo| {
-            cherry_pick(repo, &owned(&["incoming"]), None)
-        }];
-        for operation in operations {
+        let _turn = one_at_a_time();
+        let operations: [Operation; 4] = [
+            &|repo| merge(repo, "incoming", None, None),
+            &|repo| cherry_pick(repo, &owned(&["incoming"]), None),
+            // Git merges a patch that does not fit, and never moves its files along.
+            &|repo| {
+                let mails = std::path::Path::new(repo.folder).join("../mails");
+                patch::apply_mails(repo, &fs::read(mails).unwrap(), 1)
+            },
+            // Onto the commit with the other name.
+            &|repo| {
+                run_all(repo, &[&["checkout", "-q", "incoming"]])?;
+                let todo = std::path::Path::new(repo.folder).join("../todo");
+                let request = serde_json::from_slice(&fs::read(todo).unwrap()).unwrap();
+                rebase_todo::rebase(repo, &request).map(drop)
+            },
+        ];
+        for (number, operation) in operations.into_iter().enumerate() {
             for follows in [true, false] {
                 let mut fixture = Fixture::new("ops-link-renamed");
                 fixture.rules.directory_renames = follows;
                 fs::create_dir_all(fixture.repo.join("old/sub")).unwrap();
-                fixture.write("old/sub/a", "aaaa\n");
+                fixture.write("old/sub/a", "1\n2\n3\n4\n5\n6\n");
                 fixture.commit("old/sub/b", "bbbb\n", "Add");
                 fixture.run(&["checkout", "-q", "-b", "incoming"]);
+                fixture.write("old/sub/a", "1\n2\n3\n4\n5\n6\n7\n");
                 fs::create_dir(fixture.repo.join("old/sub/deep")).unwrap();
                 fixture.write("old/sub/new", "new\n");
                 fixture.commit("old/sub/deep/new", "new\n", "Incoming");
@@ -2556,11 +3915,20 @@ mod links {
                 fs::create_dir(fixture.repo.join("d")).unwrap();
                 fixture.run(&["mv", "old/sub", "d/sub"]);
                 fixture.run(&["commit", "-q", "-m", "Rename"]);
+                let mails = mails(&fixture, "main..incoming");
+                fs::write(fixture.folder.join("mails"), mails).unwrap();
+                let rows = fixture.folder.join("rows");
+                fs::create_dir(&rows).unwrap();
+                let row = json!({"commit": id(&fixture, "incoming"), "action": "pick",
+                    "new_message": null});
+                let todo = json!({"base": id(&fixture, "main"), "title": "", "folder": rows,
+                    "rows": [row]});
+                fs::write(fixture.folder.join("todo"), todo.to_string()).unwrap();
                 let outside = link_outside(&fixture, "d/sub/deep");
                 let result = fixture.with(operation);
                 assert_untouched(&outside);
                 assert!(fixture.repo.join("d/sub/deep").is_symlink());
-                if follows {
+                if follows && number != 2 {
                     assert!(has_failed(&result), "{result:?}");
                 } else {
                     assert_eq!(result, Ok(()));
@@ -3171,6 +4539,171 @@ mod links {
         }
     }
 
+    /// The commits of `main` after the one it shares with `other`, which stops the rebase at `Main`.
+    fn with_replay(name: &str, links: Links, commits: &[&dyn Fn(&Fixture)]) -> Fixture {
+        let mut fixture = Fixture::with_conflict(name);
+        fixture.rules.links = links;
+        fixture.run(&["reset", "-q", "--hard", "main~1"]);
+        commits.iter().for_each(|commit| commit(&fixture));
+        fixture.commit("own", "1\n", "Own");
+        fixture
+    }
+
+    /// The conflict with `other`.
+    fn conflicting(fixture: &Fixture) {
+        fixture.commit("file", "main\n", "Main");
+    }
+
+    fn adding(fixture: &Fixture) {
+        commit_in(fixture, "j/new", "1\n");
+    }
+
+    fn removing(fixture: &Fixture) {
+        remove(fixture, "j/new");
+    }
+
+    /// Git writes a patch through a link that it does not have itself. Only the config says that it works with patches.
+    #[test]
+    fn a_rebase_that_works_with_patches_goes_nowhere_below_a_link() {
+        let set: &dyn Fn(&Fixture) = &|fixture| {
+            fixture.run(&["config", "rebase.backend", "apply"]);
+        };
+        let include: &dyn Fn(&Fixture) = &|fixture| {
+            let file = fixture.folder.join("included");
+            fs::write(&file, "[Rebase]\n\tBackend = apply\n").unwrap();
+            fixture.run(&["config", "include.path", file.to_str().unwrap()]);
+        };
+        for links in [Links::Inside, Links::Refuse] {
+            for stashes in [false, true] {
+                for (choose, has_conflict) in [(set, true), (include, true), (set, false)] {
+                    let conflict: &dyn Fn(&Fixture) =
+                        if has_conflict { &conflicting } else { &|_| () };
+                    let fixture =
+                        with_replay("ops-link-backend", links, &[&adding, conflict, &removing]);
+                    choose(&fixture);
+                    if stashes {
+                        fixture.write("own", "local\n");
+                    }
+                    let outside = link_outside(&fixture, "j");
+                    assert_refused(&fixture, &inside_link("j/new"), &|repo| {
+                        rebase(repo, "other", stashes)
+                    });
+                    assert_untouched(&outside);
+                    assert!(stash_list(&fixture).is_empty());
+
+                    // Without the link it goes on as git does it.
+                    fs::remove_file(fixture.repo.join("j")).unwrap();
+                    let before = fixture.everything();
+                    let result = fixture.with(|repo| rebase(repo, "other", stashes));
+                    if !has_conflict {
+                        assert_eq!(result, Ok(()));
+                    } else if stashes {
+                        let paths = owned(&["file"]);
+                        let local_changes = false;
+                        let expected = OpsError::RebaseWouldConflict {
+                            paths,
+                            local_changes,
+                        };
+                        assert_eq!(result, Err(expected));
+                        assert_eq!(fixture.everything(), before);
+                    } else {
+                        assert!(has_failed(&result), "{result:?}");
+                        assert!(fixture.repo.join(".git/rebase-apply").exists());
+                    }
+                }
+            }
+        }
+
+        // The other backend sees the link.
+        let fixture = with_replay("ops-link-backend", Links::Inside, &[&adding, &removing]);
+        let outside = link_outside(&fixture, "j");
+        let result = fixture.with(|repo| rebase(repo, "other", false));
+        assert!(has_failed(&result), "{result:?}");
+        assert_untouched(&outside);
+    }
+
+    /// Begun in a terminal.
+    #[test]
+    fn a_stopped_rebase_that_works_with_patches_goes_nowhere_below_a_link() {
+        for links in [Links::Inside, Links::Refuse] {
+            for step in FORWARD {
+                let commits = [&conflicting as &dyn Fn(&Fixture), &adding, &removing];
+                let fixture = with_replay("ops-link-backend-on", links, &commits);
+                let begin = ["rebase", "--apply", "--whitespace=fix", "-C1", "other"];
+                assert!(fixture.try_run(&begin).is_none());
+                if step == Step::Continue {
+                    resolve(&fixture);
+                }
+                let outside = link_outside(&fixture, "j");
+                assert_refused(&fixture, &inside_link("j/new"), &|repo| {
+                    sequencer(repo, Some(Stopped::Rebase), step)
+                });
+                assert_untouched(&outside);
+
+                fs::remove_file(fixture.repo.join("j")).unwrap();
+                assert_eq!(go_on(&fixture, Stopped::Rebase, step), Ok(()));
+                assert_eq!(stopped(&fixture), None);
+                assert!(fixture.repo.join("own").exists());
+            }
+        }
+
+        // The way back sees the link.
+        let add: &dyn Fn(&Fixture) = &|fixture| drop(commit_in(fixture, "j/x", "1\n"));
+        let fixture = with_replay("ops-link-backend-back", Links::Inside, &[add, &conflicting]);
+        let before = head(&fixture);
+        assert!(fixture.try_run(&["rebase", "--apply", "other"]).is_none());
+        let outside = link_outside(&fixture, "j");
+        assert_eq!(go_on(&fixture, Stopped::Rebase, Step::Abort), Ok(()));
+        assert_untouched(&outside);
+        assert_eq!(head(&fixture), before);
+    }
+
+    /// Git looks for those that it has itself, and a commit may put one in the place of a folder.
+    #[test]
+    fn a_rebase_that_works_with_patches_goes_on_with_links_of_git() {
+        let replace: &dyn Fn(&Fixture) = &|fixture| {
+            link_outside(fixture, "j");
+            fixture.run(&["add", "-A"]);
+            fixture.run(&["commit", "-q", "-m", "Link"]);
+        };
+        let fixture = with_replay("ops-link-own", Links::Inside, &[&adding, replace]);
+        fixture.run(&["config", "rebase.backend", "apply"]);
+        // Whether git still finds it there nobody can say with this.
+        fixture.run(&["update-index", "--skip-worktree", "j"]);
+        assert_refused(&fixture, &inside_link("j/new"), &|repo| {
+            rebase(repo, "other", false)
+        });
+        fixture.run(&["update-index", "--no-skip-worktree", "j"]);
+        assert_eq!(fixture.with(|repo| rebase(repo, "other", false)), Ok(()));
+        assert_untouched(&fixture.folder.join("outside"));
+        assert!(fixture.repo.join("j").is_symlink());
+
+        for step in FORWARD {
+            let back: &dyn Fn(&Fixture) = &|fixture| {
+                fs::remove_file(fixture.repo.join("j")).unwrap();
+                commit_in(fixture, "j/new", "1\n");
+            };
+            let mut fixture = Fixture::new("ops-link-own-on");
+            replace(&fixture);
+            fixture.commit("file", "base\n", "Add");
+            fixture.run(&["checkout", "-q", "-b", "other"]);
+            fixture.commit("file", "other\n", "Other");
+            fixture.run(&["checkout", "-q", "main"]);
+            conflicting(&fixture);
+            back(&fixture);
+            fixture.rules.links = Links::Inside;
+            assert!(fixture.try_run(&["rebase", "--apply", "other"]).is_none());
+            assert!(fixture.repo.join("j").is_symlink());
+            if step == Step::Continue {
+                resolve(&fixture);
+            }
+            assert_eq!(go_on(&fixture, Stopped::Rebase, step), Ok(()));
+            assert_untouched(&fixture.folder.join("outside"));
+            assert!(!fixture.repo.join("j").is_symlink());
+            assert!(fixture.repo.join("j/new").exists());
+        }
+    }
+
     /// `git rebase --apply` keeps mails, and takes only the ids of commits from them.
     #[test]
     fn a_rebase_of_patches_goes_nowhere_below_a_link() {
@@ -3309,6 +4842,23 @@ mod links {
             assert_refused(&fixture, &expected, &|repo| cherry_pick(repo, &picks, None));
             assert_refused(&fixture, &expected, &|repo| revert(repo, "main", None));
             assert_refused(&fixture, &expected, &|repo| rebase(repo, "other", false));
+            assert_refused(&fixture, &expected, &|repo| {
+                patch::apply_mails(repo, NEW_FILE, 1)
+            });
+            let todo = from(&fixture, "main");
+            let request = request(&fixture, &todo, &[]);
+            let rows = todo.rows.iter().map(|row| rebase_todo::Step {
+                commit: row.commit.clone(),
+                action: Action::Pick,
+                new_message: None,
+            });
+            let request = Request {
+                rows: rows.collect(),
+                ..request
+            };
+            assert_refused(&fixture, &expected, &|repo| {
+                rebase_todo::rebase(repo, &request).map(drop)
+            });
         }
         // A merge does not need the config.
         let before = head(&fixture);
@@ -3357,6 +4907,7 @@ mod links {
 
     #[test]
     fn patches_go_nowhere_below_a_link() {
+        let _turn = one_at_a_time();
         let folders = patch_folders();
         // The second patch writes `j/x`.
         let mut fixture = Fixture::with_conflict("ops-link-am");
@@ -3461,5 +5012,257 @@ mod links {
         fixture.run(&["update-ref", "ORIG_HEAD", &original]);
         assert_eq!(go_on(&fixture, Stopped::Am, Step::Abort), Ok(()));
         assert_eq!(head(&fixture), original);
+    }
+
+    /// A stash of all changes, one of which is in `j/x`.
+    fn with_stash(links: Links, is_untracked: bool) -> (Fixture, String) {
+        let mut fixture = Fixture::new("ops-link-stash");
+        fixture.rules.links = links;
+        fs::create_dir(fixture.repo.join("j")).unwrap();
+        fixture.commit("file", "1\n", "Add");
+        if !is_untracked {
+            fixture.commit("j/x", "1\n", "Folder");
+        }
+        fs::create_dir_all(fixture.repo.join("j")).unwrap();
+        fixture.write("j/x", "2\n");
+        fixture.run(&["stash", "push", "-q", "-u"]);
+        let hash = stash_list(&fixture).remove(0);
+        (fixture, hash)
+    }
+
+    #[test]
+    fn a_stash_leads_nothing_through_a_link() {
+        for links in [Links::Inside, Links::Refuse] {
+            for is_untracked in [false, true] {
+                for is_pop in [false, true] {
+                    let (fixture, hash) = with_stash(links, is_untracked);
+                    let outside = link_outside(&fixture, "j");
+                    let result = fixture.with(|repo| apply(repo, &hash, is_pop));
+                    assert_untouched(&outside);
+                    assert!(fixture.repo.join("j").is_symlink(), "{result:?}");
+                    assert_eq!(stash_list(&fixture), [&*hash]);
+                    if links == Links::Refuse {
+                        assert_eq!(result, Err(inside_link("j/x")));
+                    }
+                }
+
+                let (fixture, hash) = with_stash(links, is_untracked);
+                let outside = link_outside(&fixture, "j");
+                let path = "j/x".to_owned();
+                let result = fixture.with(|repo| restore_file(repo, &hash, &path, is_untracked));
+                assert_untouched(&outside);
+                if links == Links::Refuse {
+                    assert_eq!(result, Err(inside_link("j/x")));
+                } else {
+                    // Git puts a folder in its place.
+                    assert_eq!(result, Ok(()));
+                    assert_eq!(fs::read(fixture.repo.join("j/x")).unwrap(), b"2\n");
+                    assert!(!fixture.repo.join("j").is_symlink());
+                }
+
+                if is_untracked {
+                    continue;
+                }
+                // What is behind the link is not of the worktree.
+                for paths in [None, Some(owned(&["j", "file"])), Some(owned(&["j/x"]))] {
+                    let (fixture, _) = with_stash(links, false);
+                    let outside = link_outside(&fixture, "j");
+                    let result = fixture.with(|repo| push(repo, None, paths.as_deref()));
+                    assert_untouched(&outside);
+                    if links == Links::Refuse {
+                        assert_eq!(result, Err(inside_link("j/x")), "{paths:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// `side` adds, moves and copies files below `j`, which `main` does not have. A patch each, with the path that it
+    /// is refused for.
+    fn with_patches(links: Links) -> (Fixture, Vec<(String, &'static str)>) {
+        let mut fixture = Fixture::new("ops-link-patch");
+        fixture.rules.links = links;
+        fixture.commit("file", "1\n2\n3\n4\n5\n", "Add");
+        fixture.run(&["checkout", "-q", "-b", "side"]);
+        let mut patches = Vec::new();
+        let mut add = |path: &'static str, options: &[&str]| {
+            fixture.run(&["add", "-A"]);
+            fixture.run(&["commit", "-q", "-m", path]);
+            let mail = ["format-patch", "--stdout", "-1"];
+            patches.push((fixture.run(&[&mail, options].concat()), path));
+            fixture.run(&["reset", "-q", "--hard", "main"]);
+            fs::create_dir_all(fixture.repo.join("j")).unwrap();
+        };
+        fs::create_dir(fixture.repo.join("j")).unwrap();
+        fixture.write("j/new", "1\n");
+        add("j/new", &[]);
+        fixture.write("j/\"caf\u{E9}\"\t", "1\n");
+        add("j/\"caf\u{E9}\"\t", &[]);
+        fs::rename(fixture.repo.join("file"), fixture.repo.join("j/moved")).unwrap();
+        add("j/moved", &["-M"]);
+        fs::copy(fixture.repo.join("file"), fixture.repo.join("j/copy")).unwrap();
+        add("j/copy", &["-C", "-C"]);
+        fixture.run(&["checkout", "-q", "main"]);
+        let _ = fs::remove_dir(fixture.repo.join("j"));
+        (fixture, patches)
+    }
+
+    /// Git writes such a file through the link, also with `--3way`, and says that all went well.
+    #[test]
+    fn a_patch_goes_nowhere_below_a_link() {
+        let _turn = one_at_a_time();
+        for links in [Links::Inside, Links::Refuse] {
+            let (fixture, patches) = with_patches(links);
+            let outside = link_outside(&fixture, "j");
+            for (mail, path) in &patches {
+                assert_refused(&fixture, &inside_link(path), &|repo| {
+                    patch::apply(repo, mail.as_bytes()).map(drop)
+                });
+                for mail in [mail, &encoded(mail)] {
+                    assert_refused(&fixture, &inside_link(path), &|repo| {
+                        patch::apply_mails(repo, mail.as_bytes(), 1)
+                    });
+                    assert_eq!(stopped(&fixture), None);
+                }
+            }
+            // The first one of a series is not applied either.
+            let good = "From: a <a@x>\nSubject: x\n\n---\ndiff --git a/ok b/ok\nnew file mode 100644\n\
+                        --- /dev/null\n+++ b/ok\n@@ -0,0 +1 @@\n+1\n";
+            let zeros = "0".repeat(40);
+            let date = "Mon Sep 17 00:00:00 2001";
+            let series = format!("From {zeros} {date}\n{good}\n{}", patches[0].0);
+            assert_refused(&fixture, &inside_link("j/new"), &|repo| {
+                patch::apply_mails(repo, series.as_bytes(), 2)
+            });
+            assert_untouched(&outside);
+        }
+    }
+
+    /// No link is there yet when the patches are checked, so git has to see it.
+    #[test]
+    fn a_patch_that_makes_the_link_goes_nowhere_below_it() {
+        let _turn = one_at_a_time();
+        for links in [Links::Inside, Links::Refuse] {
+            let (fixture, patches) = with_patches(links);
+            let outside = link_outside(&fixture, "k");
+            fs::remove_file(fixture.repo.join("k")).unwrap();
+            let link = "diff --git a/j b/j\nnew file mode 120000\n--- /dev/null\n+++ b/j\n\
+                        @@ -0,0 +1 @@\n+../outside\n\\ No newline at end of file\n";
+            let file = str::from_utf8(NEW_FILE).unwrap().replace("/new", "/j/new");
+            let both = format!("{link}{file}");
+            let result = fixture.with(|repo| patch::apply(repo, both.as_bytes()));
+            assert!(result.is_err(), "{result:?}");
+            assert_untouched(&outside);
+            let zeros = "0".repeat(40);
+            let head = "Mon Sep 17 00:00:00 2001\nFrom: a <a@x>\nSubject: x\n\n---\n";
+            let series = format!("From {zeros} {head}{link}\n{}", patches[0].0);
+            let result = fixture.with(|repo| patch::apply_mails(repo, series.as_bytes(), 2));
+            assert!(result.is_err(), "{result:?}");
+            assert_untouched(&outside);
+        }
+    }
+
+    /// The mail with its patch in an encoding that hides the path.
+    fn encoded(mail: &str) -> String {
+        let (head, body) = mail.split_once("\n\n").unwrap();
+        let body = body.replace('=', "=3D").replace("j/", "=6A/");
+        format!("{head}\nContent-Transfer-Encoding: quoted-printable\n\n{body}")
+    }
+
+    /// Of a series that has stopped, what is left is checked again: the link can be new.
+    #[test]
+    fn mails_that_stopped_go_nowhere_below_a_link() {
+        let _turn = one_at_a_time();
+        for links in [Links::Inside, Links::Refuse] {
+            for options in [None, Some("--directory=k")] {
+                let mut fixture = Fixture::with_conflict("ops-link-mails");
+                fixture.rules.links = links;
+                fixture.run(&["checkout", "-q", "other"]);
+                commit_in(&fixture, "j/x", "1\n");
+                let mails = mails(&fixture, "main..other");
+                fixture.run(&["checkout", "-q", "main"]);
+                let path = match options {
+                    None => {
+                        let result =
+                            fixture.with(|repo| patch::apply_mails(repo, mails.as_bytes(), 2));
+                        assert!(has_class(&result, FailureClass::Conflict), "{result:?}");
+                        "j/x"
+                    }
+                    // Begun elsewhere, and led to another place.
+                    Some(option) => {
+                        let file = fixture.folder.join("mails");
+                        fs::write(&file, mails + "\n").unwrap();
+                        let am = ["am", "-q", "--3way", option, file.to_str().unwrap()];
+                        assert!(fixture.try_run(&am).is_none());
+                        "k/file"
+                    }
+                };
+                assert_eq!(stopped(&fixture), Some(Stopped::Am));
+                fixture.write("file", "both\n");
+                fixture.run(&["add", "file"]);
+                let outside = link_outside(&fixture, if options.is_none() { "j" } else { "k" });
+                for step in [Step::Continue, Step::Skip] {
+                    let is_foreign = links == Links::Refuse && options.is_some();
+                    let expected = if is_foreign && step == Step::Continue {
+                        OpsError::Unsupported("a git am begun with apply options".into())
+                    } else {
+                        inside_link(path)
+                    };
+                    assert_refused(&fixture, &expected, &|repo| {
+                        sequencer(repo, Some(Stopped::Am), step)
+                    });
+                }
+                assert_untouched(&outside);
+                if links == Links::Inside {
+                    assert_eq!(go_on(&fixture, Stopped::Am, Step::Abort), Ok(()));
+                    assert_untouched(&outside);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_interactive_rebase_leads_nothing_through_a_link() {
+        for links in [Links::Inside, Links::Refuse] {
+            for backend in ["merge", "apply"] {
+                for (tracked, link) in [("j/x", "j"), ("d/j", "d/j"), ("a", "a/b/j")] {
+                    // The new base has the file, or a commit that is replayed adds it and the next one takes it away.
+                    for is_onto in [false, true] {
+                        let fixture = with_incoming("ops-link-todo", tracked, links);
+                        fixture.run(&["config", "rebase.backend", backend]);
+                        if !is_onto {
+                            fixture.run(&["merge", "-q", "incoming"]);
+                            remove(&fixture, tracked);
+                        }
+                        let own = fixture.commit("own", "1\n", "Own");
+                        fixture.write("own", "2\n");
+                        let source = if is_onto {
+                            Source::Onto {
+                                commit: id(&fixture, "incoming"),
+                                name: "incoming".into(),
+                            }
+                        } else {
+                            Source::From(id(&fixture, "main~2"))
+                        };
+                        let todo = read_todo(&fixture, &source).unwrap();
+                        assert_eq!(todo.rows.last().unwrap().commit, own);
+                        let mut request = request(&fixture, &todo, &[]);
+                        // Another order, so that git replays them.
+                        let rows = todo.rows.iter().map(|row| rebase_todo::Step {
+                            commit: row.commit.clone(),
+                            action: Action::Reword,
+                            new_message: Some("New".into()),
+                        });
+                        request.rows = rows.collect();
+                        let outside = link_outside(&fixture, link);
+                        let result = run_rows(&fixture, &request);
+                        assert_untouched(&outside);
+                        if links == Links::Refuse && link == "j" {
+                            assert_eq!(result, Err(inside_link(tracked)));
+                        }
+                    }
+                }
+            }
+        }
     }
 }

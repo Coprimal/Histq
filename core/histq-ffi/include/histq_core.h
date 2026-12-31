@@ -17,6 +17,7 @@
  *   {"merge.source": ...}           final: the versions of a file in conflict, see MERGES
  *   {"repo_state.read": ...}        final: what the repository is in the middle of, see OPERATIONS
  *   {"ops.stage": ...} and twelve more stage, commit, check out and change branches and tags, see OPERATIONS
+ *   {"ops.stash_push": ...} and seven more stash, apply patches and rebase interactively, see OPERATIONS
  *   {"undo.load": ...}              final: the history, and {"undo.step": ...} undoes or redoes, see UNDO
  *   {"search.add_log": ...}         also for hc_call, see THE COMMIT SEARCH
  *   {"paths.first_link_in": ...}    final: {"link":null}, see PATH GUARDS
@@ -1424,6 +1425,8 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *       "autostash": the changes of tracked files are stashed first and put back at the end. All of it goes through, or
  *       it is taken back and "rebase_would_conflict" says why; see "autostash_kept" too. "unsupported" with true while
  *       another operation has stopped. When there is nothing to stash, and with false, a conflict stops the rebase.
+ *       With "rebase.backend" = "apply" in the config git would write through a link that it does not have itself, so
+ *       "path_inside_link" refuses it for such a commit also with "links": "inside".
  *   {"ops.cherry_pick": {REPO, "commits": ["<hash>"], "mainline": MAINLINE}}      in this order; "unsupported" for []
  *   {"ops.revert": {REPO, "commit": "<hash>", "mainline": MAINLINE}}
  *   {"ops.reset": {REPO, "revision": "v1", "mode": "soft" | "mixed" | "hard", "expected_head": HEAD_NAME}}
@@ -1434,7 +1437,59 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *       that it stopped on, "unsupported" for a merge. What is completed is recorded as the one operation that had
  *       stopped. An abort is not recorded, and forgets what was kept of it. With "refuse" these are "unsupported" too:
  *       an op that has stopped in a way that cannot be read, or that goes on with a merge strategy other than "ort",
- *       "recursive" and "resolve", or with the merge option "subtree".
+ *       "recursive" and "resolve", or with the merge option "subtree". An "am", and a rebase of "git rebase --apply",
+ *       is checked with "inside" too: "path_inside_link", and "unsupported" for one that cannot be read.
+ *
+ * Stashes. All worktrees share them, so each is named by its commit, whatever its number is by now:
+ * "stash_not_found" when no stash has this commit any more.
+ *
+ *   {"ops.stash_push": {REPO, "message": "Later" | null, "paths": PATHS | null}}
+ *       With untracked files, but not with ignored ones; "paths" null: all in the worktree. Git keeps the whole index
+ *       in the stash either way. Also ends with {} when there was nothing to stash. "autostash_kept" when it failed
+ *       after it had stashed something, and when it ended a merge for which git held other changes, which "hash" names then.
+ *       "unsupported" on Windows for more paths than a command line there holds.
+ *   {"ops.stash_apply": {REPO, "hash": "<hash>", "pop": false}}
+ *       final: {"applied":true,"undoable":true}. "applied" false: it left conflicts, and also a pop keeps the stash.
+ *       "undoable": it was recorded; not when something else has changed too. "pop" drops the stash once it is applied.
+ *       What was staged comes back as a plain change. An error when git refused: the stash is still there. When an
+ *       untracked file of it was in the way, git has written the other ones already, and nothing is recorded.
+ *   {"ops.stash_drop": {REPO, "hash": "<hash>"}}
+ *   {"ops.stash_restore_file": {REPO, "hash": "<hash>", "path": "src/a.c", "untracked": false}}
+ *       Writes this file as the stash has it over the one in the worktree, or removes it when the stash has none. The
+ *       index stays. "untracked": the stash has it among the untracked files. Not recorded.
+ *
+ * Patches, which may come from anywhere. The patch is the byte section, up to 20 MB: "patch_too_large", "not_text" and
+ * "no_diff" as in DIFFS AND PATCHES. One that names a file below a link is refused with "path_inside_link", also with
+ * "links": "inside": git would write through the link.
+ *
+ *   {"ops.apply_patch": {REPO}}    bytes: a diff, or mails
+ *       final: {"outcome":"applied" | "merged" | "conflicts"}. "applied": nothing is staged. When the patch does not
+ *       fit git merges it: "merged" is staged, "conflicts" too but for the files in conflict. Not recorded.
+ *   {"ops.apply_mail": {REPO, "count": 2}}    bytes: mails, as "patch_file.commits" writes them; "count": for the title
+ *       Makes a commit of each. A conflict stops it as it stops a cherry-pick, with the operation "am". When a patch
+ *       does not fit and leaves no conflict all of it is taken back, and the error of git says why. After a cancel it
+ *       can have stopped too.
+ *
+ * Interactive rebases. Read the rows, let the user arrange them, and run them.
+ *
+ *   {"rebase.todo": {REPO, "commits": {"from": "<hash>"}
+ *                                   | {"onto": {"commit": "<hash>", "name": "main"}}
+ *                                   | {"squash": ["<hash>", "<hash>"]}}}
+ *       final: {"base":"<hash>" | null,"title":"Squash 2 commits","rows":[{"commit":"<hash>","subject":"Fix",
+ *               "message":"Fix\n\nWhy\n","action":"pick","new_message":null}]}
+ *       "from": this commit and all after it. "onto": what HEAD has and "commit" lacks, also by its change; "name" is
+ *       for the title. "squash": from the oldest of these on, in any order; they become one, with all their messages.
+ *       The oldest row comes first. "base" null: from the first commit of all on. Only reads.
+ *   {"ops.rebase_todo": {REPO, "base": "<hash>" | null, "title": "Squash 2 commits", "folder": "/tmp/a",
+ *                        "rows": [{"commit": "<hash>", "action": ACTION, "new_message": "Fix\n" | null}]}}
+ *       final: {"outcome":"done"}, or "autostash_pending": it stopped, on a conflict, a cancel or a timeout too, and git
+ *       holds the user's changes until it goes on or is taken back. Without changes to hold a conflict is an error, and "done" can also
+ *       be a stop at an "edit".
+ *       ACTION = "pick" | "reword" | "edit" | "squash" | "fixup" | "drop". The rows are those of "rebase.todo", in any
+ *       order, and none may be missing. "new_message" is for the commit that the row ends up in, and the last one of
+ *       those that become one commit counts; null: as git does it.
+ *       "folder" is an absolute path of an empty folder that only the user can write to, and no link. The core puts the
+ *       messages there, and git reads them when it comes to them: keep it until no rebase is in progress.
  *
  * The remotes in the config. None of these asks a remote, and none is recorded. "invalid_name" with "remote_url" for a
  * URL that is empty, begins with a "-" or has a control or format character: its "value" has no user and password.
@@ -1456,6 +1511,13 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *                                they did not fit, else a commit did not. The paths can be [], as when a staged change did
  *                                not fit
  *   "head_moved" {expected}      nothing has changed
+ *   "stash_not_found" {hash}     no stash has this commit any more
+ *   "invalid_todo" {reason, value}    the rows cannot be read, or not be run, and nothing has changed. "value" is what
+ *                                the reason is about, null when it says all: "invalid_object_id", "not_a_commit",
+ *                                "not_ancestor_of_head", "merge_commit" (git would flatten it),
+ *                                "non_contiguous_selection" (null), "selection_too_small" (null),
+ *                                "nothing_to_fold_into", "empty_message", "commits_changed" (null; the rows are not the
+ *                                commits of now), "unsafe_path", "nothing_to_replay" (the name)
  *   "no_operation"               there is nothing to go on with
  *   "git_dir_on_share" {path}    git's folder is on a server, but the worktree is not
  *   "path_inside_link" {path}    git could leave the worktree through this path
@@ -1465,7 +1527,7 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *                                when git did not say which: unless they are in the worktree, it is the newest one
  *   "undo_failed" {reason, path}    see UNDO
  *   "disk" {path, error}         the system did not let the core write or delete this file, and why
- * A journal that is not absolute is an "invalid_message" with the field "journal".
+ * A journal or a "folder" that is not absolute is an "invalid_message" with the field "journal" or "folder".
  */
 
 /*

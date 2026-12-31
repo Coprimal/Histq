@@ -28,7 +28,7 @@ use super::{
 use crate::base::paths::{PathRules, is_safe_path, is_separator, key, standardized};
 use crate::git_env::listings::{Gits, lines, records};
 use crate::git_env::signature::{EntryKind, is_same_file};
-use crate::ops::autostash::reference;
+use crate::ops::autostash::find;
 use crate::ops::guards::{
     listed_paths, require_no_links, require_safe, require_writes_inside, top_level,
 };
@@ -1151,7 +1151,7 @@ fn step_stash(repo: &mut Repo, direction: Direction, entry: &Entry) -> Result<()
             // Its place can have changed since.
             if moves_stash
                 && !stores
-                && let Some(place) = reference(gits, &stash.hash)
+                && let Ok((place, _)) = find(gits, &stash.hash)
             {
                 let drop = ["stash", "drop", "--end-of-options", &place];
                 write_command(gits, &drop).run(gits.cancel)?;

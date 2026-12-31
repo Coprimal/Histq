@@ -2,11 +2,12 @@
 
 use std::collections::HashSet;
 use std::fs::{self, DirBuilder};
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use super::frame::AUTOSTASHES;
 use super::journal::random_id;
+use super::journal::stash::touched;
 use super::refs::Changes;
 use super::repo_state::{Operation, first_line, git_paths};
 use super::{
@@ -203,6 +204,100 @@ pub(super) fn require_autostash_inside(repo: &mut Repo) -> Result<(), OpsError> 
     })
 }
 
+/// Before all changes are stashed, also the untracked files.
+fn require_all_inside(gits: &mut Gits, top: &str, rules: Rules) -> Result<(), OpsError> {
+    let untracked = [
+        "ls-files",
+        "--others",
+        "--exclude-standard",
+        "-z",
+        "--full-name",
+        "--",
+        ":/",
+    ];
+    require_writes_inside(gits, top, &untracked, rules)?;
+    require_writes_inside(gits, top, &CHANGED, rules)
+}
+
+/// Before the changes of `paths`, from the folder of the gits, or all changes are stashed.
+pub(super) fn require_push_inside(
+    repo: &mut Repo,
+    paths: Option<&[String]>,
+) -> Result<(), OpsError> {
+    let Some(paths) = paths else {
+        return at_top(repo, require_all_inside);
+    };
+    require_paths(repo, paths)?;
+    let rules = repo.rules;
+    if rules.links == Links::Inside {
+        return Ok(());
+    }
+    let gits = &mut repo.gits;
+    let (top, _) = top_level(gits, repo.folder)?;
+    let untracked = [
+        "--literal-pathspecs",
+        "ls-files",
+        "--others",
+        "--exclude-standard",
+        "-z",
+        "--full-name",
+        "--",
+    ];
+    for paths in batches(paths) {
+        let paths: Vec<_> = paths.iter().map(|path| &**path).collect();
+        for listing in [&untracked[..], &CHANGED] {
+            require_writes_inside(gits, &top, &[listing, &paths].concat(), rules)?;
+        }
+    }
+    Ok(())
+}
+
+/// Before the stash `hash`, which git listed, is applied to the worktree.
+pub(super) fn require_apply_inside(repo: &mut Repo, hash: &str) -> Result<(), OpsError> {
+    at_top(repo, |gits, top, rules| {
+        let paths = touched(gits, hash, false)?;
+        require_no_links(top, paths.iter().map(|path| &**path), rules.path)?;
+        // An edit follows a file that the index has under another name by now, to where the stash names none.
+        let base = format!("{hash}^1");
+        let moved = [
+            "diff",
+            "--cached",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-relative",
+            &base,
+            "--",
+        ];
+        require_writes_inside(gits, top, &moved, rules)
+    })
+}
+
+/// Before `restore` writes `path` as the commit `source` has it, and removes what that does not have.
+pub(super) fn require_restore_inside(
+    repo: &mut Repo,
+    source: &str,
+    path: &String,
+) -> Result<(), OpsError> {
+    require_paths(repo, std::slice::from_ref(path))?;
+    if repo.rules.links == Links::Inside {
+        return Ok(());
+    }
+    require_files_inside(repo, source, std::slice::from_ref(path))?;
+    let rules = repo.rules;
+    let (top, _) = top_level(&mut repo.gits, repo.folder)?;
+    let tracked = [
+        "--literal-pathspecs",
+        "ls-files",
+        "-z",
+        "--full-name",
+        "--",
+        path,
+    ];
+    require_writes_inside(&mut repo.gits, &top, &tracked, rules)
+}
+
 /// Before a checkout of `target`: what it writes, what goes along, and what is stashed first.
 pub(super) fn require_checkout_inside(
     repo: &mut Repo,
@@ -211,17 +306,7 @@ pub(super) fn require_checkout_inside(
 ) -> Result<(), OpsError> {
     at_top(repo, |gits, top, rules| {
         if changes == Changes::Stash {
-            let untracked = [
-                "ls-files",
-                "--others",
-                "--exclude-standard",
-                "-z",
-                "--full-name",
-                "--",
-                ":/",
-            ];
-            require_writes_inside(gits, top, &untracked, rules)?;
-            require_writes_inside(gits, top, &CHANGED, rules)?;
+            require_all_inside(gits, top, rules)?;
         }
         let target = as_checkout_reads(gits, target)?;
         let has_commit = require_diff_inside(gits, top, "HEAD", &target, rules)?;
@@ -244,8 +329,13 @@ pub(super) fn require_replaces_inside(
     if repo.rules.links == Links::Inside {
         return Ok(());
     }
+    let revision = as_checkout_reads(&mut repo.gits, revision)?;
+    require_files_inside(repo, &revision, paths)
+}
+
+/// For the files that `revision` has at `paths`.
+fn require_files_inside(repo: &mut Repo, revision: &str, paths: &[String]) -> Result<(), OpsError> {
     let gits = &mut repo.gits;
-    let revision = as_checkout_reads(gits, revision)?;
     let (top, _) = top_level(gits, repo.folder)?;
     let mut replaced = Replaced::new(&top, repo.rules.path);
     for paths in batches(paths) {
@@ -256,7 +346,7 @@ pub(super) fn require_replaces_inside(
             "-z",
             "--full-name",
             "--end-of-options",
-            &revision,
+            revision,
         ];
         args.extend(paths.iter().map(|path| &**path));
         replaced.require_inside(&run(gits, &args)?, gits.cancel)?;
@@ -392,6 +482,65 @@ pub(super) fn require_rebase_inside(
     })
 }
 
+/// Before a rebase onto `onto` where git looks for links itself: it does not when the config makes it work with patches.
+/// To choose the other backend for the user is no way out: that one does not follow `apply.whitespace`, and keeps empty
+/// commits.
+pub(super) fn require_rebased_patches_inside(repo: &mut Repo, onto: &str) -> Result<(), OpsError> {
+    if repo.rules.links == Links::Refuse {
+        return Ok(());
+    }
+    let args = ["config", "-z", "--get", "rebase.backend"];
+    if run_allowing(&mut repo.gits, &args, &[0, 1])? != b"apply\0" {
+        return Ok(());
+    }
+    let commits = commits_between(&mut repo.gits, Some(onto), "HEAD")?;
+    require_no_foreign_links(repo, commits)
+}
+
+/// Before git applies what each of `commits` changes, a line each, as a patch. It sees the links that it has itself, and
+/// a commit may put one in the place of a folder.
+fn require_no_foreign_links(repo: &mut Repo, commits: Vec<u8>) -> Result<(), OpsError> {
+    let rules = repo.rules.path;
+    let (top, _) = top_level(&mut repo.gits, repo.folder)?;
+    repo.gits.inside(&top, |gits| {
+        let paths = changed_in(gits, commits)?;
+        let mut links = LinkGuard::new(&top, false, rules);
+        let below: Vec<_> = (paths.iter())
+            .filter(|path| links.is_below_link(path))
+            .collect();
+        if below.is_empty() {
+            return Ok(());
+        }
+        let tracked = run(gits, &["ls-files", "-s", "-v", "-z", "--full-name"])?;
+        // Other flags than `H` are for a file that git was told to overlook.
+        let tracked = records(&tracked)?.into_iter().filter_map(|record| {
+            let (entry, path) = record.split_at(record.iter().position(|&byte| byte == b'\t')?);
+            (entry.starts_with(b"H 120000 ") && entry.ends_with(b" 0")).then_some(&path[1..])
+        });
+        let tracked: HashSet<_> = tracked.collect();
+        let is_foreign = |path: &str| {
+            let mut folders = path.match_indices('/').map(|(end, _)| &path[..end]);
+            let link = folders.find(|folder| kind(&format!("{top}/{folder}")) != EntryKind::Folder);
+            link.is_none_or(|link| !tracked.contains(link.as_bytes()))
+        };
+        let foreign = below.into_iter().find(|path| is_foreign(path));
+        foreign.map_or(Ok(()), |path| Err(OpsError::PathInsideLink(path.clone())))
+    })
+}
+
+/// Before the commits up to HEAD are replayed onto `onto`, or all of them on nothing, while git stashes the changes.
+pub(super) fn require_todo_inside(repo: &mut Repo, onto: Option<&str>) -> Result<(), OpsError> {
+    if let Some(onto) = onto {
+        return require_rebase_inside(repo, onto, true);
+    }
+    at_top(repo, |gits, top, rules| {
+        require_plain_default(gits)?;
+        let commits = commits_between(gits, None, "HEAD")?;
+        require_commits_inside(gits, top, commits, rules)?;
+        require_writes_inside(gits, top, &CHANGED, rules)
+    })
+}
+
 /// The ids of the commits after `from` up to `to`, a line each. All of them without a `from`.
 fn commits_between(gits: &mut Gits, from: Option<&str>, to: &str) -> Result<Vec<u8>, OpsError> {
     let range = from.map_or_else(|| to.into(), |from| format!("{from}..{to}"));
@@ -407,13 +556,17 @@ fn require_commits_inside(
     commits: Vec<u8>,
     rules: Rules,
 ) -> Result<(), OpsError> {
+    let paths = changed_in(gits, commits)?;
+    require_no_links(top, paths.iter().map(|path| &**path), rules.path)
+}
+
+fn changed_in(gits: &mut Gits, commits: Vec<u8>) -> Result<Vec<String>, OpsError> {
     if commits.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let mut git = command(gits, &[&CHANGED_IN[..], &["--stdin"]].concat(), &[0]);
     git.stdin = Some(commits);
-    let paths = listed_paths(&git.run(gits.cancel)?.stdout)?;
-    require_no_links(top, paths.iter().map(|path| &**path), rules.path)
+    listed_paths(&git.run(gits.cancel)?.stdout)
 }
 
 /// For all that has changed in tracked files. Also without a commit in HEAD.
@@ -438,6 +591,9 @@ fn require_changes_inside(gits: &mut Gits, top: &str, rules: Rules) -> Result<()
 
 /// Where git keeps a stopped `git am`, and a rebase that works with patches.
 const REBASE_APPLY: &str = "rebase-apply";
+/// How much is read of a file with a few options there, and of a mail.
+const MAX_OPTIONS: u64 = 64 << 10;
+const MAX_MAIL: u64 = 256 << 20;
 
 /// Before the rest of `stopped`, whose changed files are reset first when it `skips` a commit. One that stopped on its
 /// only commit writes nothing more.
@@ -447,7 +603,12 @@ pub(super) fn require_rest_inside(
     skips: bool,
 ) -> Result<(), OpsError> {
     if repo.rules.links == Links::Inside {
-        return Ok(());
+        // Of all that goes on here, only patches lead git through a link.
+        return match stopped {
+            Operation::Am => require_patches_inside(repo),
+            Operation::Rebase => require_patches_left_inside(repo),
+            _ => Ok(()),
+        };
     }
     if skips {
         at_top(repo, require_changes_inside)?;
@@ -472,6 +633,22 @@ pub(super) fn require_rest_inside(
         }
         Operation::Am => require_patches_inside(repo),
     }
+}
+
+/// Before a stopped rebase goes on where git looks for links itself, for one that works with patches.
+fn require_patches_left_inside(repo: &mut Repo) -> Result<(), OpsError> {
+    let folder = git_paths(&mut repo.gits, repo.folder, &[REBASE_APPLY])?;
+    let folder = Path::new(&folder[0]);
+    if !folder.is_dir() {
+        return Ok(());
+    }
+    let commits = commits_in_mails(folder)?.commits;
+    let commits: String = (commits.iter().map(|id| format!("{id}^{{commit}}\n"))).collect();
+    // The ids in full. It fails when one is no commit.
+    let mut git = command(&mut repo.gits, &["rev-list", "--no-walk", "--stdin"], &[0]);
+    git.stdin = Some(commits.into());
+    let commits = git.run(repo.gits.cancel)?.stdout;
+    require_no_foreign_links(repo, commits)
 }
 
 /// Before `stopped` is taken back.
@@ -781,22 +958,14 @@ fn commits_in_mails(folder: &Path) -> Result<ToDo, OpsError> {
     if !folder.join("rebasing").exists() {
         return Err(unreadable_rebase());
     }
-    let options = fs::read_to_string(folder.join("apply-opt")).map_err(|_| unreadable_rebase())?;
-    let is_known = |option: &str| {
-        let option = option.trim_matches('\'');
-        let context = option.strip_prefix("-C");
-        let action = option.strip_prefix("--whitespace=");
-        ["--ignore-whitespace", "--ignore-space-change"].contains(&option)
-            || context.is_some_and(|lines| lines.bytes().all(|byte| byte.is_ascii_digit()))
-            || action.is_some_and(|name| name.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'))
-    };
-    if !options.split_whitespace().all(is_known) {
+    let options = apply_options(folder).map_err(|_| unreadable_rebase())?;
+    if !options.is_some_and(|options| options.iter().all(|option| stays_in_place(option))) {
         let what = "a rebase begun with apply options Histq does not know";
         return Err(OpsError::Unsupported(what.into()));
     }
     let mails = mails_left(folder).ok_or_else(unreadable_rebase)?;
     let commits = mails.map(|mail| {
-        let mail = fs::read(mail).ok()?;
+        let mail = read_up_to(&mail, MAX_MAIL).ok()?;
         let line = mail.split(|&byte| byte == b'\n').next()?;
         let line = str::from_utf8(line).ok()?.strip_prefix("From ")?;
         commit_id(line.split(' ').next()?)
@@ -806,6 +975,64 @@ fn commits_in_mails(folder: &Path) -> Result<ToDo, OpsError> {
         commits: commits.ok_or_else(unreadable_rebase)?,
         ..ToDo::default()
     })
+}
+
+/// The options for `git apply` that git keeps in `folder`. `None` when git did not write them.
+fn apply_options(folder: &Path) -> io::Result<Option<Vec<String>>> {
+    let options = read_up_to(&folder.join("apply-opt"), MAX_OPTIONS)?;
+    Ok(str::from_utf8(&options).ok().and_then(unquoted))
+}
+
+/// Whether a patch goes to the same files with this option.
+fn stays_in_place(option: &str) -> bool {
+    let context = option.strip_prefix("-C");
+    let action = option.strip_prefix("--whitespace=");
+    ["--ignore-whitespace", "--ignore-space-change"].contains(&option)
+        || context.is_some_and(|lines| lines.bytes().all(|byte| byte.is_ascii_digit()))
+        || action.is_some_and(|name| name.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'))
+}
+
+/// The words of a line in which git has quoted each for a shell.
+fn unquoted(line: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut rest = line.trim_ascii();
+    while !rest.is_empty() {
+        let mut word = String::new();
+        rest = rest.strip_prefix('\'')?;
+        loop {
+            let (part, after) = rest.split_once('\'')?;
+            word += part;
+            // Git leaves the quotes for these two.
+            let special = ['\'', '!'].into_iter().find_map(|special| {
+                let after = after.strip_prefix('\\')?.strip_prefix(special)?;
+                Some((special, after.strip_prefix('\'')?))
+            });
+            let Some((special, after)) = special else {
+                rest = after;
+                break;
+            };
+            word.push(special);
+            rest = after;
+        }
+        words.push(word);
+        if !rest.is_empty() && !rest.starts_with(|c: char| c.is_ascii_whitespace()) {
+            return None;
+        }
+        rest = rest.trim_ascii_start();
+    }
+    Some(words)
+}
+
+/// All of a `file` in git's folder. Fails when it is larger than `limit`.
+fn read_up_to(file: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let length = fs::File::open(file)?
+        .take(limit + 1)
+        .read_to_end(&mut bytes)?;
+    if length as u64 > limit {
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
+    Ok(bytes)
 }
 
 /// The files of the mails that git goes on with in `folder`, with the one that it stopped on.
@@ -879,81 +1106,161 @@ fn commits_to_do(file: &str) -> Result<Vec<String>, OpsError> {
 
 // MARK: - Patches in mails
 
+/// Before `patch` is applied, from the `top` of the worktree where the gits run: git writes a new file through a link,
+/// also where it sees that the link is one. `options` as for `patch_file::paths`.
+pub(super) fn require_patch_inside(
+    gits: &mut Gits,
+    top: &str,
+    patch: &[u8],
+    options: &[String],
+    rules: PathRules,
+) -> Result<(), OpsError> {
+    let paths = listed_paths(&patch_file::paths(gits.new, patch, options, gits.cancel)?)?;
+    require_no_links(top, paths.iter().map(|path| &**path), rules)
+}
+
+/// Before `git am` applies all mails in `mailbox`. `keeps_cr` as `git am` gets it.
+pub(super) fn require_mailbox_inside(
+    repo: &mut Repo,
+    mailbox: &[u8],
+    keeps_cr: bool,
+) -> Result<(), OpsError> {
+    let rules = repo.rules;
+    let (top, _) = top_level(&mut repo.gits, repo.folder)?;
+    repo.gits.inside(&top, |gits| {
+        if rules.links == Links::Refuse {
+            require_plain_default(gits)?;
+        }
+        in_private_folder(|folder| {
+            let mails = folder.join("mails");
+            fs::create_dir(&mails).map_err(|error| failed(&mails, &error))?;
+            let to = format!("-o{}", mails.to_str().ok_or(MALFORMED)?);
+            // As am splits it. With `-b` a text that is no mailbox is one mail.
+            let mut args = vec!["mailsplit", &to, "-b"];
+            args.extend(keeps_cr.then_some("--keep-cr"));
+            args.push("--");
+            let mut git = command(gits, &args, &[0]);
+            git.stdin = Some(mailbox.into());
+            git.run(gits.cancel)?;
+            let files = fs::read_dir(&mails).and_then(|files| {
+                let files = files.map(|file| Ok(file?.path()));
+                files.collect::<io::Result<Vec<_>>>()
+            });
+            let mut files = files.map_err(|error| failed(&mails, &error))?;
+            files.sort_unstable();
+            require_mails_inside(gits, &top, folder, files.into_iter(), &[], rules)
+        })?;
+        require_head_inside(gits, &top, rules)
+    })
+}
+
 /// Before what is left of a stopped `git am`: its patches, and what it merges them with when they do not fit.
 fn require_patches_inside(repo: &mut Repo) -> Result<(), OpsError> {
     let refused = |what: &str| OpsError::Unsupported(what.into());
+    let rules = repo.rules;
     let folder = git_paths(&mut repo.gits, repo.folder, &[REBASE_APPLY])?;
     let folder = Path::new(&folder[0]);
     if !folder.is_dir() {
-        return Err(OpsError::NoOperation);
+        // Git refuses to go on too.
+        return match rules.links {
+            Links::Inside => Ok(()),
+            Links::Refuse => Err(OpsError::NoOperation),
+        };
     }
-    // They can lead the patches to other places than their paths say.
-    let options = fs::read(folder.join("apply-opt"));
-    let options = options.map_err(|_| refused("a git am without its options"))?;
-    if !options.trim_ascii().is_empty() {
-        return Err(refused("a git am begun with apply options"));
+    let options = apply_options(folder).map_err(|_| refused("a git am without its options"))?;
+    let begun_with = || refused("a git am begun with apply options");
+    let mut options = options.ok_or_else(begun_with)?;
+    options.retain(|option| !stays_in_place(option));
+    // The first two lead the patches to other places than their paths say, and the others leave something out.
+    let leads = |option: &String| option.starts_with("-p") || option.starts_with("--directory=");
+    let leaves_out = |option: &String| {
+        let filters = ["--include=", "--exclude="];
+        option == "--reject" || filters.iter().any(|name| option.starts_with(name))
+    };
+    let is_known = |option| rules.links == Links::Inside && (leads(option) || leaves_out(option));
+    if !options.iter().all(is_known) {
+        return Err(begun_with());
     }
+    options.retain(leads);
     let mails = mails_left(folder);
     // With this file git takes the ids of commits from the mails, and not the patches.
     let mails = mails.filter(|_| !folder.join("rebasing").exists());
     let mails = mails.ok_or_else(|| refused("a git am Histq cannot read"))?;
-    at_top(repo, |gits, top, rules| {
-        require_mails_inside(gits, top, mails, rules)?;
+    let (top, _) = top_level(&mut repo.gits, repo.folder)?;
+    repo.gits.inside(&top, |gits| {
+        in_private_folder(|folder| {
+            require_mails_inside(gits, &top, folder, mails, &options, rules)
+        })?;
+        require_head_inside(gits, &top, rules)?;
+        if rules.links == Links::Inside {
+            return Ok(());
+        }
         let staged = ["--literal-pathspecs", "ls-files", "-s", "-z", "--full-name"];
         // The first patch is committed with whatever is staged, and the others are merged with that.
-        Replaced::new(top, rules.path).require_inside(&run(gits, &staged)?, gits.cancel)
+        Replaced::new(&top, rules.path).require_inside(&run(gits, &staged)?, gits.cancel)
     })
 }
 
-/// Before `git am` applies the `mails`, one file each. A patch that does not fit is merged with HEAD, which writes to
-/// the places where HEAD has its files.
+/// Before `git am` applies the `mails`, one file each. `folder` is an own one for what is taken out of them.
 fn require_mails_inside(
     gits: &mut Gits,
     top: &str,
+    folder: &Path,
     mut mails: impl Iterator<Item = PathBuf>,
+    options: &[String],
     rules: Rules,
 ) -> Result<(), OpsError> {
-    let folder = std::env::temp_dir().join(format!("HistqAm-{}", random_id()));
-    let failed = |path: &Path, error: io::Error| OpsError::Disk {
-        path: path.to_string_lossy().into(),
-        error: error.to_string(),
+    let [message, patch] = ["message", "patch"].map(|name| folder.join(name));
+    let files = [&message, &patch].map(|file| file.to_str().ok_or(MALFORMED));
+    let [Ok(message), Ok(patch_file)] = files else {
+        return Err(MALFORMED);
     };
-    make_private_folder(&folder).map_err(|error| failed(&folder, error))?;
-    let checked = mails.try_for_each(|mail| {
-        let mail = fs::read(mail)
+    mails.try_for_each(|mail| {
+        let mail = read_up_to(&mail, MAX_MAIL)
             .map_err(|_| OpsError::Unsupported("a git am without its patches".into()))?;
-        let [message, patch] = ["message", "patch"].map(|name| folder.join(name));
-        let files = [&message, &patch].map(|file| file.to_str().ok_or(MALFORMED));
-        let [Ok(message), Ok(patch_file)] = files else {
-            return Err(MALFORMED);
-        };
         // As am takes the patch out of a mail, for one from base64.
         let mut git = command(gits, &["mailinfo", "-u", message, patch_file], &[0]);
         git.stdin = Some(mail);
         git.run(gits.cancel)?;
-        let patch = fs::read(&patch).map_err(|error| failed(&patch, error))?;
-        if patch.is_empty() {
+        let text = fs::read(&patch).map_err(|error| failed(&patch, &error))?;
+        if text.is_empty() {
             return Ok(());
         }
-        let paths = listed_paths(&patch_file::paths(gits.new, &patch, gits.cancel)?)?;
-        require_no_links(top, paths.iter().map(|path| &**path), rules.path)
-    });
-    // It holds nothing but a patch.
-    let _ = fs::remove_dir_all(&folder);
-    checked?;
-    if is_commit(gits, "HEAD")? {
-        let files = [
-            "--literal-pathspecs",
-            "ls-tree",
-            "-r",
-            "-z",
-            "--full-name",
-            "--end-of-options",
-            "HEAD",
-        ];
-        Replaced::new(top, rules.path).require_inside(&run(gits, &files)?, gits.cancel)?;
+        require_patch_inside(gits, top, &text, options, rules.path)
+    })
+}
+
+/// Before a patch that does not fit is merged with HEAD, which writes to the places where HEAD has its files.
+fn require_head_inside(gits: &mut Gits, top: &str, rules: Rules) -> Result<(), OpsError> {
+    if rules.links == Links::Inside || !is_commit(gits, "HEAD")? {
+        return Ok(());
     }
-    Ok(())
+    let files = [
+        "--literal-pathspecs",
+        "ls-tree",
+        "-r",
+        "-z",
+        "--full-name",
+        "--end-of-options",
+        "HEAD",
+    ];
+    Replaced::new(top, rules.path).require_inside(&run(gits, &files)?, gits.cancel)
+}
+
+fn failed(path: &Path, error: &io::Error) -> OpsError {
+    OpsError::Disk {
+        path: path.to_string_lossy().into(),
+        error: error.to_string(),
+    }
+}
+
+/// Runs `work` with a new folder that is gone afterwards. It holds nothing but patches.
+fn in_private_folder<T>(work: impl FnOnce(&Path) -> Result<T, OpsError>) -> Result<T, OpsError> {
+    let folder = std::env::temp_dir().join(format!("HistqAm-{}", random_id()));
+    make_private_folder(&folder).map_err(|error| failed(&folder, &error))?;
+    let result = work(&folder);
+    let _ = fs::remove_dir_all(&folder);
+    result
 }
 
 fn make_private_folder(folder: &Path) -> io::Result<()> {

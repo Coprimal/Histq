@@ -7,7 +7,7 @@ use super::guards::{require_autostash_inside, require_paths};
 use super::journal::record::Plan;
 use super::journal::{Kind, Mode};
 use super::{
-    MALFORMED, NameKind, OpsError, Repo, only_id, require_name, run, run_allowing, store_as_utf8,
+    MALFORMED, NameKind, OpsError, Repo, is_set, only_id, require_name, run, store_as_utf8,
     subject, write_command, write_to_paths,
 };
 use crate::git_env::cache::is_variable;
@@ -167,7 +167,7 @@ fn commit_like(
     };
     let signing = match signing {
         // `commit-tree` does not look at the config.
-        Signing::Default if signs_commits(gits)? => Signing::Sign,
+        Signing::Default if is_set(gits, "commit.gpgSign")? => Signing::Sign,
         signing => signing,
     };
     let mut args = vec!["commit-tree"];
@@ -187,9 +187,4 @@ fn commit_like(
         git.env.push((variable.into(), value.into()));
     }
     only_id(&git.run(gits.cancel)?.stdout)?.ok_or(MALFORMED)
-}
-
-fn signs_commits(gits: &mut Gits) -> Result<bool, OpsError> {
-    let args = ["config", "--type=bool", "--get", "commit.gpgSign"];
-    Ok(run_allowing(gits, &args, &[0, 1])?.trim_ascii() == b"true")
 }

@@ -1,6 +1,6 @@
 //! Undo and redo of every kind of operation, with a real git: all that the operation changed comes back, and goes
-//! again. Those that the core does not have yet are plain git commands here. Then what undo and redo refuse, and that
-//! a refusal changes nothing.
+//! again. A discard, which the core does not have yet, is plain git commands here. Then what undo and redo refuse, and
+//! that a refusal changes nothing.
 
 mod repository;
 #[cfg(unix)]
@@ -15,13 +15,15 @@ use histq_core::ops::history::{
 };
 use histq_core::ops::index::{Signing, amend, commit, stage, unstage};
 use histq_core::ops::journal::record::{Plan, Scope};
-use histq_core::ops::journal::stash::{begin_resolve, finish_resolve, record_drop};
+use histq_core::ops::journal::stash::{begin_resolve, finish_resolve};
 use histq_core::ops::journal::step::{Direction, UndoError, load, step};
-use histq_core::ops::journal::{Entry, Kind, Mode, StashRef};
+use histq_core::ops::journal::{Entry, Kind, Mode};
+use histq_core::ops::patch::apply_mails;
 use histq_core::ops::refs::{
     Changes, Target, checkout, create_branch, create_tag, delete_branch, delete_tag, rename_branch,
 };
 use histq_core::ops::repo_state::Operation as Stopped;
+use histq_core::ops::stash::{Applied, apply, drop_stash, push};
 use histq_core::ops::{OpsError, Repo, Rules};
 #[cfg(unix)]
 use histq_core::process::{CancelToken, GitCommand, GitError};
@@ -116,47 +118,25 @@ fn undo_and_redo_bring_everything_back() {
         kinds.push(kind);
     };
 
-    // In the frame. Those with `true` begin with changed files, which stay.
-    let am = plan(Kind::Am, "Title", Mode::Carry);
-    let patch = std::env::temp_dir().join(format!("histq-undo-exit-{}.patch", std::process::id()));
-    let patch = patch.to_str().unwrap();
-    let rows: [(Plan, bool, &[&[&str]]); 2] = [
-        (am, false, &[&["am", "-q", patch]]),
-        (
-            discard(whole_worktree()),
-            true,
-            &[&["reset", "-q", "--hard"], &["clean", "-q", "-f", "-d"]],
-        ),
-    ];
-    for (plan, has_changes, body) in rows {
-        let fixture = with_history("exit");
-        if has_changes {
-            change_files(&fixture);
-        }
-        match plan.kind {
-            Kind::Am => {
-                fixture.run(&["format-patch", "-q", "-1", "--output", patch, "side"]);
-            }
-            Kind::Discard => {
-                write_untracked(&fixture);
-                fixture.run(&["rm", "-q", "--cached", "file"]);
-                fixture.write("file", "forgotten\n");
-            }
-            _ => {}
-        }
-        let kind = plan.kind;
-        let steps = steps(&fixture, || {
-            assert_eq!(operation(&fixture, &plan, body), Ok(()), "{kind:?}");
-        });
-        check(kind, steps);
-    }
-    let _ = fs::remove_file(patch);
+    let fixture = with_history("exit-discard");
+    change_files(&fixture);
+    write_untracked(&fixture);
+    fixture.run(&["rm", "-q", "--cached", "file"]);
+    fixture.write("file", "forgotten\n");
+    let gits: [&[&str]; 2] = [&["reset", "-q", "--hard"], &["clean", "-q", "-f", "-d"]];
+    let plan = discard(whole_worktree());
+    let steps_of_discard = steps(&fixture, || {
+        assert_eq!(operation(&fixture, &plan, &gits), Ok(()));
+    });
+    check(Kind::Discard, steps_of_discard);
 
     // The operations themselves. Git begins those without changed files only in a clean index.
     type Operation<'a> = &'a dyn Fn(&mut Repo) -> Result<(), OpsError>;
     let to_side = Target::Branch("side".into());
     let to_tag = Target::Commit("v1".into());
-    let clean: [(Kind, Operation); 4] = [
+    let mail = with_history("exit-mail").run(&["format-patch", "--stdout", "-1", "side"]);
+    let clean: [(Kind, Operation); 5] = [
+        (Kind::Am, &|repo| apply_mails(repo, mail.as_bytes(), 1)),
         (Kind::Merge, &|repo| merge(repo, "side", None, None)),
         (Kind::Rebase, &|repo| rebase(repo, "side", false)),
         (Kind::CherryPick, &|repo| {
@@ -217,23 +197,23 @@ fn undo_and_redo_bring_everything_back() {
     let fixture = with_history("exit-stash");
     change_files(&fixture);
     write_untracked(&fixture);
-    check(Kind::StashSave, steps(&fixture, || fixture.save_stash()));
+    let save: Operation = &|repo| push(repo, Some("wip \"1\""), None);
+    let steps_of =
+        |operation: Operation| steps(&fixture, || assert_eq!(fixture.with(operation), Ok(())));
+    check(Kind::StashSave, steps_of(save));
     go(&fixture, Direction::Redo).unwrap();
-    for (kind, verb) in [(Kind::StashApply, "apply"), (Kind::StashPop, "pop")] {
-        let steps = steps(&fixture, || assert!(fixture.apply_stash(verb)));
-        check(kind, steps);
-    }
-    let list = fixture.run(&["stash", "list", "--format=%H %gs"]);
-    let (hash, message) = list.lines().next().unwrap().split_once(' ').unwrap();
-    let stash = StashRef {
-        hash: hash.into(),
-        message: message.into(),
+    let hash = fixture.run(&["rev-parse", "refs/stash"]);
+    let done = Applied {
+        applied: true,
+        undoable: true,
     };
-    let steps_of_drop = steps(&fixture, || {
-        fixture.run(&["stash", "drop", "-q"]);
-        assert!(fixture.with(|repo| record_drop(repo, stash)));
-    });
-    check(Kind::StashDrop, steps_of_drop);
+    let applies = |repo: &mut Repo, is_pop| {
+        assert_eq!(apply(repo, &hash, is_pop), Ok(done));
+        Ok(())
+    };
+    check(Kind::StashApply, steps_of(&|repo| applies(repo, false)));
+    check(Kind::StashPop, steps_of(&|repo| applies(repo, true)));
+    check(Kind::StashDrop, steps_of(&|repo| drop_stash(repo, &hash)));
 
     let fixture = Fixture::with_conflict("exit-resolve");
     assert!(fixture.try_run(&["merge", "-q", "other"]).is_none());

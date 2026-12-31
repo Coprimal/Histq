@@ -2,6 +2,7 @@
 //! so whoever cannot put them back names their stash.
 
 use super::frame::Autostash;
+use super::journal::StashRef;
 use super::journal::stash::stashes;
 use super::{OpsError, Repo, Rules, only_id, run, run_allowing, write_command};
 use crate::git_env::listings::Gits;
@@ -35,14 +36,9 @@ pub(super) fn save(
         Autostash::WithUntracked => &["stash", "push", "-u"],
     };
     let pushed = run(&mut repo.gits, push);
-    use GitError::{HostFailed, LaunchFailed, RefusedPlace};
-    let never_ran = matches!(
-        pushed,
-        Err(LaunchFailed(_) | RefusedPlace { .. } | HostFailed(_))
-    );
     let now = match stashes_now(repo, stash_top) {
         // It stashed nothing, so its own error says all.
-        Err(_) if never_ran => None,
+        Err(_) if pushed.as_ref().is_err_and(never_ran) => None,
         now => now?,
     };
     let Some(now) = now.filter(|now| Some(now) != top.as_ref()) else {
@@ -65,6 +61,11 @@ pub(super) fn save(
     }
 }
 
+pub(super) fn never_ran(error: &GitError) -> bool {
+    use GitError::{HostFailed, LaunchFailed, RefusedPlace};
+    matches!(error, LaunchFailed(_) | RefusedPlace { .. } | HostFailed(_))
+}
+
 /// What git lists as changed or untracked; `None` in doubt. Equal lists before and after an operation that failed: it
 /// left the worktree alone.
 pub(super) fn status(gits: &mut Gits) -> Option<Vec<u8>> {
@@ -75,8 +76,8 @@ pub(super) fn status(gits: &mut Gits) -> Option<Vec<u8>> {
 /// Puts the stash `hash` back into the worktree as `save` left it, with what was staged. Gives whether the changes are
 /// all back; the stash stays when they are not.
 pub(super) fn pop(gits: &mut Gits, hash: &str, rules: Rules) -> bool {
-    let popped = reference(gits, hash)
-        .is_some_and(|stash| applies(gits, &["pop", "--index"], &stash, rules).is_ok());
+    let popped = find(gits, hash)
+        .is_ok_and(|(stash, _)| applies(gits, &["pop", "--index"], &stash, rules).is_ok());
     popped && has_no_conflicts(gits)
 }
 
@@ -86,7 +87,7 @@ pub(super) fn apply(gits: &mut Gits, hash: &str, rules: Rules) -> bool {
     let before = status(gits);
     if applies(gits, &["apply", "--index"], hash, rules).is_ok() {
         return has_no_conflicts(gits)
-            && reference(gits, hash).is_some_and(|stash| {
+            && find(gits, hash).is_ok_and(|(stash, _)| {
                 let drop = ["stash", "drop", "--end-of-options", &stash];
                 write_command(gits, &drop).run(gits.cancel).is_ok()
             });
@@ -98,12 +99,14 @@ pub(super) fn apply(gits: &mut Gits, hash: &str, rules: Rules) -> bool {
     false
 }
 
-/// `stash@{n}` of the stash `hash`, for `pop` and `drop`, which take no hash. All worktrees share the stashes, so ask
-/// right before.
-pub(super) fn reference(gits: &mut Gits, hash: &str) -> Option<String> {
-    let stashes = stashes(gits).ok()?;
-    let place = stashes.iter().position(|stash| stash.hash == hash)?;
-    Some(format!("stash@{{{place}}}"))
+/// The stash `hash`, and its `stash@{n}` for `pop` and `drop`, which take no hash. All worktrees share the stashes, so
+/// ask right before.
+pub(super) fn find(gits: &mut Gits, hash: &str) -> Result<(String, StashRef), OpsError> {
+    let mut stashes = stashes(gits)?.into_iter().enumerate();
+    let (place, stash) = stashes
+        .find(|(_, stash)| stash.hash == hash)
+        .ok_or_else(|| OpsError::StashNotFound(hash.into()))?;
+    Ok((format!("stash@{{{place}}}"), stash))
 }
 
 pub(super) fn applies(

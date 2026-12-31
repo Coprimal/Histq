@@ -10,9 +10,12 @@ pub mod guards;
 pub mod history;
 pub mod index;
 pub mod journal;
+pub mod patch;
+pub mod rebase_todo;
 pub mod refs;
 pub mod remotes;
 pub mod repo_state;
+pub mod stash;
 
 use std::path::Path;
 use std::time::Duration;
@@ -24,10 +27,12 @@ use crate::base::ids::{Oid, is_object_id};
 use crate::base::paths::PathRules;
 use crate::base::redact;
 use crate::diff;
+use crate::diff::patch_file::PatchFileError;
 use crate::git_env::guard::add_config;
 use crate::git_env::listings::{Gits, ListingError};
 use crate::ops::journal::file::Limits;
 use crate::ops::journal::step::UndoError;
+use crate::ops::rebase_todo::TodoError;
 use crate::process::{GitCommand, GitError};
 use crate::read::log::is_ref_name;
 use crate::read::submodules::Links;
@@ -148,6 +153,12 @@ pub enum OpsError {
     },
     /// HEAD is not on this branch any more, or not detached any more when this is `HEAD`. Nothing was changed.
     HeadMoved(String),
+    /// No stash has this commit any more.
+    StashNotFound(String),
+    /// What should be a patch is none.
+    Patch(PatchFileError),
+    /// The rows of an interactive rebase cannot be made, or not be run.
+    Todo(TodoError),
     /// There is nothing to go on with.
     NoOperation,
     /// What the operation does not do.
@@ -164,6 +175,18 @@ pub enum OpsError {
 impl From<UndoError> for OpsError {
     fn from(error: UndoError) -> Self {
         Self::UndoFailed(error)
+    }
+}
+
+impl From<PatchFileError> for OpsError {
+    fn from(error: PatchFileError) -> Self {
+        Self::Patch(error)
+    }
+}
+
+impl From<TodoError> for OpsError {
+    fn from(error: TodoError) -> Self {
+        Self::Todo(error)
     }
 }
 
@@ -219,6 +242,12 @@ fn run(gits: &mut Gits, args: &[&str]) -> Result<Vec<u8>, GitError> {
 
 fn run_allowing(gits: &mut Gits, args: &[&str], codes: &[i32]) -> Result<Vec<u8>, GitError> {
     Ok(command(gits, args, codes).run(gits.cancel)?.stdout)
+}
+
+/// Whether the config sets `name` to true.
+fn is_set(gits: &mut Gits, name: &str) -> Result<bool, GitError> {
+    let args = ["config", "--type=bool", "--get", name];
+    Ok(run_allowing(gits, &args, &[0, 1])?.trim_ascii() == b"true")
 }
 
 /// The git that writes for `args`, then `rest`, a `--` and `paths`. It reads the paths from stdin when no command line
@@ -311,6 +340,17 @@ fn require_name(kind: NameKind, name: &str) -> Result<(), OpsError> {
         _ => name.into(),
     };
     Err(OpsError::InvalidName { what: kind, value })
+}
+
+/// For an id that the host got from git: a shorter one could be of something else by now.
+fn require_full_id(id: &str) -> Result<(), OpsError> {
+    if is_full_id(id) {
+        return Ok(());
+    }
+    Err(OpsError::InvalidName {
+        what: NameKind::ObjectId,
+        value: id.into(),
+    })
 }
 
 /// Whether `text` is a whole object id as git writes it.

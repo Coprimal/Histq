@@ -6,8 +6,9 @@ use serde::Deserialize;
 use super::autostash::applies;
 use super::frame::{Autostash, journaled, journaled_git};
 use super::guards::{
-    require_abort_inside, require_picks_inside, require_rebase_inside, require_reset_inside,
-    require_rest_inside, require_target_inside,
+    require_abort_inside, require_picks_inside, require_rebase_inside,
+    require_rebased_patches_inside, require_reset_inside, require_rest_inside,
+    require_target_inside,
 };
 use super::journal::record::{Plan, Scope, clear_pending};
 use super::journal::{Kind, Mode};
@@ -21,7 +22,7 @@ use crate::process::GitError;
 use crate::read::log::is_ref_name;
 
 /// For a git that would ask for a message in an editor, and wait for it here.
-const WITHOUT_EDITOR: [&str; 2] = ["-c", "core.editor=true"];
+pub(super) const WITHOUT_EDITOR: [&str; 2] = ["-c", "core.editor=true"];
 
 // MARK: - Merges
 
@@ -143,7 +144,10 @@ pub fn rebase(repo: &mut Repo, onto: &str, stashes_changes: bool) -> Result<(), 
     let title = format!("Rebase onto {}", short_revision(onto));
     let plan = Plan::new(Kind::Rebase, &title, Mode::Carry);
     let autostash = stashes_changes.then_some(Autostash::Tracked);
-    let guard = |repo: &mut Repo| require_rebase_inside(repo, onto, stashes_changes);
+    let guard = |repo: &mut Repo| {
+        require_rebased_patches_inside(repo, onto)?;
+        require_rebase_inside(repo, onto, stashes_changes)
+    };
     journaled(repo, &plan, autostash, guard, |repo, stash| {
         if let Some(stash) = stash {
             return rebase_or_roll_back(repo, onto, stash);

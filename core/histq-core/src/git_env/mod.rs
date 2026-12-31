@@ -637,7 +637,7 @@ fn ssh_command(key: &SshKey, options: &str, platform: &Platform) -> String {
 }
 
 /// `path` as one word for a POSIX shell, which on Windows wants `/` in it.
-fn quoted_path(path: &str, rules: PathRules) -> String {
+pub(crate) fn quoted_path(path: &str, rules: PathRules) -> String {
     match rules {
         PathRules::Windows => shell_quoted(&path.replace('\\', "/")),
         PathRules::Posix | PathRules::MacOs => shell_quoted(path),

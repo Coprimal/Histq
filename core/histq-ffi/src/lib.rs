@@ -630,6 +630,22 @@ enum StartRequest<'a> {
     OpsReset(ops::InRepo<ops::Reset>),
     #[serde(rename = "ops.sequencer")]
     OpsSequencer(ops::InRepo<ops::Sequencer>),
+    #[serde(rename = "ops.stash_push")]
+    OpsStashPush(ops::InRepo<ops::PushStash>),
+    #[serde(rename = "ops.stash_apply")]
+    OpsStashApply(ops::InRepo<ops::ApplyStash>),
+    #[serde(rename = "ops.stash_drop")]
+    OpsStashDrop(ops::InRepo<ops::DropStash>),
+    #[serde(rename = "ops.stash_restore_file")]
+    OpsStashRestoreFile(ops::InRepo<ops::RestoreStashed>),
+    #[serde(rename = "ops.apply_patch")]
+    OpsApplyPatch(ops::InRepo<ops::ApplyPatch>),
+    #[serde(rename = "ops.apply_mail")]
+    OpsApplyMail(ops::InRepo<ops::ApplyMail>),
+    #[serde(rename = "rebase.todo")]
+    RebaseTodo(ops::InRepo<ops::ReadTodo>),
+    #[serde(rename = "ops.rebase_todo")]
+    OpsRebaseTodo(ops::InRepo<ops::RebaseRows>),
     #[serde(rename = "ops.set_upstream")]
     OpsSetUpstream(ops::InRepo<ops::SetUpstream>),
     #[serde(rename = "remote.add")]
@@ -729,6 +745,14 @@ pub fn run_op(op: &Op, request: Message) -> Result<Message, Error> {
         StartRequest::OpsRevert(change) => change.run(op, &request),
         StartRequest::OpsReset(change) => change.run(op, &request),
         StartRequest::OpsSequencer(change) => change.run(op, &request),
+        StartRequest::OpsStashPush(push) => push.run(op, &request),
+        StartRequest::OpsStashApply(apply) => apply.run(op, &request),
+        StartRequest::OpsStashDrop(drop) => drop.run(op, &request),
+        StartRequest::OpsStashRestoreFile(restore) => restore.run(op, &request),
+        StartRequest::OpsApplyPatch(patch) => patch.run(op, &request),
+        StartRequest::OpsApplyMail(mail) => mail.run(op, &request),
+        StartRequest::RebaseTodo(read) => read.run(op, &request),
+        StartRequest::OpsRebaseTodo(rebase) => rebase.run(op, &request),
         StartRequest::OpsSetUpstream(change) => change.run(op, &request),
         StartRequest::RemoteAdd(change) => change.add(op, &request),
         StartRequest::RemoteRemove(change) => change.run(op, &request),

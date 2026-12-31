@@ -149,9 +149,9 @@ pub fn preview(
         git.stdin = Some(patch.into());
         git.run(cancel)
     };
-    let numstat = listing(new_git, patch, false, cancel)?.stdout;
+    let numstat = listing(new_git, patch, &[], false, cancel)?.stdout;
     if let Some(mut links) = links {
-        let old = listing(new_git, patch, true, cancel)?.stdout;
+        let old = listing(new_git, patch, &[], true, cancel)?.stdout;
         let mut paths = [&numstat, &old]
             .into_iter()
             .flat_map(|listing| patched_paths(listing));
@@ -204,15 +204,17 @@ pub fn preview(
 }
 
 /// All paths of a patch, which may be anything, each with a zero byte behind it: the new one of each file, then the old
-/// ones, the last file first. Git looks at none of them.
+/// ones, the last file first. Git looks at none of them. `options` are those of `git apply` that lead the patch to other
+/// places. Never give it `--reject`, with which git would apply the patch.
 pub fn paths(
     new_git: &mut dyn FnMut() -> GitCommand,
     patch: &[u8],
+    options: &[String],
     cancel: &CancelToken,
 ) -> Result<Vec<u8>, GitError> {
     let mut paths = Vec::new();
     for is_reversed in [false, true] {
-        let numstat = listing(new_git, patch, is_reversed, cancel)?.stdout;
+        let numstat = listing(new_git, patch, options, is_reversed, cancel)?.stdout;
         for (_, _, path) in patched_paths(&numstat) {
             paths.extend_from_slice(path);
             paths.push(0);
@@ -230,12 +232,14 @@ pub fn paths(
 pub fn listing(
     new_git: &mut dyn FnMut() -> GitCommand,
     patch: &[u8],
+    options: &[String],
     is_reversed: bool,
     cancel: &CancelToken,
 ) -> Result<GitOutput, GitError> {
     let args = ["-c", "core.bare=true", "apply", "--numstat", "-z", "-R"];
     let args = if is_reversed { &args[..] } else { &args[..5] };
     let mut git = command(new_git, args, &[0]);
+    git.args.extend(options.iter().map(Into::into));
     let nowhere = git.program.join("none");
     git.env.retain(|(name, _)| !is_variable(name, "GIT_DIR"));
     git.env.push(("GIT_DIR".into(), nowhere.into()));

@@ -9,8 +9,10 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use histq_core::diff::patch_file::PatchFileError;
 use histq_core::git_env::listings::ListingError;
 use histq_core::ops::journal::step::UndoError;
+use histq_core::ops::rebase_todo::TodoError;
 use histq_core::ops::{NameKind, OpsError};
 use histq_core::process::GitError;
 use histq_ffi::{Error, hc_cancel};
@@ -431,6 +433,36 @@ fn the_branch_is_moved_as_the_request_says() {
     assert_eq!(titles, expected);
 }
 
+/// The same for stashes, patches and interactive rebases. `id` is the hash of the stash and of the commits.
+fn other_operations(id: &str, folder: &str) -> Vec<(&'static str, Value)> {
+    let row = json!({"commit": id, "action": "reword", "new_message": "New"});
+    vec![
+        (
+            "ops.stash_push",
+            json!({"message": "Later", "paths": ["file"]}),
+        ),
+        ("ops.stash_push", json!({"message": null, "paths": null})),
+        ("ops.stash_apply", json!({"hash": id, "pop": false})),
+        ("ops.stash_drop", json!({"hash": id})),
+        (
+            "ops.stash_restore_file",
+            json!({"hash": id, "path": "file", "untracked": false}),
+        ),
+        ("ops.apply_patch", json!({})),
+        ("ops.apply_mail", json!({"count": 1})),
+        ("rebase.todo", json!({"commits": {"from": id}})),
+        ("rebase.todo", json!({"commits": {"squash": [id, id]}})),
+        (
+            "rebase.todo",
+            json!({"commits": {"onto": {"commit": id, "name": "main"}}}),
+        ),
+        (
+            "ops.rebase_todo",
+            json!({"base": null, "title": "T", "folder": folder, "rows": [row]}),
+        ),
+    ]
+}
+
 /// The message has a token as well: nobody may be told what is in it, also not when a git starts or ends.
 #[test]
 fn each_operation_is_done_and_recorded() {
@@ -491,6 +523,133 @@ fn each_operation_is_done_and_recorded() {
     assert_eq!(now(&of_tag), subject);
     let branches = ["for-each-ref", "--format=%(refname:short)", "refs/heads"];
     assert_eq!(now(&branches), "local\nmain\nnew");
+}
+
+#[test]
+fn stashes_and_patches_are_applied() {
+    let fixture = Fixture::new("stashes");
+    fixture.write_journal(&[]);
+    let now = |args: &[&str]| git(&fixture.repo, args);
+    let ask = |name: &str, fields: Value| done(&fixture.request(name, &fields));
+    fs::write(fixture.repo.join("file"), "3\n").unwrap();
+    let message = json!({"message": "Later", "paths": ["file"]});
+    assert_eq!(ask("ops.stash_push", message), json!({}));
+    let hash = now(&["rev-parse", "refs/stash"]);
+    assert_eq!(now(&["stash", "list", "--format=%gs"]), "On main: Later");
+    let fields = json!({"hash": hash, "path": "file", "untracked": false});
+    assert_eq!(ask("ops.stash_restore_file", fields), json!({}));
+    assert_eq!(now(&["status", "--porcelain"]), " M file");
+    now(&["checkout", "-q", "."]);
+    let applied = json!({"applied": true, "undoable": true});
+    let fields = json!({"hash": hash, "pop": false});
+    assert_eq!(ask("ops.stash_apply", fields.clone()), applied);
+    now(&["commit", "-q", "-a", "-m", "Mine"]);
+    let patch = now(&["format-patch", "--stdout", "-1"]);
+    now(&["reset", "-q", "--hard", "HEAD~1"]);
+    fs::write(fixture.repo.join("file"), "4\n").unwrap();
+    now(&["commit", "-q", "-a", "-m", "Other"]);
+    let conflicts = json!({"applied": false, "undoable": false});
+    assert_eq!(ask("ops.stash_apply", fields), conflicts);
+    now(&["reset", "-q", "--hard"]);
+    assert_eq!(ask("ops.stash_drop", json!({"hash": hash})), json!({}));
+    let gone = fixture.request("ops.stash_drop", &json!({"hash": hash}));
+    let expected = error("stash_not_found", &json!({"hash": hash}));
+    assert_eq!(failure(&gone), expected);
+
+    // From 2 to 3, and `Other` has a 4.
+    let outcome = |request: &Value| run_with(request, patch.as_bytes());
+    let request = fixture.request("ops.apply_patch", &json!({}));
+    let replies = [("HEAD~1", "applied"), ("HEAD", "conflicts")];
+    for (revision, expected) in replies {
+        now(&["checkout", "-q", "-f", "--detach", revision]);
+        let expected = json!({"outcome": expected});
+        assert_eq!(outcome(&request), (1, expected, vec![]));
+        now(&["reset", "-q", "--hard"]);
+        now(&["checkout", "-q", "main"]);
+    }
+    now(&["checkout", "-q", "HEAD~1"]);
+    let request = fixture.request("ops.apply_mail", &json!({"count": 1}));
+    assert_eq!(outcome(&request), (1, json!({}), vec![]));
+    assert_eq!(now(&["log", "-1", "--format=%s"]), "Mine");
+    for (bytes, kind) in [
+        (&b"x"[..], "no_diff"),
+        (b"diff --git a/x b/x\0", "not_text"),
+    ] {
+        let (code, json, _) = run_with(&request, bytes);
+        assert_eq!((code, json), (2, error(kind, &json!({}))));
+    }
+}
+
+#[test]
+fn an_interactive_rebase_goes_through() {
+    let fixture = Fixture::new("rows");
+    fixture.write_journal(&[]);
+    let now = |args: &[&str]| git(&fixture.repo, args);
+    fs::write(fixture.repo.join("third"), "x\n").unwrap();
+    commit(&fixture.repo, "Third");
+    let [first, second, third] =
+        ["HEAD~2", "HEAD~1", "HEAD"].map(|revision| now(&["rev-parse", revision]));
+    let ask = |commits: Value| {
+        let fields = json!({ "commits": commits });
+        fixture.request("rebase.todo", &fields)
+    };
+    let row = |commit: &str, subject: &str, action: &str, new: Option<&str>| {
+        json!({"commit": commit, "subject": subject, "message": format!("{subject}\n"),
+            "action": action, "new_message": new})
+    };
+    let squash = json!({
+        "base": first,
+        "title": "Squash 2 commits",
+        "rows": [row(&second, "Edit", "pick", Some("Edit\n\nThird")),
+            row(&third, "Third", "squash", None)],
+    });
+    assert_eq!(done(&ask(json!({"squash": [third, second]}))), squash);
+    let all = done(&ask(json!({"from": first})));
+    assert_eq!(
+        (&all["base"], &all["title"]),
+        (&json!(null), &json!("Interactive rebase"))
+    );
+    let onto = |id: &str| json!({"onto": {"commit": id, "name": "topic"}});
+    let onto_first = done(&ask(onto(&first)));
+    assert_eq!(onto_first["title"], "Interactive rebase onto topic");
+    let refused = |reason: &str, value: Option<&str>| {
+        error("invalid_todo", &json!({"reason": reason, "value": value}))
+    };
+    let result = failure(&ask(onto(&third)));
+    assert_eq!(result, refused("nothing_to_replay", Some("topic")));
+    let result = failure(&ask(json!({"squash": [third]})));
+    assert_eq!(result, refused("selection_too_small", None));
+
+    let folder = fixture.journal.with_file_name("rows");
+    fs::create_dir(&folder).unwrap();
+    let run_rows = |actions: [&str; 2], folder: &std::path::Path| {
+        let steps = [&second, &third].into_iter().zip(actions);
+        let steps = steps.map(|(commit, action)| {
+            let message = (action == "reword").then_some(TOKEN);
+            json!({"commit": commit, "action": action, "new_message": message})
+        });
+        let fields = json!({"base": first, "title": "Rows", "folder": folder,
+            "rows": steps.collect::<Vec<_>>()});
+        fixture.request("ops.rebase_todo", &fields)
+    };
+    let request = run_rows(["pick", "pick"], std::path::Path::new("rows"));
+    let expected = error("invalid_message", &json!({"field": "folder"}));
+    assert_eq!(failure(&request), expected);
+    let request = run_rows(["fixup", "pick"], &folder);
+    assert_eq!(
+        failure(&request),
+        refused("nothing_to_fold_into", Some(&second))
+    );
+    fs::write(fixture.repo.join("file"), "local\n").unwrap();
+    let result = done(&run_rows(["edit", "drop"], &folder));
+    assert_eq!(result, json!({"outcome": "autostash_pending"}));
+    now(&["rebase", "--abort"]);
+    fs::remove_dir_all(&folder).unwrap();
+    fs::create_dir(&folder).unwrap();
+    let result = done(&run_rows(["reword", "drop"], &folder));
+    assert_eq!(result, json!({"outcome": "done"}));
+    assert_eq!(now(&["log", "-1", "--format=%s"]), TOKEN);
+    assert_eq!(fs::read(fixture.repo.join("file")).unwrap(), b"local\n");
 }
 
 /// Each says why, and a message that nobody can use is not in it.
@@ -646,6 +805,10 @@ fn an_operation_with_something_else_is_refused() {
     let sequencer = json!({"operation": "cherryPick", "step": "abort"});
     let history = history_operations().into_iter();
     let history = history.chain([("ops.sequencer", sequencer)]);
+    let id = "0".repeat(40);
+    let folder = fixture.journal.with_file_name("rows");
+    let others = other_operations(&id, folder.to_str().unwrap());
+    let history = history.chain(others);
     rows.extend(history.map(|(name, fields)| (name, fields, String::new())));
     for (name, fields, _) in rows {
         let with = |field: &str, value: Value| {
@@ -655,8 +818,8 @@ fn an_operation_with_something_else_is_refused() {
         };
         refused(&with("other", json!(1)));
         for field in fields.as_object().unwrap().keys() {
-            // Only this field takes a number.
-            let is_number = field == "mainline";
+            // Only these take a number.
+            let is_number = ["mainline", "count"].contains(&&**field);
             refused(&with(field, if is_number { json!("1") } else { json!(1) }));
             let mut request = fixture.request(name, &fields);
             let all = request[name].as_object_mut().unwrap();
@@ -664,6 +827,10 @@ fn an_operation_with_something_else_is_refused() {
             refused(&request);
         }
     }
+    let with_row = |row: Value| {
+        let fields = json!({"base": null, "title": "T", "folder": folder, "rows": [row]});
+        ("ops.rebase_todo", fields)
+    };
     for (name, fields) in [
         ("ops.commit", json!({"signing": "yes"})),
         (
@@ -696,6 +863,12 @@ fn an_operation_with_something_else_is_refused() {
             "ops.sequencer",
             json!({"operation": "merge", "step": "quit"}),
         ),
+        ("ops.apply_mail", json!({"count": -1})),
+        ("rebase.todo", json!({"commits": {"root": id}})),
+        ("rebase.todo", json!({"commits": {"onto": {"commit": id}}})),
+        with_row(json!({"commit": id, "action": "exec", "new_message": null})),
+        with_row(json!({"commit": id, "action": "pick"})),
+        with_row(json!({"commit": id, "action": "pick", "new_message": null, "other": 1})),
         ("ops.other", json!({})),
     ] {
         refused(&fixture.request(name, &fields));
@@ -1104,6 +1277,10 @@ fn every_error_has_its_kind() {
             OpsError::NoPaths => "no_paths",
             OpsError::RebaseWouldConflict { .. } => "rebase_would_conflict",
             OpsError::HeadMoved(_) => "head_moved",
+            OpsError::StashNotFound(_) => "stash_not_found",
+            // The kinds of the patch are those of its own table.
+            OpsError::Patch(_) => "no_diff",
+            OpsError::Todo(_) => "invalid_todo",
             OpsError::NoOperation => "no_operation",
             OpsError::Unsupported(_) => "unsupported",
             OpsError::GitDirOnShare(_) => "git_dir_on_share",
@@ -1157,6 +1334,8 @@ fn every_error_has_its_kind() {
             json!({"paths": ["a/b"], "local_changes": true}),
         ),
         (OpsError::HeadMoved("-".into()), json!({"expected": "-"})),
+        (OpsError::StashNotFound("ab".into()), json!({"hash": "ab"})),
+        (OpsError::Patch(PatchFileError::NoDiff), json!({})),
         (OpsError::NoOperation, json!({})),
         (OpsError::Unsupported("-".into()), json!({"value": "-"})),
         (OpsError::GitDirOnShare(path()), json!({"path": "a/b"})),
@@ -1194,6 +1373,43 @@ fn every_error_has_its_kind() {
             UndoError::UnsafePath(_) | UndoError::SymlinkNotAllowed(_)
         );
         let expected = undo_failed(reason_of(&row), has_path.then_some("a/b"));
+        assert_eq!(json!(Error::from(OpsError::from(row))), expected);
+    }
+    let value = || "-".to_owned();
+    for (row, reason, value) in [
+        (
+            TodoError::InvalidObjectId(value()),
+            "invalid_object_id",
+            Some("-"),
+        ),
+        (TodoError::NotACommit(value()), "not_a_commit", Some("-")),
+        (
+            TodoError::NotAncestorOfHead(value()),
+            "not_ancestor_of_head",
+            Some("-"),
+        ),
+        (TodoError::MergeCommit(value()), "merge_commit", Some("-")),
+        (
+            TodoError::NonContiguousSelection,
+            "non_contiguous_selection",
+            None,
+        ),
+        (TodoError::SelectionTooSmall, "selection_too_small", None),
+        (
+            TodoError::NothingToFoldInto(value()),
+            "nothing_to_fold_into",
+            Some("-"),
+        ),
+        (TodoError::EmptyMessage(value()), "empty_message", Some("-")),
+        (TodoError::CommitsChanged, "commits_changed", None),
+        (TodoError::UnsafePath(value()), "unsafe_path", Some("-")),
+        (
+            TodoError::NothingToReplay(value()),
+            "nothing_to_replay",
+            Some("-"),
+        ),
+    ] {
+        let expected = error("invalid_todo", &json!({"reason": reason, "value": value}));
         assert_eq!(json!(Error::from(OpsError::from(row))), expected);
     }
 }

@@ -205,8 +205,15 @@ pub(super) fn is_one_line(text: &str) -> bool {
 
 /// The stashes, the newest first: the place of each is the number that git knows it by.
 pub fn stashes(gits: &mut Gits) -> Result<Vec<StashRef>, OpsError> {
-    // Without it a repository can name a program that checks signatures.
-    let list = ["stash", "list", "--no-show-signature", "--format=%H %gs"];
+    // Without it a repository can name a program that checks signatures. And an undo of a drop stores the message again,
+    // so it may not come in another encoding.
+    let list = [
+        "stash",
+        "list",
+        "--no-show-signature",
+        "--encoding=UTF-8",
+        "--format=%H %gs",
+    ];
     let output = run(gits, &list)?;
     let stashes = lines(&output)?.into_iter().map(|line| {
         let line = String::from_utf8_lossy(line);
@@ -226,7 +233,11 @@ fn hashes_of(stashes: &[StashRef]) -> Vec<String> {
 /// The paths that the stash `hash` changes in the worktree, its untracked files, and `with_index` those it changes in
 /// the index. A stash of some files holds the whole index, so files that it left alone can be among them. Never with
 /// `stash show`, which follows the config.
-fn touched(gits: &mut Gits, hash: &str, with_index: bool) -> Result<Vec<String>, OpsError> {
+pub(in crate::ops) fn touched(
+    gits: &mut Gits,
+    hash: &str,
+    with_index: bool,
+) -> Result<Vec<String>, OpsError> {
     if !is_full_id(hash) {
         return Err(MALFORMED);
     }
