@@ -217,6 +217,14 @@ impl Error {
         self
     }
 
+    /// With the fields of a JSON object.
+    fn with_all(mut self, fields: Value) -> Self {
+        if let Value::Object(fields) = fields {
+            self.fields.extend(fields);
+        }
+        self
+    }
+
     pub fn cancelled() -> Self {
         Self::new("cancelled")
     }
@@ -680,6 +688,18 @@ enum StartRequest<'a> {
     FetchBackground(ops::InRepo<ops::OnRemote<ops::FetchAll>>),
     #[serde(rename = "fetch.remotes")]
     FetchRemotes(ops::InRepo<ops::Whole>),
+    #[serde(rename = "fetch.refspec")]
+    FetchRefspec(ops::InRepo<ops::OnRemote<ops::FetchRefspec>>),
+    #[serde(rename = "fetch.prune_branch")]
+    FetchPruneBranch(ops::InRepo<ops::OnRemote<ops::PruneBranch>>),
+    #[serde(rename = "fetch.pull_request")]
+    FetchPullRequest(ops::InRepo<ops::OnRemote<ops::FetchPullRequest>>),
+    #[serde(rename = "pull.run")]
+    PullRun(ops::InRepo<ops::OnRemote<ops::Pull>>),
+    #[serde(rename = "pull.branch")]
+    PullBranch(ops::InRepo<ops::OnRemote<ops::PullBranch>>),
+    #[serde(rename = "clone.run")]
+    CloneRun(ops::Clone),
     #[serde(rename = "remote_tags.read")]
     RemoteTagsRead(ops::InRepo<ops::OnRemote<ops::WholeRemote>>),
     #[serde(rename = "remote_tags.background")]
@@ -808,6 +828,12 @@ pub fn run_op(op: &Op, request: Message) -> Result<Message, Error> {
         StartRequest::FetchTag(fetch) => fetch.fetch_tag(op, &request),
         StartRequest::FetchBackground(fetch) => fetch.background_fetch(op, &request),
         StartRequest::FetchRemotes(read) => read.fetch_remotes(op, &request),
+        StartRequest::FetchRefspec(fetch) => fetch.run(op, &request),
+        StartRequest::FetchPruneBranch(prune) => prune.run(op, &request),
+        StartRequest::FetchPullRequest(fetch) => fetch.run(op, &request),
+        StartRequest::PullRun(pull) => pull.run(op, &request),
+        StartRequest::PullBranch(pull) => pull.run(op, &request),
+        StartRequest::CloneRun(clone) => clone.run(op, &request),
         StartRequest::RemoteTagsRead(read) => read.read_tags(op, &request),
         StartRequest::RemoteTagsBackground(read) => read.background_tags(op, &request),
         StartRequest::PushBranch(push) => push.run(op, &request),

@@ -6,9 +6,8 @@ use serde::Deserialize;
 use super::autostash::applies;
 use super::frame::{Autostash, journaled, journaled_git};
 use super::guards::{
-    require_abort_inside, require_picks_inside, require_rebase_inside,
+    require_abort_inside, require_merge_inside, require_picks_inside, require_rebase_inside,
     require_rebased_patches_inside, require_reset_inside, require_rest_inside,
-    require_target_inside,
 };
 use super::journal::record::{Plan, Scope, clear_pending};
 use super::journal::{Kind, Mode};
@@ -66,7 +65,7 @@ pub fn merge(
     .concat();
     let guard = |repo: &mut Repo| {
         require_head(repo, expected_head)?;
-        require_target_inside(repo, revision)
+        require_merge_inside(repo, &[revision], false)
     };
     journaled_git(repo, &plan, None, guard, &args, None)
 }
@@ -84,7 +83,7 @@ pub fn fast_forward(repo: &mut Repo, branch: &str, source: &str) -> Result<(), O
     let name = format!("refs/heads/{branch}");
     let refs;
     let args = if head_name(&mut repo.gits)? == name {
-        require_target_inside(repo, source)?;
+        require_merge_inside(repo, &[source], false)?;
         [
             repo.rules.own_autostash_config(),
             repo.rules.merge_config(),
@@ -130,7 +129,7 @@ pub fn is_ancestor(gits: &mut Gits, ancestor: &str, descendant: &str) -> Result<
     Ok(command(gits, &args, &[0, 1]).run(gits.cancel)?.exit_code == 0)
 }
 
-fn head_name(gits: &mut Gits) -> Result<String, OpsError> {
+pub(super) fn head_name(gits: &mut Gits) -> Result<String, OpsError> {
     let head = run_allowing(gits, &["symbolic-ref", "-q", "HEAD"], &[0, 1])?;
     Ok(only_text(&head)?.unwrap_or_else(|| "HEAD".into()))
 }
@@ -146,7 +145,7 @@ pub fn rebase(repo: &mut Repo, onto: &str, stashes_changes: bool) -> Result<(), 
     let autostash = stashes_changes.then_some(Autostash::Tracked);
     let guard = |repo: &mut Repo| {
         require_rebased_patches_inside(repo, onto)?;
-        require_rebase_inside(repo, onto, stashes_changes)
+        require_rebase_inside(repo, onto, None, stashes_changes)
     };
     journaled(repo, &plan, autostash, guard, |repo, stash| {
         if let Some(stash) = stash {

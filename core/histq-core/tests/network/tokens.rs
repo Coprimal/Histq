@@ -10,6 +10,10 @@ use histq_core::base::hosts::HostingKind;
 use histq_core::git_env::Credential;
 use histq_core::git_env::listings::ListingError;
 use histq_core::ops::network::Withheld;
+use histq_core::ops::pull::{
+    PullMode, PullRequest, Pulled, fetch_refspec, prune_branch, pull_branch, pull_request_diff,
+    run_pull,
+};
 use histq_core::process::{CancelToken, GitCommand};
 
 use super::*;
@@ -125,6 +129,8 @@ impl Hosts {
         use_base(&mut network);
         let hosts = Self { fixture, network };
         hosts.add("origin", SECOND_HOST);
+        hosts.git(&["branch", "-q", "--set-upstream-to=origin/main"]);
+        hosts.git(&["branch", "-q", "--no-track", "topic"]);
         hosts
     }
 
@@ -322,6 +328,48 @@ const OPERATIONS: [Operation; 11] = [
     }),
 ];
 
+/// The same for those that are for one branch. The remote has nothing new, but each merge or rebase runs.
+const PULLS: [Operation; 7] = [
+    ("pull.run", [12, 2], |repo, network| {
+        run_pull(repo, network, PullMode::FastForward, false, true).map(is_done)
+    }),
+    ("pull.run in two", [12, 7], |repo, network| {
+        run_pull(repo, network, PullMode::FastForward, false, false).map(is_done)
+    }),
+    ("pull.run with a rebase", [14, 9], |repo, network| {
+        run_pull(repo, network, PullMode::Rebase, false, false).map(is_done)
+    }),
+    ("fetch.refspec", [6, 1], |repo, network| {
+        fetch_refspec(repo, network, "origin", "heads/main:pr/1")
+    }),
+    ("pull.branch", [10, 5], |repo, network| {
+        let mode = PullMode::FastForward;
+        pull_branch(repo, network, "topic", "origin", "main", mode, None)
+    }),
+    ("fetch.prune_branch", [8, 3], |repo, network| {
+        prune_branch(repo, network, "origin", "gone").map(|pruned| assert!(!pruned))
+    }),
+    ("fetch.pull_request", [11, 6], |repo, network| {
+        let main = Path::new(repo.folder).join(".git/refs/heads/main");
+        let main = fs::read_to_string(main).unwrap();
+        let request = PullRequest {
+            source_branch: "main",
+            target_branch: "main",
+            source_commit: main.trim(),
+            target_commit: main.trim(),
+        };
+        pull_request_diff(repo, network, "origin", &request).map(|diff| assert!(diff.is_empty()))
+    }),
+];
+
+fn is_done(pulled: Pulled) {
+    assert_eq!(pulled, Pulled::Done);
+}
+
+fn all() -> impl Iterator<Item = Operation> {
+    OPERATIONS.into_iter().chain(PULLS)
+}
+
 /// Only a git that goes to the remote has the token of its host, and nothing of the other account. What the user's
 /// environment and config say about traces never comes to it.
 #[test]
@@ -348,7 +396,7 @@ fn each_operation_gives_a_token_only_to_the_git_that_needs_it() {
     }
     hosts.write("user-config", &config);
 
-    for (name, [gits, _], operation) in OPERATIONS {
+    for (name, [gits, _], operation) in all() {
         assert_eq!(hosts.run(operation), Ok(()), "{name}");
         hosts.assert_only_token(SECOND_TOKEN, name);
         let contacts = hosts.contacts();
@@ -372,7 +420,7 @@ fn without_an_account_nobody_asks_the_gate() {
     base.insert("GIT_CONFIG_KEY_1".into(), "credential.helper".into());
     base.insert("GIT_CONFIG_VALUE_1".into(), own_helper.into());
     use_base(&mut hosts.network);
-    for (name, [_, gits], operation) in OPERATIONS {
+    for (name, [_, gits], operation) in all() {
         assert_eq!(hosts.run(operation), Ok(()), "{name}");
         hosts.assert_no_token(name);
         assert_eq!(hosts.gits().len(), gits, "{name}");
@@ -387,7 +435,7 @@ fn no_failure_says_a_token() {
     let mut hosts = Hosts::new("tokens-refused");
     hosts.write("refuses", "");
     let run_all = |hosts: &Hosts, token: &str| {
-        for (name, _, operation) in OPERATIONS {
+        for (name, _, operation) in all() {
             let result = hosts.run(|repo, network| match name {
                 // It only leaves the remote out.
                 "remote_tags.background" => {
@@ -465,7 +513,7 @@ fn a_cancel_stops_at_every_git() {
     let mut hosts = Hosts::new("tokens-cancel");
     // No operation goes on to this one.
     hosts.add("second", SECOND_HOST);
-    for (name, [gits, _], operation) in OPERATIONS {
+    for (name, [gits, _], operation) in all() {
         for last in 0..gits {
             let cancel = CancelToken::new();
             hosts.fixture.cancel = cancel.clone();
@@ -843,7 +891,8 @@ fn no_other_hook_runs_beside_a_token() {
     fs::create_dir_all(hook.parent().unwrap()).unwrap();
     let seen = hosts.fixture.folder.join("seen");
     script::write(&hook, &format!("env >> '{}'", seen.display()));
-    for (name, _, operation) in OPERATIONS {
+    // A pull runs its merge without a token, and that may run this hook.
+    for (name, _, operation) in OPERATIONS.iter().chain([&PULLS[3]]) {
         if name.starts_with("fetch") {
             // The fetch brings it again.
             let delete = ["update-ref", "-d", "refs/tags/v1"];
@@ -857,12 +906,59 @@ fn no_other_hook_runs_beside_a_token() {
     assert!(seen.exists(), "without a token it runs");
 }
 
+/// The merge or the rebase of a pull runs the hooks and the filters of the repository, so it is another git.
+#[test]
+fn what_runs_after_the_fetch_of_a_pull_sees_no_token() {
+    for (mode, hook) in [
+        (PullMode::FastForward, "post-merge"),
+        (PullMode::Rebase, "pre-rebase"),
+    ] {
+        for is_plain in [true, false] {
+            let hosts = Hosts::new("tokens-pull");
+            let what = format!("{mode:?} {is_plain}");
+            let fixture = &hosts.fixture;
+            // What comes in passes a filter.
+            let first = fixture.run(&["rev-parse", "HEAD"]);
+            fixture.commit(".gitattributes", "* filter=own\n", "Filter");
+            let theirs = fixture.commit("new", "1\n", "Their");
+            let origin = fixture.folder.join("origin.git");
+            hosts.git(&["push", "-q", origin.to_str().unwrap(), "main"]);
+            hosts.git(&["reset", "-q", "--hard", &first]);
+            fixture.commit("own", "1\n", "Own");
+            let seen = fixture.folder.join("seen");
+            let write_seen =
+                |name: &str| format!("{{ echo RAN {name}; env; }} >> '{}'", seen.display());
+            let hooks = fixture.repo.join(".git/hooks");
+            fs::create_dir_all(&hooks).unwrap();
+            // The second one sees each ref move, but not those of the fetch.
+            for hook in [hook, "reference-transaction"] {
+                script::write(&hooks.join(hook), &write_seen(hook));
+            }
+            let filter = fixture.folder.join("filter");
+            script::write(&filter, &format!("{}\ncat", write_seen("filter")));
+            hosts.git(&["config", "filter.own.smudge", filter.to_str().unwrap()]);
+
+            let pulled = hosts.run(|repo, network| run_pull(repo, network, mode, false, is_plain));
+            assert_eq!(pulled, Ok(Pulled::Done), "{what}");
+            hosts.assert_only_token(SECOND_TOKEN, &what);
+            assert_eq!(hosts.contacts().len(), 1, "{what}");
+            let text = hosts.read("seen");
+            for name in [hook, "reference-transaction", "filter"] {
+                assert!(text.contains(&format!("RAN {name}\n")), "{what}: {name}");
+            }
+            assert!(!text.contains("HISTQ_GIT_"), "{what}: {text}");
+            let base = ["merge-base", "--is-ancestor", &theirs, "main"];
+            hosts.git(&base);
+        }
+    }
+}
+
 /// Git would open a window or ask in a terminal that nobody sees.
 #[test]
 fn without_a_program_that_refuses_to_ask_no_git_gets_a_token() {
     let mut hosts = Hosts::new("tokens-ask-pass");
     hosts.network.platform.ask_pass = None;
-    for (name, _, operation) in OPERATIONS {
+    for (name, _, operation) in all() {
         assert_eq!(
             hosts.run(operation),
             Err(OpsError::AskPassMissing),

@@ -295,7 +295,7 @@ impl Git {
         // The length of a longer line would not fit its header.
         let max_line_bytes = self.max_line_bytes.unwrap_or(u32::MAX) as usize;
         let lines = LineSplitter::new(delimiter, max_line_bytes);
-        let output = self.run_with(op, request, |new_git| stream(op, new_git(), lines))?;
+        let output = self.run_with(op, request, |new_git| Ok(stream(op, new_git(), lines)?))?;
         let done = GitDone {
             exit_code: output.exit_code,
             stdout: None,
@@ -410,7 +410,11 @@ impl Drop for EndBatches<'_> {
 }
 
 /// Runs `command` and sends its lines as items. All of them are sent when it returns; after a cancel no more are.
-fn stream(op: &Op, command: GitCommand, mut lines: LineSplitter) -> Result<GitOutput, Error> {
+pub(crate) fn stream(
+    op: &Op,
+    command: GitCommand,
+    mut lines: LineSplitter,
+) -> Result<GitOutput, GitError> {
     let batches = Batches::default();
     let send = || {
         while let Some(batch) = batches.next() {
@@ -440,7 +444,7 @@ fn stream(op: &Op, command: GitCommand, mut lines: LineSplitter) -> Result<GitOu
         // Also when git failed: its last line may have no end.
         lines.finish(|line| push(&mut batch, line));
         batches.add(&mut batch);
-        Ok(result?)
+        result
     })
 }
 

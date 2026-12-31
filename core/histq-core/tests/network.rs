@@ -2,6 +2,8 @@
 //! stands in for git's own https transport serves the folder that the URL names, so no name of a host is ever looked
 //! up. The tokens are planted words.
 
+#[path = "network/pull.rs"]
+mod pull;
 mod repository;
 #[cfg(unix)]
 mod script;
@@ -17,7 +19,7 @@ use histq_core::base::paths::PathRules;
 use histq_core::git_env::hooks::fill_hooks_folder;
 use histq_core::git_env::{Access, Platform, Variables, build};
 use histq_core::ops::network::{self, BranchPush, Network, RefKind, RemoteFailure};
-use histq_core::ops::{NameKind, OpsError, Repo};
+use histq_core::ops::{NameKind, OpsError, Repo, Rules};
 use histq_core::process::{FailureClass, GitError};
 
 use repository::Fixture;

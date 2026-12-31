@@ -1,11 +1,12 @@
 //! Guards between what git lists and what an operation then reads or writes there.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, DirBuilder};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use super::frame::AUTOSTASHES;
+use super::history::head_name;
 use super::journal::random_id;
 use super::journal::stash::touched;
 use super::refs::Changes;
@@ -422,7 +423,7 @@ fn as_checkout_reads(gits: &mut Gits, revision: &str) -> Result<String, OpsError
     })
 }
 
-fn is_commit(gits: &mut Gits, revision: &str) -> Result<bool, OpsError> {
+pub(super) fn is_commit(gits: &mut Gits, revision: &str) -> Result<bool, OpsError> {
     let commit = format!("{revision}^{{commit}}");
     let args = ["rev-parse", "-q", "--verify", "--end-of-options", &commit];
     Ok(!run_allowing(gits, &args, &[0, 1])?.is_empty())
@@ -430,11 +431,29 @@ fn is_commit(gits: &mut Gits, revision: &str) -> Result<bool, OpsError> {
 
 // MARK: - Before a merge, a rebase and the like
 
-/// Before a merge of `target`. Both sides of a rename are in the listing, and `Rules::merge_config` keeps git from a
-/// place that is not.
+/// Before a merge to `target`, which moves files only where the two differ.
 pub(super) fn require_target_inside(repo: &mut Repo, target: &str) -> Result<(), OpsError> {
     at_top(repo, |gits, top, rules| {
         require_diff_inside(gits, top, "HEAD", target, rules).map(drop)
+    })
+}
+
+/// Before a merge of `targets`, and before git stashes the changes for it with `stashes_changes`. Both sides of a rename
+/// are in the listing, and `Rules::merge_config` keeps git from a place that is not.
+pub(super) fn require_merge_inside(
+    repo: &mut Repo,
+    targets: &[&str],
+    stashes_changes: bool,
+) -> Result<(), OpsError> {
+    at_top(repo, |gits, top, rules| {
+        require_plain_merge(gits, targets.len() > 1)?;
+        for target in targets {
+            require_diff_inside(gits, top, "HEAD", target, rules)?;
+        }
+        if stashes_changes {
+            require_changes_inside(gits, top, rules)?;
+        }
+        Ok(())
     })
 }
 
@@ -464,10 +483,16 @@ pub(super) fn require_picks_inside(
     })
 }
 
-/// Before a rebase onto `onto`, and before the changes are stashed for it with `stashes_changes`.
+/// All files that git has. A patch that does not fit is merged with HEAD, and git may take any file there for one that
+/// was renamed.
+const STAGED: [&str; 4] = ["--literal-pathspecs", "ls-files", "-z", "--full-name"];
+
+/// Before a rebase onto `onto` of the commits after `from`, or else of those that `onto` does not have, and before the
+/// changes are stashed for it with `stashes_changes`.
 pub(super) fn require_rebase_inside(
     repo: &mut Repo,
     onto: &str,
+    from: Option<&str>,
     stashes_changes: bool,
 ) -> Result<(), OpsError> {
     at_top(repo, |gits, top, rules| {
@@ -477,8 +502,10 @@ pub(super) fn require_rebase_inside(
         let target = only_id(&run(gits, &target)?)?.ok_or(MALFORMED)?;
         let base = run_allowing(gits, &["merge-base", "HEAD", &target], &[0, 1])?;
         let base = only_id(&base)?;
-        let commits = commits_between(gits, base.as_deref(), "HEAD")?;
-        require_commits_inside(gits, top, commits, rules)?;
+        for from in [base.as_deref()].into_iter().chain(from.map(Some)) {
+            let commits = commits_between(gits, from, "HEAD")?;
+            require_commits_inside(gits, top, commits, rules)?;
+        }
         require_diff_inside(gits, top, "HEAD", &target, rules)?;
         if stashes_changes {
             require_writes_inside(gits, top, &CHANGED, rules)?;
@@ -487,18 +514,25 @@ pub(super) fn require_rebase_inside(
     })
 }
 
-/// Before a rebase onto `onto` where git looks for links itself: it does not when the config makes it work with patches.
-/// To choose the other backend for the user is no way out: that one does not follow `apply.whitespace`, and keeps empty
+/// Whether the config makes a rebase work with patches. Then git does not look for links itself where it writes. To
+/// choose the other backend for the user is no way out: that one does not follow `apply.whitespace`, and keeps empty
 /// commits.
-pub(super) fn require_rebased_patches_inside(repo: &mut Repo, onto: &str) -> Result<(), OpsError> {
-    if repo.rules.links == Links::Refuse {
-        return Ok(());
-    }
+pub(super) fn rebases_with_patches(gits: &mut Gits) -> Result<bool, OpsError> {
     let args = ["config", "-z", "--get", "rebase.backend"];
-    if run_allowing(&mut repo.gits, &args, &[0, 1])? != b"apply\0" {
+    Ok(run_allowing(gits, &args, &[0, 1])? == b"apply\0")
+}
+
+/// Before a rebase of the commits after `from`, when it works with patches: for what else it could write then.
+pub(super) fn require_rebased_patches_inside(repo: &mut Repo, from: &str) -> Result<(), OpsError> {
+    if !rebases_with_patches(&mut repo.gits)? {
         return Ok(());
     }
-    let commits = commits_between(&mut repo.gits, Some(onto), "HEAD")?;
+    if repo.rules.links == Links::Refuse {
+        return at_top(repo, |gits, top, rules| {
+            require_writes_inside(gits, top, &STAGED, rules)
+        });
+    }
+    let commits = commits_between(&mut repo.gits, Some(from), "HEAD")?;
     require_no_foreign_links(repo, commits)
 }
 
@@ -536,7 +570,7 @@ fn require_no_foreign_links(repo: &mut Repo, commits: Vec<u8>) -> Result<(), Ops
 /// Before the commits up to HEAD are replayed onto `onto`, or all of them on nothing, while git stashes the changes.
 pub(super) fn require_todo_inside(repo: &mut Repo, onto: Option<&str>) -> Result<(), OpsError> {
     if let Some(onto) = onto {
-        return require_rebase_inside(repo, onto, true);
+        return require_rebase_inside(repo, onto, None, true);
     }
     at_top(repo, |gits, top, rules| {
         require_plain_default(gits)?;
@@ -722,10 +756,8 @@ fn require_replay_inside(repo: &mut Repo, folder: &Path) -> Result<(), OpsError>
             require_writes_inside(gits, top, &[&FILES[..], &["HEAD"]].concat(), rules)?;
         }
         if is_apply {
-            // A patch that does not fit is merged with HEAD, and git may take any file there for one that was renamed.
             // What is staged is in HEAD by then.
-            let staged = ["--literal-pathspecs", "ls-files", "-z", "--full-name"];
-            require_writes_inside(gits, top, &staged, rules)?;
+            require_writes_inside(gits, top, &STAGED, rules)?;
         }
         Ok(())
     })
@@ -955,6 +987,93 @@ fn require_plain_default(gits: &mut Gits) -> Result<(), OpsError> {
     // The names of more than one can be in it.
     let name = String::from_utf8_lossy(names);
     require_plain_strategy(name.split(' ').next(), "")
+}
+
+/// The options of `git merge` that change neither which files it writes nor whether it stashes any. They have a
+/// `--no-` form too.
+const HARMLESS: [&str; 19] = [
+    "ff",
+    "ff-only",
+    "log",
+    "stat",
+    "summary",
+    "compact-summary",
+    "squash",
+    "commit",
+    "edit",
+    "verify",
+    "verify-signatures",
+    "rerere-autoupdate",
+    "allow-unrelated-histories",
+    "overwrite-ignore",
+    "progress",
+    "signoff",
+    "gpg-sign",
+    "quiet",
+    "verbose",
+];
+
+/// For the options that `branch.<name>.mergeOptions` gives each merge into the branch: those in the arguments do not
+/// replace a strategy there, they add to it. The strategies of `pull.octopus` count only for more than one target.
+fn require_plain_merge(gits: &mut Gits, is_octopus: bool) -> Result<(), OpsError> {
+    let names = "^(branch\\..*\\.mergeoptions|pull\\.octopus)$";
+    let args = ["config", "-z", "--get-regexp", names];
+    let found = settings(&run_allowing(gits, &args, &[0, 1])?)?;
+    // The last value of a name counts.
+    let found: HashMap<_, _> = found.into_iter().collect();
+    let octopus = found.get("pull.octopus").filter(|_| is_octopus).into_iter();
+    for name in octopus.flat_map(|names| names.split(' ')) {
+        // Without the config it is this one.
+        require_plain_strategy(Some(name).filter(|&name| name != "octopus"), "")?;
+    }
+    let mut elsewhere = (found.iter())
+        .filter(|(name, value)| *name != "pull.octopus" && !stays_plain(value))
+        .peekable();
+    if elsewhere.peek().is_none() {
+        return Ok(());
+    }
+    // On no branch git takes the options of one with the name `HEAD`.
+    let head = head_name(gits)?;
+    let own = head.strip_prefix("refs/heads/").unwrap_or(&head);
+    let own = format!("branch.{own}.mergeoptions");
+    if elsewhere.any(|(name, _)| *name == own) {
+        let what = "branch.<name>.mergeOptions with an option that Histq does not know as harmless";
+        return Err(OpsError::Unsupported(what.into()));
+    }
+    Ok(())
+}
+
+/// Whether a merge with these `options` still writes only what a listing has. Each word is looked at alone: in quotes,
+/// cut short, or together with others it could be another one for git than for Histq.
+fn stays_plain(options: &str) -> bool {
+    if options.contains(['"', '\'', '\\']) {
+        return false;
+    }
+    // As git splits them.
+    let mut words = options
+        .split([' ', '\t', '\n', '\r'])
+        .filter(|word| !word.is_empty());
+    while let Some(word) = words.next() {
+        let strategy = match word {
+            "-s" | "--strategy" => words.next(),
+            _ => (word.strip_prefix("--strategy=")).or_else(|| word.strip_prefix("-s")),
+        };
+        let is_plain = if strategy.is_some() {
+            require_plain_strategy(strategy, "").is_ok()
+        } else if let Some(option) = word.strip_prefix("--") {
+            let (name, _) = option.split_once('=').unwrap_or((option, ""));
+            let positive = name.strip_prefix("no-").unwrap_or(name);
+            HARMLESS.contains(&positive)
+                || option == "no-autostash"
+                || option.starts_with("cleanup=")
+        } else {
+            matches!(word, "-n" | "-e" | "-q" | "-v") || word.starts_with("-S")
+        };
+        if !is_plain {
+            return false;
+        }
+    }
+    true
 }
 
 /// Those that a `git rebase --apply` still has to do. Git takes only the id of a commit from each mail.

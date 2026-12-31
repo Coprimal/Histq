@@ -5,6 +5,7 @@
 //! limit.
 
 mod autostash;
+pub mod clone;
 pub mod files;
 pub mod frame;
 pub mod guards;
@@ -13,6 +14,7 @@ pub mod index;
 pub mod journal;
 pub mod network;
 pub mod patch;
+pub mod pull;
 pub mod rebase_todo;
 pub mod refs;
 pub mod remotes;
@@ -34,12 +36,14 @@ use crate::diff::patch_file::PatchFileError;
 use crate::git_env::AskPassMissing;
 use crate::git_env::guard::add_config;
 use crate::git_env::listings::{Gits, ListingError};
+use crate::ops::clone::Left;
 use crate::ops::journal::file::Limits;
 use crate::ops::journal::step::UndoError;
 use crate::ops::network::{RemoteFailure, Tags, Withheld};
+use crate::ops::pull::source_and_branch;
 use crate::ops::rebase_todo::TodoError;
 use crate::ops::worktrees::is_worktree_path;
-use crate::process::{GitCommand, GitError};
+use crate::process::{FailureClass, GitCommand, GitError};
 use crate::read::log::is_ref_name;
 use crate::read::submodules::Links;
 
@@ -171,6 +175,29 @@ pub enum OpsError {
     Unsupported(String),
     /// Git's folder at this path is on a server, but the worktree is not, so nobody looks at what is in there.
     GitDirOnShare(String),
+    /// A pull into a branch that is not checked out, which stopped before it changed the branch.
+    PullWouldConflict {
+        branch: String,
+        /// From the top of the worktree. Git names none for a rebase.
+        paths: Vec<String>,
+    },
+    /// The same for what git only does in a worktree, and why.
+    PullNeedsCheckout {
+        branch: String,
+        reason: String,
+    },
+    /// The remote does not have the commits of the pull request any more.
+    PullRequestChanged,
+    NoCommonHistory,
+    /// Nothing was cloned: something is at this path already.
+    FolderExists(String),
+    /// A clone failed, and what it made at `path` is still there.
+    CloneLeft {
+        path: String,
+        left: Left,
+        /// Why it failed.
+        error: Box<OpsError>,
+    },
     /// Git lists no worktree at this path.
     NotAWorktree(String),
     /// The main one cannot be removed.
@@ -271,6 +298,17 @@ fn store_as_utf8(git: &mut GitCommand) {
     add_config(&mut git.env, &[encoding]);
 }
 
+/// As the failure of a git that says `text`.
+fn failure(class: FailureClass, text: impl Into<String>) -> OpsError {
+    let error = GitError::Failed {
+        class,
+        exit_code: 1,
+        signal: None,
+        stderr_tail: text.into(),
+    };
+    error.into()
+}
+
 /// What git writes to stdout for `args`.
 fn run(gits: &mut Gits, args: &[&str]) -> Result<Vec<u8>, GitError> {
     run_allowing(gits, args, &[0])
@@ -330,6 +368,9 @@ pub enum NameKind {
     ObjectId,
     #[serde(skip_deserializing)]
     RemoteUrl,
+    /// Of a fetch, as `<ref>:<branch>`.
+    #[serde(skip_deserializing)]
+    Refspec,
     /// Which parent of a merge a cherry-pick or a revert is about, from 1 on.
     #[serde(skip_deserializing)]
     Mainline,
@@ -353,6 +394,7 @@ pub fn is_valid_name(kind: NameKind, name: &str) -> bool {
         }
         NameKind::ObjectId => is_object_id(name),
         NameKind::RemoteUrl => !name.is_empty() && !name.contains(is_control_or_format),
+        NameKind::Refspec => source_and_branch(name).is_some(),
         NameKind::Mainline => {
             name.bytes().all(|byte| byte.is_ascii_digit())
                 && name.parse::<i32>().is_ok_and(|number| number > 0)

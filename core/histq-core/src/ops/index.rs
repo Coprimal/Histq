@@ -24,7 +24,7 @@ pub enum Signing {
 }
 
 impl Signing {
-    fn flags(self) -> &'static [&'static str] {
+    pub(super) fn flags(self) -> &'static [&'static str] {
         match self {
             Self::Default => &[],
             Self::Sign => &["--gpg-sign"],

@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use histq_core::diff::patch_file::PatchFileError;
 use histq_core::git_env::listings::ListingError;
+use histq_core::ops::clone::Left;
 use histq_core::ops::journal::step::UndoError;
 use histq_core::ops::network::{RemoteFailure, Withheld};
 use histq_core::ops::rebase_todo::TodoError;
@@ -1134,6 +1135,10 @@ fn remote_operations(id: &str) -> Vec<(&'static str, Value, Value)> {
             "set_upstream": lease.is_some(), "lease": lease})
     };
     let rename = json!({"remote": "origin", "name": "old", "new_name": "new"});
+    let pull_branch = json!({"branch": "pr/1", "remote": "origin", "remote_branch": "main",
+        "mode": "rebase", "git_version": [2, 54, 0]});
+    let pull_request = json!({"remote": "origin", "source_branch": "main", "target_branch": "main",
+        "source_commit": id, "target_commit": id});
     vec![
         ("fetch.remotes", json!({}), json!({"remotes": ["origin"]})),
         ("remote_tags.read", json!({"remote": "origin"}), tags),
@@ -1150,6 +1155,24 @@ fn remote_operations(id: &str) -> Vec<(&'static str, Value, Value)> {
         ("push.branch", push(Some("old"), None), json!({})),
         ("push.rename_branch", rename, json!({})),
         ("push.delete", delete("branch", "new"), json!({})),
+        (
+            "fetch.refspec",
+            json!({"remote": "origin", "refspec": "heads/main:pr/1"}),
+            json!({}),
+        ),
+        (
+            "fetch.prune_branch",
+            json!({"remote": "origin", "branch": "main"}),
+            json!({"pruned": false}),
+        ),
+        (
+            "pull.run",
+            json!({"mode": "fast_forward_only", "autostash": false, "plain_pull": true}),
+            json!({"outcome": "done"}),
+        ),
+        ("pull.branch", pull_branch, json!({})),
+        // The bytes are the diff of a commit with itself.
+        ("fetch.pull_request", pull_request, Value::Null),
         ("push.mirror", json!({"remote": "origin"}), json!({})),
     ]
 }
@@ -1200,6 +1223,12 @@ fn each_operation_on_a_remote_has_its_reply() {
             assert!(names.contains("refs/heads/new") && !names.contains("refs/heads/old"));
         }
     }
+    let head = git(&fixture.repo, &["rev-parse", "HEAD"]);
+    let fields = json!({"remote": "origin", "source_branch": "main", "target_branch": "main",
+        "source_commit": head, "target_commit": id});
+    let (kind, json, bytes) = run(&fixture.remote_request("fetch.pull_request", &fields));
+    assert_eq!((kind, json), (1, Value::Null));
+    assert!(bytes.starts_with(b"diff --git a/file b/file\n"));
     let upstream = ["rev-parse", "--symbolic-full-name", "main@{u}"];
     assert_eq!(git(&fixture.repo, &upstream), "refs/remotes/origin/main");
     // A push goes elsewhere, so they say nothing.
@@ -1297,7 +1326,10 @@ fn an_operation_on_a_remote_with_something_else_is_refused() {
             request[name][field] = json!(1);
             refused(&request);
             request[name].as_object_mut().unwrap().remove(field);
-            refused(&request);
+            // Then git is asked.
+            if field != "git_version" {
+                refused(&request);
+            }
         }
     }
 
@@ -1344,6 +1376,111 @@ fn an_operation_on_a_remote_with_something_else_is_refused() {
     request["push.tag"]["network"]["credentials"] = json!([]);
     git(&fixture.repo, &["tag", "v1", &id]);
     assert_eq!(done(&request), json!({}));
+}
+
+// MARK: - Clone
+
+impl Fixture {
+    /// A clone of this repository.
+    fn clone_request(&self, git: &Value, folder: &str, refuse: bool) -> Value {
+        let mut git = git.clone();
+        git["cwd"] = json!(self.repo.parent());
+        json!({"clone.run": {"git": git, "url": self.repo, "folder": folder, "refuse_existing": refuse}})
+    }
+}
+
+#[test]
+fn a_clone_shows_its_progress_and_then_ends() {
+    let fixture = Fixture::new("clone");
+    let folder = fixture.repo.with_file_name("new");
+    let folder = folder.to_str().unwrap();
+    let git = &fixture.request("x", &json!({}))["x"]["git"];
+    let request = fixture.clone_request(git, folder, true);
+    let probe = Probe::default().leak();
+    start_op(&request.to_string(), &[], probe);
+    let (kind, json, bytes) = end(probe);
+    assert_eq!((kind, json, bytes.len()), (1, json!({}), 0));
+    {
+        let events = probe.events.lock().unwrap();
+        let (_, items) = events.split_last().unwrap();
+        assert!(!items.is_empty() && items.iter().all(|item| item.kind == 0));
+        let said: Vec<u8> = items.iter().flat_map(|item| item.bytes.clone()).collect();
+        assert!(String::from_utf8_lossy(&said).contains("Cloning into"));
+        for item in &events[..events.len() - 1] {
+            let json: Value = serde_json::from_str(&item.json).unwrap();
+            assert!(json["lines"].as_u64().is_some_and(|lines| lines > 0));
+        }
+    }
+    assert_eq!(fs::read(format!("{folder}/file")).unwrap(), b"2\n");
+    let exists = error("folder_exists", &json!({"path": folder}));
+    assert_eq!(failure(&request), exists);
+
+    let refused = |change: &dyn Fn(&mut Value)| {
+        let mut request = request.clone();
+        change(&mut request["clone.run"]);
+        let error = failure(&request);
+        assert_eq!(error["kind"], "invalid_message", "{request} {error}");
+        error["fields"].clone()
+    };
+    for key in ["git", "url", "folder", "refuse_existing"] {
+        refused(&|clone| drop(clone.as_object_mut().unwrap().remove(key)));
+        refused(&|clone| clone[key] = json!(1));
+    }
+    refused(&|clone| clone["network"] = fixture.network());
+    refused(&|clone| clone["timeout_ms"] = json!(-1));
+    let field = json!({"field": "folder"});
+    assert_eq!(refused(&|clone| clone["folder"] = json!("new")), field);
+
+    // No time is not "no limit".
+    let other = fixture.repo.with_file_name("other");
+    let mut late = fixture.clone_request(git, other.to_str().unwrap(), true);
+    late["clone.run"]["timeout_ms"] = json!(0);
+    assert_eq!(failure(&late), error("timeout", &json!({})));
+    assert!(!other.exists());
+    late["clone.run"]["timeout_ms"] = json!(null);
+    assert_eq!(done_after_items(&late), json!({}));
+}
+
+/// The final JSON of an op that ends well after its items.
+fn done_after_items(request: &Value) -> Value {
+    let (kind, json, _) = run(request);
+    assert_eq!(kind, 1, "{json}");
+    json
+}
+
+/// The lines before the cancel have arrived, and the final event says what is on the disk.
+#[cfg(unix)]
+#[test]
+fn a_clone_that_is_cancelled_says_what_it_leaves() {
+    let fixture = Fixture::new("clone-cancel");
+    let folder = fixture.repo.with_file_name("new");
+    let folder = folder.to_str().unwrap();
+    for refuse in [true, false] {
+        // The arguments are those of the clone.
+        let script =
+            "mkdir -p \"$5/.git\"; echo 'https://ada:secret@a.invalid/x' >&2; exec sleep 60";
+        let mut git = ready(&fixture.repo);
+        git["program"] = "/bin/sh".into();
+        git["args"] = json!(["-c", script, "sh"]);
+        let request = fixture.clone_request(&git, folder, refuse);
+        let probe = Probe {
+            on_item: Some(|op| hc_cancel(op)),
+            ..Probe::default()
+        };
+        let probe = probe.leak();
+        start_op(&request.to_string(), &[], probe);
+        let (kind, json, _) = end(probe);
+        let cancelled = error("cancelled", &json!({}));
+        let left = json!({"path": folder, "reason": "by_git", "error": cancelled});
+        let expected = if refuse {
+            cancelled
+        } else {
+            error("clone_left", &left)
+        };
+        assert_eq!((kind, json), (2, expected), "{refuse}");
+        assert_eq!(fs::exists(folder).unwrap(), !refuse);
+        assert!(probe.events.lock().unwrap().len() > 1);
+    }
 }
 
 /// A git of our own says that it could not sign in, with a token in the URL.
@@ -1815,6 +1952,12 @@ fn every_error_has_its_kind() {
             OpsError::CurrentWorktree(_) => "current_worktree",
             OpsError::WorktreeInside(_) => "worktree_inside",
             OpsError::Disk { .. } => "disk",
+            OpsError::PullWouldConflict { .. } => "pull_would_conflict",
+            OpsError::PullNeedsCheckout { .. } => "pull_needs_checkout",
+            OpsError::PullRequestChanged => "pull_request_changed",
+            OpsError::NoCommonHistory => "no_common_history",
+            OpsError::FolderExists(_) => "folder_exists",
+            OpsError::CloneLeft { .. } => "clone_left",
             OpsError::TokenWithheld { .. } => "token_withheld",
             OpsError::RemotesFailed { .. } => "remotes_failed",
             OpsError::RemoteGroupLoop(_) => "remote_group_loop",
@@ -1882,7 +2025,25 @@ fn every_error_has_its_kind() {
         (invalid_name(NameKind::Remote), named("remote")),
         (invalid_name(NameKind::ObjectId), named("object_id")),
         (invalid_name(NameKind::RemoteUrl), named("remote_url")),
+        (invalid_name(NameKind::Refspec), named("refspec")),
         (invalid_name(NameKind::Mainline), named("mainline")),
+        (
+            OpsError::PullWouldConflict {
+                branch: "a".into(),
+                paths: vec![path()],
+            },
+            json!({"branch": "a", "paths": ["a/b"]}),
+        ),
+        (
+            OpsError::PullNeedsCheckout {
+                branch: "a".into(),
+                reason: "x".into(),
+            },
+            json!({"branch": "a", "reason": "x"}),
+        ),
+        (OpsError::PullRequestChanged, json!({})),
+        (OpsError::NoCommonHistory, json!({})),
+        (OpsError::FolderExists(path()), json!({"path": "a/b"})),
         (invalid_name(NameKind::WorktreePath), named("worktree_path")),
         (
             OpsError::Disk {
@@ -1930,7 +2091,28 @@ fn every_error_has_its_kind() {
         let error = Box::new(OpsError::Git(GitError::Timeout));
         (OpsError::TokenWithheld { reason, error }, fields)
     });
-    for (row, fields) in rows.into_iter().chain(withheld) {
+    let left = [
+        (Left::ByGit, json!({"reason": "by_git"})),
+        (Left::NotAFolder, json!({"reason": "not_a_folder"})),
+        (
+            Left::HoldsLink { link: path() },
+            json!({"reason": "holds_link", "link": "a/b"}),
+        ),
+        (Left::Replaced, json!({"reason": "replaced"})),
+        (Left::NotAClone, json!({"reason": "not_a_clone"})),
+        (
+            Left::Disk { text: "x".into() },
+            json!({"reason": "disk", "text": "x"}),
+        ),
+    ];
+    let left = left.map(|(left, mut fields)| {
+        fields["path"] = "a/b".into();
+        fields["error"] = error("timeout", &json!({}));
+        let error = Box::new(OpsError::Git(GitError::Timeout));
+        let path = path();
+        (OpsError::CloneLeft { path, left, error }, fields)
+    });
+    for (row, fields) in rows.into_iter().chain(withheld).chain(left) {
         let expected = error(kind_of(&row), &fields);
         assert_eq!(json!(Error::from(row)), expected);
     }

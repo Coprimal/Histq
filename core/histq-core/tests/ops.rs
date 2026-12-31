@@ -4383,11 +4383,11 @@ fn history_starts_no_git_that_it_does_not_need() {
     let go = |operation, step| move |repo: &mut Repo| sequencer(repo, Some(operation), step);
     type Row<'a> = (&'a str, usize, usize, &'a dyn Fn(&Fixture), Operation<'a>);
     let rows: [Row; 35] = [
-        ("merge", 2, 5, none, &|repo| merge(repo, "side", None, None)),
-        ("merge here", 3, 6, none, &|repo| {
+        ("merge", 2, 6, none, &|repo| merge(repo, "side", None, None)),
+        ("merge here", 3, 7, none, &|repo| {
             merge(repo, "side", None, Some("refs/heads/main"))
         }),
-        ("forward", 2, 5, none, &|repo| {
+        ("forward", 2, 6, none, &|repo| {
             fast_forward(repo, "main", "refs/heads/main")
         }),
         ("forward other", 2, 2, none, &|repo| {
@@ -4403,14 +4403,14 @@ fn history_starts_no_git_that_it_does_not_need() {
         ("hard reset", 2, 6, none, &|repo| {
             reset(repo, "side", ResetMode::Hard, None)
         }),
-        ("rebase", 3, 10, none, &|repo| rebase(repo, "side", false)),
-        ("rebase of patches", 6, 10, patches, &|repo| {
+        ("rebase", 3, 11, none, &|repo| rebase(repo, "side", false)),
+        ("rebase of patches", 6, 13, patches, &|repo| {
             rebase(repo, "side", false)
         }),
-        ("rebase, nothing stashed", 6, 14, none, &|repo| {
+        ("rebase, nothing stashed", 6, 15, none, &|repo| {
             rebase(repo, "side", true)
         }),
-        ("rebase, stashed", 16, 24, changes, &|repo| {
+        ("rebase, stashed", 16, 25, changes, &|repo| {
             rebase(repo, "side", true)
         }),
         (
@@ -6093,6 +6093,142 @@ mod links {
             fixture.run(&["config", "--unset", "pull.twohead"]);
             assert_eq!(go_on(&fixture, operation, Step::Continue), Ok(()));
         }
+    }
+
+    /// `main` has its files in `j` and `other` has them at the top, so with `subtree` the new `d/new` of `other` goes to
+    /// `j/d/new`, below a link that no listing names.
+    fn with_subtree(name: &str) -> (Fixture, PathBuf) {
+        let mut fixture = Fixture::new(name);
+        fixture.rules.links = Links::Refuse;
+        for name in ["a", "b", "c"] {
+            fixture.commit(name, &format!("{name}\n"), name);
+        }
+        fixture.run(&["checkout", "-q", "-b", "other"]);
+        fs::create_dir(fixture.repo.join("d")).unwrap();
+        fixture.commit("d/new", "1\n", "New");
+        fixture.run(&["checkout", "-q", "main"]);
+        fs::create_dir(fixture.repo.join("j")).unwrap();
+        fixture.run(&["mv", "a", "b", "c", "j"]);
+        fixture.run(&["commit", "-q", "-m", "Move"]);
+        fs::write(fixture.repo.join(".git/info/exclude"), "j/d\n").unwrap();
+        let outside = link_outside(&fixture, "j/d");
+        (fixture, outside)
+    }
+
+    /// The config of a branch adds options to each merge into it, and those in the arguments do not replace them.
+    #[test]
+    fn options_of_the_config_lead_no_merge_elsewhere() {
+        let refused = OpsError::Unsupported(
+            "branch.<name>.mergeOptions with an option that Histq does not know as harmless".into(),
+        );
+        let (fixture, outside) = with_subtree("ops-link-merge-options");
+        let set = |value: &str| fixture.run(&["config", "branch.main.mergeOptions", value]);
+        let modes = [
+            None,
+            Some(MergeMode::FastForward),
+            Some(MergeMode::FastForwardOnly),
+            Some(MergeMode::NoFastForward),
+        ];
+        // The second one does not even fast-forward when it is told to do nothing else.
+        for value in ["-Xsubtree=j", "-s subtree -Xsubtree=j"] {
+            set(value);
+            for mode in modes {
+                assert_refused(&fixture, &refused, &|repo| merge(repo, "other", mode, None));
+            }
+            assert_refused(&fixture, &refused, &|repo| {
+                fast_forward(repo, "main", "refs/heads/other")
+            });
+            assert_untouched(&outside);
+            assert!(fixture.repo.join("j/d").is_symlink());
+        }
+        for value in [
+            "-X subtree=j",
+            "-X ours",
+            "--strategy-option=subtree",
+            "--strategy-option subtree",
+            "--strategy-o=subtree",
+            "--no-ff --strategy=subtree",
+            "--strategy subtree",
+            "--strat subtree",
+            "-ssubtree",
+            "-s ours",
+            "-s",
+            "-nXsubtree",
+            "--autostash",
+            "--autos",
+            // One word for git, or none that it can read.
+            "'-X'subtree",
+            "\"-Xsubtree\"",
+            "--no-ff \\-Xsubtree",
+            "--log '",
+            // The next word belongs to them.
+            "-m -Xsubtree",
+            "-F x",
+            "--cleanup -Xsubtree",
+            "--no-ff -- -Xsubtree",
+            "other",
+        ] {
+            set(value);
+            assert_refused(&fixture, &refused, &|repo| merge(repo, "other", None, None));
+        }
+        // Of more than one git takes the last.
+        set("--log");
+        fixture.run(&["config", "--add", "branch.main.mergeOptions", "-Xsubtree=j"]);
+        assert_refused(&fixture, &refused, &|repo| merge(repo, "other", None, None));
+        // On no branch git looks for one with the name `HEAD`.
+        fixture.run(&["config", "--unset-all", "branch.main.mergeOptions"]);
+        fixture.run(&["config", "branch.HEAD.mergeOptions", "-Xsubtree=j"]);
+        fixture.run(&["checkout", "-q", "--detach"]);
+        assert_refused(&fixture, &refused, &|repo| merge(repo, "other", None, None));
+        assert_untouched(&outside);
+        assert!(fixture.repo.join("j/d").is_symlink());
+
+        // Those of another branch do not count, and neither does what stays in place.
+        fixture.run(&["checkout", "-q", "main"]);
+        let before = head(&fixture);
+        for value in [
+            "--no-ff",
+            "--log",
+            "--log=5 --signoff",
+            "\t-n  --stat -s ort --strategy=recursive\n--strategy resolve -sort --no-autostash",
+        ] {
+            set(value);
+            let result = fixture.with(|repo| merge(repo, "other", None, None));
+            assert_eq!(result, Ok(()), "{value}");
+            assert!(fixture.repo.join("d/new").exists());
+            fixture.run(&["reset", "-q", "--hard", &before]);
+        }
+        fixture.run(&["config", "pull.octopus", "octopus ort subtree"]);
+        // Git reads that one only for more than one target.
+        let result = fixture.with(|repo| merge(repo, "other", None, None));
+        assert_eq!(result, Ok(()));
+        assert_untouched(&outside);
+    }
+
+    /// With patches git takes any file that it has for one that was renamed, and no list of what differs names it.
+    #[test]
+    fn a_rebase_with_patches_writes_nowhere_below_a_link() {
+        let mut fixture = Fixture::new("ops-link-apply");
+        fixture.rules.links = Links::Refuse;
+        fixture.rules.directory_renames = false;
+        let lines: String = (0..30).map(|line| format!("{line}\n")).collect();
+        fs::create_dir(fixture.repo.join("vendor")).unwrap();
+        fs::write(fixture.repo.join("a"), &lines).unwrap();
+        fixture.commit("vendor/x", &lines, "Same");
+        fixture.run(&["checkout", "-q", "-b", "other"]);
+        fixture.run(&["rm", "-q", "a"]);
+        fixture.run(&["commit", "-q", "-m", "Delete"]);
+        fixture.run(&["checkout", "-q", "main"]);
+        fixture.commit("a", &lines.replace("15\n", "own\n"), "Edit");
+        fixture.run(&["config", "rebase.backend", "apply"]);
+        // The link hides the file from git, which must not see a change.
+        fixture.run(&["update-index", "--assume-unchanged", "vendor/x"]);
+        fs::remove_dir_all(fixture.repo.join("vendor")).unwrap();
+        let outside = link_outside(&fixture, "vendor");
+        assert_refused(&fixture, &inside_link("vendor/x"), &|repo| {
+            rebase(repo, "other", false)
+        });
+        assert_untouched(&outside);
     }
 
     /// Those that a check of patches makes.

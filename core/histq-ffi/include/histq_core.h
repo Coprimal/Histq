@@ -20,8 +20,10 @@
  *   {"ops.stash_push": ...} and seven more stash, apply patches and rebase interactively, see OPERATIONS
  *   {"ops.resolve": ...} and three more write files and optimize, {"worktree.add": ...} and two more change
  *                                   worktrees, see OPERATIONS
- *   {"fetch.all": ...} and four more fetch, {"remote_tags.read": ...} and one more list the tags of a remote, and
- *   {"push.branch": ...} and four more push, see OPERATIONS
+ *   {"fetch.all": ...} and seven more fetch, {"pull.run": ...} and one more pull, {"remote_tags.read": ...} and one
+ *                                   more list the tags of a remote, and {"push.branch": ...} and four more push, see
+ *                                   OPERATIONS
+ *   {"clone.run": ...}      items: as those of "git.stream", see OPERATIONS
  *   {"undo.load": ...}              final: the history, and {"undo.step": ...} undoes or redoes, see UNDO
  *   {"search.add_log": ...}         also for hc_call, see THE COMMIT SEARCH
  *   {"paths.first_link_in": ...}    final: {"link":null}, see PATH GUARDS
@@ -1361,7 +1363,7 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *                    "autostash_config": true,          whether merge.autoStash and rebase.autoStash count in a merge, a
  *                                                       rebase and a pull
  *                    "listed_remotes": false,           whether a remote must be one that git lists, or may be written
- *                                                       as git takes it; for a fetch and a list of tags it always must
+ *                                                       as git takes it; an op that says so asks for one always
  *                    "protocol_from_user": true}        whether git may use the protocols that it allows only a user
  *          These four stand beside the keys of the op itself. Every key must be there, also one that is null.
  *   LIMITS = {"file": 8388608, "entry": 2097152, "content_paths": 20000, "entries": 50}
@@ -1425,6 +1427,11 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *
  *   {"ops.merge": {REPO, "revision": "topic", "mode": "fast_forward" | "fast_forward_only" | "no_fast_forward" | null,
  *                  "expected_head": HEAD_NAME}}        "mode" null: as the config says
+ *       With "refuse" this, "ops.fast_forward" and a merge of "pull.run" are "unsupported" when "mergeOptions" of the
+ *       branch in the config, or "pull.octopus" for a pull of more than one branch, could lead git to other files than
+ *       the core has looked at: a strategy but "ort", "recursive" and "resolve", an option of a strategy, an
+ *       auto-stash, and all that the core does not know, such as a short form or a quote. "--no-ff", "--log",
+ *       "--signoff" and the like stay.
  *   {"ops.fast_forward": {REPO, "branch": "main", "source": "refs/remotes/origin/main"}}
  *       Moves the local branch, also one that is not checked out, unless commits would be lost. "source" is the full
  *       name of a ref, else "invalid_name" with "branch". Not recorded.
@@ -1518,11 +1525,13 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *                         "timeout_ms": 600000,          for all gits of the op that go to a remote together, with
  *                                                        what the gate takes. 0 is no time at all.
  *                         "hooks_folder": "/tmp/HistqHooks-1"}      for a push, see there; null in other ops
- *          Every key must be there. The core asks the gate of "git_env.network_token" right before each git that goes
- *          to a remote, and gives this one git the tokens of the hosts that it reaches. Every other git, and all when
- *          the gate says no, gets none. No trace that "base" asks for (GIT_TRACE*, GIT_CURL_VERBOSE), or the config of
- *          the user (trace2.*), is written with a token, and "stderr_tail" has "***" for each. "ask_pass_missing": with
- *          a token, and in what nobody clicked, when PLATFORM has no "ask_pass". No git goes to the remote then.
+ *          Every key must be there. The remote is one that git lists; without "listed_remotes" in the rules only for a
+ *          fetch but "fetch.refspec", and for a list of tags. The core asks the gate of "git_env.network_token" right
+ *          before each git that goes to a remote, and gives this one git the tokens of the hosts that it reaches. Every
+ *          other git, and all when the gate says no, gets none. No trace that "base" asks for (GIT_TRACE*,
+ *          GIT_CURL_VERBOSE), or the config of the user (trace2.*), is written with a token, and "stderr_tail" has
+ *          "***" for each. "ask_pass_missing": with a token, and in what nobody clicked, when PLATFORM has no
+ *          "ask_pass". No git goes to the remote then.
  *
  *   {"fetch.all": {REPO, NETWORK, "prune": true}}
  *       Fetches the remotes of "fetch.remotes", one after the other. One that fails does not stop the others:
@@ -1541,6 +1550,21 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *       A remote with the name of a group is left out. Every failure is a "remotes_failed", also that of the only
  *       remote, and the error in it is always one of a git. "repo_sets_network_config" as in
  *       "git_env.credential_helpers": nothing was fetched.
+ *   {"fetch.refspec": {REPO, NETWORK, "remote": "origin", "refspec": "pull/12/head:pr/12"}}
+ *       Fetches one ref, whose name can leave out "refs/", into a local branch. A branch that is there only moves
+ *       forward: else "git_failed" with "non_fast_forward". "invalid_name" with "refspec" when it is not of this form,
+ *       has a "+" or a pattern, and with "branch" when only the branch is no good name.
+ *   {"fetch.prune_branch": {REPO, NETWORK, "remote": "origin", "branch": "topic"}}
+ *       final: {"pruned":true}. Deletes the remote-tracking branch when the remote has no branch "topic" any more, as
+ *       after a merge there. false: the remote has it, or nothing of it was here. No other branch is looked at.
+ *   {"fetch.pull_request": {REPO, NETWORK, "remote": "origin", "source_branch": "topic", "target_branch": "main",
+ *                           "source_commit": "<hash>", "target_commit": "<hash>"}}
+ *       final: no JSON fields, and the bytes are the diff of git, from where the two parted to the source: names begin
+ *       with "a/" and "b/", and a submodule is its two commits. It fetches the two branches, but no ref and not
+ *       FETCH_HEAD changes. Whole hashes, else "invalid_name" with "object_id". "pull_request_changed" when one of the
+ *       commits did not come, "no_common_history" when nothing is before both.
+ *       For this and "fetch.prune_branch" nobody chose the remote in this moment: without "protocol_from_user" in the
+ *       rules git takes none that is a folder.
  *   {"fetch.remotes": {REPO}}
  *       final: {"remotes":["origin"]}, all but those with "skipFetchAll" in the config. Without NETWORK: only reads.
  *   {"remote_tags.read": {REPO, NETWORK, "remote": "origin"}}
@@ -1549,6 +1573,33 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *   {"remote_tags.background": {REPO, NETWORK}}
  *       final: {"tags":TAGS}, what "fetch.background" gives, without a fetch. A remote that fails is only missing.
  *       Needs no turn either.
+ *
+ * Pulls. None is recorded: no undo takes back what was fetched. A "pending" of the history stays as it was.
+ *   MODE = "fast_forward" (with a merge when it must) | "fast_forward_only" | "rebase", whatever the config says
+ *
+ *   {"pull.run": {REPO, NETWORK, "mode": MODE, "autostash": true, "plain_pull": false}}
+ *       final: {"outcome":"done"}, or {"outcome":"autostash_pending"}: a conflict, a cancel or a timeout has stopped
+ *       the merge or the rebase, and git holds the changes of the user until it goes on or is taken back. That is no
+ *       error, but the repository is in the middle of an operation.
+ *       Into the current branch, what the config says that it follows. A fetch, which alone can have a token, and then
+ *       a merge or a rebase of what came, in the environment of GIT. "plain_pull": one "git pull" where git needs no
+ *       token, "links" is "inside", and the rebase does not work with patches ("rebase.backend" = "apply").
+ *       "autostash" as in "ops.rebase", but a conflict stops the op. With false only the config can ask for one, and
+ *       only with "autostash_config" in the rules. After any error the fetch can have been done: the remote-tracking
+ *       branches have moved, and "path_inside_link", "unsupported" and "invalid_name" say that nothing else has. A
+ *       "git_failed" with "conflict" has stopped as in "ops.merge" and "ops.rebase". "autostash_kept": the pull is
+ *       done, or it has failed or was cancelled: read the state again. "git_failed" with "other" and git's own words
+ *       when HEAD is on no branch, the branch follows nothing, or what it follows is gone. "remote_group_loop"
+ *       as above, for the one "git pull" only with "fetch.all" in the config. "submodule.recurse" counts only there.
+ *   {"pull.branch": {REPO, NETWORK, "branch": "topic", "remote": "origin", "remote_branch": "topic", "mode": MODE,
+ *                    "git_version": [2,54,0]}}
+ *       Into a local branch that no worktree has checked out, else "git_failed" with "other", before the fetch. No file
+ *       and no index changes. The branch moves last, and only when it is where it was. A merge or a rebase is made in
+ *       memory: "pull_would_conflict" when it does not fit, and "pull_needs_checkout" for what git does only in a
+ *       worktree. "git_failed" with "non_fast_forward" for "fast_forward_only" when both have commits. After an error
+ *       the branch is where it was, and the remote-tracking branch can have moved. After a "cancelled" of the last git
+ *       the branch can have moved too. "git_version": what "git.find" gives; null, or left out: git is asked when it
+ *       counts.
  *
  *   A push needs a "hooks_folder" as soon as there is a credential, else it is an "invalid_message". With a token the
  *   hook of "git_env.pre_push" goes there. On Unix it is an absolute path where nothing is: the core makes the folder
@@ -1572,6 +1623,22 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *   {"push.rename_branch": {REPO, NETWORK, "remote": "origin", "name": "topic", "new_name": "other"}}
  *       Two pushes: "other" there becomes what the last fetch found on "topic", then "topic" there is deleted. After an
  *       error, also a "cancelled", both can be there. "invalid_name" when the names are the same.
+ *
+ * A clone has no repository yet, so this one has neither REPO nor NETWORK.
+ *
+ *   {"clone.run": {"git": GIT, "url": "https://example.com/a.git", "folder": "/work/a", "refuse_existing": true,
+ *                  "timeout_ms": 3600000}}
+ *       items: as those of "git.stream", which are what git says of its progress. All come before the final event.
+ *       final: {}
+ *       GIT has the finished environment of a clone from "git_env.build", with a token when the gate gave one. Its
+ *       "cwd" must exist, such as the folder where the new one goes. "folder" is absolute. "timeout_ms": 1 h when left
+ *       out, none when null, and 0 is no time at all; that of GIT means nothing. "invalid_name" with "remote_url" as in
+ *       "remote.add". "refuse_existing" true: "folder_exists" when anything is at "folder", also an empty folder or a
+ *       link, and git did not start. The core makes the folder, and after any failure, also a cancel, it removes it,
+ *       but only when it is surely still that one. false: git decides, and takes an empty folder; the core removes
+ *       nothing.
+ *       "clone_left" says what is still there, when nothing was at "folder" before. Without it nothing is left. What is
+ *       in a folder that was there before is not told.
  *
  *   {"ops.check_name": {REPO, "kind": "branch" | "tag" | "remote", "name": "topic"}}
  *       final: {"valid":true}, whether a new one may have this name. Runs no git, needs no turn, and records nothing.
@@ -1640,8 +1707,9 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *       names that Windows keeps as they are. Looks at no disk.
  *
  * The errors of all ops with a REPO, beside those of a git and "listing_malformed":
- *   "invalid_name" {what, value}    "what" is "branch", "tag", "remote", "object_id", "remote_url", "mainline" or
- *                                "worktree_path", which is also one where something is, or without a folder for it
+ *   "invalid_name" {what, value}    "what" is "branch", "tag", "remote", "object_id", "remote_url", "refspec",
+ *                                "mainline" or "worktree_path", which is also one where something is, or without a
+ *                                folder for it
  *   "no_paths"                   an empty list, which git would take for everything
  *   "unsupported" {value}        what the op does not do
  *   "rebase_would_conflict" {paths, local_changes}    the branch and the changes are as they were. "local_changes":
@@ -1677,6 +1745,16 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *   "remotes_failed" {failures, tags}    [{"remote":"origin","error":{"kind":"timeout","fields":{}}}], each with a
  *                                whole error of this table. All others were fetched. "tags" is TAGS, {} but for
  *                                "fetch.background"
+ *   "pull_would_conflict" {branch, paths}    the branch is as it was. The paths are from the top of the worktree, and
+ *                                [] for a rebase, as git does not say them
+ *   "pull_needs_checkout" {branch, reason}    the same, and "reason" says in English what git cannot do
+ *   "pull_request_changed", "no_common_history"    see "fetch.pull_request"
+ *   "folder_exists" {path}       see "clone.run"
+ *   "clone_left" {path, reason, error}    a clone failed, and what it made is still at "path". "error" is a whole error
+ *                                of this table: why it failed. "reason" says why it is there: "by_git" (nobody asked
+ *                                to remove it), "not_a_folder", "holds_link" with one more field {link}, "replaced"
+ *                                (it can be another folder by now), "not_a_clone" (it has files, but no .git), "disk" with
+ *                                one more field {text}: the system did not let it go, and a part can be gone
  *   "remote_group_loop" {name}   a fetch of this group of remotes would never end
  *   "ask_pass_missing"           see NETWORK
  * A journal or a "folder" that is not absolute is an "invalid_message" with the field "journal" or "folder". So are a

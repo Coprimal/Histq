@@ -194,13 +194,13 @@ fn fetch_args(prune: bool, last: &'static str) -> Vec<&'static str> {
     [&["fetch"], prune, &[last]].concat()
 }
 
-fn fetch_target(remote: &str) -> Target {
+pub(super) fn fetch_target(remote: &str) -> Target {
     let remotes = vec![remote.into()];
     Target::Fetch { remotes }
 }
 
 /// Git would never come to an end, and start more and more processes.
-fn refuse_loop(repo: &mut Repo, remotes: Option<&[String]>) -> Result<(), OpsError> {
+pub(super) fn refuse_loop(repo: &mut Repo, remotes: Option<&[String]>) -> Result<(), OpsError> {
     match remote_group_loop(&mut repo.gits, remotes)? {
         Some(name) => Err(OpsError::RemoteGroupLoop(name)),
         None => Ok(()),
@@ -537,12 +537,12 @@ fn run_push(
 // MARK: - The gated run
 
 impl Network {
-    fn deadline(&self) -> Instant {
+    pub(super) fn deadline(&self) -> Instant {
         Instant::now() + Duration::from_millis(self.timeout_ms).min(LONGEST)
     }
 
     /// What the gate says for a git that goes to `target`.
-    fn decide(&self, repo: &mut Repo, target: &Target) -> Result<Decision, GitError> {
+    pub(super) fn decide(&self, repo: &mut Repo, target: &Target) -> Result<Decision, GitError> {
         let base = self.base.clone();
         let cancel = repo.gits.cancel;
         let new = &mut *repo.gits.new;
@@ -589,7 +589,7 @@ impl Network {
 
 /// Runs the git for `args`, which goes to `target`, with the tokens that the gate gives it. Without a `target` nobody
 /// knows where it goes, so it gets none.
-fn run_gated(
+pub(super) fn run_gated(
     repo: &mut Repo,
     network: &Network,
     args: &[&str],
@@ -601,8 +601,38 @@ fn run_gated(
         Some(target) => network.decide(repo, target)?,
         None => Decision::LookupFailed {},
     };
+    let asked = Asked::ByUser;
+    run_decided(repo, network, args, target, decision, asked, deadline)
+}
+
+/// Whether the user asked for what a git gets. One that nobody asked for uses no protocol that git allows only to a
+/// user, when the rules say so.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Asked {
+    ByUser,
+    ByNobody,
+}
+
+/// As `run_gated`, after the gate has said its decision for this git.
+pub(super) fn run_decided(
+    repo: &mut Repo,
+    network: &Network,
+    args: &[&str],
+    target: Option<&Target>,
+    decision: Decision,
+    asked: Asked,
+    deadline: Instant,
+) -> Result<Vec<u8>, OpsError> {
+    let is_limited = asked == Asked::ByNobody && !repo.rules.protocol_from_user;
+    let limit = |mut env: Variables| {
+        if is_limited {
+            env.insert("GIT_PROTOCOL_FROM_USER".into(), "0".into());
+        }
+        env
+    };
     let Decision::Attach(attached) = decision else {
-        let result = run_in(&mut repo.gits, args, &network.env, &[], deadline);
+        let env = limit(network.env.clone());
+        let result = run_in(&mut repo.gits, args, &env, &[], deadline);
         return result.map_err(|error| withheld(decision, error));
     };
     let credentials = network.attached(&attached);
@@ -614,7 +644,7 @@ fn run_gated(
     } else {
         Access::Network(NetworkKind::Fetch)
     };
-    let env = network.env_for(&access, &credentials)?;
+    let env = limit(network.env_for(&access, &credentials)?);
     Ok(run_in(&mut repo.gits, args, &env, &credentials, deadline)?)
 }
 
@@ -717,7 +747,7 @@ fn without_tokens(mut error: GitError, credentials: &[Credential]) -> GitError {
 }
 
 /// An error when there is none: git takes no limit for one without an end.
-fn time_left(deadline: Instant, cancel: &CancelToken) -> Result<Duration, GitError> {
+pub(super) fn time_left(deadline: Instant, cancel: &CancelToken) -> Result<Duration, GitError> {
     if cancel.is_cancelled() {
         return Err(GitError::Cancelled);
     }

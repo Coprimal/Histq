@@ -131,8 +131,13 @@ pub fn real_path(path: &str) -> Option<String> {
 
 /// Whether both paths lead to the same file or link itself, as `a` and `A` do on many disks.
 pub(crate) fn is_same_file(one: &str, other: &str) -> bool {
-    let one = system::identity(one);
-    one.is_some() && one == system::identity(other)
+    let one = identity(one);
+    one.is_some() && one == identity(other)
+}
+
+/// The volume and the number there of what stands at `path` itself. A new one can get the number of one that is gone.
+pub(crate) fn identity(path: &str) -> Option<(u64, u64)> {
+    system::identity(path)
 }
 
 /// What stands at `path` itself, on any volume. `None` for a link, a device and what cannot be read.

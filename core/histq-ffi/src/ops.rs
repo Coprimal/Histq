@@ -2,10 +2,12 @@
 //! has their messages.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use histq_core::base::paths::PathRules;
 use histq_core::git_env::listings::Gits;
 use histq_core::git_env::{AskPassMissing, nullable};
+use histq_core::ops::clone;
 use histq_core::ops::files::{self, IgnoreFile, Ignored};
 use histq_core::ops::history::{self, MergeMode, ResetMode, Step as SequencerStep};
 use histq_core::ops::index::{self, Signing};
@@ -13,19 +15,22 @@ use histq_core::ops::journal::file::Limits;
 use histq_core::ops::journal::step::{self, Direction, UndoError};
 use histq_core::ops::journal::{Date, Kind, State};
 use histq_core::ops::network::{self, BranchPush, Network, RefKind, RemoteFailure};
+use histq_core::ops::pull::{self, PullMode, PullRequest, Pulled};
 use histq_core::ops::rebase_todo::{self, Source};
 use histq_core::ops::refs::{self, Changes, Target};
 use histq_core::ops::remotes;
 use histq_core::ops::repo_state::{self, Operation};
 use histq_core::ops::worktrees::{self, is_worktree_path};
 use histq_core::ops::{self, NameKind, OpsError, Rules, is_valid_name, patch, stash};
+use histq_core::process::LineSplitter;
 use histq_core::state::Uuid;
+use histq_core::toolchain::GitVersion;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::model::bytes_only;
-use crate::process::Git;
+use crate::process::{Git, stream};
 use crate::read::Done;
 use crate::text::Text;
 use crate::{Error, Message, Op, to_json};
@@ -65,6 +70,19 @@ impl From<OpsError> for Error {
             OpsError::NoOperation => Self::new("no_operation"),
             OpsError::Unsupported(value) => Self::new("unsupported").with("value", value),
             OpsError::GitDirOnShare(path) => Self::new("git_dir_on_share").with("path", path),
+            OpsError::PullWouldConflict { branch, paths } => Self::new("pull_would_conflict")
+                .with("branch", branch)
+                .with("paths", paths),
+            OpsError::PullNeedsCheckout { branch, reason } => Self::new("pull_needs_checkout")
+                .with("branch", branch)
+                .with("reason", reason),
+            OpsError::PullRequestChanged => Self::new("pull_request_changed"),
+            OpsError::NoCommonHistory => Self::new("no_common_history"),
+            OpsError::FolderExists(path) => Self::new("folder_exists").with("path", path),
+            OpsError::CloneLeft { path, left, error } => {
+                let all = Self::new("clone_left").with("path", path);
+                all.with("error", nested(*error)).with_all(json!(left))
+            }
             OpsError::NotAWorktree(path) => Self::new("not_a_worktree").with("path", path),
             OpsError::MainWorktree(path) => Self::new("main_worktree").with("path", path),
             OpsError::CurrentWorktree(path) => Self::new("current_worktree").with("path", path),
@@ -73,11 +91,8 @@ impl From<OpsError> for Error {
                 Self::new("disk").with("path", path).with("error", error)
             }
             OpsError::TokenWithheld { reason, error } => {
-                let mut all = Self::new("token_withheld").with("error", nested(*error));
-                if let Value::Object(reason) = json!(reason) {
-                    all.fields.extend(reason);
-                }
-                all
+                let all = Self::new("token_withheld").with("error", nested(*error));
+                all.with_all(json!(reason))
             }
             OpsError::RemotesFailed { failures, tags } => {
                 let failures = failures.into_iter().map(|RemoteFailure { remote, error }| {
@@ -1141,6 +1156,164 @@ impl InRepo<OnRemote<RenameOnRemote>> {
             let (name, new_name) = (&fields.name, &fields.new_name);
             network::rename_branch(repo, network, &fields.remote, name, new_name)
         })
+    }
+}
+
+// MARK: - Pull
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Pull {
+    mode: PullMode,
+    autostash: bool,
+    plain_pull: bool,
+}
+
+#[derive(Serialize)]
+struct PullEnded {
+    outcome: &'static str,
+}
+
+impl InRepo<OnRemote<Pull>> {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        let pulled = self.reach(op, request, |repo, network, fields| {
+            let (autostash, is_plain) = (fields.autostash, fields.plain_pull);
+            pull::run_pull(repo, network, fields.mode, autostash, is_plain)
+        })?;
+        let outcome = match pulled {
+            Pulled::Done => "done",
+            Pulled::AutostashPending => "autostash_pending",
+        };
+        Ok(Message::new(&PullEnded { outcome }, Vec::new()))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PullBranch {
+    branch: String,
+    remote: String,
+    remote_branch: String,
+    mode: PullMode,
+    /// As that of `guard.new`.
+    git_version: Option<[i32; 3]>,
+}
+
+impl InRepo<OnRemote<PullBranch>> {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        self.fetch(op, request, |repo, network, fields| {
+            let version = fields.git_version.map(|[major, minor, patch]| GitVersion {
+                major,
+                minor,
+                patch,
+            });
+            pull::pull_branch(
+                repo,
+                network,
+                &fields.branch,
+                &fields.remote,
+                &fields.remote_branch,
+                fields.mode,
+                version,
+            )
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FetchRefspec {
+    remote: String,
+    refspec: String,
+}
+
+impl InRepo<OnRemote<FetchRefspec>> {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        self.fetch(op, request, |repo, network, fields| {
+            pull::fetch_refspec(repo, network, &fields.remote, &fields.refspec)
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PruneBranch {
+    remote: String,
+    branch: String,
+}
+
+#[derive(Serialize)]
+struct Pruned {
+    pruned: bool,
+}
+
+impl InRepo<OnRemote<PruneBranch>> {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        let pruned = self.reach(op, request, |repo, network, fields| {
+            pull::prune_branch(repo, network, &fields.remote, &fields.branch)
+        })?;
+        Ok(Message::new(&Pruned { pruned }, Vec::new()))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FetchPullRequest {
+    remote: String,
+    source_branch: String,
+    target_branch: String,
+    source_commit: String,
+    target_commit: String,
+}
+
+impl InRepo<OnRemote<FetchPullRequest>> {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        let diff = self.reach(op, request, |repo, network, fields| {
+            let request = PullRequest {
+                source_branch: &fields.source_branch,
+                target_branch: &fields.target_branch,
+                source_commit: &fields.source_commit,
+                target_commit: &fields.target_commit,
+            };
+            pull::pull_request_diff(repo, network, &fields.remote, &request)
+        })?;
+        Ok(bytes_only(diff))
+    }
+}
+
+// MARK: - Clone
+
+/// There is no repository yet, so this has no `REPO`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Clone {
+    git: Git,
+    url: String,
+    folder: PathBuf,
+    refuse_existing: bool,
+    #[serde(default = "one_hour")]
+    timeout_ms: Option<u64>,
+}
+
+fn one_hour() -> Option<u64> {
+    Some(60 * 60 * 1000)
+}
+
+impl Clone {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        self.git.refuse_all_but_log_options()?;
+        require_absolute(&self.folder, "folder")?;
+        let folder = self.folder.to_string_lossy();
+        self.git.run_with(op, request, |new_git| {
+            let mut git = new_git();
+            git.timeout = self.timeout_ms.map(Duration::from_millis);
+            let refuse = self.refuse_existing;
+            clone::clone(git, &self.url, &folder, refuse, op.cancel(), |git| {
+                stream(op, git, LineSplitter::new(b'\n', u32::MAX as usize))
+            })?;
+            Ok(())
+        })?;
+        Ok(Message::new(&Done {}, Vec::new()))
     }
 }
 
