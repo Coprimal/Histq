@@ -201,8 +201,7 @@ public struct UndoJournal: Sendable {
         let before: Snapshot
         let after: Snapshot
         let content: Content?
-        /// Stash kinds only (optional, so older journal files still decode). Undo uses these and not `before`/`after`
-        /// (see `recordStash`).
+        /// Stash kinds only (optional, so older journal files still decode). Undo uses these and not `before`/`after`.
         var stash: StashRef?
         /// The paths a stash save, apply or pop touched.
         var paths: [StashedPath]?
@@ -436,120 +435,11 @@ public struct UndoJournal: Sendable {
         try? save(state)
     }
 
-    /// Forgets the pending operation and its resolved files (it was aborted).
-    func clearPending() {
-        guard var state = try? load(), state.pending != nil || state.resolves != nil else { return }
-        state.pending = nil
-        state.resolves = nil
-        try? save(state)
-    }
-
-    private func append(_ entry: Entry, to state: inout State, keepingPending: Bool = false) {
+    private func append(_ entry: Entry, to state: inout State) {
         state.undo.append(entry)
         if state.undo.count > limit { state.undo.removeFirst(state.undo.count - limit) }
         state.redo = []
-        if !keepingPending { state.pending = nil }
-    }
-
-    // MARK: - Recording stashes (inside the operation's write lane)
-
-    /// What a stash save starts from: every path `status` lists with its state, the stash list and the operation in
-    /// progress.
-    struct StashStart: Sendable {
-        var states: [String: PathState]
-        var stashes: [String]
-        var operation: RepoState.Operation
-    }
-
-    /// Takes the state of every path `status` lists right before a `stash push` (the paths it touches are only known
-    /// after it; a superset). nil when it cannot be taken: the push still runs, not undoable.
-    func beginStashSave(_ cwdOps: GitOperations) async -> StashStart? {
-        guard let ops = try? await Self.topLevel(cwdOps).ops,
-            let operation = try? await RepoState.readOperation(runner: ops.runner, cwd: ops.cwd, env: ops.env),
-            let stashes = try? await ops.stashList(),
-            let changed = try? await Self.changedPaths(ops),
-            let states = try? await Self.pathStates(changed, ops: ops)
-        else { return nil }
-        return StashStart(states: states, stashes: stashes.map(\.hash), operation: operation)
-    }
-
-    /// Records the stash a `stash push` saved, with the before- and after-state of every path it touched. Records
-    /// nothing unless exactly one new stash is on top (an empty push adds none; one that ended a stopped pull's merge
-    /// adds git's auto-stash above it), the operation in progress is the same, and every touched path was recorded
-    /// before (a folder, a submodule or a conflict never is).
-    func finishStashSave(_ start: StashStart, ops cwdOps: GitOperations) async {
-        guard let ops = try? await Self.topLevel(cwdOps).ops,
-            let stashes = try? await ops.stashList(), let stash = stashes.first,
-            stashes.dropFirst().map(\.hash) == start.stashes,
-            (try? await RepoState.readOperation(runner: ops.runner, cwd: ops.cwd, env: ops.env)) == start.operation,
-            let touched = try? await Self.stashTouched(stash.hash, ops: ops), !touched.isEmpty,
-            let after = try? await Self.pathStates(Array(touched), ops: ops)
-        else { return }
-        var paths: [StashedPath] = []
-        for path in touched.sorted() {
-            guard let old = start.states[path], let new = after[path] else { return }
-            paths.append(StashedPath(path: path, before: old, after: new))
-        }
-        recordStash(
-            .stashSave, title: "Stash changes", stash: StashRef(hash: stash.hash, message: stash.message), paths: paths)
-    }
-
-    /// What a stash apply or pop starts from: the stash, the paths it touches with their state, and the status.
-    struct StashApplyStart: Sendable {
-        var stash: StashRef
-        var paths: [String: PathState]
-        var status: [String: String]
-    }
-
-    /// Takes the state of every path the stash `hash` touches (its working tree against its base, and its untracked
-    /// files; never `stash show`, which follows `diff.renames` and `stash.showIncludeUntracked`) and the status, right
-    /// before a `stash apply` or `pop`. nil when one of them cannot be recorded (a conflict, a submodule, a folder):
-    /// the apply still runs, not undoable.
-    func beginStashApply(_ hash: String, ops cwdOps: GitOperations) async -> StashApplyStart? {
-        guard let ops = try? await Self.topLevel(cwdOps).ops,
-            let stash = try? await ops.stashList().first(where: { $0.hash == hash }),
-            let touched = try? await Self.stashTouched(hash, index: false, ops: ops), !touched.isEmpty,
-            let paths = try? await Self.pathStates(Array(touched), ops: ops), paths.count == touched.count,
-            let status = try? await Self.statusRecords(ops)
-        else { return nil }
-        return StashApplyStart(stash: StashRef(hash: stash.hash, message: stash.message), paths: paths, status: status)
-    }
-
-    /// Records a clean `stash apply` or `pop` with the before- and after-state of every path it touched; returns
-    /// whether it did. Records nothing when the index has conflicts or a path outside the recorded ones changed
-    /// (merge-ort follows renames: the stash's edit of `a.txt` can land in `b.txt`), so undo never misses a change.
-    func finishStashApply(_ start: StashApplyStart, pop: Bool, ops cwdOps: GitOperations) async -> Bool {
-        guard let ops = try? await Self.topLevel(cwdOps).ops,
-            let status = try? await Self.statusRecords(ops),
-            !status.values.contains(where: { $0.hasPrefix("u ") }),
-            Set(start.status.keys).union(status.keys).allSatisfy({
-                start.paths[$0] != nil || start.status[$0] == status[$0]
-            }),
-            let after = try? await Self.pathStates(Array(start.paths.keys), ops: ops),
-            let stashes = try? await ops.stashList()
-        else { return false }
-        var paths: [StashedPath] = []
-        for (path, old) in start.paths.sorted(by: { $0.key < $1.key }) {
-            guard let new = after[path] else { return false }
-            paths.append(StashedPath(path: path, before: old, after: new))
-        }
-        return recordStash(
-            pop ? .stashPop : .stashApply, title: pop ? "Pop stash" : "Apply stash", stash: start.stash, paths: paths,
-            dropped: pop ? !stashes.contains { $0.hash == start.stash.hash } : nil)
-    }
-
-    /// Records a stash save, drop, apply or pop as its own entry: `refs/stash` is in no snapshot, so `finish`'s
-    /// "changed nothing" guard does not apply, and the pending operation stays (a stash can be saved, dropped or
-    /// applied while a merge is stopped). Its step never reads `before`/`after`: both are HEAD-less, with the stash
-    /// commit as `index`. Returns whether the journal was written.
-    @discardableResult
-    func recordStash(_ kind: Kind, title: String, stash: StashRef, paths: [StashedPath]?, dropped: Bool? = nil) -> Bool {
-        var state = (try? load()) ?? State()
-        let unused = Snapshot(head: Head(ref: nil, commit: nil), refs: [], index: stash.hash)
-        append(Entry(
-            id: UUID(), kind: kind, title: title, date: Date(), mode: .index, before: unused, after: unused,
-            content: nil, stash: stash, paths: paths, dropped: dropped), to: &state, keepingPending: true)
-        return (try? save(state)) != nil
+        state.pending = nil
     }
 
     // MARK: - Recording resolves (inside the operation's write lane)
@@ -733,29 +623,6 @@ public struct UndoJournal: Sendable {
         return (root, lines.count > 1 ? lines[1] : "")
     }
 
-    /// Every path `status` lists (staged, unstaged and untracked files, a rename as its two paths), top-level relative.
-    static func changedPaths(_ ops: GitOperations) async throws -> [String] {
-        try await statusRecords(ops).keys.filter { !$0.hasSuffix("/") }
-    }
-
-    /// Every `status` record by its path (top-level relative; a nested repository as `dir/`).
-    static func statusRecords(_ ops: GitOperations) async throws -> [String: String] {
-        let output = try await ops.exec(["status", "--porcelain=v2", "-z", "--untracked-files=all", "--no-renames"])
-        let records = output.text.split(separator: "\0").compactMap { record -> (String, String)? in
-            // `1 XY sub mH mI mW hH hI <path>`, `u XY sub m1 m2 m3 mW h1 h2 h3 <path>`, `? <path>`.
-            let fields: Int? = switch record.first {
-            case "1": 8
-            case "u": 10
-            case "?": 1
-            default: nil
-            }
-            guard let fields else { return nil }
-            let parts = record.split(separator: " ", maxSplits: fields, omittingEmptySubsequences: false)
-            return parts.count == fields + 1 ? (String(parts[fields]), String(record)) : nil
-        }
-        return Dictionary(records) { first, _ in first }
-    }
-
     /// The state of each of `paths` (top-level relative), the file blobs stored. A path left out cannot be recorded: a
     /// conflict, a submodule or another mode, a folder, or one `lstat` cannot read.
     static func pathStates(_ paths: [String], ops: GitOperations) async throws -> [String: PathState] {
@@ -791,21 +658,6 @@ public struct UndoJournal: Sendable {
             states[file.path] = PathState(index: index[file.path], file: PathState.File(blob: blob, kind: file.kind))
         }
         return states
-    }
-
-    /// The paths the stash `hash` touched (top-level relative): its working tree and (`index`) index against its
-    /// base, and its untracked files. A partial stash holds the whole index, so this can include staged files it left
-    /// as they were.
-    static func stashTouched(_ hash: String, index: Bool = true, ops: GitOperations) async throws -> Set<String> {
-        var lists = [try await ops.exec(["diff-tree", "-r", "--name-only", "-z", "--no-renames", "\(hash)^1", hash]).text]
-        if index {
-            lists.append(
-                try await ops.exec(["diff-tree", "-r", "--name-only", "-z", "--no-renames", "\(hash)^1", "\(hash)^2"]).text)
-        }
-        if try await ops.exec(["rev-parse", "-q", "--verify", "\(hash)^3"], allowedExitCodes: [0, 1]).exitCode == 0 {
-            lists.append(try await ops.exec(["ls-tree", "-r", "--name-only", "-z", "\(hash)^3"]).text)
-        }
-        return Set(lists.flatMap { $0.split(separator: "\0").map(String.init) })
     }
 
     /// The blob ids of worktree files, which it stores. Regular files go to `hash-object --no-filters` (the

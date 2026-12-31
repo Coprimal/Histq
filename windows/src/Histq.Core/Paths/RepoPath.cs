@@ -162,40 +162,6 @@ public static class RepoPath
         return paths;
     }
 
-    /// <summary>
-    /// The mode and path of each record of a NUL-separated git listing whose records are <c>&lt;mode&gt; SP ... TAB
-    /// &lt;path&gt;</c> (<c>ls-tree -r -z</c>: <c>&lt;mode&gt; SP &lt;type&gt; SP &lt;oid&gt; TAB &lt;path&gt;</c>;
-    /// <c>ls-files -s -z</c>: <c>&lt;mode&gt; SP &lt;oid&gt; SP &lt;stage&gt; TAB &lt;path&gt;</c>): the mode is the text
-    /// before the first space, the path everything after the first tab (a path may hold a tab), decoded strictly
-    /// (<see cref="DecodeListed"/>). Empty records are dropped; a record without a space before its first tab throws
-    /// <see cref="GitError"/> (fail closed: a guard must not skip what it cannot read).
-    /// </summary>
-    internal static List<(string Mode, string Path)> ListedEntries(ReadOnlySpan<byte> listing)
-    {
-        var entries = new List<(string Mode, string Path)>();
-        while (listing.Length > 0)
-        {
-            var end = listing.IndexOf((byte)0);
-            var record = end < 0 ? listing : listing[..end];
-            listing = end < 0 ? [] : listing[(end + 1)..];
-            if (record.Length == 0)
-            {
-                continue;
-            }
-
-            var tab = record.IndexOf((byte)'\t');
-            var space = tab < 0 ? -1 : record[..tab].IndexOf((byte)' ');
-            if (space <= 0)
-            {
-                throw GitError.Other(0, "a git listing Histq cannot read");
-            }
-
-            entries.Add((System.Text.Encoding.ASCII.GetString(record[..space]), DecodeListed(record[(tab + 1)..])));
-        }
-
-        return entries;
-    }
-
     /// <summary><paramref name="path"/> (a path git listed, raw bytes) as text when it is valid UTF-8; else throws
     /// <see cref="GitOperationErrorKind.UnreadablePath"/> with the path quoted as git quotes it (<see cref="Escaped"/>),
     /// so a guard never checks another name than the one git writes.</summary>
@@ -237,8 +203,8 @@ public static class RepoPath
     /// <paramref name="folder"/> is fine too (<see cref="IsWindowsSymlink"/>: Git for Windows removes the link, not
     /// what it points at; <paramref name="folder"/> itself is refused whatever link it is), only for a real folder at a
     /// file's path a forced write replaces; a worktree remove leaves it false (any folder link refused). A folder that
-    /// cannot be read is returned (fail closed). Used before a worktree remove, by the submodule remove and update, and
-    /// for a real folder at a file's path a forced write replaces. Not on the UI thread: it waits for the walk.
+    /// cannot be read is returned (fail closed). Used before a worktree remove, and by the submodule remove and update.
+    /// Not on the UI thread: it waits for the walk.
     /// </summary>
     public static string? FirstLinkIn(string folder, bool allowTrueSymlinks = false)
     {

@@ -421,13 +421,6 @@ public enum GitInvocation {
         case configListingMalformed
     }
 
-    /// POSIX single quoting: `'` becomes `'\''`. By Unicode scalars: as Characters, a `'` with a combining mark is none,
-    /// but it ends the quotes for the shell, which would then run the rest.
-    static func shellQuoted(_ text: String) -> String {
-        let parts = text.unicodeScalars.split(separator: "'", omittingEmptySubsequences: false)
-        return "'" + parts.map { String($0) }.joined(separator: "'\\''") + "'"
-    }
-
     // MARK: - The core
 
     /// The PLATFORM of histq_core.h: the rules of the Mac.

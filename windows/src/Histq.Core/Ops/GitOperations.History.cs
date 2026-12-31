@@ -4,10 +4,10 @@
 // Each takes the write lane once. One that stops on conflicts stays pending there, and the continue or skip that
 // completes it records it as a whole. A fast-forward and an abort are not recorded.
 //
-// Below them are the guards that pull, `git am` and the interactive rebase, which still run here, share: before git
-// writes, they check every file that it can write for a folder link (a junction, which Git for Windows takes for a plain
-// folder, so git would write the files it points at). Their listings run from the top level and name a rename as both
-// paths. Every revision goes after `--end-of-options`, or is an id that git printed.
+// Below them are the guards of pull, which still runs here: before git writes, they check every file that it can write
+// for a folder link (a junction, which Git for Windows takes for a plain folder, so git would write the files it points
+// at). Their listings run from the top level and name a rename as both paths. Every revision goes after
+// `--end-of-options`, or is an id that git printed.
 //
 // Directory renames: every write that runs git's merge machinery turns git's directory rename detection off
 // (`merge.directoryRenames=false`, NoDirectoryRenames). With it on, even at git's default (`conflict`), a directory
@@ -189,18 +189,6 @@ public sealed partial class GitOperations
         }, ct);
 
     // Helpers (inside the lane: only ExecAsync).
-
-    private async Task<RepoState.Operation> OperationOrNoneAsync()
-    {
-        try
-        {
-            return await RepoState.ReadOperationAsync(Runner, Cwd, Env).ConfigureAwait(false);
-        }
-        catch (Exception error) when (UndoJournal.IsExpected(error))
-        {
-            return RepoState.Operation.None;
-        }
-    }
 
     /// <summary>
     /// Refuses with <see cref="GitOperationErrorKind.PathInsideLink"/> when a file that differs between

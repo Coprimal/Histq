@@ -618,9 +618,9 @@ public sealed partial class UndoJournal
     }
 
     /// <summary>Adds <paramref name="entry"/> on top of the undo list (keeping <see cref="Limit"/> entries) and
-    /// clears the redo list and (unless <paramref name="keepingPending"/>) the pending operation; false, changing
-    /// nothing, when the entry alone is larger than <see cref="MaxEntrySize"/>.</summary>
-    internal bool Append(Entry entry, State state, bool keepingPending = false)
+    /// clears the redo list and the pending operation; false, changing nothing, when the entry alone is larger than
+    /// <see cref="MaxEntrySize"/>.</summary>
+    internal bool Append(Entry entry, State state)
     {
         if (SwiftJson.Serialize(entry, SwiftJsonFormatting.None, SwiftJson.Iso8601Options).Length > MaxEntrySize)
         {
@@ -634,11 +634,7 @@ public sealed partial class UndoJournal
         }
 
         state.RedoEntries.Clear();
-        if (!keepingPending)
-        {
-            state.Pending = null;
-        }
-
+        state.Pending = null;
         return true;
     }
 

@@ -335,11 +335,8 @@ public static partial class GitInvocation
         return new(reply.Env, StringComparer.OrdinalIgnoreCase);
     }
 
-    /// <summary><paramref name="path"/> as git's sh takes it: <c>C:/...</c> on Windows, unchanged elsewhere.</summary>
-    internal static string ShellPath(string path) => OperatingSystem.IsWindows() ? path.Replace('\\', '/') : path;
-
     /// <summary>POSIX single quoting: <c>'</c> becomes <c>'\''</c>. For the tests alone: the core quotes what git's sh
-    /// gets here, and <see cref="RebaseTodo.ShellQuoted"/> a todo's lines.</summary>
+    /// gets.</summary>
     internal static string ShellQuoted(string text) =>
         "'" + text.Replace("'", @"'\''", StringComparison.Ordinal) + "'";
 

@@ -1235,7 +1235,7 @@ public sealed class UndoJournalTests
     }
 
     // A stash push that ends a stopped merge records nothing; with an auto-stash a pull's stopped merge holds, git's
-    // entry stays on top of the pushed one (Swift 596).
+    // entry stays on top of the pushed one, and the error names it (Swift 596).
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -1270,8 +1270,9 @@ public sealed class UndoJournalTests
         await fx.GitAsync("add", "--", "src/feature.swift");
         await File.WriteAllTextAsync(readme, "second edit\n", Token);
 
-        await fx.Ops.StashPushAsync(ct: Token);
+        var error = await Record.ExceptionAsync(() => fx.Ops.StashPushAsync(ct: Token));
         var stashes = await fx.StashesAsync();
+        Assert.Equal(autostash ? GitError.AutostashKept(stashes[0]) : null, error);
         Assert.Equal(older, stashes.Skip(autostash ? 2 : 1));
         if (autostash)
         {

@@ -13,6 +13,9 @@ All notable changes to Histq for Windows are listed here. Windows ships in the s
 - When a checkout with stashed changes stops halfway, for example because a large file cannot be downloaded, the changes stay in the stash, and the error names it. They were mixed into the half-done checkout.
 - Staging or unstaging a very large number of files at once no longer fails because the list is too long.
 - Commit messages and the author's name keep their letters when git's `i18n.commitEncoding` or `i18n.logOutputEncoding` is not UTF-8.
+- When a stash ends a stopped merge whose pull had set your changes aside, Histq now names the stash that holds them.
+- An interactive rebase is refused when the branch has changed since its list was read. Before, a new commit was dropped from the branch without a word.
+- Interactive rebase: a commit without changes now takes its new message.
 
 ## [0.9.1] - 2026-12-29
 

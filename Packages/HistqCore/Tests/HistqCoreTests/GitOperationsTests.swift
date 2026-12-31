@@ -2,7 +2,8 @@
 // fixture copy with the hermetic environment: a conflicting merge gives a merging state and abort restores
 // HEAD; a merge is reverted with `-m 1`; option-looking names and paths never become options; a
 // force-with-lease push is refused once the origin moved (and accepted with the right sha); the rebase
-// fixture's labels are swapped (A = upstream, B = the replayed commit); remotes round-trip.
+// fixture's labels are swapped (A = upstream, B = the replayed commit); remotes round-trip; one file
+// of a stash comes back.
 import Foundation
 import HistqCore
 import Testing
@@ -88,6 +89,24 @@ struct GitOperationsTests {
         _ = try await fx.copy.runner.run(
             ["diff", "--quiet", "\(merge)^1", "HEAD", "--"] + merged, cwd: fx.repo, env: fx.copy.base)
         #expect(try await fx.git(["show", "HEAD:VERSION"]) == "1.0.1")
+    }
+
+    @Test("one file of a stash comes back, a tracked and an untracked one, and the index stays")
+    func stashRestoreFile() async throws {
+        let fx = try await Repo("graph")
+        defer { fx.copy.remove() }
+        let content = { (path: String) in try Data(contentsOf: fx.repo.appending(path: path)) }
+        let tracked = try content("README.md")
+        let untracked = try content("untracked.txt")
+        try await fx.ops.stashPush()
+        let stash = try await fx.git(["rev-parse", "refs/stash"])
+        #expect(try content("README.md") != tracked)
+
+        try await fx.ops.stashRestoreFile(stash, path: "README.md", untracked: false)
+        try await fx.ops.stashRestoreFile(stash, path: "untracked.txt", untracked: true)
+        #expect(try content("README.md") == tracked)
+        #expect(try content("untracked.txt") == untracked)
+        #expect(try await fx.lines(["status", "--porcelain"]) == [" M README.md", "?? untracked.txt"])
     }
 
     @Test("names and revisions that look like options are rejected or never parsed as options")

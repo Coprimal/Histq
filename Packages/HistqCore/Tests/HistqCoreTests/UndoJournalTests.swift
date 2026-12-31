@@ -869,8 +869,11 @@ struct UndoJournalTests {
         try await fx.git(["add", "--", "src/feature.swift"])
         try Data("second edit\n".utf8).write(to: fx.repo.appending(path: "README.md"))
 
-        try await fx.ops.stashPush()
+        // The user is told where the changes are that git held.
+        var kept: String?
+        do { try await fx.ops.stashPush() } catch GitError.autostashKept(let hash) { kept = hash }
         let stashes = try await fx.stashes()
+        #expect(kept == (autostash ? stashes[0] : nil))
         #expect(Array(stashes.dropFirst(autostash ? 2 : 1)) == older)
         if autostash { #expect(try await fx.git(["show", "\(stashes[0]):README.md"]).contains("local edit")) }
         #expect(try fx.journal.load().undo.allSatisfy { $0.kind != .stashSave })

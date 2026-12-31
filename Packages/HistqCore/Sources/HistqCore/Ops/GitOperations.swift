@@ -9,8 +9,7 @@
 // pathspec magic), revisions after `--end-of-options`, messages through stdin or `--message=`, new
 // branch/tag/remote names are checked (no leading `-`, `git check-ref-format`; remote names
 // `[A-Za-z0-9._-]+`), push refspecs are full refs (`refs/heads/x`, so a name can never mean `+force`), and
-// a stash is named by its commit hash (its `stash@{n}` is looked up inside the lane). Git never waits for
-// an editor: a pull passes `--no-edit`.
+// a stash is named by its commit hash. Git never waits for an editor: a pull passes `--no-edit`.
 //
 // Token: with a `credential`, each network operation asks `GitInvocation.networkToken` first (inside its lane, for
 // the remotes it contacts) and gets the tokens of the hosts it reaches only when the gate lets it; see `networkExec`.
@@ -133,6 +132,9 @@ extension CoreFailure {
         case "pull_request_changed": return PullRequestDiffError.changed
         case "no_common_history": return PullRequestDiffError.noCommonHistory
         case "invalid_todo": return Self.invalidTodo(text("reason"), text("value"))
+        case "patch_too_large": return PatchFile.InputError.tooLarge
+        case "not_text": return PatchFile.InputError.notText
+        case "no_diff": return PatchFile.InputError.noDiff
         case "demo_refused": return Self.demoRefused(text("reason"), text("path"))
         default: return nil
         }
@@ -468,7 +470,7 @@ public struct GitOperations: Sendable {
         // In `after`: it runs once the files' entry is recorded, so a failed submodule update keeps that entry.
         try await journaled(
             .discard, "Discard changes", mode: .discard, content: content,
-            after: { ops, _, error in
+            after: { ops, error in
                 if error == nil, !links.checkedOut.isEmpty { try await ops.updateGitlinks(links.checkedOut) }
             }
         ) { ops in
@@ -1434,7 +1436,7 @@ public struct GitOperations: Sendable {
     // MARK: - Patches
 
     /// What `applyPatchToWorkingTree` did.
-    public enum PatchApplyOutcome: Sendable {
+    public enum PatchApplyOutcome: String, Sendable, Decodable {
         /// Plain `git apply`: the changes are unstaged, new files untracked.
         case applied
         /// `git apply --3way` merged it cleanly: the result is staged.
@@ -1443,53 +1445,19 @@ public struct GitOperations: Sendable {
         case conflicts
     }
 
-    /// Applies `patch` (a diff or a mail series, on stdin) to the working tree from the worktree's top level, not
-    /// journaled: plain `apply` when `apply --check` passes, else `apply --3way`. Its exit 1 means conflicts or a
-    /// refusal (nothing written), so the outcome comes from the unmerged paths before and after; a refusal throws.
+    /// Applies `patch` (a diff or a mail series) to the whole worktree, not journaled. When it does not fit, git merges
+    /// it. Throws when git refuses it, and then nothing has changed. `PatchFile.InputError` for what is not a patch, and
+    /// `GitOperationError.pathInsideLink` for one that names a file below a link.
     public func applyPatchToWorkingTree(_ patch: Data) async throws -> PatchApplyOutcome {
-        try await lane { cwdOps in
-            let ops = try await UndoJournal.topLevel(cwdOps).ops
-            let unmerged = { Set(try await RepoState.conflictedPaths(runner: ops.runner, cwd: ops.cwd, env: ops.env)) }
-            let unmergedBefore = try await unmerged()
-            let check = try await ops.exec(
-                ["apply", "--check", "--whitespace=nowarn"], stdin: patch, allowedExitCodes: [0, 1])
-            if check.exitCode == 0 {
-                try await ops.exec(["apply", "--whitespace=nowarn"], stdin: patch)
-                return .applied
-            }
-            let result = try await ops.exec(
-                ["apply", "--3way", "--whitespace=nowarn"], stdin: patch, allowedExitCodes: [0, 1])
-            if !(try await unmerged()).subtracting(unmergedBefore).isEmpty { return .conflicts }
-            guard result.exitCode == 0 else {
-                throw GitError.other(exit: result.exitCode, stderrTail: result.stderrTail)
-            }
-            return .merged
-        }
+        struct Reply: Decodable { let outcome: PatchApplyOutcome }
+        return try await change("ops.apply_patch", [String: String](), bytes: patch).decode(Reply.self).outcome
     }
 
-    /// Applies the mail series `patch` (`count` patches, on stdin) as commits with `git am --3way` from the
-    /// worktree's top level. A conflict leaves the am session for continue, skip or abort, pending in the journal
-    /// like a stopped cherry-pick. A stop without conflicts (a patch that does not apply) is aborted before the error
-    /// is rethrown, only when no operation was in progress before, am is in progress now and nothing is unmerged, so
-    /// an am started elsewhere is never thrown away (`am --abort` keeps unrelated local changes).
+    /// Applies the mail series `patch` (`count` patches) as commits. A conflict leaves the am session for continue,
+    /// skip or abort, pending in the journal like a stopped cherry-pick. When a patch does not fit and leaves no
+    /// conflict, all of it is taken back before the error is thrown. Refuses what `applyPatchToWorkingTree` refuses.
     public func applyMailbox(_ patch: Data, count: Int) async throws {
-        let title = count == 1 ? "Apply patch" : "Apply \(count) patches"
-        try await journaled(.am, title, mode: .carry) { cwdOps in
-            let ops = try await UndoJournal.topLevel(cwdOps).ops
-            let operation = { try await RepoState.readOperation(runner: ops.runner, cwd: ops.cwd, env: ops.env) }
-            let before = try await operation()
-            do {
-                try await ops.exec(["am", "--3way"], stdin: patch)
-            } catch {
-                if before == .none, (try? await operation()) == .am,
-                   (try? await RepoState.conflictedPaths(runner: ops.runner, cwd: ops.cwd, env: ops.env))?.isEmpty
-                    == true
-                {
-                    _ = try? await ops.exec(["-c", "core.editor=true", "am", "--abort"])
-                }
-                throw error
-            }
-        }
+        try await change("ops.apply_mail", ["count": count], bytes: patch)
     }
 
     /// Moves the current branch to `revision`: soft keeps index and files, mixed keeps files, hard resets both.
@@ -1557,24 +1525,24 @@ public struct GitOperations: Sendable {
 
     // MARK: - Stashes
 
-    /// Stashes the working tree and index (`-u`: untracked files too). With `paths`, only their changes leave the
-    /// working tree (git still records the whole index in the stash). Undo puts the touched paths back as they were
-    /// and drops the stash (`UndoJournal.finishStashSave`).
-    public func stashPush(message: String? = nil, includeUntracked: Bool = true, paths: [String] = []) async throws {
-        let args = ["stash", "push"] + (includeUntracked ? ["-u"] : []) + (message.map { ["--message=\($0)"] } ?? [])
-        let push = paths.isEmpty ? args : ["--literal-pathspecs"] + args + ["--"] + paths
-        try await lane { ops in
-            let start = await ops.journal?.beginStashSave(ops)
-            try await ops.exec(push)
-            if let start { await ops.journal?.finishStashSave(start, ops: ops) }
+    /// Stashes the working tree and index, the untracked files too. With `paths`, only their changes leave the working
+    /// tree (git still records the whole index in the stash). Undo puts the touched paths back as they were and drops
+    /// the stash. Throws `GitError.autostashKept` when it failed after it had stashed something, and when it ended a
+    /// merge for which git held other changes.
+    public func stashPush(message: String? = nil, paths: [String] = []) async throws {
+        struct Fields: Encodable {
+            let message: GitInvocation.OrNull<String>
+            let paths: GitInvocation.OrNull<[String]>
         }
+        try await change(
+            "ops.stash_push", Fields(message: .init(value: message), paths: .init(value: paths.isEmpty ? nil : paths)))
     }
 
     /// What a `stash apply` or `pop` did.
-    public struct StashApplyOutcome: Equatable, Sendable {
+    public struct StashApplyOutcome: Equatable, Sendable, Decodable {
         /// It applied without conflicts. false: it left conflicted files to resolve (a pop then kept the stash).
         public var applied: Bool
-        /// Undo can take it back: the journal recorded it (`UndoJournal.finishStashApply`).
+        /// Undo can take it back: the journal recorded it.
         public var undoable: Bool
     }
 
@@ -1582,72 +1550,36 @@ public struct GitOperations: Sendable {
     /// Undo puts the paths the stash touched back as they were and, for a pop, stores the stash back.
     @discardableResult
     public func stashPop(_ hash: String) async throws -> StashApplyOutcome {
-        try await stash("pop", hash)
+        try await applyStash(hash, pop: true)
     }
 
     @discardableResult
     public func stashApply(_ hash: String) async throws -> StashApplyOutcome {
-        try await stash("apply", hash)
+        try await applyStash(hash, pop: false)
+    }
+
+    private func applyStash(_ hash: String, pop: Bool) async throws -> StashApplyOutcome {
+        struct Fields: Encodable {
+            let hash: String
+            let pop: Bool
+        }
+        return try await change("ops.stash_apply", Fields(hash: hash, pop: pop)).decode()
     }
 
     /// Undo stores the stash back at the top, with its message.
     public func stashDrop(_ hash: String) async throws {
-        try await lane { ops in
-            let stashes = try await ops.stashList()
-            guard let position = stashes.firstIndex(where: { $0.hash == hash }) else {
-                throw GitOperationError.stashNotFound(hash)
-            }
-            try await ops.exec(["stash", "drop", "--end-of-options", "stash@{\(position)}"])
-            ops.journal?.recordStash(
-                .stashDrop, title: "Drop stash", stash: UndoJournal.StashRef(hash: hash, message: stashes[position].message),
-                paths: nil)
-        }
+        try await change("ops.stash_drop", ["hash": hash])
     }
 
-    /// Writes `path` as the stash `hash` has it into the working tree (the index stays); `untracked`: from the stash's
-    /// untracked-files commit (`<hash>^3`).
+    /// Writes `path` as the stash `hash` (a full hash) has it into the working tree; the index stays. `untracked`: the
+    /// stash has it among its untracked files. A wrong value deletes the file: the stash has none there.
     public func stashRestoreFile(_ hash: String, path: String, untracked: Bool) async throws {
-        guard Self.isObjectID(hash) else { throw GitOperationError.invalidObjectID(hash) }
-        try await write(
-            ["--literal-pathspecs", "restore", "--source=\(hash)\(untracked ? "^3" : "")", "--worktree", "--", path])
-    }
-
-    /// One `stash apply` or `pop` of the stash whose commit is `hash`, its `stash@{n}` looked up in the lane. One that
-    /// stops on conflicts returns `applied: false` instead of throwing; one git refused (nothing applied) throws.
-    private func stash(_ verb: String, _ hash: String) async throws -> StashApplyOutcome {
-        try await lane { ops in
-            let ref = try await ops.stashRef(hash)
-            // `:/`: the whole worktree, also when `cwd` is a subfolder.
-            let unmerged = { (try? await ops.exec(["ls-files", "--unmerged", "--", ":/"]))?.stdout.isEmpty == false }
-            let wasUnmerged = await unmerged()
-            let start = await ops.journal?.beginStashApply(hash, ops: ops)
-            do {
-                try await ops.exec(["stash", verb, "--end-of-options", ref])
-            } catch {
-                guard !wasUnmerged, await unmerged() else { throw error }
-                return StashApplyOutcome(applied: false, undoable: false)
-            }
-            guard let start, let journal = ops.journal else { return StashApplyOutcome(applied: true, undoable: false) }
-            return StashApplyOutcome(
-                applied: true, undoable: await journal.finishStashApply(start, pop: verb == "pop", ops: ops))
+        struct Fields: Encodable {
+            let hash: String
+            let path: String
+            let untracked: Bool
         }
-    }
-
-    /// `stash@{n}` of the stash whose commit is `hash`, from `stash list` (git takes no bare sha as a stash
-    /// reference). Only call it from inside `lane`, so the index cannot go stale.
-    private func stashRef(_ hash: String) async throws -> String {
-        guard let index = try await stashList().firstIndex(where: { $0.hash == hash }) else {
-            throw GitOperationError.stashNotFound(hash)
-        }
-        return "stash@{\(index)}"
-    }
-
-    /// The stashes, `stash@{0}` first: commit hash and reflog message (what `stash store -m` takes). Inside `lane`.
-    func stashList() async throws -> [(hash: String, message: String)] {
-        try await exec(["stash", "list", "--format=%H %gs"]).text.split(separator: "\n").map { line in
-            let parts = line.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: false)
-            return (String(parts[0]), parts.count > 1 ? String(parts[1]) : "")
-        }
+        try await change("ops.stash_restore_file", Fields(hash: hash, path: path, untracked: untracked))
     }
 
     /// The commit `refs/stash` points to; nil without stashes. Inside `lane`.
@@ -1860,31 +1792,29 @@ public struct GitOperations: Sendable {
     /// Runs an undoable operation in the lane between the journal's before- and after-snapshots (when there is a
     /// journal). `refs` are the branches or tags it creates, deletes or renames (the journal adds HEAD's branch itself).
     /// A stopped pull's auto-stash that git keeps in `refs/stash` during the operation throws `GitError.autostashKept`.
-    /// `before` runs in the lane before the before-snapshot and returns a value for `after`, which runs once the entry
-    /// is recorded (with the body's error when it threw, which is then rethrown); both also run without a journal.
+    /// `after` runs in the lane once the entry is recorded (with the body's error when it threw, which is then
+    /// rethrown), also without a journal.
     func journaled(
         _ kind: UndoJournal.Kind, _ title: String, mode: UndoJournal.Mode, refs: [String] = [],
         content: UndoJournal.ContentScope? = nil,
-        before: (@Sendable (GitOperations) async throws -> String?)? = nil,
-        after: (@Sendable (GitOperations, String?, (any Error)?) async throws -> Void)? = nil,
+        after: (@Sendable (GitOperations, (any Error)?) async throws -> Void)? = nil,
         _ body: @escaping @Sendable (GitOperations) async throws -> Void
     ) async throws {
         try await lane { ops in
             // A stopped pull's auto-stash comes back on a commit, continue or skip, and a reset, checkout or stash push
-            // that drops a merge's state saves it: git keeps it in `refs/stash` and exits 0. Read before `before`,
-            // whose stash push is such a drop. Without `before`, the same `rev-parse` looks for the files of
-            // `RepoState.readOperation`: when none exists no operation is in progress, and `begin` need not read it.
+            // that drops a merge's state saves it: git keeps it in `refs/stash` and exits 0. The same `rev-parse` looks
+            // for the files of `RepoState.readOperation`: when none exists no operation is in progress, and `begin` need
+            // not read it.
             let stashes = Self.autostashFiles.count
             let files = Self.autostashFiles
                 + RepoState.operationMarkers
-            let found = before != nil ? nil : (try? await ops.exec(
+            let found = (try? await ops.exec(
                 ["rev-parse", "--path-format=absolute"] + files.flatMap { ["--git-path", $0] }))?.text
                 .split(separator: "\n").map { FileManager.default.fileExists(atPath: String($0)) }
             let read = found?.count == files.count
             let held = read ? found?.prefix(stashes).contains(true) == true : await ops.autostashPending()
             let noOperation = read && found?.dropFirst(stashes).contains(true) == false
             let top = held ? try await ops.stashTop() : nil
-            let saved = try await before?(ops) ?? nil
             let start = await ops.journal?.begin(
                 ops, refs: refs, content: content, completesOperation: false, noOperation: noOperation)
             do {
@@ -1894,13 +1824,13 @@ public struct GitOperations: Sendable {
                     await ops.journal?.finish(
                         start, kind: kind, title: title, mode: mode, refs: refs, succeeded: false, ops: ops)
                 }
-                try await after?(ops, saved, error)
+                try await after?(ops, error)
                 throw error
             }
             if let start {
                 await ops.journal?.finish(start, kind: kind, title: title, mode: mode, refs: refs, succeeded: true, ops: ops)
             }
-            try await after?(ops, saved, nil)
+            try await after?(ops, nil)
             if held, let now = try await ops.stashTop(), now != top { throw GitError.autostashKept(now) }
         }
     }
@@ -1910,10 +1840,14 @@ public struct GitOperations: Sendable {
         isObjectID(revision) && revision.count > 7 ? String(revision.prefix(7)) : revision
     }
 
-    /// Runs the op `name` of OPERATIONS in histq_core.h, which writes, in the lane. `message`: its byte section.
-    private func change(_ name: String, _ fields: some Encodable & Sendable, message: String? = nil) async throws {
-        let bytes = Data((message ?? "").utf8)
-        try await lane { ops in _ = try await ops.runOp(name, fields, bytes: bytes, writes: true) }
+    /// Runs the op `name` of OPERATIONS in histq_core.h, which writes, in the lane. `bytes`: its byte section.
+    @discardableResult
+    func change(_ name: String, _ fields: some Encodable & Sendable, bytes: Data = Data()) async throws -> CoreMessage {
+        try await lane { ops in try await ops.runOp(name, fields, bytes: bytes, writes: true) }
+    }
+
+    private func change(_ name: String, _ fields: some Encodable & Sendable, message: String?) async throws {
+        try await change(name, fields, bytes: Data((message ?? "").utf8))
     }
 
     /// Runs the op `name` of OPERATIONS or UNDO in histq_core.h, its gits in `cwd` with `env`. `fields`: what its
@@ -1944,8 +1878,7 @@ public struct GitOperations: Sendable {
     }
 
     /// Runs one command without taking the lane: only call it from inside `lane` (or for `optimizeRepository`).
-    /// `extraEnv` adds to the environment of this one command (the interactive rebase's sequence editor); `environment` replaces it (a
-    /// token-carrying command).
+    /// `extraEnv` adds to the environment of this one command; `environment` replaces it (a token-carrying command).
     @discardableResult
     func exec(
         _ args: [String], stdin: Data? = nil, network: Bool = false, allowedExitCodes: Set<Int32> = [0],

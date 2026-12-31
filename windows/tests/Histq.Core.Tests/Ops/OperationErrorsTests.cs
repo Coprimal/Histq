@@ -91,7 +91,7 @@ public sealed class OperationErrorsTests
         ("invalid_todo", """{"reason":"not_ancestor_of_head","value":"v"}""",
             Todo(RebaseTodoErrorKind.NotAncestorOfHead)),
         ("invalid_todo", """{"reason":"merge_commit","value":"v"}""", Todo(RebaseTodoErrorKind.MergeCommit)),
-        ("invalid_todo", """{"reason":"non_contiguous_selection"}""",
+        ("invalid_todo", """{"reason":"non_contiguous_selection","value":null}""",
             new RebaseTodoError(RebaseTodoErrorKind.NonContiguousSelection)),
         ("invalid_todo", """{"reason":"selection_too_small"}""",
             new RebaseTodoError(RebaseTodoErrorKind.SelectionTooSmall)),
@@ -106,6 +106,9 @@ public sealed class OperationErrorsTests
         ("demo_refused", """{"reason":"protected_folder","path":"/d"}""",
             Demo(DemoRepository.RemoveErrorKind.ProtectedFolder)),
         ("demo_refused", """{"reason":"link_on_path","path":"/d"}""", Demo(DemoRepository.RemoveErrorKind.LinkOnPath)),
+        ("patch_too_large", """{"limit":20971520}""", new PatchFile.InputError(PatchFile.InputErrorKind.TooLarge)),
+        ("not_text", "{}", new PatchFile.InputError(PatchFile.InputErrorKind.NotText)),
+        ("no_diff", "{}", new PatchFile.InputError(PatchFile.InputErrorKind.NoDiff)),
         // Those that have no error of their own, one without its path among them.
         ("listing_malformed", "{}", GitError.Other(0, "git wrote something unexpected.")),
         ("unsafe_path", "{}", NotRun("unsafe_path")),

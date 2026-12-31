@@ -176,9 +176,6 @@ public enum PatchFile {
         struct Invalid: Decodable { let index: Int }
         guard let failure = error as? CoreFailure else { return error }
         return switch failure.kind {
-        case "patch_too_large": InputError.tooLarge
-        case "not_text": InputError.notText
-        case "no_diff": InputError.noDiff
         case "nothing_to_export": InputError.nothingToExport
         // The merge drivers of the config, which a preview turns off.
         case "listing_malformed": GitInvocation.ReadSafetyError.configListingMalformed

@@ -54,29 +54,6 @@ public static class RepoState
             Operation is null ? RepoState.Operation.None : Enum.Parse<Operation>(Operation, ignoreCase: true);
     }
 
-    /// <summary>The unique paths of the unmerged index entries of the whole worktree (<c>ls-files -u -z --full-name --
-    /// :/</c>, top-level relative also when <paramref name="cwd"/> is a subfolder), in index order.</summary>
-    public static async Task<IReadOnlyList<string>> ConflictedPathsAsync(
-        GitRunner runner, string cwd, IReadOnlyDictionary<string, string> env, CancellationToken ct = default)
-    {
-        // `:/` is pathspec magic, so no `--literal-pathspecs`.
-        var result = await runner.RunAsync(["ls-files", "-u", "-z", "--full-name", "--", ":/"], cwd, env, ct: ct)
-            .ConfigureAwait(false);
-        var seen = new HashSet<string>(StringComparer.Ordinal);
-        var paths = new List<string>();
-        // `<mode> <object> <stage>\t<path>` records.
-        foreach (var record in result.Text.Split('\0', StringSplitOptions.RemoveEmptyEntries))
-        {
-            var tab = record.IndexOf('\t', StringComparison.Ordinal);
-            if (tab >= 0 && seen.Add(record[(tab + 1)..]))
-            {
-                paths.Add(record[(tab + 1)..]);
-            }
-        }
-
-        return paths;
-    }
-
     /// <summary>
     /// The files and folders whose presence <see cref="ReadOperationAsync"/> reads as an operation in progress
     /// (<c>rebase-apply/applying</c>, a <c>git am</c>, lives inside <c>rebase-apply</c>): none of them present means none

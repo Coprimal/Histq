@@ -62,17 +62,4 @@ public struct RepoState: Sendable, Equatable {
     /// The files and folders whose presence `readOperation` reads as an operation in progress (`rebase-apply/applying`,
     /// a `git am`, lives inside `rebase-apply`): none of them present means none is in progress.
     static let operationMarkers = ["MERGE_HEAD", "rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD", "REVERT_HEAD"]
-
-    /// Unique paths of `ls-files -u -z` records (`<mode> <object> <stage>\t<path>\0`), in order.
-    static func conflictedPaths(runner: GitRunner, cwd: URL, env: [String: String]) async throws -> [String] {
-        let result = try await runner.run(["--literal-pathspecs", "ls-files", "-u", "-z"], cwd: cwd, env: env)
-        var seen = Set<String>()
-        var paths: [String] = []
-        for record in result.stdout.split(separator: 0) {
-            guard let tab = record.firstIndex(of: 0x09) else { continue }
-            let path = String(decoding: record[(tab + 1)...], as: UTF8.self)
-            if seen.insert(path).inserted { paths.append(path) }
-        }
-        return paths
-    }
 }

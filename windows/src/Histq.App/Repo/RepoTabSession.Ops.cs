@@ -67,7 +67,8 @@ internal sealed record RepoOperation(string Title)
     public bool ToStaged { get; init; }
 
     /// <summary>A stopped pull's changes that git kept in a stash meanwhile are a warning, and the operation counts as
-    /// done (a commit that concluded the pull is made).</summary>
+    /// done (a commit that concluded the pull is made, or a stash that ended it is saved). Also a
+    /// stash that git saved without taking all its changes out of the worktree.</summary>
     public bool AutostashIsDone { get; init; }
 
     /// <summary>Once it went through, a success toast titled <see cref="RepoOperation.Title"/>, with no detail (the
@@ -768,6 +769,7 @@ internal sealed partial class RepoTabSession
                 new RepoOperation("Stash")
                 {
                     Busy = [new WriteKey(WriteAction.Stash)], ShowsSuccess = true, ChangesStashes = true, NeedsProfile = true,
+                    AutostashIsDone = true,
                 },
                 (ops, ct) => ops.StashPushAsync(null, null, ct));
 
@@ -781,6 +783,7 @@ internal sealed partial class RepoTabSession
                 new RepoOperation("Stash " + name)
                 {
                     Busy = [new WriteKey(WriteAction.Stash)], ShowsSuccess = true, ChangesStashes = true, NeedsProfile = true,
+                    AutostashIsDone = true,
                 },
                 (ops, ct) => ops.StashPushAsync(null, [path], ct));
 

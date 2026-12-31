@@ -2000,8 +2000,8 @@ public sealed class GitOperationsTests
 
     // Stash apply (security, strict decode): a stash whose tree adds x\206 (a name that is not UTF-8, made with mktree)
     // is refused (UnreadablePath) before git runs, naming the path as git quotes it: the apply guard lists the stash's
-    // files strictly (UndoJournal.StashTouchedAsync), as Git for Windows writes such a name under another name than a
-    // lossy decode gives. HEAD, the status and the stash stay.
+    // files strictly, as Git for Windows writes such a name under another name than a lossy decode gives. HEAD, the
+    // status and the stash stay.
     [Fact]
     public async Task StashApplyRefusesAStashPathThatIsNotUTF8()
     {

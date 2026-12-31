@@ -2,8 +2,8 @@
 // untracked files, ignore, and undo and redo (checkout, branches and tags are in GitOperations.Refs.cs, the stash
 // operations in GitOperations.Stash.cs, merge, rebase, cherry-pick, revert, reset and continue/abort/skip in
 // GitOperations.History.cs). Commit, amend, edit message, stage, unstage, undo, redo and the public operations of
-// GitOperations.Refs.cs and GitOperations.History.cs are ops of the Rust core (OPERATIONS and UNDO in histq_core.h),
-// which also records them; the others still run here.
+// GitOperations.Refs.cs, .History.cs, .Stash.cs, .Patch.cs and .Rebase.cs are ops of the Rust core (OPERATIONS and UNDO
+// in histq_core.h), which also records them; the others still run here.
 // Each public operation takes the runner's write lane (GitRunner.MutateAsync) exactly once; a lane body only calls
 // ExecAsync, never another public operation or PatchBuilder.ApplyAsync (a nested MutateAsync deadlocks), so hunk and
 // line apply are called by the session directly.
@@ -23,9 +23,8 @@
 // Ported from GitOperations.swift at fa39b0c (commit 244-250, amend 251-265, editHeadMessage 266-291, stage and
 // unstage 292-318, discard 324-385, ignore 1052-1131, stashTop/autostashPending 1489-1554, undo and redo 1623-1637,
 // validation 1639-1690, signing 1718-1734, journaled 1760-1802, subject 1814, lane/exec 1831-1852), and from
-// GitOperations.swift at 52c12c9 the stash journaling (stashPush 1398-1406, stash(verb) 1452-1469) and journaled's
-// before/after contract (1753-1802, shortRevision 1820-1823), and the error cases invalidMainline,
-// noOperationInProgress and rebaseWouldConflict (36-51; messages from RepoSession.swift 6923-6935).
+// GitOperations.swift at 52c12c9 journaled's after contract (1753-1802, shortRevision 1820-1823), and the error cases
+// invalidMainline, noOperationInProgress and rebaseWouldConflict (36-51; messages from RepoSession.swift 6923-6935).
 //
 // Token: ported from GitOperations.swift at 24127bc (NetworkTokenWithheld 59-79, RemoteFetchFailure 81-103,
 // NetworkCredential and init 150-204, network exec 1977-2059). With a credential, each network command asks
@@ -513,7 +512,7 @@ public sealed partial class GitOperations
             guard: ops => ops.RequireWritesInsideAsync(
                 ["--literal-pathspecs", "diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-relative",
                  "--", .. files]),
-            after: (ops, _, error) => error is null && links.CheckedOut.Count > 0
+            after: (ops, error) => error is null && links.CheckedOut.Count > 0
                 ? ops.UpdateGitlinksAsync(links.CheckedOut)
                 : Task.CompletedTask,
             ct: ct).ConfigureAwait(false);
@@ -765,9 +764,14 @@ public sealed partial class GitOperations
     /// <summary>A write of OPERATIONS in histq_core.h, in one turn of the lane; see <see cref="RunOpAsync"/>.
     /// <paramref name="ct"/> cancels it only while it waits there, as every write
     /// (<see cref="GitRunner.MutateAsync{T}"/>).</summary>
+    private Task<T> WriteOpAsync<T>(
+        string name, Dictionary<string, object?> fields, Func<CoreView, T> unpack, CancellationToken ct,
+        byte[]? bytes = null) =>
+        LaneAsync(ops => ops.RunOpAsync(name, fields, unpack, writes: true, bytes: bytes), ct);
+
     private Task WriteOpAsync(
         string name, Dictionary<string, object?> fields, CancellationToken ct, byte[]? bytes = null) =>
-        LaneAsync(ops => ops.RunOpAsync(name, fields, static _ => true, writes: true, bytes: bytes), ct);
+        WriteOpAsync(name, fields, static _ => true, ct, bytes);
 
     /// <summary>The RULES of a REPO: those of Windows, also where the tests run on the Mac.</summary>
     private static readonly object RepoRules = new
@@ -882,56 +886,6 @@ public sealed partial class GitOperations
         var top = (await UndoJournal.TopLevelAsync(this).ConfigureAwait(false)).Ops.Cwd;
         var output = (await ExecAsync(listing, stdin).ConfigureAwait(false)).Stdout;
         RequireInside(top, RepoPath.ListedPaths(output));
-    }
-
-    /// <summary>
-    /// Inside the lane, before a forced write that replaces whatever is at each listed file's path (a forced checkout of
-    /// the listed files, am's 3-way fallback): refuses with <see cref="GitOperationErrorKind.PathInsideLink"/> when a
-    /// path that <paramref name="listing"/> prints (an <c>ls-tree -r -z --full-name</c> or an <c>ls-files -s -z</c>,
-    /// top-level relative, with modes: <see cref="RepoPath.ListedEntries"/>) lies below a link, is itself a folder link
-    /// (<see cref="RepoPath.IsBelowLink"/>'s leaf), or is a real folder holding a folder link anywhere below it
-    /// (<see cref="RepoPath.FirstLinkIn"/>, the value then the link's top-level relative path): git removes a folder at a
-    /// file's path to write the file, and Git for Windows walks a junction there as a plain folder, deleting the files it
-    /// points at. A true Windows symlink, at the path or below such a folder, is fine (git removes the link itself);
-    /// this is the only guard that allows one (the walk passes <c>allowTrueSymlinks</c>, a worktree remove does not). A
-    /// gitlink (mode 160000) is only checked for links above it: git never replaces a submodule's folder with a file.
-    /// The files' folders are read once per call, and each folder walked once.
-    /// </summary>
-    internal async Task RequireReplacesInsideAsync(IReadOnlyList<string> listing)
-    {
-        var top = (await UndoJournal.TopLevelAsync(this).ConfigureAwait(false)).Ops.Cwd;
-        var output = (await ExecAsync(listing).ConfigureAwait(false)).Stdout;
-        var walks = new Dictionary<string, string?>(PathFlavor.Host.KeyComparer);
-        var entries = RepoPath.ListedEntries(output);
-        var below = RepoPath.AreBelowLink(top, [.. entries.Select(entry => entry.Path)], leaf: true);
-        for (var index = 0; index < entries.Count; index++)
-        {
-            var (mode, path) = entries[index];
-            var gitlink = mode == "160000";
-            if (gitlink ? RepoPath.IsBelowLink(top, path) : below[index])
-            {
-                throw new GitOperationError(GitOperationErrorKind.PathInsideLink, path);
-            }
-
-            var full = Path.Combine(top, path);
-            if (gitlink || RepoPath.Lstat(full) != RepoPath.EntryKind.Directory)
-            {
-                continue;
-            }
-
-            if (!walks.TryGetValue(full, out var link))
-            {
-                link = RepoPath.FirstLinkIn(full, allowTrueSymlinks: true);
-                walks.Add(full, link);
-            }
-
-            if (link is not null)
-            {
-                throw new GitOperationError(
-                    GitOperationErrorKind.PathInsideLink,
-                    Path.GetRelativePath(top, link).Replace(Path.DirectorySeparatorChar, '/'));
-            }
-        }
     }
 
     /// <summary>The first of <paramref name="paths"/> (relative to <paramref name="top"/>) below a link throws; each
@@ -1066,16 +1020,14 @@ public sealed partial class GitOperations
     /// Runs an undoable operation in the lane between the journal's before- and after-snapshots (when there is a
     /// journal). A stopped pull's auto-stash that git puts in <c>refs/stash</c> meanwhile throws
     /// <see cref="GitErrorKind.AutostashKept"/>. <paramref name="guard"/> runs first in the lane and may refuse the
-    /// operation before anything happens, so every refusal belongs there. <paramref name="before"/> runs after the
-    /// auto-stash read and before the before-snapshot and returns a value (the newest stash's hash) for
-    /// <paramref name="after"/>, which runs once the entry is recorded (with the body's error when it threw, which is
-    /// then rethrown unless <paramref name="after"/> throws its own); both also run without a journal.
+    /// operation before anything happens, so every refusal belongs there. <paramref name="after"/> runs once the entry is
+    /// recorded, also without a journal (with the body's error when it threw, which is then rethrown unless
+    /// <paramref name="after"/> throws its own).
     /// </summary>
     internal Task JournaledAsync(
         UndoJournal.Kind kind, string title, UndoJournal.Mode mode, Func<GitOperations, Task> body,
-        UndoJournal.ContentScope? content = null, Func<GitOperations, string?, Exception?, Task>? after = null,
-        Func<GitOperations, Task>? guard = null, Func<GitOperations, Task<string?>>? before = null,
-        CancellationToken ct = default)
+        UndoJournal.ContentScope? content = null, Func<GitOperations, Exception?, Task>? after = null,
+        Func<GitOperations, Task>? guard = null, CancellationToken ct = default)
     {
         return LaneAsync(async ops =>
         {
@@ -1086,18 +1038,15 @@ public sealed partial class GitOperations
             }
 
             // A stopped pull's auto-stash comes back on a commit, and a reset, checkout or stash push that drops a
-            // merge's state saves it: git keeps it in `refs/stash` and exits 0. Read before `before`, whose stash push is
-            // such a drop. The same `rev-parse` looks for RepoState's marker files: when none exists no operation is in
-            // progress, and `begin` need not read it (with `before`, whose push may change that, it always reads it).
+            // merge's state saves it: git keeps it in `refs/stash` and exits 0. The same `rev-parse` looks for
+            // RepoState's marker files: when none exists no operation is in progress, and `begin` need not read it.
             string[] files = [.. AutostashFiles, .. RepoState.OperationMarkers];
             var found = await ops.MarkersAsync(files).ConfigureAwait(false);
             var held = found is null
                 ? await ops.AutostashPendingAsync().ConfigureAwait(false)
                 : found.Take(AutostashFiles.Length).Any(present => present);
-            var noOperation = before is null && found is not null
-                && !found.Skip(AutostashFiles.Length).Any(present => present);
+            var noOperation = found is not null && !found.Skip(AutostashFiles.Length).Any(present => present);
             var top = held ? await ops.StashTopAsync().ConfigureAwait(false) : null;
-            var saved = before is null ? null : await before(ops).ConfigureAwait(false);
             var start = ops.Journal is { } journal
                 ? await journal.BeginAsync(ops, [], content, completesOperation: false, noOperation).ConfigureAwait(false)
                 : null;
@@ -1115,7 +1064,7 @@ public sealed partial class GitOperations
 
                 if (after is not null)
                 {
-                    await after(ops, saved, error).ConfigureAwait(false);
+                    await after(ops, error).ConfigureAwait(false);
                 }
 
                 throw;
@@ -1128,7 +1077,7 @@ public sealed partial class GitOperations
 
             if (after is not null)
             {
-                await after(ops, saved, null).ConfigureAwait(false);
+                await after(ops, null).ConfigureAwait(false);
             }
 
             if (held && await ops.StashTopAsync().ConfigureAwait(false) is { } now && now != top)
@@ -1139,67 +1088,6 @@ public sealed partial class GitOperations
             return true;
         }, ct);
     }
-
-    /// <summary>
-    /// Runs a <c>stash push</c> (<paramref name="push"/>, which only calls ExecAsync) in the lane between the journal's
-    /// stash-save start and finish (when there is a journal), not through <see cref="JournaledAsync"/>: <c>refs/stash</c>
-    /// is in no snapshot, so the save is its own entry. <paramref name="guard"/> runs first and may refuse the push
-    /// before anything happens. The journal records it only when exactly one new stash is on top and every path it
-    /// touched was recorded before (an empty push records nothing; <see cref="UndoJournal.FinishStashSaveAsync"/>).
-    /// </summary>
-    internal Task StashSaveJournaledAsync(
-        Func<GitOperations, Task> push, Func<GitOperations, Task> guard, CancellationToken ct = default) =>
-        LaneAsync(async ops =>
-        {
-            await guard(ops).ConfigureAwait(false);
-            var start = ops.Journal is { } journal ? await journal.BeginStashSaveAsync(ops).ConfigureAwait(false) : null;
-            await push(ops).ConfigureAwait(false);
-            if (start is not null)
-            {
-                await ops.Journal!.FinishStashSaveAsync(start, ops).ConfigureAwait(false);
-            }
-        }, ct);
-
-    /// <summary>
-    /// One <c>stash apply</c> or <c>pop</c> (<paramref name="verb"/>) of the stash whose commit is
-    /// <paramref name="hash"/>, in one lane: its <c>stash@{n}</c> is looked up first (a hash no longer listed throws
-    /// <see cref="GitOperationErrorKind.StashNotFound"/>), then the files it writes are checked for links
-    /// (<see cref="RequireStashWritesInsideAsync"/>), then the journal's stash-apply start is taken. One that stops on
-    /// conflicts returns <c>Applied: false</c> instead of throwing (a pop then keeps its stash: git drops it only after a
-    /// clean apply); one git refused (nothing applied) throws.
-    /// </summary>
-    internal Task<StashApplyOutcome> StashApplyJournaledAsync(string verb, string hash, CancellationToken ct = default) =>
-        LaneAsync(async ops =>
-        {
-            var reference = await ops.StashRefAsync(hash).ConfigureAwait(false);
-            await ops.RequireStashWritesInsideAsync(hash).ConfigureAwait(false);
-            var wasUnmerged = await ops.HasUnmergedAsync().ConfigureAwait(false);
-            var start = ops.Journal is { } journal
-                ? await journal.BeginStashApplyAsync(hash, ops).ConfigureAwait(false)
-                : null;
-            try
-            {
-                await ops.ExecAsync([.. NoDirectoryRenames, "stash", verb, "--end-of-options", reference])
-                    .ConfigureAwait(false);
-            }
-            catch (GitError)
-            {
-                if (wasUnmerged || !await ops.HasUnmergedAsync().ConfigureAwait(false))
-                {
-                    throw;
-                }
-
-                return new StashApplyOutcome(Applied: false, Undoable: false);
-            }
-
-            if (start is null || ops.Journal is not { } recording)
-            {
-                return new StashApplyOutcome(Applied: true, Undoable: false);
-            }
-
-            return new StashApplyOutcome(
-                Applied: true, Undoable: await recording.FinishStashApplyAsync(start, verb == "pop", ops).ConfigureAwait(false));
-        }, ct);
 
     /// <summary>An object id cut to 7 digits for a title; names stay as they are.</summary>
     internal static string ShortRevision(string revision) =>

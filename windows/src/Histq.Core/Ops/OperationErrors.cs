@@ -68,7 +68,7 @@ internal static class OperationErrors
             "no_common_history" => new PullRequestDiffError(PullRequestDiffErrorKind.NoCommonHistory),
             "invalid_todo" => InvalidTodo(reason, value),
             "demo_refused" => DemoRefused(reason, path),
-            _ => null,
+            _ => PatchFile.InputErrorOf(error),
         };
     }
 

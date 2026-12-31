@@ -5,6 +5,7 @@ All notable changes to Histq are listed here. `scripts/publish-release.sh` uses 
 ## [Unreleased]
 
 ### Fixed
+- Security: applying a patch could write outside the repository through a linked folder in it. This is now refused, also for Continue and Skip of a stopped patch, and for a rebase with git's `rebase.backend` set to `apply`.
 - Undo of a discard no longer overwrites a file that changed since, such as one that was removed from the index and edited: it refuses, or leaves the file alone.
 - Undo and redo of a discard also work when a file had become a folder, or a folder a file, and when a file was removed from the index but kept.
 - Redo refuses when the branch it goes to has moved since, instead of going to another commit.
@@ -14,6 +15,9 @@ All notable changes to Histq are listed here. `scripts/publish-release.sh` uses 
 - Staging or unstaging a very large number of files at once no longer fails because the list is too long.
 - Commit messages and the author's name keep their letters when git's `i18n.commitEncoding` or `i18n.logOutputEncoding` is not UTF-8.
 - With git's `tag.gpgSign` on, creating a tag without a message shows git's error instead of opening an editor.
+- When a stash ends a stopped merge whose pull had set your changes aside, Histq now names the stash that holds them.
+- An interactive rebase is refused when the branch has changed since its list was read. Before, a new commit was dropped from the branch without a word.
+- Interactive rebase: a commit without changes now takes its new message.
 
 ## [0.9.1] - 2026-12-29
 

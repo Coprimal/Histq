@@ -6330,8 +6330,11 @@ final class RepoSession: Identifiable {
             outcome = .done
         } catch {
             UITiming.opEnd(id, ok: false)
-            // A pull or an interactive rebase whose local changes stayed in a stash still ran.
-            let ran = switch write { case .pull, .interactiveRebase: true; default: false }
+            // One of these whose local changes stayed in a stash still ran.
+            let ran = switch write {
+            case .pull, .interactiveRebase, .stashPush, .stashPaths: true
+            default: false
+            }
             if case GitError.autostashKept = error, ran, lastNotUndoable != write.notUndoable {
                 lastNotUndoable = write.notUndoable
             }
@@ -6482,11 +6485,11 @@ final class RepoSession: Identifiable {
         case .revert(let commit, let mainline): try await ops.revert(commit, mainline: mainline)
         case .reset(let revision, let mode): try await ops.reset(to: revision, mode: mode)
 
-        case .stashPush(let message): try await ops.stashPush(message: message, includeUntracked: true)
+        case .stashPush(let message): try await ops.stashPush(message: message)
         case .stashApply(let hash): outcome = .stash(try await ops.stashApply(hash), pop: false)
         case .stashPop(let hash): outcome = .stash(try await ops.stashPop(hash), pop: true)
         case .stashDrop(let hash): try await ops.stashDrop(hash)
-        case .stashPaths(let paths): try await ops.stashPush(message: nil, includeUntracked: true, paths: paths)
+        case .stashPaths(let paths): try await ops.stashPush(paths: paths)
         case .stashRestoreFile(let hash, let path, let untracked):
             try await ops.stashRestoreFile(hash, path: path, untracked: untracked)
 

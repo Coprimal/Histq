@@ -4,14 +4,14 @@
 // a single quote (shell quoting of the sequence editor and the exec lines); a squash with staged and unstaged changes
 // keeps both through it, its undo and redo; with local changes, a rebase that stops at an edit or on a conflict holds
 // them until continue or abort, and ones that do not go back cleanly stay in a stash; merge and non-contiguous
-// selections are refused; a root commit rebases with `--root`; a todo whose commit was reset away is refused before git
-// runs; a conflict stop with no local changes throws. The sequence-editor scenario of the WindowsGit probe
-// (reorder + squash with its message + reword, then an `edit` stop whose done and todo rows equal the written todo, a
-// second run refused while it is stopped) runs here on every OS, with repo-set editors that must never run. Security:
-// a rebase over commits that touch a path below a folder link (a junction on Windows), an onto rebase whose target
+// selections are refused; a root commit rebases with `--root`; a todo whose commit was reset away, or to whose branch
+// one was added, is refused before git runs; a conflict stop with no local changes throws. The sequence-editor scenario
+// of the WindowsGit probe (reorder + squash with its message + reword, then an `edit` stop whose done and todo rows equal
+// the written todo, a second run refused while it is stopped) runs here on every OS, with repo-set editors that must
+// never run. Security: a rebase over commits that touch a path below a folder link (a junction on Windows), an onto rebase whose target
 // tip writes below one, and local changes below one (which `--autostash` stashes and puts back) are refused before git
 // runs, and nothing is written into the rebase folder.
-// Ported from RebaseTodoTests.swift at d4011a0 (66-246); the root-arguments row adds `-c merge.directoryRenames=false`.
+// Ported from RebaseTodoTests.swift at d4011a0 (66-246).
 namespace Histq.Core.Tests;
 
 public sealed class RebaseTodoTests
@@ -310,43 +310,58 @@ public sealed class RebaseTodoTests
     }
 
     [Fact]
-    public async Task RootCommitArgumentsUseRootAndNeverNameTheParent()
+    public async Task FromTheRootCommitEveryCommitIsRewritten()
     {
         using var fx = await Repo.CreateAsync();
         await fx.GitAsync("switch", "-q", "--orphan", "solo");
-        await fx.GitAsync("commit", "-q", "--allow-empty", "-m", "Solo root");
+        await File.WriteAllTextAsync(fx.PathOf("solo.txt"), "solo\n", Token);
+        await fx.GitAsync("add", "solo.txt");
+        await fx.GitAsync("commit", "-q", "-m", "Solo root");
         await fx.GitAsync("commit", "-q", "--allow-empty", "-m", "Solo second");
         var root = await fx.GitAsync("rev-parse", "HEAD~1");
 
         var todo = await fx.FromCommitAsync(root, await fx.ReadEnvAsync());
         Assert.Equal(new RebaseTodo.Base.Root(), todo.Upstream);
         Assert.Equal(["Solo root", "Solo second"], todo.Items.Select(item => item.Subject));
+
+        todo.Items =
+        [
+            todo.Items[0] with { Action = RebaseTodo.Action.Reword, NewMessage = "Reworded root" },
+            todo.Items[1],
+        ];
         Assert.Equal(
-            ["-c", "merge.directoryRenames=false", "-c", "core.editor=true", "rebase", "-i", "--autostash", "--root"],
-            todo.Arguments);
-        Assert.DoesNotContain(todo.Arguments, argument => argument.Contains('^', StringComparison.Ordinal) || argument.Contains(root, StringComparison.Ordinal));
+            GitOperations.RebaseOutcome.Done, await fx.Ops.InteractiveRebaseAsync(todo, fx.NewFolder("rebase"), Token));
+        Assert.Equal("Solo second\nReworded root", await fx.GitAsync("log", "--format=%s"));
     }
 
-    [Fact]
-    public void ShellQuotedEscapesQuotesAndRefusesLineBreaks()
+    // The folder's path goes into the command line and the todo's exec lines, which a line break would end.
+    [Theory]
+    [InlineData("a\nb")]
+    [InlineData("a\rb")]
+    [InlineData("a\0b")]
+    public async Task FolderWithALineBreakIsRefused(string name)
     {
-        Assert.Equal(@"'C:/it'\''s a folder/git-rebase-todo'", RebaseTodo.ShellQuoted("C:/it's a folder/git-rebase-todo"));
-        foreach (var unsafePath in new[] { "a\nb", "a\rb", "a\0b" })
-        {
-            Assert.Equal(
-                new RebaseTodoError(RebaseTodoErrorKind.UnsafePath, unsafePath),
-                Assert.Throws<RebaseTodoError>(() => RebaseTodo.ShellQuoted(unsafePath)));
-        }
+        using var fx = await Repo.CreateAsync();
+        var todo = await fx.FromCommitAsync(await fx.GitAsync("rev-parse", "series"), await fx.ReadEnvAsync());
+        var head = await fx.GitAsync("rev-parse", "HEAD");
+        var folder = Path.Combine(fx.Copy.Folder, name);
+
+        Assert.Equal(
+            new RebaseTodoError(RebaseTodoErrorKind.UnsafePath, Path.Combine(folder, "git-rebase-todo")),
+            await Assert.ThrowsAsync<RebaseTodoError>(() => fx.Ops.InteractiveRebaseAsync(todo, folder, Token)));
+        Assert.Equal(head, await fx.GitAsync("rev-parse", "HEAD"));
     }
 
-    // A todo whose last row was reset away since it was built is refused before git runs: the link guards list the
-    // commits between the base and HEAD, git would replay the todo's own.
-    [Fact]
-    public async Task TodoWithACommitNoLongerOnTheBranchIsRefused()
+    // A todo is refused before git runs when a commit was reset away since it was built, which git would bring back, and
+    // when one was added, which git would drop.
+    [Theory]
+    [InlineData("reset", "-q", "--hard", "series~1")]
+    [InlineData("commit", "-q", "--allow-empty", "-m", "Added")]
+    public async Task TodoThatNoLongerMatchesTheBranchIsRefused(params string[] change)
     {
         using var fx = await Repo.CreateAsync();
         var todo = await fx.FromCommitAsync(await fx.GitAsync("rev-parse", "series~1"), await fx.ReadEnvAsync());
-        await fx.GitAsync("reset", "-q", "--hard", "series~1");
+        await fx.GitAsync(change);
         var head = await fx.GitAsync("rev-parse", "HEAD");
         var folder = fx.NewFolder("rebase");
 

@@ -2541,8 +2541,8 @@ namespace Histq.App
     /// after it on the first-parent line, oldest first; <c>order=</c>, the optional second word, lists the rows'
     /// 0-based positions (oldest first) in their new order; then one action per row in that order: <c>pick</c>,
     /// <c>reword=&lt;subject&gt;</c> (the new message, <c>_</c> for spaces, no comma), <c>squash</c>, <c>fixup</c>,
-    /// <c>drop</c>, <c>edit</c>; a group with squash rows takes <see cref="RebaseTodo.DefaultSquashMessage"/>, as there
-    /// is no message input; <c>outcome</c> Done or AutostashPending, the latter "false" as a pull's; a conflict without
+    /// <c>drop</c>, <c>edit</c>; a group with squash rows takes its messages, a blank line between them, as there is no
+    /// message input; <c>outcome</c> Done or AutostashPending, the latter "false" as a pull's; a conflict without
     /// a pending auto-stash is "false" with <c>message</c>; the rebase folder, <see cref="StatePaths.RebaseFolder"/> of
     /// the state folder, is recreated empty only when no operation is in progress), e.g. <c>rebase-i HEAD~2
     /// pick,squash,reword=qa_reword</c>, <c>rebase-i HEAD~1 order=1,0 pick,pick</c>; <c>merge-tool &lt;path&gt;
@@ -6849,8 +6849,8 @@ namespace Histq.App
         /// todo edited as the step says (<see cref="OpRebaseArgs"/>): the rows are the commit and every commit after it
         /// on the first-parent line, oldest first (<see cref="RebaseTodo.FromCommitAsync"/>), put in the order given,
         /// then the i-th action set on the i-th row; a reword's subject is its new message, and a group with squash
-        /// rows gets <see cref="RebaseTodo.DefaultSquashMessage"/> of its kept row's message and the squash rows'
-        /// (fixups left out), as Squash N Commits does. A count that does not fit the rows fails the run. The rebase
+        /// rows gets its kept row's message and the squash rows' (fixups left out), a blank line between them, as
+        /// Squash N Commits does. A count that does not fit the rows fails the run. The rebase
         /// folder is recreated empty only when no operation is in progress (else
         /// <see cref="GitOperations.InteractiveRebaseAsync"/> refuses it and a stopped rebase still needs its message
         /// files), as the Mac's RepoSession does (6514-6523).
@@ -6895,7 +6895,9 @@ namespace Histq.App
                 else if (action == RebaseTodo.Action.Squash && kept >= 0)
                 {
                     folded.Add(rows[i].Message);
-                    rows[kept] = rows[kept] with { NewMessage = RebaseTodo.DefaultSquashMessage(folded) };
+                    string message = string.Join(
+                        "\n\n", folded.Select(text => text.Trim()).Where(text => text.Length > 0));
+                    rows[kept] = rows[kept] with { NewMessage = message };
                 }
             }
 
