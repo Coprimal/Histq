@@ -337,14 +337,16 @@ public sealed class WindowsGitProbeTests
         await copy.GitAsync(
             ["remote", "add", "hosted-azure", $"https://{AzureDevOpsClient.Host}/histq-qa/probe/_git/probe"], repo,
             ct: Token);
-        var decision = await ops.TokenDecisionAsync(new GitInvocation.NetworkTarget.Push("origin"));
+        var decision = await GitInvocation.NetworkTokenAsync(
+            new GitInvocation.NetworkTarget.Push("origin"), credentials, copy.Base, copy.Runner, repo, Token);
         Output($"gate decision for the push to origin: {decision.GetType().Name}");
         Assert.True(
             decision is GitInvocation.TokenDecision.OtherUrl,
             $"the push to origin got {decision.GetType().Name}, not OtherUrl");
         foreach (var (remote, canary, label) in new[] { ("hosted", github, "GitHub-style"), ("hosted-azure", azure, "Azure DevOps") })
         {
-            var control = await ops.TokenDecisionAsync(new GitInvocation.NetworkTarget.Push(remote));
+            var control = await GitInvocation.NetworkTokenAsync(
+                new GitInvocation.NetworkTarget.Push(remote), credentials, copy.Base, copy.Runner, repo, Token);
             Assert.True(
                 control is GitInvocation.TokenDecision.Attach attach
                 && attach.Credentials.Any(credential => credential.Token == canary),
@@ -810,11 +812,10 @@ public sealed class WindowsGitTempProbeTests
             // only after that, and finds no such host.
             const string Host = "git.histq.invalid";
             await copy.GitAsync(["remote", "add", "hosted", $"https://{Host}/probe.git"], repo, ct: Token);
-            ops = new GitOperations(
-                copy.Runner, repo, null, @base,
-                credentials: [new(HostingKind.GitLab, Host, "histq-qa", "histq-canary")]);
-            Assert.IsType<GitInvocation.TokenDecision.Attach>(
-                await ops.TokenDecisionAsync(new GitInvocation.NetworkTarget.Push("hosted")));
+            GitCredential[] hosted = [new(HostingKind.GitLab, Host, "histq-qa", "histq-canary")];
+            ops = new GitOperations(copy.Runner, repo, null, @base, credentials: hosted);
+            Assert.IsType<GitInvocation.TokenDecision.Attach>(await GitInvocation.NetworkTokenAsync(
+                new GitInvocation.NetworkTarget.Push("hosted"), hosted, @base, copy.Runner, repo, Token));
             var unknown = await Assert.ThrowsAsync<GitError>(() => ops.PushAsync("main", "hosted", ct: Token));
             Assert.Contains(Host, unknown.StderrTail, StringComparison.Ordinal);
             Assert.Empty(Directory.GetFileSystemEntries(Path.Combine(temp, "Histq")));

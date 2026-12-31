@@ -299,10 +299,6 @@ public sealed class GitRunner
     /// slower.</summary>
     internal GitVersion? Version { get; }
 
-    /// <summary>For tests: called with the arguments and the environment of each command before git starts, but not for
-    /// a <see cref="LogRequest"/>, whose arguments the core makes.</summary>
-    internal Action<IReadOnlyList<string>, IReadOnlyDictionary<string, string>>? OnCommand { get; init; }
-
     /// <summary>
     /// Runs <c>git &lt;args&gt;</c> in <paramref name="cwd"/> to completion. Throws <see cref="GitError"/> unless it
     /// exits with one of <paramref name="allowedExitCodes"/> (<c>[0]</c> by default), <see cref="GitErrorKind.Timeout"/>
@@ -567,7 +563,6 @@ public sealed class GitRunner
     private CoreMessage Request(string name, byte[]? stdin, GitRequest git)
     {
         RequireLaunchable(git.Program, git.Env);
-        OnCommand?.Invoke(git.Args, git.Env);
         return CoreMessage.Request(name, git with { Guard = Guard(git.Cwd) }, stdin);
     }
 

@@ -26,6 +26,15 @@ All notable changes to Histq are listed here. `scripts/publish-release.sh` uses 
 - Staging, committing and other actions no longer wait while Histq lists the tags of a remote, for example after a fetch.
 - Pulling a branch that has the same name as a tag now signs in with the account of your profile. Before, the pull could fail to sign in.
 - The files of an Azure DevOps pull request also show when the repository's `.gitmodules` file is damaged.
+- Security: a submodule URL that git or ssh would take for an option or a command is refused, also when it comes with the repository.
+- Security: adding, removing or changing a submodule is refused when the repository's `.gitmodules` file is a link. Before, git changed the file that the link leads to.
+- Security: a submodule whose `.git` leads to the repository around it is no longer updated or synced, and its URL is not changed. Before, that could change the repository around it.
+- Removing a submodule keeps its git data when another folder still uses it, such as another submodule after a branch renamed them, a linked worktree, or the old folder of a submodule that moved. Before, commits that were only there could be lost.
+- Removing a submodule is refused when the names of two submodules lie inside each other or differ only in case, or when its git folder has a link in it.
+- A submodule that moves to another folder on another branch can be updated after each switch.
+- Updating a submodule whose folder was deleted brings it back.
+- Updating a submodule that is not checked out no longer writes over files that you put in its folder. It is refused until the folder is empty.
+- Removing a submodule with its changes, while `.gitmodules` has changes that are not staged, no longer empties the submodule before git refuses.
 
 ## [0.9.1] - 2026-12-29
 

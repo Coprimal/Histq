@@ -197,21 +197,6 @@ public static class SubmoduleReader
         return NativeCore.Call(request, reply => reply.Decode<CheckoutReply>()).IsCheckout;
     }
 
-    /// <summary>
-    /// <paramref name="base"/> with the folder's parent as git's ceiling (<c>GIT_CEILING_DIRECTORIES</c>): a
-    /// <c>.git</c> that is no repository (an empty folder) makes git fail instead of walking up and reading the parent
-    /// repository as the submodule. The ceiling is the full path of <paramref name="folder"/>'s parent (a trailing
-    /// separator on <paramref name="folder"/> ignored), in <c>C:/</c> form on Windows.
-    /// </summary>
-    internal static Dictionary<string, string> OwnRepository(IReadOnlyDictionary<string, string> @base, string folder)
-    {
-        var env = new Dictionary<string, string>(@base, GitRunner.EnvironmentKeyComparer);
-        var full = System.IO.Path.TrimEndingDirectorySeparator(System.IO.Path.GetFullPath(folder));
-        var ceiling = System.IO.Path.GetDirectoryName(full) ?? full;
-        env["GIT_CEILING_DIRECTORIES"] = OperatingSystem.IsWindows() ? ceiling.Replace('\\', '/') : ceiling;
-        return env;
-    }
-
     // Private
 
     /// <summary>No link between the worktree and a checkout is followed.</summary>

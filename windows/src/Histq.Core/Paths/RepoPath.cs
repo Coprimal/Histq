@@ -186,8 +186,8 @@ public static class RepoPath
     /// <paramref name="folder"/> is fine too (<see cref="IsWindowsSymlink"/>: Git for Windows removes the link, not
     /// what it points at; <paramref name="folder"/> itself is refused whatever link it is), only for a real folder at a
     /// file's path a forced write replaces; a remove leaves it false (any folder link refused). A folder that
-    /// cannot be read is returned (fail closed). Used by the submodule remove and update, and before a clone's folder is
-    /// deleted. Not on the UI thread: it waits for the walk.
+    /// cannot be read is returned (fail closed). The ops of the core walk by themselves; this is their walk for the
+    /// tests. Not on the UI thread: it waits for the walk.
     /// </summary>
     public static string? FirstLinkIn(string folder, bool allowTrueSymlinks = false)
     {

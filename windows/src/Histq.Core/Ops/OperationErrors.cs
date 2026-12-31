@@ -1,6 +1,6 @@
 // The app's error for each one of an op on a repository, whose kinds and fields histq_core.h has at OPERATIONS and
-// UNDO. Those of the submodules and the demo, which C# still runs itself, are here already. The Swift side is
-// GitOperations.swift (CoreFailure.operationError).
+// UNDO. Those of the demo, which C# still runs itself, are here already. The Swift side is GitOperations.swift
+// (CoreFailure.operationError).
 using System.Text;
 using System.Text.Json;
 
@@ -45,7 +45,7 @@ internal static class OperationErrors
             "pull_would_conflict" => GitOperationError.PullWouldConflict(fields.Branch ?? "", fields.Paths ?? []),
             "pull_needs_checkout" => GitOperationError.PullNeedsCheckout(fields.Branch ?? "", reason),
             "head_moved" => Refused(GitOperationErrorKind.HeadMoved, fields.Expected),
-            // Without its path, as the operations here throw it.
+            // Without its path: its text names none.
             "git_dir_on_share" => Refused(GitOperationErrorKind.GitDirOnShare),
             "unreadable_path" => Refused(GitOperationErrorKind.UnreadablePath, path),
             "path_inside_link" => Refused(GitOperationErrorKind.PathInsideLink, path),

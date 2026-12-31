@@ -71,8 +71,7 @@ public enum GitInvocation {
     ///
     /// `credentials` are the tokens git may use. Only `.network` and `.backgroundFetch` use them, and of those only the
     /// ones that are nothing more than a host, a name and a token; every other access drops them. They do not check the
-    /// URLs: pass only the set the gate matched (`networkToken(for:...)`, `.attach`), as `GitOperations` and
-    /// `cloneEnvironment` do.
+    /// URLs: pass only the set the gate matched (`networkToken(for:...)`, `.attach`), as `cloneEnvironment` does.
     public static func environment(
         profile: Profile?, base: [String: String], access: Access = .write, credentials: [GitCredential] = []
     ) -> [String: String] {
@@ -304,12 +303,6 @@ public enum GitInvocation {
         }
         let request = Request(url: url, host: host, allows_username: allowsUsername)
         return call("git_env.is_token_url", request, Valid.self).valid
-    }
-
-    /// The remotes of the repo in `cwd` (`git remote`), as `git fetch --all` goes through them.
-    public static func remoteNames(runner: GitRunner, cwd: URL, env: [String: String]) async throws -> [String] {
-        struct Reply: Decodable { let remotes: [String] }
-        return try await run("git_env.remotes", runner: runner, cwd: cwd, env: env, Reply.self).remotes
     }
 
     // MARK: - Pre-push hook

@@ -451,27 +451,6 @@ public static partial class GitInvocation
         }
     }
 
-    /// <summary>The NUL-separated fields of <paramref name="data"/>, empty ones dropped.</summary>
-    internal static List<ReadOnlyMemory<byte>> SplitOnNul(byte[] data)
-    {
-        var fields = new List<ReadOnlyMemory<byte>>();
-        var start = 0;
-        for (var i = 0; i <= data.Length; i++)
-        {
-            if (i == data.Length || data[i] == 0)
-            {
-                if (i > start)
-                {
-                    fields.Add(data.AsMemory(start, i - start));
-                }
-
-                start = i + 1;
-            }
-        }
-
-        return fields;
-    }
-
     /// <summary>This process's environment, keyed as GitRunner keys it.</summary>
     private static Dictionary<string, string> ProcessEnvironment()
     {

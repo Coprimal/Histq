@@ -27,6 +27,14 @@ All notable changes to Histq for Windows are listed here. Windows ships in the s
 - A clone that is already complete when you cancel it now opens instead of being deleted.
 - A clone that fails or is cancelled removes only the folder that it made itself, never one that took its place meanwhile.
 - The Files tab of an Azure DevOps pull request also shows the files when git cannot read the repository's `.gitmodules`.
+- Updating a submodule whose folder was deleted checks it out again.
+- Security: removing a submodule could delete the git data of another one, when a repository gives them names that lie inside each other or differ only in case. This is now refused.
+- Removing a submodule keeps its git data when another folder still uses it, such as another submodule after a branch renamed them, a linked worktree, or the old folder of a submodule that moved. Before, commits that were only there could be lost.
+- A submodule that moves to another folder on another branch can be updated after each switch.
+- Security: a submodule folder whose `.git` leads to the repository around it is no longer updated or synced, and its URL is not changed. Before, that could change the repository around it.
+- Adding, removing or changing a submodule is refused when `.gitmodules` is a link.
+- Updating a submodule that is not checked out no longer writes over files that you put in its folder. It is refused until the folder is empty.
+- Removing a submodule with its changes, while `.gitmodules` has changes that are not staged, no longer empties the submodule before git refuses.
 
 ## [0.9.1] - 2026-12-29
 

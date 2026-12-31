@@ -3,8 +3,8 @@
 // operations in GitOperations.Stash.cs, merge, rebase, cherry-pick, revert, reset and continue/abort/skip in
 // GitOperations.History.cs). Commit, amend, edit message, stage, unstage, ignore, optimize, undo, redo and the public
 // operations of GitOperations.Refs.cs, .History.cs, .Stash.cs, .Patch.cs, .Rebase.cs, .Conflicts.cs, .Worktrees.cs,
-// .Network.cs, .Pull.cs, .Push.cs and .Remotes.cs are ops of the Rust core (OPERATIONS and UNDO in histq_core.h), which
-// also records what undo can take back; the others still run here.
+// .Network.cs, .Pull.cs, .Push.cs and .Remotes.cs, and of SubmoduleOperations.cs, are ops of the Rust core (OPERATIONS
+// and UNDO in histq_core.h), which also records what undo can take back; the others still run here.
 // Each public operation takes the runner's write lane (GitRunner.MutateAsync) exactly once; a lane body only calls
 // ExecAsync, never another public operation or PatchBuilder.ApplyAsync (a nested MutateAsync deadlocks), so hunk and
 // line apply are called by the session directly.
@@ -28,12 +28,11 @@
 // invalidMainline, noOperationInProgress and rebaseWouldConflict (36-51; messages from RepoSession.swift 6923-6935).
 //
 // Token: ported from GitOperations.swift at 24127bc (NetworkTokenWithheld 59-79, RemoteFetchFailure 81-103,
-// NetworkCredential and init 150-204, network exec 1977-2059). With a credential, the gate is asked right before each
-// git that goes to a remote, and gives it the tokens of the hosts it reaches, or none: in the core for the ops of
-// OnRemote, else in TokenDecisionAsync. The fetch family is in GitOperations.Network.cs, the push family in
-// GitOperations.Push.cs, pull, pullBranch, fetchRefspec, pruneRemoteBranchIfDeleted and pullRequestFiles in
-// GitOperations.Pull.cs, the remotes in GitOperations.Remotes.cs and the worktrees in GitOperations.Worktrees.cs; their
-// error cases are all here (GitOperationErrorKind, the M6 cases ported from GitOperations.swift at 888c259 23-59 with
+// NetworkCredential and init 150-204). With a credential, the core asks the gate right before each git that goes to a
+// remote, and gives it the tokens of the hosts it reaches, or none (OnRemote). The fetch family is in
+// GitOperations.Network.cs, the push family in GitOperations.Push.cs, pull, pullBranch, fetchRefspec,
+// pruneRemoteBranchIfDeleted and pullRequestFiles in GitOperations.Pull.cs, the remotes in GitOperations.Remotes.cs and
+// the worktrees in GitOperations.Worktrees.cs; their error cases are all here (GitOperationErrorKind, the M6 cases ported from GitOperations.swift at 888c259 23-59 with
 // their messages from RepoSession.swift 7161-7192).
 using System.Globalization;
 using System.Text;
@@ -429,8 +428,7 @@ public sealed partial class GitOperations
     /// <summary>The tokens for network commands that pass the gate; null = never a token.</summary>
     public NetworkCredential? Credential { get; }
 
-    /// <summary>The time limit of one network operation of the core, or of one network command that
-    /// <see cref="ExecAsync"/> runs (git is stopped after it).</summary>
+    /// <summary>The time limit of one network operation, or of one submodule (git is stopped after it).</summary>
     public TimeSpan NetworkTimeout { get; }
 
     // Commit.
@@ -886,8 +884,8 @@ public sealed partial class GitOperations
     }
 
     /// <summary>Puts the checked-out submodules at <paramref name="gitlinks"/> back on their recorded commits (this
-    /// level only, never initialized here; <see cref="UpdateLevelAsync"/> restoring). Only calls ExecAsync: it runs
-    /// inside the caller's lane.</summary>
+    /// level only, never initialized here; <see cref="UpdateLevelAsync"/> restoring). It runs inside the
+    /// caller's lane.</summary>
     private async Task UpdateGitlinksAsync(IReadOnlyList<string> gitlinks)
     {
         var report = await UpdateLevelAsync(gitlinks, initialize: false, recursive: false, prefix: "", restoring: true)
@@ -992,94 +990,10 @@ public sealed partial class GitOperations
         Runner.MutateAsync(_ => body(this), ct);
 
     /// <summary>
-    /// Runs one command without taking the lane (only from inside it, or for a read-only network listing), with no
-    /// cancellation. A local write (<paramref name="network"/> false) has no timeout and is never killed (the write
-    /// policy) and runs with <see cref="Env"/>; a network command runs with <see cref="NetworkEnv"/> and stops after
-    /// <see cref="NetworkTimeout"/>. <paramref name="environment"/> replaces the environment (a token-carrying
-    /// command); <paramref name="extraEnv"/> adds to it for this one command. Ported from GitOperations.swift at 24127bc
-    /// (exec 1977-1990).
+    /// Runs one local command with <see cref="Env"/>, without taking the lane (only from inside it), and with no
+    /// cancellation. It has no timeout and is never killed (the write policy).
     /// </summary>
     internal Task<GitResult> ExecAsync(
-        IReadOnlyList<string> args, byte[]? stdin = null, IReadOnlyCollection<int>? allowedExitCodes = null,
-        IReadOnlyDictionary<string, string>? extraEnv = null, bool network = false,
-        IReadOnlyDictionary<string, string>? environment = null)
-    {
-        TimeSpan? timeout = null;
-        if (network)
-        {
-            timeout = NetworkTimeout;
-            // A zero time limit means no time at all (never "no limit").
-            if (timeout <= TimeSpan.Zero)
-            {
-                return Task.FromException<GitResult>(GitError.Timeout());
-            }
-        }
-
-        IReadOnlyDictionary<string, string> env = environment ?? (network ? NetworkEnv : Env);
-        if (extraEnv is not null)
-        {
-            var merged = new Dictionary<string, string>(env, GitRunner.EnvironmentKeyComparer);
-            foreach (var (key, value) in extraEnv)
-            {
-                merged[key] = value;
-            }
-
-            env = merged;
-        }
-
-        return Runner.RunAsync(args, Cwd, env, stdin, timeout, allowedExitCodes);
-    }
-
-    /// <summary>For a command whose URL is not the user's own choice: git and the guard then refuse a path, and https and
-    /// ssh work as always.</summary>
-    private static readonly Dictionary<string, string> NotFromUser = new() { ["GIT_PROTOCOL_FROM_USER"] = "0" };
-
-    // Network: ported from GitOperations.swift at 24127bc (tokenDecision, tokenEnvironment, withheldExec), for the
-    // submodules. All else that goes to a remote is an op of the core, which has the same gate.
-
-    /// <summary>The gate's decision for <paramref name="target"/>: no credential is
-    /// <see cref="GitInvocation.TokenDecision.NoToken"/>.</summary>
-    internal async Task<GitInvocation.TokenDecision> TokenDecisionAsync(GitInvocation.NetworkTarget target)
-    {
-        if (Credential is not { } credential)
-        {
-            return new GitInvocation.TokenDecision.NoToken();
-        }
-
-        return await GitInvocation.NetworkTokenAsync(target, credential.Credentials, credential.Base, Runner, Cwd)
-            .ConfigureAwait(false);
-    }
-
-    /// <summary>The token-carrying environment of <paramref name="kind"/> with <paramref name="matched"/> alone: the
-    /// credentials the gate's Attach gave this command, never the whole set of <paramref name="credential"/>.</summary>
-    private static Dictionary<string, string> TokenEnvironment(
-        GitInvocation.NetworkKind kind, NetworkCredential credential, IReadOnlyList<GitCredential> matched) =>
-        GitInvocation.Environment(credential.Profile, credential.Base, GitInvocation.Access.Network(kind), matched);
-
-    /// <summary>
-    /// Runs a network command that did not get the token; when the repo's own network config, its submodule recursion
-    /// or a remote group named like the fetched remote kept it back (<paramref name="decision"/>) and git then could not
-    /// sign in (<see cref="GitErrorKind.Auth"/>), throws <see cref="NetworkTokenWithheld"/> so the message can say why.
-    /// Any other decision (no token, another URL, a failed lookup) rethrows git's error as is.
-    /// </summary>
-    internal static async Task<T> WithheldExecAsync<T>(GitInvocation.TokenDecision decision, Func<Task<T>> body)
-    {
-        try
-        {
-            return await body().ConfigureAwait(false);
-        }
-        catch (GitError error) when (error.Kind == GitErrorKind.Auth && Withheld(decision) is { } reason)
-        {
-            throw new NetworkTokenWithheld(reason, error);
-        }
-    }
-
-    private static NetworkTokenWithheld.WithheldReason? Withheld(GitInvocation.TokenDecision decision) => decision switch
-    {
-        GitInvocation.TokenDecision.RepoNetworkConfig config => new NetworkTokenWithheld.WithheldReason.RepoNetworkConfig(config.Keys),
-        GitInvocation.TokenDecision.SubmoduleRecursion recursion =>
-            new NetworkTokenWithheld.WithheldReason.SubmoduleRecursion(recursion.Keys),
-        GitInvocation.TokenDecision.RemoteGroup group => new NetworkTokenWithheld.WithheldReason.RemoteGroup(group.Name),
-        _ => null,
-    };
+        IReadOnlyList<string> args, byte[]? stdin = null, IReadOnlyCollection<int>? allowedExitCodes = null) =>
+        Runner.RunAsync(args, Cwd, Env, stdin, allowedExitCodes: allowedExitCodes);
 }

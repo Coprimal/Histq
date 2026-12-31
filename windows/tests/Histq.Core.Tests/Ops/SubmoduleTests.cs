@@ -14,13 +14,16 @@
 // `.gitmodules` file or for a folder above a submodule. On Windows (a user decision, not on the Mac) a host form (UNC,
 // `\\?\`, `\\.\`, `file://host`, mixed separators) never reaches git from `.gitmodules` nor from the config (a `./sub`
 // resolved against a UNC origin), and a drive form (`C:/x`, `file:///C:/x`) never from `.gitmodules`, while a relative
-// URL resolved to a drive path in the config still does; the rule itself is checked on every OS.
+// URL resolved to a drive path in the config still does. The rule itself, and a link that appears while the core works,
+// are checked in the core's own tests (submodules.rs, tests/submodule_ops.rs).
 // Ported from SubmoduleTests.swift at 888c259 (23-623). Windows deviations: `:(glob)*` is no valid path there, a drive
 // path or a `\` before the colon is no valid typed URL; local URLs are written with `/` (Fixtures.ShellPath) and a
 // synced relative URL is a drive path; the https submodule of the clone case and the token update case need the fake
 // transport (TokenSandbox.FakeTransportSkip) and do not run there; a guard refusal stops an update with
 // GitOperationError instead of a SubmoduleUpdateFailure entry; the clone case's drive-path and `file:///C:/` submodules
 // are refused by Histq before `init` there, not by git.
+using System.Collections.Concurrent;
+
 namespace Histq.Core.Tests;
 
 public sealed class SubmoduleTests
@@ -281,77 +284,6 @@ public sealed class SubmoduleTests
             {
                 return false;
             }
-        }
-    }
-
-    // The Windows rule for a stored URL (a user decision, not on the Mac), checked here on every OS: a leading `file:`
-    // (any case) dropped after leading spaces are trimmed, a drive form (a letter and `:`, after at most three
-    // separators) is refused only from `.gitmodules`, a host form (`\??\` with either separator, or two separators of
-    // either kind otherwise) at the config check too; relative,
-    // https, ssh and scp-like URLs and POSIX paths are neither.
-    [Fact]
-    public void WindowsLocalUrlFormsAreToldApartByRule()
-    {
-        const GitOperations.WindowsLocalUrlForm drive = GitOperations.WindowsLocalUrlForm.Drive;
-        const GitOperations.WindowsLocalUrlForm host = GitOperations.WindowsLocalUrlForm.Host;
-        const GitOperations.WindowsLocalUrlForm other = GitOperations.WindowsLocalUrlForm.Other;
-        (string Url, GitOperations.WindowsLocalUrlForm Form)[] urls =
-        [
-            (@"C:\x", drive),
-            ("C:/x", drive),
-            ("C:x", drive),
-            ("z:", drive),
-            ("/C:/x", drive),
-            (@"\C:\x", drive),
-            ("//C:/x", drive),
-            ("file:/C:/x", drive),
-            ("file:///C:/x", drive),
-            (@"FILE:C:\x", drive),
-            ("h:x", drive),
-            (@"\\host\share", host),
-            ("//host/share", host),
-            (@"\/host/share", host),
-            (@"/\host\share", host),
-            (@"\\?\C:\x", host),
-            (@"\\.\pipe\x", host),
-            ("////C:/x", host),
-            ("file://host/share", host),
-            ("File://host/share", host),
-            ("file:////host/share", host),
-            (@"file:///\\host\share", host),
-            (@"file:\\host\share", host),
-            ("file:///tmp/x", host), // by rule: two separators, no drive
-            (@"\??\UNC\host\share\x", host),
-            ("/??/UNC/host/share", host),
-            (@"\??/unc\host\s", host),
-            (@"file:\??\UNC\host\s", host),
-            (@"\??\C:\x", host),
-            (@" \\host\share", host),
-            (@"file: \\host\share", host),
-            ("file:  //host/share", host),
-            ("FILE:\t\\\\host", host),
-            ("file:\t//host/x", host),
-            (@"file: C:\x", drive),
-            (@"  C:\x", drive),
-            ("file://%5C%5Chost/x", host),
-            ("file:///%5C%5Chost", host),
-            ("./sub", other),
-            ("../x", other),
-            ("https://h/x", other),
-            ("ssh://git@h/x", other),
-            ("git@h:x", other),
-            ("/tmp/x", other),
-            (@"\x", other),
-            ("file:/tmp/x", other),
-            ("1:x", other),
-            ("\u00e9:x", other),
-            ("", other),
-        ];
-        foreach (var (url, form) in urls)
-        {
-            Assert.True(GitOperations.WindowsLocalUrl(url) == form, $"URL \"{url}\" is {GitOperations.WindowsLocalUrl(url)}");
-            Assert.Equal(form != other, GitOperations.IsRefusedWindowsLocalUrl(url, gitmodules: true));
-            Assert.Equal(form == host, GitOperations.IsRefusedWindowsLocalUrl(url, gitmodules: false));
         }
     }
 
@@ -1036,13 +968,10 @@ public sealed class SubmoduleTests
 
     // A folder link inside the `modules/<name>` folder remove deletes, to a folder outside the repo with a read-only
     // file: the forced remove is refused with PathInsideLink naming the link, the outside file still there and
-    // read-only. Made before the remove, the first check refuses it before git runs (the repo's state unchanged); made
-    // when `git rm` starts (a runner that makes it as that git process starts, after the first check), the check right
-    // before the delete refuses it: deinit and rm ran, the `modules/<name>` folder and the link stay.
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task ALinkInsideTheModulesFolderIsRefused(bool whenRmStarts)
+    // read-only, and the repo's state is unchanged. The core's own tests make the link while `git rm` runs
+    // (remove_deletes_nothing_behind_a_link).
+    [Fact]
+    public async Task ALinkInsideTheModulesFolderIsRefused()
     {
         using var sandbox = await Sandbox.CreateAsync();
         var source = await sandbox.MakeRepoAsync("sub-source");
@@ -1055,29 +984,9 @@ public sealed class SubmoduleTests
         await File.WriteAllTextAsync(kept, "OUTSIDE\n", Token);
         File.SetAttributes(kept, FileAttributes.ReadOnly);
         var link = Path.Combine(modules, "junc");
-        var runner = sandbox.Runner;
-        if (whenRmStarts)
-        {
-            var made = false;
-            runner = new GitRunner(sandbox.Runner.Executable)
-            {
-                OnCommand = (args, _) =>
-                {
-                    if (!made && args.Contains("rm"))
-                    {
-                        made = true;
-                        Fixtures.MakeFolderLink(link, outside);
-                    }
-                },
-            };
-        }
-        else
-        {
-            Fixtures.MakeFolderLink(link, outside);
-        }
-
+        Fixtures.MakeFolderLink(link, outside);
         var state = await RepoStateAsync(sandbox, repo);
-        var ops = new GitOperations(runner, repo, Fixtures.FileProtocolEnvironment(sandbox.Base));
+        var ops = new GitOperations(sandbox.Runner, repo, Fixtures.FileProtocolEnvironment(sandbox.Base));
 
         var error = await Assert.ThrowsAsync<GitOperationError>(() => ops.RemoveSubmoduleAsync("sub", force: true, Token));
         Assert.Equal(GitOperationErrorKind.PathInsideLink, error.Kind);
@@ -1085,15 +994,7 @@ public sealed class SubmoduleTests
         Assert.Equal("OUTSIDE\n", await File.ReadAllTextAsync(kept, Token));
         Assert.True(File.GetAttributes(kept).HasFlag(FileAttributes.ReadOnly), "the outside file was made writable");
         Assert.Equal(RepoPath.EntryKind.Link, RepoPath.Lstat(link));
-        if (whenRmStarts)
-        {
-            Assert.Empty((await LookupAsync(sandbox, repo, "ls-files", "-s", "--", "sub")).Text); // rm ran
-            Assert.True(Directory.Exists(modules));
-        }
-        else
-        {
-            Assert.Equal(state, await RepoStateAsync(sandbox, repo));
-        }
+        Assert.Equal(state, await RepoStateAsync(sandbox, repo));
     }
 
     // `.gitmodules` URLs are the repo's. An update with init records each one git could run or read as an option (an
@@ -1162,10 +1063,11 @@ public sealed class SubmoduleTests
     }
 
     // The Mac's rule for a `.gitmodules` URL: what git's own policy allows reaches git. An update with init of submodules
-    // whose URLs are `git://` and `http://` ones copies them into the config and runs the clone (with
-    // GIT_PROTOCOL_FROM_USER=0, as a fetch), each failure in git's words, not Histq's; a sync of an initialized submodule
-    // whose `.gitmodules` URL became an `http://` one writes it into the config and the submodule's remote. Not in the
-    // Mac suite.
+    // whose URLs are `git://` and `http://` ones copies them into the config and runs the clone, each failure in git's
+    // words, not Histq's (that git gets GIT_PROTOCOL_FROM_USER=0 is checked in the core:
+    // git_uses_no_protocol_for_a_submodule_that_only_a_user_may_use); a sync of an initialized submodule whose
+    // `.gitmodules` URL became an `http://` one writes it into the config and the submodule's remote. Not in the Mac
+    // suite.
     [Fact]
     public async Task GitmodulesUrlsGitAllowsReachGitOnInitAndSync()
     {
@@ -1183,21 +1085,7 @@ public sealed class SubmoduleTests
             await sandbox.GitAsync(["update-index", "--add", "--cacheinfo", $"160000,{head},{path}"], repo);
         }
 
-        var fromUser = new List<string?>();
-        var runner = new GitRunner(sandbox.Runner.Executable)
-        {
-            OnCommand = (args, env) =>
-            {
-                if (args.Contains("update"))
-                {
-                    lock (fromUser)
-                    {
-                        fromUser.Add(env.TryGetValue("GIT_PROTOCOL_FROM_USER", out var value) ? value : null);
-                    }
-                }
-            },
-        };
-        var ops = new GitOperations(runner, repo, (Profile?)null, sandbox.Base);
+        var ops = new GitOperations(new GitRunner(sandbox.Runner.Executable), repo, (Profile?)null, sandbox.Base);
 
         var failure = await Assert.ThrowsAsync<SubmoduleUpdateFailure>(
             () => ops.UpdateSubmodulesAsync(["net-git", "net-http"], initialize: true, recursive: false, Token));
@@ -1209,8 +1097,6 @@ public sealed class SubmoduleTests
                 failure.Failures.Single(entry => entry.Path == path).Message);
             Assert.Equal(url, await sandbox.GitAsync(["config", $"submodule.{path}.url"], repo));
         }
-
-        Assert.Equal(["0", "0"], fromUser);
 
         var http = "http://example.invalid/y";
         await sandbox.GitAsync(["config", "-f", ".gitmodules", "submodule.libs/sub.url", http], repo);
@@ -1318,26 +1204,27 @@ public sealed class SubmoduleTests
         using var sandbox = await Sandbox.CreateAsync();
         var lib = await sandbox.MakeRepoAsync("lib");
         var head = await HeadAsync(sandbox, lib);
-        var parent = await sandbox.MakeRepoAsync("parent");
+        var parent = await sandbox.MakeRepoAsync("unc-parent");
         await sandbox.GitAsync(["remote", "add", "origin", "//host.invalid/share/repo"], parent);
         await sandbox.GitAsync(["config", "-f", ".gitmodules", "submodule.sub.path", "sub"], parent);
         await sandbox.GitAsync(["config", "-f", ".gitmodules", "submodule.sub.url", "./sub"], parent);
         await sandbox.GitAsync(["update-index", "--add", "--cacheinfo", $"160000,{head},sub"], parent);
         await sandbox.GitAsync(["add", ".gitmodules"], parent);
         await sandbox.GitAsync(["commit", "-q", "-m", "add sub"], parent);
-        var started = new List<string[]>();
-        var ops = new GitOperations(Recording(sandbox, started), parent, Fixtures.FileProtocolEnvironment(sandbox.Base));
+        var gits = new ConcurrentQueue<string>();
+        using var observed = Fixtures.ObserveProcesses("unc-parent", (verb, _, _) => gits.Enqueue(verb));
+        var ops = FileOps(sandbox, parent);
 
         var failure = await Assert.ThrowsAsync<SubmoduleUpdateFailure>(
             () => ops.UpdateSubmodulesAsync(["sub"], initialize: true, recursive: false, Token));
+        // The one `submodule` is the init.
+        Assert.Single(gits, verb => verb == "submodule");
         var resolved = await sandbox.GitAsync(["config", "submodule.sub.url"], parent);
-        Assert.Equal(GitOperations.WindowsLocalUrlForm.Host, GitOperations.WindowsLocalUrl(resolved));
+        Assert.Matches(@"^[\\/]{2}host\.invalid", resolved);
         Assert.Equal(
             [new SubmoduleUpdateFailure.Failure(
                 "sub", new SubmoduleOperationError(SubmoduleOperationErrorKind.InvalidURL, DisplayText.Sanitize(resolved)).Message)],
             failure.Failures);
-        Assert.Contains(started, args => args.Contains("init"));
-        Assert.DoesNotContain(started, args => args.Contains("update"));
         Assert.False(Path.Exists(Path.Combine(parent, ".git", "modules", "sub")));
     }
 
@@ -1350,30 +1237,29 @@ public sealed class SubmoduleTests
     {
         using var sandbox = await Sandbox.CreateAsync();
         var source = await sandbox.MakeRepoAsync("sub-source");
-        var repo = await sandbox.MakeRepoAsync("super");
+        var repo = await sandbox.MakeRepoAsync("sync-super");
         var sub = await sandbox.AddSubmoduleAsync(source, "libs/sub", repo);
-        var started = new List<string[]>();
-        var ops = new GitOperations(Recording(sandbox, started), repo, Fixtures.FileProtocolEnvironment(sandbox.Base));
+        var gits = new ConcurrentQueue<string>();
+        using var observed = Fixtures.ObserveProcesses("sync-super", (verb, _, _) => gits.Enqueue(verb));
+        var ops = FileOps(sandbox, repo);
         var configUrl = await sandbox.GitAsync(["config", "submodule.libs/sub.url"], repo);
         var remoteUrl = await sandbox.GitAsync(["config", "remote.origin.url"], sub);
         var ext = $"ext::sh -c touch$IFS{Fixtures.ShellPath(sandbox.Marker)}";
         await sandbox.GitAsync(["config", "-f", ".gitmodules", "submodule.libs/sub.url", ext], repo);
 
+        gits.Clear();
         Assert.Equal(
             new SubmoduleOperationError(SubmoduleOperationErrorKind.NotASubmodule, "libs"),
             await Assert.ThrowsAsync<SubmoduleOperationError>(() => ops.SyncSubmodulesAsync(["libs"], Token)));
-        Assert.DoesNotContain(started, args => args.Contains("sync"));
+        Assert.NotEmpty(gits);
+        Assert.DoesNotContain("submodule", gits);
 
         await sandbox.GitAsync(["add", ".gitmodules"], repo);
         File.Delete(Path.Combine(repo, ".gitmodules"));
-        started.Clear();
+        gits.Clear();
         await ops.SyncSubmodulesAsync([], Token);
-        Assert.Equal(configUrl, await sandbox.GitAsync(["config", "submodule.libs/sub.url"], repo));
-        Assert.Equal(remoteUrl, await sandbox.GitAsync(["config", "remote.origin.url"], sub));
-        Assert.Empty(started);
         await ops.SyncSubmodulesAsync(["libs/sub"], Token);
-        Assert.Empty(started);
-
+        Assert.Empty(gits);
         Assert.Equal(configUrl, await sandbox.GitAsync(["config", "submodule.libs/sub.url"], repo));
         Assert.Equal(remoteUrl, await sandbox.GitAsync(["config", "remote.origin.url"], sub));
         Assert.False(sandbox.MarkerExists);
@@ -1390,37 +1276,41 @@ public sealed class SubmoduleTests
     {
         using var sandbox = await Sandbox.CreateAsync();
         var source = await sandbox.MakeRepoAsync("sub-source");
-        var repo = await sandbox.MakeRepoAsync("super");
-        var sub = await sandbox.AddSubmoduleAsync(source, "libs/sub", repo);
+        var repo = await sandbox.MakeRepoAsync("url-super");
+        var sub = await sandbox.AddSubmoduleAsync(source, "libs/url-sub", repo);
         var recorded = await HeadAsync(sandbox, sub);
-        var started = new List<string[]>();
-        var ops = new GitOperations(Recording(sandbox, started), repo, Fixtures.FileProtocolEnvironment(sandbox.Base));
+        var gits = new ConcurrentQueue<string>();
+        using var inRepo = Fixtures.ObserveProcesses("url-super", (verb, _, _) => gits.Enqueue(verb));
+        using var inSub = Fixtures.ObserveProcesses("url-sub", (verb, _, _) => gits.Enqueue(verb));
+        var ops = FileOps(sandbox, repo);
         var ext = $"ext::sh -c touch$IFS{Fixtures.ShellPath(sandbox.Marker)}";
         var refused = new SubmoduleOperationError(SubmoduleOperationErrorKind.InvalidURL, DisplayText.Sanitize(ext)).Message;
 
         // Discard of a moved submodule whose commit is there: no fetch, the bad `.gitmodules` URL never read.
-        var configUrl = await sandbox.GitAsync(["config", "submodule.libs/sub.url"], repo);
-        await sandbox.GitAsync(["config", "-f", ".gitmodules", "submodule.libs/sub.url", ext], repo);
+        var configUrl = await sandbox.GitAsync(["config", "submodule.libs/url-sub.url"], repo);
+        await sandbox.GitAsync(["config", "-f", ".gitmodules", "submodule.libs/url-sub.url", ext], repo);
         await sandbox.GitAsync(["commit", "-q", "--allow-empty", "-m", "moved"], sub);
-        await ops.DiscardAsync(["libs/sub"], Token);
+        await ops.DiscardAsync(["libs/url-sub"], Token);
         Assert.Equal(recorded, await HeadAsync(sandbox, sub));
         // An update with init of the initialized submodule: the `.gitmodules` URL is not checked nor copied.
-        await ops.UpdateSubmodulesAsync(["libs/sub"], initialize: true, recursive: false, Token);
-        Assert.Equal(configUrl, await sandbox.GitAsync(["config", "submodule.libs/sub.url"], repo));
-        Assert.DoesNotContain(started, args => args.Contains("fetch"));
+        await ops.UpdateSubmodulesAsync(["libs/url-sub"], initialize: true, recursive: false, Token);
+        Assert.Equal(configUrl, await sandbox.GitAsync(["config", "submodule.libs/url-sub.url"], repo));
+        Assert.Contains("submodule", gits);
+        Assert.DoesNotContain("fetch", gits);
         Assert.False(sandbox.MarkerExists);
         await sandbox.GitAsync(["checkout", "-q", "--", ".gitmodules"], repo);
 
         // A commit the submodule lacks, its remote an ext:: URL: refused before the fetch.
         await File.WriteAllTextAsync(Path.Combine(source, "tracked.txt"), "two\n", Token);
         await sandbox.GitAsync(["commit", "-q", "-a", "-m", "two"], source);
-        await sandbox.GitAsync(["update-index", "--cacheinfo", $"160000,{await HeadAsync(sandbox, source)},libs/sub"], repo);
+        await sandbox.GitAsync(["update-index", "--cacheinfo", $"160000,{await HeadAsync(sandbox, source)},libs/url-sub"], repo);
         await sandbox.GitAsync(["config", "remote.origin.url", ext], sub);
-        started.Clear();
+        gits.Clear();
         var fetch = await Assert.ThrowsAsync<SubmoduleUpdateFailure>(
-            () => ops.UpdateSubmodulesAsync(["libs/sub"], initialize: false, recursive: false, Token));
-        Assert.Equal([new SubmoduleUpdateFailure.Failure("libs/sub", refused)], fetch.Failures);
-        Assert.DoesNotContain(started, args => args.Contains("fetch"));
+            () => ops.UpdateSubmodulesAsync(["libs/url-sub"], initialize: false, recursive: false, Token));
+        Assert.Equal([new SubmoduleUpdateFailure.Failure("libs/url-sub", refused)], fetch.Failures);
+        Assert.NotEmpty(gits);
+        Assert.DoesNotContain("fetch", gits);
         Assert.Equal(recorded, await HeadAsync(sandbox, sub));
 
         // Never cloned, initialized with an ext:: URL in the config: refused before the clone.
@@ -1428,101 +1318,14 @@ public sealed class SubmoduleTests
         await sandbox.GitAsync(["config", "-f", ".gitmodules", "submodule.fresh.url", "../sub-source"], repo);
         await sandbox.GitAsync(["update-index", "--add", "--cacheinfo", $"160000,{recorded},fresh"], repo);
         await sandbox.GitAsync(["config", "submodule.fresh.url", ext], repo);
-        started.Clear();
+        gits.Clear();
         var clone = await Assert.ThrowsAsync<SubmoduleUpdateFailure>(
             () => ops.UpdateSubmodulesAsync(["fresh"], initialize: false, recursive: false, Token));
         Assert.Equal([new SubmoduleUpdateFailure.Failure("fresh", refused)], clone.Failures);
-        Assert.DoesNotContain(started, args => args.Contains("update"));
+        Assert.NotEmpty(gits);
+        Assert.DoesNotContain("submodule", gits);
         Assert.False(Path.Exists(Path.Combine(repo, ".git", "modules", "fresh")));
         Assert.False(sandbox.MarkerExists);
-    }
-
-    // A folder link made inside the submodule's folder once `deinit` cleared it (a runner that makes it when that git
-    // process has exited, before Histq goes on): the forced remove is refused with PathInsideLink naming the link before
-    // `git rm`; the gitlink stays, the outside folder keeps its entries. Not in the Mac suite.
-    [Fact]
-    public async Task ALinkMadeInASubmoduleWhileDeinitRunsIsRefusedBeforeRm()
-    {
-        using var sandbox = await Sandbox.CreateAsync();
-        var source = await sandbox.MakeRepoAsync("sub-source");
-        var repo = await sandbox.MakeRepoAsync("super-deinit");
-        var sub = await sandbox.AddSubmoduleAsync(source, "sub", repo);
-        var outside = Path.Combine(sandbox.Root, "outside");
-        Directory.CreateDirectory(outside);
-        await File.WriteAllTextAsync(Path.Combine(outside, "keep.txt"), "OUTSIDE\n", Token);
-        var outsideBefore = Fixtures.Snapshot(outside);
-        var link = Path.Combine(sub, "junc");
-        using var after = new AfterExitOf("deinit", sandbox, repo, () => Fixtures.MakeFolderLink(link, outside));
-        var ops = new GitOperations(after.Runner, repo, Fixtures.FileProtocolEnvironment(sandbox.Base));
-
-        await ExpectRefusedAsync("sub/junc", () => ops.RemoveSubmoduleAsync("sub", force: true, Token));
-        Assert.StartsWith("160000 ", await sandbox.GitAsync(["ls-files", "-s", "--", "sub"], repo), StringComparison.Ordinal);
-        Assert.Equal(RepoPath.EntryKind.Link, RepoPath.Lstat(link));
-        Assert.Equal(outsideBefore, Fixtures.Snapshot(outside));
-    }
-
-    // The `modules` folder swapped for a link to a folder outside the git folder once `git rm` ran (before Histq goes
-    // on): the forced remove is refused before the delete (InvalidName, ModulesFolder checked again), the git folder
-    // outside left whole. Not in the Mac suite.
-    [Fact]
-    public async Task AModulesFolderThatBecomesALinkIsRefusedBeforeTheDelete()
-    {
-        using var sandbox = await Sandbox.CreateAsync();
-        var source = await sandbox.MakeRepoAsync("sub-source");
-        var repo = await sandbox.MakeRepoAsync("super-rm");
-        await sandbox.AddSubmoduleAsync(source, "sub", repo);
-        var outside = Path.Combine(sandbox.Root, "outside-modules");
-        using var after = new AfterExitOf(
-            "rm", sandbox, repo, () => Fixtures.ReplaceWithFolderLink(Path.Combine(repo, ".git", "modules"), outside));
-        var ops = new GitOperations(after.Runner, repo, Fixtures.FileProtocolEnvironment(sandbox.Base));
-
-        Assert.Equal(
-            new SubmoduleOperationError(SubmoduleOperationErrorKind.InvalidName, "sub"),
-            await Assert.ThrowsAsync<SubmoduleOperationError>(() => ops.RemoveSubmoduleAsync("sub", force: true, Token)));
-        Assert.True(File.Exists(Path.Combine(outside, "sub", "HEAD")));
-    }
-
-    /// <summary>A runner that records the arguments of every git process it starts in <paramref name="started"/>.</summary>
-    private static GitRunner Recording(Sandbox sandbox, List<string[]> started) =>
-        new(new GitExecutable(sandbox.Runner.Executable, GitExecutable.MinimumVersion), rules: PathFlavor.Posix)
-        {
-            OnCommand = (args, _) =>
-            {
-                lock (started)
-                {
-                    started.Add([.. args]);
-                }
-            },
-        };
-
-    /// <summary>A runner that runs <c>act</c> once, when the first git process with the argument <c>argument</c> has
-    /// exited in <c>repo</c>, before the operation reads its result. No other test may use a folder of that name.</summary>
-    private sealed class AfterExitOf : IDisposable
-    {
-        private readonly IDisposable _observation;
-        private bool _isRunning;
-        private bool _isDone;
-
-        public AfterExitOf(string argument, Sandbox sandbox, string repo, Action act)
-        {
-            // The runner's hook for a started process cannot wait for its exit: on Windows git does not run before.
-            Runner = new GitRunner(sandbox.Runner.Executable)
-            {
-                OnCommand = (args, _) => _isRunning = !_isDone && args.Contains(argument),
-            };
-            _observation = Fixtures.ObserveProcesses(Path.GetFileName(repo), (_, _, _) =>
-            {
-                if (_isRunning)
-                {
-                    (_isRunning, _isDone) = (false, true);
-                    act();
-                }
-            });
-        }
-
-        public GitRunner Runner { get; }
-
-        public void Dispose() => _observation.Dispose();
     }
 
     /// <summary>Records a new commit of the submodule at <paramref name="path"/> in the parent (committed), leaving its

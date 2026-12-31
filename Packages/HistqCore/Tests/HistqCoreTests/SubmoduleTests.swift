@@ -227,8 +227,6 @@ struct SubmoduleTests {
             runner: sandbox.runner, cwd: repo, env: GitInvocation.environment(profile: nil, base: sandbox.base))
         let gitDir = repo.appending(path: ".git", directoryHint: .isDirectory)
         let modules = gitDir.appending(path: "modules/mod")
-        #expect(try GitOperations.modulesFolder(name: "mod", gitDir: gitDir).standardizedFileURL.path
-            == modules.standardizedFileURL.path)
 
         // Local changes: refused without force, nothing removed.
         try Data("edit\n".utf8).write(to: repo.appending(path: "lib/tracked.txt"))
@@ -248,10 +246,13 @@ struct SubmoduleTests {
         let staged = try await sandbox.git(["diff", "--cached", "--name-status"], in: repo)
         #expect(staged == "M\t.gitmodules\nD\tlib", "the removal stays staged")
 
-        // `modulesFolder` keeps to `<git dir>/modules/`.
-        for name in ["../x", "a/../../x", "/tmp/x", ""] {
-            #expect(throws: SubmoduleOperationError.invalidName(name)) {
-                try GitOperations.modulesFolder(name: name, gitDir: gitDir)
+        // A name keeps to `<git dir>/modules/`; without one an entry is that of no submodule.
+        let commit = try await sandbox.git(["rev-parse", "HEAD"], in: repo)
+        for (name, path) in [("../x", "one"), ("a/../../x", "two"), ("/tmp/x", "three"), ("", "four")] {
+            try await sandbox.git(["update-index", "--add", "--cacheinfo", "160000,\(commit),\(path)"], in: repo)
+            try await sandbox.git(["config", "-f", ".gitmodules", "submodule.\(name).path", path], in: repo)
+            await #expect(throws: name.isEmpty ? SubmoduleOperationError.notASubmodule(path) : .invalidName(name)) {
+                try await ops.removeSubmodule(path, force: true)
             }
         }
         // A modules folder symlinked out of the git folder: refused before git runs, the target left alone.
@@ -259,9 +260,6 @@ struct SubmoduleTests {
         let evModules = gitDir.appending(path: "modules/ev")
         try FileManager.default.moveItem(at: evModules, to: outside)
         try FileManager.default.createSymbolicLink(at: evModules, withDestinationURL: outside)
-        #expect(throws: SubmoduleOperationError.invalidName("ev")) {
-            try GitOperations.modulesFolder(name: "ev", gitDir: gitDir)
-        }
         await #expect(throws: SubmoduleOperationError.invalidName("ev")) {
             try await ops.removeSubmodule("ev", force: true)
         }

@@ -11,8 +11,8 @@
 // `[A-Za-z0-9._-]+`), push refspecs are full refs (`refs/heads/x`, so a name can never mean `+force`), and
 // a stash is named by its commit hash. Git never waits for an editor: a pull passes `--no-edit`.
 //
-// Token: with a `credential`, the gate is asked right before each git that goes to a remote, and gives it the tokens of
-// the hosts it reaches, or none: in the core (`onRemote`), or here for a submodule (`tokenDecision`).
+// Token: with a `credential`, the core asks the gate right before each git that goes to a remote, and gives it the
+// tokens of the hosts it reaches, or none (`onRemote`).
 //
 // Undo: with a `journal`, the operations the journal can take back (commit, amend, checkout, reset, merge, rebase,
 // cherry-pick, revert, am, local branch create/delete/rename, discard) are snapshotted before and after inside their
@@ -359,7 +359,7 @@ public struct GitOperations: Sendable {
     public let networkEnv: [String: String]
     /// The tokens for network operations that pass the gate; nil = never a token.
     public let credential: NetworkCredential?
-    /// The time limit of one network operation, or of one network command that `exec` runs (git is stopped after it).
+    /// The time limit of one network operation, or of each submodule in one (git is stopped after it).
     public let networkTimeout: Duration
     /// Records the undoable operations of this worktree; nil = no undo.
     public let journal: UndoJournal?
@@ -830,15 +830,7 @@ public struct GitOperations: Sendable {
     /// A new worktree's folder: its text is right (the core's rule: absolute, not `/`, no control or format
     /// characters, no empty, `.` or `..` name), its parent is a folder and nothing is there yet.
     public static func validateWorktreePath(_ path: String) throws {
-        struct Request: Encodable {
-            let kind = "worktree"
-            let path: String
-            let rules = GitInvocation.Platform().path_rules
-        }
-        struct Reply: Decodable { let valid: Bool }
-        let valid = RustCore.must {
-            try RustCore.call(CoreMessage("ops.check_path", Request(path: path))) { try $0.decode(Reply.self).valid }
-        }
+        let valid = isAccepted("ops.check_path", ["kind": "worktree", "path": path])
         var isFolder: ObjCBool = false
         let parent = (path as NSString).deletingLastPathComponent
         guard valid, FileManager.default.fileExists(atPath: parent, isDirectory: &isFolder), isFolder.boolValue,
@@ -1253,9 +1245,19 @@ public struct GitOperations: Sendable {
 
     /// A remote URL or path: not empty, no leading `-` (ssh/transport option injection), no control characters.
     public static func validateRemoteURL(_ url: String) throws {
-        guard !url.isEmpty, !url.hasPrefix("-"),
-            !url.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })
-        else { throw GitOperationError.invalidRemoteURL(url) }
+        guard isAccepted("ops.check_url", ["kind": "remote", "url": url]) else {
+            throw GitOperationError.invalidRemoteURL(url)
+        }
+    }
+
+    /// Whether the core's call `name` takes the text in `fields`. Runs no git and looks at no disk, so a form may ask
+    /// at every key.
+    static func isAccepted(_ name: String, _ fields: [String: String]) -> Bool {
+        struct Reply: Decodable { let valid: Bool }
+        let request = fields.merging(["rules": GitInvocation.Platform().path_rules]) { $1 }
+        return RustCore.must {
+            try RustCore.call(CoreMessage(name, request)) { try $0.decode(Reply.self).valid }
+        }
     }
 
     /// 4 to 64 ASCII hex digits.
@@ -1385,15 +1387,9 @@ public struct GitOperations: Sendable {
     }
 
     /// Runs one command without taking the lane: only call it from inside `lane`.
-    /// `extraEnv` adds to the environment of this one command; `environment` replaces it (a token-carrying command).
     @discardableResult
-    func exec(
-        _ args: [String], stdin: Data? = nil, network: Bool = false, allowedExitCodes: Set<Int32> = [0],
-        extraEnv: [String: String] = [:], environment: [String: String]? = nil
-    ) async throws -> GitResult {
-        try await runner.run(
-            args, cwd: cwd, env: (environment ?? (network ? networkEnv : env)).merging(extraEnv) { $1 }, stdin: stdin,
-            timeout: network ? networkTimeout : nil, allowedExitCodes: allowedExitCodes)
+    func exec(_ args: [String], stdin: Data? = nil, allowedExitCodes: Set<Int32> = [0]) async throws -> GitResult {
+        try await runner.run(args, cwd: cwd, env: env, stdin: stdin, allowedExitCodes: allowedExitCodes)
     }
 
     // MARK: - Token
@@ -1408,45 +1404,10 @@ public struct GitOperations: Sendable {
     }
 
     /// The `fields` of an op beside its `network`.
-    private func onRemote<Fields: Encodable & Sendable>(
+    func onRemote<Fields: Encodable & Sendable>(
         _ fields: Fields, timeout: Duration? = nil, isPush: Bool = false
     ) -> RemoteRequest<Fields> {
         RemoteRequest(network: network(timeout: timeout, isPush: isPush), fields: fields)
-    }
-
-    func tokenDecision(for target: GitInvocation.NetworkTarget) async -> GitInvocation.TokenDecision {
-        guard let credential else { return .noToken }
-        return await GitInvocation.networkToken(
-            for: target, credentials: credential.credentials, base: credential.base, runner: runner, cwd: cwd)
-    }
-
-    /// The token-carrying environment of `kind` with `matched` alone: the credentials the gate's `.attach` gave for
-    /// this command, never the whole set of `credential`.
-    func tokenEnvironment(
-        _ kind: GitInvocation.NetworkKind, _ credential: NetworkCredential, _ matched: [GitCredential]
-    ) -> [String: String] {
-        GitInvocation.environment(
-            profile: credential.profile, base: credential.base, access: .network(kind), credentials: matched)
-    }
-
-    /// Runs a network command that did not get the token; when the repo's own network config, its submodule recursion
-    /// or a remote group named like the fetched remote kept it back and git then could not sign in, throws
-    /// `NetworkTokenWithheld` so the message can say why.
-    func withheldExec<T: Sendable>(_ decision: GitInvocation.TokenDecision, _ body: () async throws -> T)
-        async throws -> T
-    {
-        do {
-            return try await body()
-        } catch let error as GitError {
-            guard case .auth = error else { throw error }
-            switch decision {
-            case .repoNetworkConfig(let keys): throw NetworkTokenWithheld(reason: .repoNetworkConfig(keys: keys), error: error)
-            case .submoduleRecursion(let keys):
-                throw NetworkTokenWithheld(reason: .submoduleRecursion(keys: keys), error: error)
-            case .remoteGroup(let name): throw NetworkTokenWithheld(reason: .remoteGroup(name: name), error: error)
-            case .attach, .noToken, .otherURL, .lookupFailed: throw error
-            }
-        }
     }
 }
 
@@ -1467,7 +1428,7 @@ private struct RepoRules: Encodable {
 }
 
 /// The NETWORK of histq_core.h beside the `fields` of the op itself.
-private struct RemoteRequest<Fields: Encodable & Sendable>: Encodable, Sendable {
+struct RemoteRequest<Fields: Encodable & Sendable>: Encodable, Sendable {
     let network: GitInvocation.Network
     let fields: Fields
 
