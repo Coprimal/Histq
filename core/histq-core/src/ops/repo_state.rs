@@ -100,24 +100,26 @@ pub fn git_paths(gits: &mut Gits, folder: &str, names: &[&str]) -> Result<Vec<St
     args.extend(names.iter().flat_map(|name| ["--git-path", name]));
     let output = run(gits, &args)?;
     let paths = lines(&output)?.into_iter();
-    let paths = paths.map(|path| {
-        let path = listed_path(path)?;
-        if let Some(path) = local_path(&path, folder) {
-            return Ok(path);
-        }
-        let is_on_server = cfg!(windows) && is_unc_or_device(&path, PathRules::Windows);
-        Err(if is_on_server {
-            OpsError::GitDirOnShare(path)
-        } else {
-            MALFORMED
-        })
-    });
+    let paths = paths.map(|path| local_git_path(&listed_path(path)?, folder));
     let paths = paths.collect::<Result<Vec<_>, _>>()?;
     // A path with a line feed gives more.
     if paths.len() != names.len() {
         return Err(MALFORMED);
     }
     Ok(paths)
+}
+
+/// The `path` in the worktree's git folder, which git printed for `folder`, to open it.
+pub(super) fn local_git_path(path: &str, folder: &str) -> Result<String, OpsError> {
+    if let Some(path) = local_path(path, folder) {
+        return Ok(path);
+    }
+    let is_on_server = cfg!(windows) && is_unc_or_device(path, PathRules::Windows);
+    Err(if is_on_server {
+        OpsError::GitDirOnShare(path.into())
+    } else {
+        MALFORMED
+    })
 }
 
 /// The first line of a file with something in it, without the white space around it. `None` when it cannot be read.

@@ -18,6 +18,8 @@
  *   {"repo_state.read": ...}        final: what the repository is in the middle of, see OPERATIONS
  *   {"ops.stage": ...} and twelve more stage, commit, check out and change branches and tags, see OPERATIONS
  *   {"ops.stash_push": ...} and seven more stash, apply patches and rebase interactively, see OPERATIONS
+ *   {"ops.resolve": ...} and three more write files and optimize, {"worktree.add": ...} and two more change
+ *                                   worktrees, see OPERATIONS
  *   {"undo.load": ...}              final: the history, and {"undo.step": ...} undoes or redoes, see UNDO
  *   {"search.add_log": ...}         also for hc_call, see THE COMMIT SEARCH
  *   {"paths.first_link_in": ...}    final: {"link":null}, see PATH GUARDS
@@ -76,7 +78,8 @@
  *   an "env" at THE GIT ENVIRONMENT, those on the log and its graph at THE LOG and THE GRAPH, those on other output of
  *   git at THE READERS, those on diffs at DIFFS AND PATCHES, the one on merges at MERGES, those that find commits at
  *   THE COMMIT SEARCH, those on the paths of a worktree at PATH GUARDS, those on a file in the editor at EDITABLE
- *   FILES, and the one on the undo history at UNDO.
+ *   FILES, those on files in conflict, ignore patterns and the paths of worktrees at OPERATIONS, and the one on the
+ *   undo history at UNDO.
  *
  * An unknown key is an error, so a misspelled option cannot go unnoticed.
  *
@@ -1277,8 +1280,8 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *       and access rights. Everything is checked before that and again right before the end. On Windows both files must
  *       be where "path" says, and it is an error when Windows cannot tell. After an error the new file is deleted, but
  *       for "unreadable" 1176 and 1177 of Windows, which stopped halfway: then the old one is gone or has a name that
- *       nobody knows, and the new one, .NAME.NUMBER.tmp, stays. Before that the new one is moved to "path"; when that
- *       works it is no error, but the file then has the access rights of its folder.
+ *       nobody knows, and the new one, .NAME.NUMBER.tmp with a long NAME cut, stays. Before that the new one is moved
+ *       to "path"; when that works it is no error, but the file then has the access rights of its folder.
  *       In the short time between the last check and the end a folder can still be swapped, and a change by somebody
  *       else is lost.
  *
@@ -1503,8 +1506,72 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *   {"ops.check_name": {REPO, "kind": "branch" | "tag" | "remote", "name": "topic"}}
  *       final: {"valid":true}, whether a new one may have this name. Runs no git, needs no turn, and records nothing.
  *
+ * Files. Only "ops.resolve" is recorded.
+ *
+ *   {"ops.resolve": {REPO, "path": "src/a.c", "delete": false}}      bytes: the file, as it is
+ *       Resolves a file in conflict: writes it, or with "delete" deletes it, and stages that. Without bytes the file is
+ *       empty; "delete" with bytes is an "invalid_message". Folders that are missing are made. Recorded only while an
+ *       operation has stopped and both sides have the file: git cannot bring other conflicts back.
+ *       A cancel counts until the file is written, and then the rest is done too. When git cannot stage it, for one
+ *       because of an index.lock, that is the error, and the file is written and still in conflict.
+ *   {"ops.merge_tool": {REPO, "path": "src/a.c", "tool": "vimdiff" | null}}
+ *       Runs git mergetool, which stages the file when the tool says that it is resolved, and may leave PATH.orig.
+ *       null or "": the tool that git picks. It has no time limit. A tool gets the "env" of GIT and no more, so on
+ *       Windows add there what programs need, such as ProgramFiles.
+ *   {"ops.ignore": {REPO, "pattern": "/a.c", "file": "gitignore" | "info_exclude"}}
+ *       Adds the line to the .gitignore at the top of the worktree, or to info/exclude in git's folder, which all
+ *       worktrees share. What is in there stays as it is, also when somebody else changes it meanwhile: that is an
+ *       error. "unsupported" for a pattern that is empty or has a line break of any kind.
+ *   {"ops.optimize": {REPO}}      writes git's commit graph. Needs no turn, and has no time limit.
+ *
+ * "ops.resolve", "ops.ignore" and "ops.write_conflict" below write as "editable.write" does, but any bytes, and a new
+ * file gets the mode of any new file. Nothing here goes through a link, whatever "links" says. A link in the place of
+ * the file is an "unsafe_path", but for a conflict with "links" "inside": there the link itself goes. A folder in its
+ * place is an error and stays.
+ *
+ * Worktrees. None of these is recorded.
+ *
+ *   {"worktree.add": {REPO, "path": "/work/a", "source": {"branch": "main"} | {"commit": "<hash>"},
+ *                     "new_branch": "topic" | null}}
+ *       "path" is absolute, its folder is there, and it is not. "branch" is the short name of a local one, "commit" 4
+ *       to 64 digits. With "new_branch" the worktree is on that one, which starts there; else on "branch", or on none.
+ *       "links" "refuse": also no link on the way to "path".
+ *       After an error the new branch can stay. After a cancel or a timeout also a part of the folder can, and when a
+ *       hook of the user fails, the whole worktree is there.
+ *   {"worktree.remove": {REPO, "path": "/work/a", "force": false}}
+ *       "path" as "worktrees.read" gives it; on Windows each separator may be "/" or "\\". Git deletes the folder with
+ *       all that is ignored in there. "force" also deletes changes and untracked files: only when the user said so. Git
+ *       still refuses one that is locked. Never removed are the main worktree, the one that "cwd" is in, one that is a
+ *       link, and one with another worktree of the repository in it; with "links" "refuse" also one with a link of a
+ *       folder in it. The main worktree counts where "worktrees.read" has it: with a git folder elsewhere (git init
+ *       --separate-git-dir, a submodule, a .git that is a link) that is the git folder, so a main checkout in the
+ *       folder to remove is only seen when "cwd" is in it.
+ *       When git refuses, as for changes or a lock, nothing has changed. After a cancel or a timeout a part of the
+ *       files can be gone; git still lists the worktree, unless it was done with them. When a file cannot be deleted,
+ *       such as one that another program has open on Windows, the error is also that of a git, but git has forgotten
+ *       the worktree, and the rest of the folder stays for the user to delete. So read the worktrees again after
+ *       every error.
+ *   {"worktree.prune": {REPO}}    git forgets the worktrees whose folder is gone
+ *       For both: "path_inside_link" when "worktrees" in git's folder or an entry of it is a link of a folder; with "links"
+ *       "refuse" also one further below. Through one git would delete a worktree of another repository, or what that one
+ *       knows of it.
+ *
+ * For hc_call, without git:
+ *
+ *   {"ops.write_conflict": {"cwd": "/repo", "path": "src/a.c", "rules": the "rules" of REPO}}      bytes: the file
+ *       reply: {}. As "ops.resolve", but the file stays in conflict. Writes to the disk, so keep it away from the main
+ *       thread. Take the turn in the lane for it.
+ *   {"ops.ignore_pattern": {"file": "src/a.c"} | {"folder": "build"} | {"extension": "log"}}
+ *       reply: {"pattern":"/src/a.c"}, for "ops.ignore": ignores this path from the top of the worktree, the folder
+ *       without a "/" at its end, or all files with this extension, and nothing else
+ *   {"ops.check_path": {"kind": "worktree", "path": "/work/a", "rules": RULES}}      RULES as in THE GIT ENVIRONMENT
+ *       reply: {"valid":true}, whether a new worktree may have this path by its text: absolute, no root, no separator
+ *       at its end, no empty name, "." or "..", and no control or format character; on Windows with a drive, and only
+ *       names that Windows keeps as they are. Looks at no disk.
+ *
  * The errors of all ops with a REPO, beside those of a git and "listing_malformed":
- *   "invalid_name" {what, value}    "what" is "branch", "tag", "remote", "object_id", "remote_url" or "mainline"
+ *   "invalid_name" {what, value}    "what" is "branch", "tag", "remote", "object_id", "remote_url", "mainline" or
+ *                                "worktree_path", which is also one where something is, or without a folder for it
  *   "no_paths"                   an empty list, which git would take for everything
  *   "unsupported" {value}        what the op does not do
  *   "rebase_would_conflict" {paths, local_changes}    the branch and the changes are as they were. "local_changes":
@@ -1519,6 +1586,11 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *                                "nothing_to_fold_into", "empty_message", "commits_changed" (null; the rows are not the
  *                                commits of now), "unsafe_path", "nothing_to_replay" (the name)
  *   "no_operation"               there is nothing to go on with
+ *   "not_a_worktree" {path}      git lists none at this path
+ *   "main_worktree" {path}       it cannot be removed
+ *   "current_worktree" {path}    "cwd" is in it
+ *   "worktree_inside" {path}     this worktree, which can be the main one, is in the folder of the one to remove, and
+ *                                git would delete it too
  *   "git_dir_on_share" {path}    git's folder is on a server, but the worktree is not
  *   "path_inside_link" {path}    git could leave the worktree through this path
  *   "unreadable_path" {path}     not UTF-8, as git quotes it
@@ -1526,7 +1598,7 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *   "autostash_kept" {hash}      the user's changes could not be put back, and are in the stash of this commit; null
  *                                when git did not say which: unless they are in the worktree, it is the newest one
  *   "undo_failed" {reason, path}    see UNDO
- *   "disk" {path, error}         the system did not let the core write or delete this file, and why
+ *   "disk" {path, error}         the core could not write or delete this file, and why
  * A journal or a "folder" that is not absolute is an "invalid_message" with the field "journal" or "folder".
  */
 

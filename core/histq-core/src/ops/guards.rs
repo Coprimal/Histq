@@ -285,6 +285,11 @@ pub(super) fn require_restore_inside(
         return Ok(());
     }
     require_files_inside(repo, source, std::slice::from_ref(path))?;
+    require_tracked_inside(repo, path)
+}
+
+/// Before something writes the files at `path` that the index has.
+pub(super) fn require_tracked_inside(repo: &mut Repo, path: &str) -> Result<(), OpsError> {
     let rules = repo.rules;
     let (top, _) = top_level(&mut repo.gits, repo.folder)?;
     let tracked = [

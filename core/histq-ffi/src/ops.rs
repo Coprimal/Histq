@@ -3,8 +3,10 @@
 
 use std::path::{Path, PathBuf};
 
+use histq_core::base::paths::PathRules;
 use histq_core::git_env::listings::Gits;
 use histq_core::git_env::nullable;
+use histq_core::ops::files::{self, IgnoreFile, Ignored};
 use histq_core::ops::history::{self, MergeMode, ResetMode, Step as SequencerStep};
 use histq_core::ops::index::{self, Signing};
 use histq_core::ops::journal::file::Limits;
@@ -14,6 +16,7 @@ use histq_core::ops::rebase_todo::{self, Source};
 use histq_core::ops::refs::{self, Changes, Target};
 use histq_core::ops::remotes;
 use histq_core::ops::repo_state::{self, Operation};
+use histq_core::ops::worktrees::{self, is_worktree_path};
 use histq_core::ops::{self, NameKind, OpsError, Rules, is_valid_name, patch, stash};
 use histq_core::state::Uuid;
 use serde::de::DeserializeOwned;
@@ -23,6 +26,7 @@ use serde_json::{Map, Value, json};
 use crate::model::bytes_only;
 use crate::process::Git;
 use crate::read::Done;
+use crate::text::Text;
 use crate::{Error, Message, Op, to_json};
 
 // MARK: - Errors
@@ -60,6 +64,10 @@ impl From<OpsError> for Error {
             OpsError::NoOperation => Self::new("no_operation"),
             OpsError::Unsupported(value) => Self::new("unsupported").with("value", value),
             OpsError::GitDirOnShare(path) => Self::new("git_dir_on_share").with("path", path),
+            OpsError::NotAWorktree(path) => Self::new("not_a_worktree").with("path", path),
+            OpsError::MainWorktree(path) => Self::new("main_worktree").with("path", path),
+            OpsError::CurrentWorktree(path) => Self::new("current_worktree").with("path", path),
+            OpsError::WorktreeInside(path) => Self::new("worktree_inside").with("path", path),
             OpsError::Disk { path, error } => {
                 Self::new("disk").with("path", path).with("error", error)
             }
@@ -726,6 +734,158 @@ impl InRepo<SetUpstream> {
         self.change(op, request, |repo, fields| {
             remotes::set_upstream(repo, &fields.branch, &fields.upstream)
         })
+    }
+}
+
+// MARK: - Files and worktrees
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Resolve {
+    path: String,
+    delete: bool,
+}
+
+impl InRepo<Resolve> {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        // Empty bytes are an empty file, so they cannot say that there is none.
+        if self.fields.delete && !request.bytes.is_empty() {
+            return Err(Error::invalid_field("delete"));
+        }
+        self.change(op, request, |repo, fields| {
+            let content = (!fields.delete).then_some(&*request.bytes);
+            files::resolve(repo, &fields.path, content)
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WriteConflict<'a> {
+    #[serde(borrow)]
+    cwd: Text<'a>,
+    #[serde(borrow)]
+    path: Text<'a>,
+    rules: Rules,
+}
+
+impl WriteConflict<'_> {
+    pub fn run(&self, content: &[u8]) -> Result<Message, Error> {
+        files::write_conflict(&self.cwd, &self.path, self.rules, content)?;
+        Ok(Message::new(&Done {}, Vec::new()))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RunMergeTool {
+    path: String,
+    #[serde(deserialize_with = "nullable")]
+    tool: Option<String>,
+}
+
+impl InRepo<RunMergeTool> {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        self.change(op, request, |repo, fields| {
+            files::merge_tool(repo, &fields.path, fields.tool.as_deref())
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Ignore {
+    pattern: String,
+    file: IgnoreFile,
+}
+
+impl InRepo<Ignore> {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        self.change(op, request, |repo, fields| {
+            files::ignore(repo, &fields.pattern, fields.file)
+        })
+    }
+}
+
+#[derive(Serialize)]
+struct Pattern {
+    pattern: String,
+}
+
+pub(crate) fn ignore_pattern(ignored: &Ignored) -> Message {
+    let pattern = files::ignore_pattern(ignored);
+    Message::new(&Pattern { pattern }, Vec::new())
+}
+
+/// An op with nothing but its repository.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Whole {}
+
+impl InRepo<Whole> {
+    pub fn optimize(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        self.change(op, request, |repo, _| files::optimize(repo))
+    }
+
+    pub fn prune_worktrees(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        self.change(op, request, |repo, _| worktrees::prune(repo))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AddWorktree {
+    path: String,
+    source: worktrees::Source,
+    #[serde(deserialize_with = "nullable")]
+    new_branch: Option<String>,
+}
+
+impl InRepo<AddWorktree> {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        self.change(op, request, |repo, fields| {
+            let new_branch = fields.new_branch.as_deref();
+            worktrees::add(repo, &fields.path, &fields.source, new_branch)
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RemoveWorktree {
+    path: String,
+    force: bool,
+}
+
+impl InRepo<RemoveWorktree> {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        self.change(op, request, |repo, fields| {
+            worktrees::remove(repo, &fields.path, fields.force)
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PathKind {
+    Worktree,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CheckPath<'a> {
+    kind: PathKind,
+    #[serde(borrow)]
+    path: Text<'a>,
+    rules: PathRules,
+}
+
+impl CheckPath<'_> {
+    pub fn run(&self) -> Message {
+        let valid = match self.kind {
+            PathKind::Worktree => is_worktree_path(&self.path, self.rules),
+        };
+        Message::new(&Checked { valid }, Vec::new())
     }
 }
 

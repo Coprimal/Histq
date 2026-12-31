@@ -652,6 +652,225 @@ fn an_interactive_rebase_goes_through() {
     assert_eq!(fs::read(fixture.repo.join("file")).unwrap(), b"local\n");
 }
 
+/// The same for files and worktrees. `file` is in conflict, and `new` is where a worktree can be.
+fn file_operations(new: &str) -> Vec<(&'static str, Value)> {
+    vec![
+        ("ops.resolve", json!({"path": "file", "delete": false})),
+        ("ops.merge_tool", json!({"path": "file", "tool": "own"})),
+        ("ops.ignore", json!({"pattern": "/a", "file": "gitignore"})),
+        (
+            "ops.ignore",
+            json!({"pattern": "/b", "file": "info_exclude"}),
+        ),
+        ("ops.optimize", json!({})),
+        (
+            "worktree.add",
+            json!({"path": new, "source": {"branch": "main"}, "new_branch": "topic"}),
+        ),
+        ("worktree.remove", json!({"path": new, "force": false})),
+        ("worktree.prune", json!({})),
+    ]
+}
+
+#[test]
+fn files_and_worktrees_are_changed_as_the_request_says() {
+    let fixture = Fixture::new("files");
+    fixture.stop_merge();
+    let now = |args: &[&str]| git(&fixture.repo, args);
+    now(&["config", "mergetool.own.cmd", "cp \"$REMOTE\" \"$MERGED\""]);
+    now(&["config", "mergetool.own.trustExitCode", "true"]);
+    let folder = fs::canonicalize(fixture.repo.parent().unwrap()).unwrap();
+    let folder = folder
+        .to_str()
+        .unwrap()
+        .trim_start_matches(r"\\?\")
+        .to_owned();
+    let new = PathBuf::from(folder).join("new worktree");
+    let new = new.to_str().unwrap();
+    let read = |path: &str| fs::read(fixture.repo.join(path)).unwrap();
+    let journaled = || {
+        let state = state(&fs::read(&fixture.journal).unwrap());
+        state["resolves"]["undo"].as_array().map_or(0, Vec::len)
+    };
+    let content = b"\0a\r\n";
+    for (name, fields) in file_operations(new) {
+        let bytes = if name == "ops.resolve" {
+            &content[..]
+        } else {
+            b""
+        };
+        let reply = run_with(&fixture.request(name, &fields), bytes);
+        assert_eq!(reply, (1, json!({}), vec![]), "{name} {fields}");
+        match (name, fields["file"].as_str()) {
+            ("ops.resolve", _) => {
+                assert_eq!((&read("file")[..], journaled()), (&content[..], 1));
+                assert_eq!(now(&["ls-files", "-u"]), "");
+                now(&["checkout", "-q", "-m", "file"]);
+            }
+            ("ops.merge_tool", _) => assert_eq!(read("file"), b"side\n"),
+            (_, Some("gitignore")) => assert_eq!(read(".gitignore"), b"/a\n"),
+            (_, Some("info_exclude")) => assert!(read(".git/info/exclude").ends_with(b"/b\n")),
+            ("worktree.add", _) => {
+                assert_eq!(git(new.as_ref(), &["branch", "--show-current"]), "topic")
+            }
+            ("worktree.remove", _) => assert!(!fs::exists(new).unwrap()),
+            _ => {}
+        }
+    }
+
+    // No bytes are an empty file, and no file has its own word.
+    let ask = |delete: bool, bytes: &[u8]| {
+        let fields = json!({"path": "file", "delete": delete});
+        run_with(&fixture.request("ops.resolve", &fields), bytes)
+    };
+    assert_eq!(ask(false, b""), (1, json!({}), vec![]));
+    assert_eq!(read("file"), b"");
+    let refused = error("invalid_message", &json!({"field": "delete"}));
+    assert_eq!(ask(true, b"x"), (2, refused, vec![]));
+    assert_eq!(read("file"), b"");
+    assert_eq!(ask(true, b""), (1, json!({}), vec![]));
+    assert!(!fixture.repo.join("file").exists());
+}
+
+#[test]
+fn a_file_or_a_worktree_that_is_refused_says_why() {
+    let fixture = Fixture::new("files-why");
+    let before = fixture.everything();
+    let listed = git(&fixture.repo, &["worktree", "list", "--porcelain"]);
+    let main = listed
+        .lines()
+        .next()
+        .unwrap()
+        .strip_prefix("worktree ")
+        .unwrap();
+    let main = if cfg!(windows) {
+        main.replace('/', r"\")
+    } else {
+        main.into()
+    };
+    let with_path = |kind: &str, path: &str| error(kind, &json!({"path": path}));
+    let invalid =
+        |what: &str, value: &str| error("invalid_name", &json!({"what": what, "value": value}));
+    let unsupported = |value: &str| error("unsupported", &json!({"value": value}));
+    let add =
+        |path: &str, source: Value| json!({"path": path, "source": source, "new_branch": null});
+    for (name, fields, expected) in [
+        (
+            "ops.resolve",
+            json!({"path": "../x", "delete": true}),
+            with_path("unsafe_path", "../x"),
+        ),
+        (
+            "ops.merge_tool",
+            json!({"path": "file", "tool": "-x"}),
+            unsupported("the merge tool name \"-x\""),
+        ),
+        (
+            "ops.ignore",
+            json!({"pattern": "", "file": "gitignore"}),
+            unsupported("an ignore pattern that is empty or has a line break"),
+        ),
+        (
+            "worktree.add",
+            add("wt", json!({"branch": "main"})),
+            invalid("worktree_path", "wt"),
+        ),
+        (
+            "worktree.add",
+            add("wt", json!({"commit": "HEAD"})),
+            invalid("object_id", "HEAD"),
+        ),
+        (
+            "worktree.remove",
+            json!({"path": "wt", "force": true}),
+            with_path("not_a_worktree", "wt"),
+        ),
+        (
+            "worktree.remove",
+            json!({"path": main, "force": true}),
+            with_path("main_worktree", &main),
+        ),
+    ] {
+        assert_eq!(failure(&fixture.request(name, &fields)), expected, "{name}");
+    }
+    assert_eq!(fixture.everything(), before);
+}
+
+#[test]
+fn files_are_written_and_checked_without_git() {
+    let fixture = Fixture::new("files-calls");
+    fixture.stop_merge();
+    let index = git(&fixture.repo, &["ls-files", "-s"]);
+    let request = fixture.request("ops.write_conflict", &json!({}));
+    let rules = &request["ops.write_conflict"]["rules"];
+    let host = &rules["path"];
+    let write = json!({"cwd": fixture.repo, "path": "file", "rules": rules});
+    let call = |request: &Value, bytes: &[u8]| {
+        let (code, json, _) = call_core(request, bytes);
+        (code, serde_json::from_str::<Value>(&json).unwrap())
+    };
+    assert_eq!(
+        call(&json!({"ops.write_conflict": write}), b"\0x"),
+        (0, json!({}))
+    );
+    assert_eq!(fs::read(fixture.repo.join("file")).unwrap(), b"\0x");
+    assert_eq!(git(&fixture.repo, &["ls-files", "-s"]), index);
+    let mut below = write.clone();
+    below["path"] = "../x".into();
+    let refused = error("unsafe_path", &json!({"path": "../x"}));
+    assert_eq!(
+        call(&json!({"ops.write_conflict": below}), b"x"),
+        (1, refused)
+    );
+
+    for (ignored, pattern) in [
+        (json!({"file": "#a "}), r"/\#a\ "),
+        (json!({"extension": "log"}), "*.log"),
+        (json!({"folder": "a/b"}), "/a/b/"),
+    ] {
+        let request = json!({"ops.ignore_pattern": ignored});
+        assert_eq!(call(&request, b""), (0, json!({"pattern": pattern})));
+    }
+    for (path, rules, valid) in [
+        ("/work/wt", "posix", true),
+        ("/work/wt", "windows", false),
+        (r"C:\work\wt", "windows", true),
+    ] {
+        let fields = json!({"kind": "worktree", "path": path, "rules": rules});
+        let request = json!({"ops.check_path": fields});
+        assert_eq!(call(&request, b""), (0, json!({"valid": valid})));
+    }
+
+    // What another version of a host could send.
+    let check = json!({"kind": "worktree", "path": "/a", "rules": host});
+    for (name, fields) in [("ops.write_conflict", write), ("ops.check_path", check)] {
+        let fails = |fields: &Value| {
+            let (code, json) = call(&json!({ name: fields }), b"");
+            assert_eq!(
+                (code, &json["kind"]),
+                (1, &json!("invalid_message")),
+                "{fields}"
+            );
+        };
+        let mut other = fields.clone();
+        other["other"] = json!(1);
+        fails(&other);
+        for field in fields.as_object().unwrap().keys() {
+            let mut fields = fields.clone();
+            fields.as_object_mut().unwrap().remove(field);
+            fails(&fields);
+        }
+    }
+    for ignored in [
+        json!({}),
+        json!({"path": "a"}),
+        json!({"file": "a", "folder": "a"}),
+    ] {
+        let (code, _) = call(&json!({"ops.ignore_pattern": ignored}), b"");
+        assert_eq!(code, 1);
+    }
+}
+
 /// Each says why, and a message that nobody can use is not in it.
 #[test]
 fn an_operation_that_is_refused_says_why() {
@@ -808,7 +1027,7 @@ fn an_operation_with_something_else_is_refused() {
     let id = "0".repeat(40);
     let folder = fixture.journal.with_file_name("rows");
     let others = other_operations(&id, folder.to_str().unwrap());
-    let history = history.chain(others);
+    let history = history.chain(others).chain(file_operations("/new"));
     rows.extend(history.map(|(name, fields)| (name, fields, String::new())));
     for (name, fields, _) in rows {
         let with = |field: &str, value: Value| {
@@ -864,6 +1083,11 @@ fn an_operation_with_something_else_is_refused() {
             json!({"operation": "merge", "step": "quit"}),
         ),
         ("ops.apply_mail", json!({"count": -1})),
+        ("ops.ignore", json!({"pattern": "a", "file": "exclude"})),
+        (
+            "worktree.add",
+            json!({"path": "/a", "source": {"tag": "v1"}, "new_branch": null}),
+        ),
         ("rebase.todo", json!({"commits": {"root": id}})),
         ("rebase.todo", json!({"commits": {"onto": {"commit": id}}})),
         with_row(json!({"commit": id, "action": "exec", "new_message": null})),
@@ -1284,6 +1508,10 @@ fn every_error_has_its_kind() {
             OpsError::NoOperation => "no_operation",
             OpsError::Unsupported(_) => "unsupported",
             OpsError::GitDirOnShare(_) => "git_dir_on_share",
+            OpsError::NotAWorktree(_) => "not_a_worktree",
+            OpsError::MainWorktree(_) => "main_worktree",
+            OpsError::CurrentWorktree(_) => "current_worktree",
+            OpsError::WorktreeInside(_) => "worktree_inside",
             OpsError::Disk { .. } => "disk",
         }
     }
@@ -1339,12 +1567,17 @@ fn every_error_has_its_kind() {
         (OpsError::NoOperation, json!({})),
         (OpsError::Unsupported("-".into()), json!({"value": "-"})),
         (OpsError::GitDirOnShare(path()), json!({"path": "a/b"})),
+        (OpsError::NotAWorktree(path()), json!({"path": "a/b"})),
+        (OpsError::MainWorktree(path()), json!({"path": "a/b"})),
+        (OpsError::CurrentWorktree(path()), json!({"path": "a/b"})),
+        (OpsError::WorktreeInside(path()), json!({"path": "a/b"})),
         (invalid_name(NameKind::Branch), named("branch")),
         (invalid_name(NameKind::Tag), named("tag")),
         (invalid_name(NameKind::Remote), named("remote")),
         (invalid_name(NameKind::ObjectId), named("object_id")),
         (invalid_name(NameKind::RemoteUrl), named("remote_url")),
         (invalid_name(NameKind::Mainline), named("mainline")),
+        (invalid_name(NameKind::WorktreePath), named("worktree_path")),
         (
             OpsError::Disk {
                 path: path(),

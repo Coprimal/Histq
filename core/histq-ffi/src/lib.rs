@@ -656,6 +656,20 @@ enum StartRequest<'a> {
     RemoteRename(ops::InRepo<ops::RenameRemote>),
     #[serde(rename = "remote.set_url")]
     RemoteSetUrl(ops::InRepo<ops::SetRemote>),
+    #[serde(rename = "ops.resolve")]
+    OpsResolve(ops::InRepo<ops::Resolve>),
+    #[serde(rename = "ops.merge_tool")]
+    OpsMergeTool(ops::InRepo<ops::RunMergeTool>),
+    #[serde(rename = "ops.ignore")]
+    OpsIgnore(ops::InRepo<ops::Ignore>),
+    #[serde(rename = "ops.optimize")]
+    OpsOptimize(ops::InRepo<ops::Whole>),
+    #[serde(rename = "worktree.add")]
+    WorktreeAdd(ops::InRepo<ops::AddWorktree>),
+    #[serde(rename = "worktree.remove")]
+    WorktreeRemove(ops::InRepo<ops::RemoveWorktree>),
+    #[serde(rename = "worktree.prune")]
+    WorktreePrune(ops::InRepo<ops::Whole>),
     #[serde(rename = "undo.load")]
     UndoLoad(ops::InRepo<ops::LoadHistory>),
     #[serde(rename = "undo.step")]
@@ -758,6 +772,13 @@ pub fn run_op(op: &Op, request: Message) -> Result<Message, Error> {
         StartRequest::RemoteRemove(change) => change.run(op, &request),
         StartRequest::RemoteRename(change) => change.run(op, &request),
         StartRequest::RemoteSetUrl(change) => change.set_url(op, &request),
+        StartRequest::OpsResolve(resolve) => resolve.run(op, &request),
+        StartRequest::OpsMergeTool(tool) => tool.run(op, &request),
+        StartRequest::OpsIgnore(ignore) => ignore.run(op, &request),
+        StartRequest::OpsOptimize(optimize) => optimize.optimize(op, &request),
+        StartRequest::WorktreeAdd(add) => add.run(op, &request),
+        StartRequest::WorktreeRemove(remove) => remove.run(op, &request),
+        StartRequest::WorktreePrune(prune) => prune.prune_worktrees(op, &request),
         StartRequest::UndoLoad(load) => load.run(op, &request),
         StartRequest::UndoStep(step) => step.run(op, &request),
     }
@@ -948,6 +969,12 @@ enum CallRequest<'a> {
     WorkspaceBuild(state::Build),
     #[serde(rename = "workspace.rebase")]
     WorkspaceRebase(state::Rebase),
+    #[serde(rename = "ops.write_conflict", borrow)]
+    OpsWriteConflict(ops::WriteConflict<'a>),
+    #[serde(rename = "ops.ignore_pattern")]
+    OpsIgnorePattern(histq_core::ops::files::Ignored),
+    #[serde(rename = "ops.check_path", borrow)]
+    OpsCheckPath(ops::CheckPath<'a>),
     #[serde(rename = "undo.read")]
     UndoRead(ops::ReadJournal),
     #[serde(rename = "read_env.cache")]
@@ -1074,6 +1101,9 @@ fn run_call_on(json: &[u8], bytes: &[u8]) -> Result<Message, Error> {
         CallRequest::WorkspaceResolve(request) => Ok(request.run()),
         CallRequest::WorkspaceBuild(request) => Ok(request.run()),
         CallRequest::WorkspaceRebase(request) => Ok(request.run()),
+        CallRequest::OpsWriteConflict(request) => request.run(bytes),
+        CallRequest::OpsIgnorePattern(ignored) => Ok(ops::ignore_pattern(&ignored)),
+        CallRequest::OpsCheckPath(request) => Ok(request.run()),
         CallRequest::UndoRead(request) => request.run(),
         CallRequest::ReadEnvCache {} => Ok(git_env::new_driver_cache()),
         CallRequest::GuardNew(request) => Ok(request.run()),

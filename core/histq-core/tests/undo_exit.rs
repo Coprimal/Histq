@@ -9,13 +9,13 @@ mod script;
 use std::fs;
 
 use histq_core::base::paths::PathRules;
+use histq_core::ops::files;
 use histq_core::ops::frame::{Autostash, journaled};
 use histq_core::ops::history::{
     ResetMode, Step, cherry_pick, merge, rebase, reset, revert, sequencer,
 };
 use histq_core::ops::index::{Signing, amend, commit, stage, unstage};
 use histq_core::ops::journal::record::{Plan, Scope};
-use histq_core::ops::journal::stash::{begin_resolve, finish_resolve};
 use histq_core::ops::journal::step::{Direction, UndoError, load, step};
 use histq_core::ops::journal::{Entry, Kind, Mode};
 use histq_core::ops::patch::apply_mails;
@@ -223,6 +223,12 @@ fn undo_and_redo_bring_everything_back() {
     let text = str::from_utf8(&conflict.1).unwrap();
     let parts: Vec<_> = (text.lines().filter(|line| !line.starts_with(['<', '>']))).collect();
     assert_eq!(parts, ["main", "=======", "other"]);
+    steps.before.files.insert("file".into(), conflict.clone());
+    check(Kind::Resolve, steps);
+    let mut steps = self::steps(&fixture, || {
+        let result = fixture.with(|repo| files::resolve(repo, "file", None));
+        assert_eq!(result, Ok(()));
+    });
     steps.before.files.insert("file".into(), conflict);
     check(Kind::Resolve, steps);
 
@@ -250,12 +256,8 @@ fn write_untracked(fixture: &Fixture) {
 }
 
 fn resolve(fixture: &Fixture, text: &str) {
-    fixture.with(|repo| {
-        let start = begin_resolve(repo, "file").unwrap();
-        fixture.write("file", text);
-        fixture.run(&["add", "-A"]);
-        finish_resolve(repo, start, "Resolve file");
-    });
+    let result = fixture.with(|repo| files::resolve(repo, "file", Some(text.as_bytes())));
+    assert_eq!(result, Ok(()));
 }
 
 /// The changes come back between the operation and its undo.
@@ -1891,12 +1893,8 @@ mod links {
             fixture.run(&["checkout", "-q", "main"]);
             fixture.commit("d/x", "main\n", "Main");
             assert!(fixture.try_run(&["merge", "-q", "other"]).is_none());
-            fixture.with(|repo| {
-                let start = begin_resolve(repo, "d/x").unwrap();
-                fixture.write("d/x", "both\n");
-                fixture.run(&["add", "-A"]);
-                finish_resolve(repo, start, "Resolve");
-            });
+            let result = fixture.with(|repo| files::resolve(repo, "d/x", Some(b"both\n")));
+            assert_eq!(result, Ok(()));
             let outside = swap(&fixture, "d");
             assert_refused(&fixture, Direction::Undo, &expected, "resolve");
             assert_untouched(&outside);

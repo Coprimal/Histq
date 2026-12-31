@@ -21,6 +21,8 @@ pub use self::windows::is_in_place;
 
 /// A zero byte up to here makes a file binary.
 const BINARY_PROBE: usize = 8000;
+/// How much of a file's name a temporary one has, in bytes.
+const MAX_NAME_START: usize = 200;
 const BOM: char = '\u{FEFF}';
 
 /// Why a file cannot be edited or saved.
@@ -137,6 +139,15 @@ fn is_binary(data: &[u8]) -> bool {
 /// The file at `path` in the worktree `cwd`, with its byte order mark. Nothing is made, and no link below `cwd` is
 /// followed.
 pub fn read(cwd: &str, path: &str, rules: PathRules, limit: u64) -> Result<String, Refusal> {
+    let data = read_bytes(cwd, path, rules, limit)?;
+    if is_binary(&data) {
+        return Err(Refusal::Binary);
+    }
+    String::from_utf8(data).map_err(|_| Refusal::NotUtf8)
+}
+
+/// As `read`, for a file with any bytes.
+pub fn read_bytes(cwd: &str, path: &str, rules: PathRules, limit: u64) -> Result<Vec<u8>, Refusal> {
     let target = if cfg!(windows) {
         checked_target(cwd, path, rules)?
     } else {
@@ -160,10 +171,7 @@ pub fn read(cwd: &str, path: &str, rules: PathRules, limit: u64) -> Result<Strin
     if size > limit {
         return Err(Refusal::TooLarge { size });
     }
-    if is_binary(&data) {
-        return Err(Refusal::Binary);
-    }
-    String::from_utf8(data).map_err(|_| Refusal::NotUtf8)
+    Ok(data)
 }
 
 /// The full path of a plain file.
@@ -205,6 +213,18 @@ fn open(path: &str) -> Result<File, Refusal> {
 
 // MARK: - Write
 
+/// What stands where new bytes go.
+#[derive(Clone, Copy, Debug)]
+pub enum Old<'a> {
+    /// A file, with exactly these bytes when some are given.
+    File(Option<&'a [u8]>),
+    Nothing,
+    /// A file or nothing, and with `link` also a link, which goes itself. On Windows a link is always refused.
+    Any {
+        link: bool,
+    },
+}
+
 /// Saves the edited `text` at `path` in the worktree `cwd` and gives the bytes written. With a `base` the file must
 /// still have exactly these bytes, else whatever is there is replaced.
 ///
@@ -225,7 +245,7 @@ pub fn write(
     if is_binary(&data) {
         return Err(Refusal::Binary);
     }
-    let saved = save(cwd, path, rules, base, &data);
+    let saved = put(cwd, path, rules, Old::File(base), &data);
     saved.map_err(|refusal| match refusal {
         Refusal::Missing => Refusal::Deleted,
         other => other,
@@ -233,23 +253,21 @@ pub fn write(
     Ok(data)
 }
 
-fn save(
-    cwd: &str,
-    path: &str,
-    rules: PathRules,
-    base: Option<&[u8]>,
-    data: &[u8],
-) -> Result<(), Refusal> {
-    let target = checked_target(cwd, path, rules)?;
-    if let Some(base) = base {
+/// Writes `data` at `path` in the worktree `cwd`, as `write` does. Unless there must be a file, folders that are missing
+/// are made, and they stay when the write fails.
+pub fn put(cwd: &str, path: &str, rules: PathRules, old: Old, data: &[u8]) -> Result<(), Refusal> {
+    let (target, is_new) = place(cwd, path, rules, old)?;
+    if let Old::File(Some(base)) = old {
         require_base(open(&target)?, base)?;
     }
     let name_at = target.rfind(MAIN_SEPARATOR).map_or(0, |at| at + 1);
     let (folder, name) = target.split_at(name_at);
     let number = RandomState::new().hash_one(0);
-    let temp_name = format!(".{name}.{number:016x}.tmp");
+    // The name of the file alone can be as long as a name may be.
+    let start = &name[..name.floor_char_boundary(MAX_NAME_START)];
+    let temp_name = format!(".{start}.{number:016x}.tmp");
     let temp = format!("{folder}{temp_name}");
-    let mut file = create(&temp)?;
+    let mut file = create(&temp, is_new)?;
     let mut fill = || -> Result<(), Refusal> {
         #[cfg(windows)]
         {
@@ -259,7 +277,9 @@ fn save(
         file.write_all(data)?;
         file.sync_all()?;
         #[cfg(unix)]
-        file.set_permissions(fs::symlink_metadata(&target)?.permissions())?;
+        if !is_new {
+            file.set_permissions(fs::symlink_metadata(&target)?.permissions())?;
+        }
         Ok(())
     };
     if let Err(refusal) = fill() {
@@ -271,7 +291,7 @@ fn save(
         return Err(refusal);
     }
     drop(file);
-    let replaced = replace_target(cwd, path, rules, base, &temp);
+    let replaced = replace_target(cwd, path, rules, old, &temp);
     #[cfg(windows)]
     if let Err(Refusal::Unreadable { code }) = replaced
         && windows::is_half_done(Some(code))
@@ -286,12 +306,33 @@ fn save(
     replaced
 }
 
+/// The full path for the new bytes, and whether they make a new file: nothing is there, or a link that goes.
+fn place(cwd: &str, path: &str, rules: PathRules, old: Old) -> Result<(String, bool), Refusal> {
+    let link_may_go = match old {
+        Old::File(_) => return Ok((checked_target(cwd, path, rules)?, false)),
+        Old::Nothing => false,
+        Old::Any { link } => link && cfg!(unix),
+    };
+    let target = checked_folders(cwd, path, true, rules).ok_or(Refusal::UnsafePath)?;
+    match (kind(&target), old) {
+        (EntryKind::Missing, _) => Ok((target, true)),
+        (_, Old::Nothing) => Err(Refusal::Modified),
+        (EntryKind::File, _) => Ok((target, false)),
+        (EntryKind::Link { .. }, _) if link_may_go => Ok((target, true)),
+        (EntryKind::Link { .. }, _) => Err(Refusal::Symlink),
+        (EntryKind::Folder | EntryKind::Other, _) => Err(Refusal::NotRegular),
+    }
+}
+
 /// A new file that nobody else can open: on Windows while it is open, elsewhere until it has the mode of the old one.
-fn create(path: &str) -> io::Result<File> {
+/// Without an old one the user's umask says who can.
+fn create(path: &str, is_new: bool) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, if is_new { 0o666 } else { 0o600 });
+    #[cfg(windows)]
+    let _ = is_new;
     #[cfg(windows)]
     windows::keep_to_itself(&mut options);
     options.open(path)
@@ -301,21 +342,25 @@ fn replace_target(
     cwd: &str,
     path: &str,
     rules: PathRules,
-    base: Option<&[u8]>,
+    old: Old,
     temp: &str,
 ) -> Result<(), Refusal> {
-    let target = checked_target(cwd, path, rules)?;
+    let (target, is_new) = place(cwd, path, rules, old)?;
     // One handle for both, so that the file with the base is the one in its place.
-    if cfg!(windows) || base.is_some() {
+    if !is_new && (cfg!(windows) || matches!(old, Old::File(Some(_)))) {
         let file = open(&target)?;
         #[cfg(windows)]
         require_in_place(&file, cwd, path)?;
-        if let Some(base) = base {
+        if let Old::File(Some(base)) = old {
             require_base(file, base)?;
         }
     }
     #[cfg(windows)]
-    windows::replace(temp, &target)?;
+    if is_new {
+        windows::move_new(temp, &target)?;
+    } else {
+        windows::replace(temp, &target)?;
+    }
     #[cfg(unix)]
     fs::rename(temp, &target)?;
     Ok(())
@@ -440,14 +485,25 @@ mod windows {
             return Ok(());
         }
         let error = io::Error::last_os_error();
-        // The place is free then, unless somebody else took it meanwhile: without the flag to replace, theirs stays.
-        // SAFETY: both paths end with a zero.
-        if is_half_done(error.raw_os_error())
-            && unsafe { MoveFileExW(temp.as_ptr(), target.as_ptr(), 0) } != 0
-        {
+        // The place is free then, unless somebody else took it meanwhile.
+        if is_half_done(error.raw_os_error()) && move_to_free(&temp, &target).is_ok() {
             return Ok(());
         }
         Err(error)
+    }
+
+    /// Puts `temp` at `target`, where nothing is.
+    pub fn move_new(temp: &str, target: &str) -> io::Result<()> {
+        move_to_free(&wide(temp)?, &wide(target)?)
+    }
+
+    /// Without the flag to replace, a file that somebody else made there meanwhile stays.
+    fn move_to_free(temp: &[u16], target: &[u16]) -> io::Result<()> {
+        // SAFETY: both paths end with a zero.
+        if unsafe { MoveFileExW(temp.as_ptr(), target.as_ptr(), 0) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 
     /// Whether `replace` failed with this error after it took the old file away: it is gone, or it has a name that

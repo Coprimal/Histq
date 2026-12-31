@@ -5,7 +5,7 @@ use std::path::{MAIN_SEPARATOR_STR, Path, PathBuf};
 use std::{env, fs};
 
 use histq_core::base::paths::PathRules;
-use histq_core::editable::{Codec, LineEnding, Refusal, read, write};
+use histq_core::editable::{Codec, LineEnding, Old, Refusal, put, read, write};
 
 const RULES: PathRules = if cfg!(windows) {
     PathRules::Windows
@@ -305,6 +305,91 @@ fn a_refused_save_changes_nothing() {
     assert_eq!(repo.names(""), ["linked", "src"]);
     assert_eq!(repo.names("src"), ["a.txt", "link"]);
     assert_eq!(repo.data("src/a.txt"), b"old");
+    assert_eq!(outside.names(""), ["a.txt"]);
+    assert_eq!(outside.data("a.txt"), b"old");
+}
+
+#[test]
+fn bytes_take_the_place_of_a_file_or_of_nothing() {
+    let repo = Worktree::new("histq-editable-put");
+    let put = |path: &str, old: Old, data: &[u8]| put(repo.root(), path, RULES, old, data);
+    let any = Old::Any { link: false };
+
+    // Folders that are missing are made, and the bytes can be any.
+    assert_eq!(put("new/folder/a.bin", any, b"a\0\xFF"), Ok(()));
+    assert_eq!(repo.data("new/folder/a.bin"), b"a\0\xFF");
+    assert_eq!(put("new/folder/a.bin", any, b""), Ok(()));
+    assert_eq!(repo.data("new/folder/a.bin"), b"");
+    // The longest names that there are.
+    for long in ["x".repeat(255), format!("x{}", "\u{E9}".repeat(127))] {
+        assert_eq!(put(&long, any, b"long"), Ok(()));
+        assert_eq!(repo.data(&long), b"long");
+        fs::remove_file(repo.at(&long)).unwrap();
+    }
+
+    // What was not there when the caller looked, or had other bytes, stays.
+    assert_eq!(put("a.txt", Old::Nothing, b"one"), Ok(()));
+    assert_eq!(put("a.txt", Old::Nothing, b"x"), Err(Refusal::Modified));
+    let base = Old::File(Some(b"other"));
+    assert_eq!(put("a.txt", base, b"x"), Err(Refusal::Modified));
+    assert_eq!(repo.data("a.txt"), b"one");
+    assert_eq!(put("a.txt", Old::File(Some(b"one")), b"two"), Ok(()));
+    assert_eq!(repo.data("a.txt"), b"two");
+
+    assert_eq!(put("new", any, b"x"), Err(Refusal::NotRegular));
+    assert_eq!(put("a.txt/b", any, b"x"), Err(Refusal::UnsafePath));
+    assert_eq!(repo.names(""), ["a.txt", "new"]);
+    assert_eq!(repo.names("new/folder"), ["a.bin"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_new_file_has_the_mode_that_any_other_one_gets() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = Worktree::new("histq-editable-mode");
+    let mode = |name: &str| fs::metadata(repo.at(name)).unwrap().permissions().mode();
+    let any = Old::Any { link: false };
+    repo.file("other", b"");
+    put(repo.root(), "new", RULES, any, b"1").unwrap();
+    assert_eq!(mode("new"), mode("other"));
+    fs::set_permissions(repo.at("new"), fs::Permissions::from_mode(0o750)).unwrap();
+    put(repo.root(), "new", RULES, any, b"2").unwrap();
+    assert_eq!(mode("new") & 0o777, 0o750);
+}
+
+#[test]
+fn bytes_never_go_through_a_link() {
+    let repo = Worktree::new("histq-editable-put-links");
+    let outside = Worktree::new("histq-editable-put-links-outside");
+    outside.file("a.txt", b"old");
+    file_link(&outside.at("a.txt"), &repo.at("link"));
+    folder_link(outside.root(), &repo.at("linked"));
+
+    let any = Old::Any { link: false };
+    for (path, old, refusal) in [
+        ("link", any, Refusal::Symlink),
+        ("link", Old::Nothing, Refusal::Modified),
+        ("linked", any, Refusal::Symlink),
+        ("linked/a.txt", any, Refusal::UnsafePath),
+        ("linked/new/a.txt", any, Refusal::UnsafePath),
+        ("linked/a.txt", Old::Any { link: true }, Refusal::UnsafePath),
+    ] {
+        assert_eq!(
+            put(repo.root(), path, RULES, old, b"x"),
+            Err(refusal),
+            "{path}"
+        );
+    }
+    assert_eq!(repo.names(""), ["link", "linked"]);
+    // Where a link may go, it goes itself.
+    #[cfg(unix)]
+    {
+        let old = Old::Any { link: true };
+        assert_eq!(put(repo.root(), "link", RULES, old, b"new"), Ok(()));
+        assert!(fs::symlink_metadata(repo.at("link")).unwrap().is_file());
+        assert_eq!(repo.data("link"), b"new");
+    }
     assert_eq!(outside.names(""), ["a.txt"]);
     assert_eq!(outside.data("a.txt"), b"old");
 }

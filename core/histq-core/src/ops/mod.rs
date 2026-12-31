@@ -5,6 +5,7 @@
 //! limit.
 
 mod autostash;
+pub mod files;
 pub mod frame;
 pub mod guards;
 pub mod history;
@@ -16,6 +17,7 @@ pub mod refs;
 pub mod remotes;
 pub mod repo_state;
 pub mod stash;
+pub mod worktrees;
 
 use std::path::Path;
 use std::time::Duration;
@@ -33,6 +35,7 @@ use crate::git_env::listings::{Gits, ListingError};
 use crate::ops::journal::file::Limits;
 use crate::ops::journal::step::UndoError;
 use crate::ops::rebase_todo::TodoError;
+use crate::ops::worktrees::is_worktree_path;
 use crate::process::{GitCommand, GitError};
 use crate::read::log::is_ref_name;
 use crate::read::submodules::Links;
@@ -165,6 +168,14 @@ pub enum OpsError {
     Unsupported(String),
     /// Git's folder at this path is on a server, but the worktree is not, so nobody looks at what is in there.
     GitDirOnShare(String),
+    /// Git lists no worktree at this path.
+    NotAWorktree(String),
+    /// The main one cannot be removed.
+    MainWorktree(String),
+    /// The one that the operation runs in: git would delete the folder under its caller.
+    CurrentWorktree(String),
+    /// This one is in the folder of the one to remove, and git would delete it too. It can be the main one.
+    WorktreeInside(String),
     /// The system did not let this process write or delete the file at `path`.
     Disk {
         path: String,
@@ -297,6 +308,9 @@ pub enum NameKind {
     /// Which parent of a merge a cherry-pick or a revert is about, from 1 on.
     #[serde(skip_deserializing)]
     Mainline,
+    /// The absolute path of a new worktree.
+    #[serde(skip_deserializing)]
+    WorktreePath,
 }
 
 /// Whether git takes `name` for a new branch, tag or remote, and never for an option or for HEAD. Of the others only the
@@ -318,6 +332,7 @@ pub fn is_valid_name(kind: NameKind, name: &str) -> bool {
             name.bytes().all(|byte| byte.is_ascii_digit())
                 && name.parse::<i32>().is_ok_and(|number| number > 0)
         }
+        NameKind::WorktreePath => is_worktree_path(name, PathRules::HOST),
     }
 }
 

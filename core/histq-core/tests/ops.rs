@@ -7,9 +7,15 @@ mod script;
 
 use std::cell::{Cell, RefCell};
 use std::fs;
+use std::path::{MAIN_SEPARATOR, MAIN_SEPARATOR_STR};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use histq_core::base::paths::PathRules;
 use histq_core::diff::patch_file::PatchFileError;
+use histq_core::git_env::signature::real_path;
+use histq_core::ops::files::{
+    IgnoreFile, Ignored, ignore, ignore_pattern, merge_tool, optimize, resolve, write_conflict,
+};
 use histq_core::ops::frame::journaled;
 use histq_core::ops::history::{
     MergeMode, ResetMode, Step, cherry_pick, fast_forward, is_ancestor, merge, rebase, reset,
@@ -27,10 +33,11 @@ use histq_core::ops::refs::{
 };
 use histq_core::ops::repo_state::{self, Operation as Stopped};
 use histq_core::ops::stash::{Applied, apply, drop_stash, push, restore_file};
+use histq_core::ops::worktrees::{self, is_worktree_path};
 use histq_core::ops::{NameKind, OpsError, Repo, is_valid_name, remotes};
 #[cfg(unix)]
 use histq_core::process::StopMode;
-use histq_core::process::{FailureClass, GitError};
+use histq_core::process::{CancelToken, FailureClass, GitError};
 use histq_core::read::submodules::Links;
 
 use repository::{Everything, Fixture, has_failed, run_all};
@@ -3320,6 +3327,889 @@ fn remotes_are_added_renamed_and_removed() {
     }
 }
 
+// MARK: - Conflicts
+
+/// A merge that stopped at `path`, which both sides changed.
+fn with_conflict_at(name: &str, path: &str) -> Fixture {
+    let fixture = Fixture::new(name);
+    if let Some((folders, _)) = path.rsplit_once('/') {
+        fs::create_dir_all(fixture.repo.join(folders)).unwrap();
+    }
+    fixture.commit(path, "base\n", "Add");
+    fixture.run(&["checkout", "-q", "-b", "other"]);
+    fixture.commit(path, "other\n", "Other");
+    fixture.run(&["checkout", "-q", "main"]);
+    fixture.commit(path, "main\n", "Main");
+    assert!(fixture.try_run(&["merge", "-q", "other"]).is_none());
+    fixture
+}
+
+/// The titles of the files that can go back into conflict.
+fn resolved(fixture: &Fixture) -> Vec<String> {
+    let entries = fixture.state().resolves.into_iter();
+    let entries = entries.flat_map(|resolves| resolves.undo);
+    entries.map(|entry| entry.title).collect()
+}
+
+#[test]
+fn a_conflict_is_resolved_as_the_user_says() {
+    for (content, expected) in [
+        (Some(&b"both\n"[..]), "M  file"),
+        // Any bytes, and none are not the same as no file.
+        (Some(b"a\0\xFF\r\n"), "M  file"),
+        (Some(b""), "M  file"),
+        (Some(b"main\n"), ""),
+        (None, "D  file"),
+    ] {
+        let fixture = with_conflict_at("ops-resolve", "file");
+        let result = fixture.with(|repo| resolve(repo, "file", content));
+        assert_eq!(result, Ok(()));
+        assert_eq!(fixture.run(&["ls-files", "-u"]), "");
+        assert_eq!(status(&fixture), expected);
+        assert_eq!(fs::read(fixture.repo.join("file")).ok().as_deref(), content);
+        assert_eq!(resolved(&fixture), ["Resolve file"]);
+        assert_eq!(fixture.kinds(), []);
+    }
+}
+
+/// Each name is that file. The last ones cannot be on a Windows disk.
+#[test]
+fn a_conflict_can_have_any_name() {
+    // Git for Windows takes no longer paths than 260 characters unless it is told to.
+    let long = format!("{}/{}", "d".repeat(200), "x".repeat(255));
+    let names = ["-x", "--", "[f]ile", "d/e/file", "e\u{301}"];
+    let names = names.into_iter().chain(
+        cfg!(unix)
+            .then_some([":(top)file", "*", "a\nb", r"a\b", " ", &long])
+            .into_iter()
+            .flatten(),
+    );
+    for name in names {
+        let fixture = with_conflict_at("ops-resolve-names", name);
+        let result = fixture.with(|repo| resolve(repo, name, Some(b"both\n")));
+        assert_eq!(result, Ok(()), "{name}");
+        assert_eq!(fixture.run(&["ls-files", "-u"]), "", "{name}");
+        assert_eq!(fs::read(fixture.repo.join(name)).unwrap(), b"both\n");
+        assert_eq!(resolved(&fixture), [format!("Resolve {name}")]);
+    }
+}
+
+/// A tab can be open on a folder.
+#[test]
+fn a_conflict_is_resolved_from_a_folder() {
+    let mut fixture = with_conflict_at("ops-resolve-folder", "d/e/file");
+    let folder = fixture.repo.join("d");
+    let top = std::mem::replace(&mut fixture.repo, folder);
+    let result = fixture.with(|repo| resolve(repo, "e/file", Some(b"both\n")));
+    assert_eq!(result, Ok(()));
+    fixture.repo = top;
+    assert_eq!(status(&fixture), "M  d/e/file");
+    assert_eq!(resolved(&fixture), ["Resolve e/file"]);
+}
+
+/// One side changed the file, the other one deleted it with its folder. Git cannot bring that back.
+#[test]
+fn a_file_that_one_side_deleted_is_kept_or_deleted() {
+    for (content, expected) in [(Some(&b"mine\n"[..]), "A  d/file"), (None, "")] {
+        let fixture = Fixture::new("ops-resolve-deleted");
+        fs::create_dir(fixture.repo.join("d")).unwrap();
+        fixture.commit("d/file", "base\n", "Add");
+        fixture.run(&["checkout", "-q", "-b", "other"]);
+        fixture.commit("d/file", "other\n", "Other");
+        fixture.run(&["checkout", "-q", "main"]);
+        fixture.run(&["rm", "-q", "-r", "d"]);
+        fixture.run(&["commit", "-q", "-m", "Delete"]);
+        assert!(fixture.try_run(&["merge", "-q", "other"]).is_none());
+        // Git left the other side there, but the user can take it away.
+        fs::remove_dir_all(fixture.repo.join("d")).unwrap();
+        let result = fixture.with(|repo| resolve(repo, "d/file", content));
+        assert_eq!(result, Ok(()));
+        assert_eq!(status(&fixture), expected);
+        assert_eq!(fixture.repo.join("d").exists(), content.is_some());
+        assert_eq!(resolved(&fixture), [""; 0]);
+    }
+}
+
+#[test]
+fn a_conflict_outside_of_the_worktree_is_refused() {
+    let fixture = with_conflict_at("ops-resolve-unsafe", "file");
+    for path in ["", "../x", "d/../file", "/x", ".git/config", "d/"] {
+        let refused = OpsError::UnsafePath(path.into());
+        for content in [Some(&b"x"[..]), None] {
+            assert_refused(&fixture, &refused, &|repo| resolve(repo, path, content));
+        }
+        assert_refused(&fixture, &refused, &|repo| merge_tool(repo, path, None));
+        assert_refused(&fixture, &refused, &|repo| {
+            write_conflict(repo.folder, path, repo.rules, b"x")
+        });
+    }
+    // A submodule can be in conflict too. Nobody deletes a folder with all that is in it.
+    fs::create_dir(fixture.repo.join("d")).unwrap();
+    fixture.write("d/kept", "1\n");
+    let before = fixture.everything();
+    for content in [Some(&b"x"[..]), None] {
+        let result = fixture.with(|repo| resolve(repo, "d", content));
+        assert!(matches!(result, Err(OpsError::Disk { path, .. }) if path == "d"));
+    }
+    assert_eq!(fixture.everything(), before);
+    assert_eq!(resolved(&fixture), [""; 0]);
+}
+
+/// The file and the index change together or not at all, but for a git that cannot stage it.
+#[test]
+fn a_conflict_resolved_with_a_cancel_loses_nothing() {
+    for links in [Links::Inside, Links::Refuse] {
+        cancel_everywhere(
+            || {
+                let mut fixture = with_conflict_at("ops-resolve-cancel", "file");
+                fixture.rules.links = links;
+                fixture
+            },
+            |repo| resolve(repo, "file", Some(b"both\n")),
+            |fixture, before, result, last| {
+                if result.is_ok() {
+                    assert_eq!(status(fixture), "M  file");
+                    assert_eq!(resolved(fixture), ["Resolve file"]);
+                } else {
+                    assert_eq!(result, Err(CANCELLED), "{last}");
+                    assert_eq!(fixture.everything(), *before, "{last}");
+                    assert_eq!(resolved(fixture), [""; 0]);
+                }
+            },
+        );
+    }
+    // Too late.
+    let mut fixture = with_conflict_at("ops-resolve-late", "file");
+    fixture.cancels_late = true;
+    let result = fixture.with(|repo| resolve(repo, "file", Some(b"both\n")));
+    assert_eq!(result, Ok(()));
+    assert_eq!(resolved(&fixture), ["Resolve file"]);
+
+    let fixture = with_conflict_at("ops-resolve-locked", "file");
+    fs::write(fixture.repo.join(".git/index.lock"), "").unwrap();
+    let result = fixture.with(|repo| resolve(repo, "file", Some(b"both\n")));
+    assert!(has_class(&result, FailureClass::IndexLock), "{result:?}");
+    assert_eq!(fs::read(fixture.repo.join("file")).unwrap(), b"both\n");
+    assert_ne!(fixture.run(&["ls-files", "-u"]), "");
+    assert_eq!(resolved(&fixture), [""; 0]);
+}
+
+/// For the user to go on in another editor.
+#[test]
+fn a_conflict_is_written_and_stays_one() {
+    let fixture = with_conflict_at("ops-write-conflict", "d/file");
+    let write = |path: &str| {
+        let folder = fixture.repo.to_str().unwrap();
+        write_conflict(folder, path, fixture.rules, b"<<<<<<< A\r\n\0")
+    };
+    let index = fixture.everything().index;
+    assert_eq!(write("d/file"), Ok(()));
+    assert_eq!(
+        fs::read(fixture.repo.join("d/file")).unwrap(),
+        b"<<<<<<< A\r\n\0"
+    );
+    assert_eq!(fixture.everything().index, index);
+    fs::remove_dir_all(fixture.repo.join("d")).unwrap();
+    assert_eq!(write("d/file"), Ok(()));
+    assert!(matches!(write("d"), Err(OpsError::Disk { .. })));
+}
+
+#[test]
+fn a_merge_tool_gets_the_file_and_nothing_else() {
+    for tool in [Some("own.1"), None, Some("")] {
+        let fixture = with_conflict_at("ops-tool", "a b");
+        fixture.run(&["config", "merge.tool", "own.1"]);
+        // Git takes it for resolved then.
+        let command = "cat \"$LOCAL\" \"$REMOTE\" > \"$MERGED\"";
+        fixture.run(&["config", "mergetool.own.1.cmd", command]);
+        fixture.run(&["config", "mergetool.own.1.trustExitCode", "true"]);
+        let result = fixture.with(|repo| merge_tool(repo, "a b", tool));
+        assert_eq!(result, Ok(()));
+        assert_eq!(
+            fs::read(fixture.repo.join("a b")).unwrap(),
+            b"main\nother\n"
+        );
+        assert_eq!(status(&fixture), "M  \"a b\"\n?? \"a b.orig\"");
+        assert_eq!((fixture.kinds(), resolved(&fixture)), (vec![], vec![]));
+    }
+
+    let fixture = with_conflict_at("ops-tool-names", "file");
+    for tool in [
+        "-x",
+        "a b",
+        "a/b",
+        "$(touch x)",
+        "a;b",
+        "\u{E9}",
+        ".a",
+        "a\u{202E}\nb",
+    ] {
+        let result = fixture.with(|repo| merge_tool(repo, "file", Some(tool)));
+        let Err(OpsError::Unsupported(what)) = result else {
+            panic!("{tool}: {result:?}");
+        };
+        assert!(what.starts_with("the merge tool name \"") && !what.contains('\n'));
+        assert!(!what.contains('\u{202E}'), "{what}");
+    }
+}
+
+// MARK: - Ignore
+
+#[test]
+fn a_line_is_added_to_the_ignore_file() {
+    let mut fixture = Fixture::new("ops-ignore");
+    fixture.commit("d", "", "Add");
+    fs::remove_file(fixture.repo.join("d")).unwrap();
+    fs::create_dir(fixture.repo.join("d")).unwrap();
+    let shared = fixture.repo.join(".gitignore");
+    let own = fixture.repo.join(".git/info/exclude");
+    let add = |fixture: &Fixture, file, pattern: &str| {
+        assert_eq!(fixture.with(|repo| ignore(repo, pattern, file)), Ok(()));
+    };
+    for (before, after) in [
+        (None, "/a\n"),
+        (Some(&b""[..]), "/a\n"),
+        (Some(b"x\n"), "x\n/a\n"),
+        (Some(b"x"), "x\n/a\n"),
+        (Some(b"x\r\ny\r\n"), "x\r\ny\r\n/a\n"),
+        (Some(b"x\r\ny"), "x\r\ny\n/a\n"),
+    ] {
+        for (kind, file) in [
+            (IgnoreFile::Gitignore, &shared),
+            (IgnoreFile::InfoExclude, &own),
+        ] {
+            let _ = fs::remove_file(file);
+            if let Some(before) = before {
+                fs::write(file, before).unwrap();
+            }
+            add(&fixture, kind, "/a");
+            assert_eq!(fs::read_to_string(file).unwrap(), after, "{before:?}");
+        }
+    }
+    // Nobody says that it is UTF-8.
+    fs::write(&shared, b"\xE9").unwrap();
+    add(&fixture, IgnoreFile::Gitignore, "/a");
+    assert_eq!(fs::read(&shared).unwrap(), b"\xE9\n/a\n");
+    fs::remove_file(&shared).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(&shared, "").unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o640)).unwrap();
+        add(&fixture, IgnoreFile::Gitignore, "/a");
+        let mode = fs::metadata(&shared).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o640);
+        fs::remove_file(&shared).unwrap();
+    }
+
+    // Also from a folder, and without the folder of the file.
+    fs::remove_dir_all(own.parent().unwrap()).unwrap();
+    let folder = fixture.repo.join("d");
+    let top = std::mem::replace(&mut fixture.repo, folder);
+    add(&fixture, IgnoreFile::Gitignore, "/b");
+    add(&fixture, IgnoreFile::InfoExclude, "/c");
+    assert_eq!(fs::read(&shared).unwrap(), b"/b\n");
+    assert_eq!(fs::read(&own).unwrap(), b"/c\n");
+    // Each worktree has its own `.gitignore`, but there is one `info/exclude` for all.
+    fixture.repo = top;
+    let other = fixture.folder.join("other");
+    fixture.run(&["worktree", "add", "-q", other.to_str().unwrap()]);
+    let top = std::mem::replace(&mut fixture.repo, other.clone());
+    add(&fixture, IgnoreFile::Gitignore, "/d");
+    add(&fixture, IgnoreFile::InfoExclude, "/e");
+    assert_eq!(fs::read(other.join(".gitignore")).unwrap(), b"/d\n");
+    assert_eq!(fs::read(&own).unwrap(), b"/c\n/e\n");
+    fixture.repo = top;
+
+    // Also what only an app takes for a line break.
+    let breaks = [
+        "\n", "\r", "\u{B}", "\u{C}", "\u{85}", "\u{2028}", "\u{2029}",
+    ];
+    let breaks = breaks.map(|end| format!("a{end}b"));
+    for pattern in breaks.iter().map(|pattern| &**pattern).chain([""]) {
+        for file in [IgnoreFile::Gitignore, IgnoreFile::InfoExclude] {
+            let what = "an ignore pattern that is empty or has a line break";
+            assert_refused(&fixture, &OpsError::Unsupported(what.into()), &|repo| {
+                ignore(repo, pattern, file)
+            });
+        }
+    }
+    assert_eq!(fixture.kinds(), []);
+}
+
+#[test]
+fn a_pattern_ignores_only_what_it_was_made_for() {
+    let file = |name: &str| ignore_pattern(&Ignored::File(name.into()));
+    assert_eq!(file("#a*b "), r"/\#a\*b\ ");
+    assert_eq!(file(r"!x?[1]\"), r"/\!x\?\[1]\\");
+    assert_eq!(file("a#!  b  "), r"/a#!  b\ \ ");
+    // The accent is a letter of its own.
+    assert_eq!(file("#\u{301}"), "/\\#\u{301}");
+    let folder = ignore_pattern(&Ignored::Folder("build/out".into()));
+    assert_eq!(folder, "/build/out/");
+    let extension = ignore_pattern(&Ignored::Extension("log".into()));
+    assert_eq!(extension, "*.log");
+
+    let fixture = Fixture::new("ops-pattern");
+    let names = ["#a", "!a", "a b", "[a]", "a", "sub/a", "\u{E9}"];
+    let names = names.into_iter().chain(
+        cfg!(unix)
+            .then_some(["a*", "a?", r"a\", "a ", "a  ", " a"])
+            .into_iter()
+            .flatten(),
+    );
+    let names: Vec<_> = names.collect();
+    fs::create_dir(fixture.repo.join("sub")).unwrap();
+    for name in &names {
+        fixture.write(name, "");
+    }
+    for name in &names {
+        let _ = fs::remove_file(fixture.repo.join(".git/info/exclude"));
+        let pattern = file(name);
+        let result = fixture.with(|repo| ignore(repo, &pattern, IgnoreFile::InfoExclude));
+        assert_eq!(result, Ok(()));
+        let args = ["ls-files", "-o", "-i", "--exclude-standard", "-z"];
+        assert_eq!(fixture.run(&args), format!("{name}\0"), "{pattern}");
+    }
+}
+
+#[test]
+fn a_repository_is_optimized() {
+    let fixture = Fixture::with_conflict("ops-optimize");
+    assert_eq!(fixture.with(optimize), Ok(()));
+    let chain = ".git/objects/info/commit-graphs/commit-graph-chain";
+    assert!(fixture.repo.join(chain).is_file());
+    assert_eq!(fixture.kinds(), []);
+    fixture.cancel.cancel();
+    assert_eq!(fixture.with(optimize), Err(CANCELLED));
+}
+
+// MARK: - Worktrees
+
+/// `name` beside the repository, as git writes the path.
+fn beside(fixture: &Fixture, name: &str) -> String {
+    let folder = real_path(fixture.folder.to_str().unwrap()).unwrap();
+    format!("{folder}{MAIN_SEPARATOR}{name}")
+}
+
+/// The path of each worktree and what is checked out there.
+fn worktree_list(fixture: &Fixture) -> Vec<(String, String)> {
+    let list = fixture.run(&["worktree", "list", "--porcelain"]);
+    let worktrees = list.split("\n\n").map(|worktree| {
+        let mut lines = worktree.lines();
+        let path = lines.next().unwrap().strip_prefix("worktree ").unwrap();
+        let path = path.replace('/', MAIN_SEPARATOR_STR);
+        (path, lines.nth(1).unwrap_or_default().into())
+    });
+    worktrees.collect()
+}
+
+fn from_branch(name: &str) -> worktrees::Source {
+    worktrees::Source::Branch(name.into())
+}
+
+fn from_commit(id: &str) -> worktrees::Source {
+    worktrees::Source::Commit(id.into())
+}
+
+/// Adds the worktree `name` beside the repository, on a new branch. Gives its path.
+fn add_worktree(fixture: &Fixture, name: &str) -> String {
+    let path = beside(fixture, name);
+    let name = &*name.replace(MAIN_SEPARATOR, "-");
+    let result = fixture.with(|repo| worktrees::add(repo, &path, &from_branch("main"), Some(name)));
+    assert_eq!(result, Ok(()));
+    path
+}
+
+#[test]
+fn a_worktree_is_added() {
+    let mut fixture = Fixture::with_conflict("ops-worktree-add");
+    // A tag of the same name is not the branch.
+    fixture.run(&["tag", "other", "main"]);
+    let commit = fixture.run(&["rev-parse", "main~1"]);
+    let rows = [
+        (
+            "-wt series",
+            from_branch("other"),
+            None,
+            "branch refs/heads/other",
+        ),
+        ("detached", from_commit(&commit[..7]), None, "detached"),
+        (
+            "e\u{301}",
+            from_commit(&commit),
+            Some("topic/x"),
+            "branch refs/heads/topic/x",
+        ),
+        (
+            "new",
+            from_branch("main"),
+            Some("new"),
+            "branch refs/heads/new",
+        ),
+    ];
+    for links in [Links::Inside, Links::Refuse] {
+        for (name, source, new_branch, expected) in &rows {
+            fixture.rules.links = links;
+            let path = beside(&fixture, name);
+            let result = fixture.with(|repo| worktrees::add(repo, &path, source, *new_branch));
+            assert_eq!(result, Ok(()), "{name}");
+            let added = worktree_list(&fixture).pop().unwrap();
+            assert_eq!(added.1, *expected);
+            assert!(std::path::Path::new(&path).join("file").is_file());
+            fixture.run(&["worktree", "remove", "--", &path]);
+            if let Some(branch) = new_branch {
+                fixture.run(&["branch", "-q", "-D", branch]);
+            }
+        }
+    }
+    assert_eq!(fixture.kinds(), []);
+}
+
+#[test]
+fn a_worktree_that_would_be_something_else_is_refused() {
+    let fixture = Fixture::with_conflict("ops-worktree-refused");
+    fixture.run(&["update-ref", "refs/remotes/origin/far", "main"]);
+    fixture.run(&["tag", "v1"]);
+    let path = beside(&fixture, "new");
+    let refused =
+        |path: &str, source: &worktrees::Source, new: Option<&str>, expected: &OpsError| {
+            assert_refused(&fixture, expected, &|repo| {
+                worktrees::add(repo, path, source, new)
+            });
+            assert_eq!(worktree_list(&fixture).len(), 1);
+        };
+    // Git would detach at each of the first ones, or make a branch of its own.
+    for name in [
+        "origin/far",
+        "far",
+        "v1",
+        "refs/heads/other",
+        "HEAD",
+        "@",
+        "",
+        "-b",
+        "a..b",
+    ] {
+        let expected = invalid(NameKind::Branch, name);
+        refused(&path, &from_branch(name), None, &expected);
+        refused(&path, &from_branch(name), Some("new"), &expected);
+    }
+    for name in ["--force", "", "a b", "HEAD"] {
+        let expected = invalid(NameKind::Branch, name);
+        refused(&path, &from_branch("other"), Some(name), &expected);
+    }
+    for id in ["HEAD~1", "main", "abc", "--detach", ""] {
+        refused(
+            &path,
+            &from_commit(id),
+            None,
+            &invalid(NameKind::ObjectId, id),
+        );
+    }
+    let separator = MAIN_SEPARATOR;
+    let there = beside(&fixture, "there");
+    fs::write(&there, "").unwrap();
+    for path in [
+        "relative",
+        "-x",
+        "",
+        &beside(&fixture, &format!("a{separator}..{separator}new")),
+        &beside(&fixture, &format!("missing{separator}new")),
+        &beside(&fixture, &format!("there{separator}new")),
+        &beside(&fixture, "new\nx"),
+        &format!("{path}{separator}"),
+        &beside(&fixture, &"x".repeat(300)),
+        &there,
+        fixture.repo.to_str().unwrap(),
+    ] {
+        let expected = invalid(NameKind::WorktreePath, path);
+        refused(path, &from_branch("other"), None, &expected);
+    }
+    // Git says that somebody has it, or that there is none.
+    for (path, source, new) in [
+        (&path, from_branch("main"), None),
+        (&path, from_branch("main"), Some("other")),
+        (&path, from_commit("0123456789"), None),
+    ] {
+        assert_fails(&fixture, &|repo| worktrees::add(repo, path, &source, new));
+        assert_eq!(worktree_list(&fixture).len(), 1);
+    }
+}
+
+/// The rules of each system on every system.
+#[test]
+fn the_path_of_a_new_worktree_is_checked_as_text() {
+    for (rules, paths) in [
+        (
+            PathRules::Windows,
+            &[r"C:\work\wt", "C:/work/-wt series", r"d:\wt"][..],
+        ),
+        (
+            PathRules::Posix,
+            &["/work/wt", "/work/w:t", r"/work/a\b", "/CON"],
+        ),
+        (PathRules::MacOs, &["/work/wt"]),
+    ] {
+        for path in paths {
+            assert!(is_worktree_path(path, rules), "{path}");
+        }
+    }
+    for path in [
+        r"\\server\share\wt",
+        "//server/share/wt",
+        r"\\?\C:\work\wt",
+        r"\\.\pipe\wt",
+        r"\??\C:\work\wt",
+        r"C:\work\wt:stream",
+        r"C:\work\wt::$DATA",
+        r"C:\work\CON",
+        r"C:\work\nul.txt",
+        r"C:\LPT1\wt",
+        r"C:\work\wt.",
+        r"C:\work\wt ",
+        r"C:\work\w?t",
+        "C:wt",
+        r"\work\wt",
+        "/work/wt",
+        r"C:\",
+        r"C:\work\",
+        r"C:\work\\wt",
+        r"C:\work\..\wt",
+        "C:/work/./wt",
+        "C:\\work\\w\u{1}t",
+        "C:\\work\\w\u{202E}t",
+        "",
+    ] {
+        assert!(!is_worktree_path(path, PathRules::Windows), "{path}");
+    }
+    for path in [
+        "/",
+        "/work/",
+        "work/wt",
+        "/work//wt",
+        "//work/wt",
+        "/work/../wt",
+        "/work/wt\nx",
+        "",
+    ] {
+        assert!(!is_worktree_path(path, PathRules::Posix), "{path}");
+        assert!(!is_worktree_path(path, PathRules::MacOs), "{path}");
+    }
+}
+
+#[test]
+fn a_worktree_is_removed_with_its_folder() {
+    for links in [Links::Inside, Links::Refuse] {
+        let mut fixture = Fixture::with_conflict("ops-worktree-remove");
+        fixture.rules.links = links;
+        let remove =
+            |path: &str, force: bool| fixture.with(|repo| worktrees::remove(repo, path, force));
+        let is_there = |path: &str| std::path::Path::new(path).exists();
+        let [clean, dirty, locked, gone] =
+            ["-clean e\u{301}", "dirty", "locked", "gone"].map(|name| {
+                let path = beside(&fixture, name);
+                let source = from_commit(&fixture.run(&["rev-parse", "main"]));
+                let result = fixture.with(|repo| worktrees::add(repo, &path, &source, None));
+                assert_eq!(result, Ok(()));
+                path
+            });
+        assert_eq!(remove(&clean, false), Ok(()));
+        assert!(!is_there(&clean));
+
+        // Only the caller can say that the changes go, and not even then what the user locked.
+        fs::write(format!("{dirty}/untracked"), "x").unwrap();
+        fixture.run(&["worktree", "lock", "--", &locked]);
+        assert!(has_failed(&remove(&dirty, false)));
+        for force in [false, true] {
+            assert!(has_failed(&remove(&locked, force)));
+        }
+        assert!(is_there(&format!("{dirty}/untracked")) && is_there(&locked));
+        assert_eq!(remove(&dirty, true), Ok(()));
+        assert!(!is_there(&dirty));
+
+        // Without its folder there is only what git knows of it.
+        fs::remove_dir_all(&gone).unwrap();
+        assert_eq!(remove(&gone, false), Ok(()));
+        let left: Vec<_> = worktree_list(&fixture)
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect();
+        assert_eq!(left, [beside(&fixture, "repo"), locked]);
+
+        let gone = add_worktree(&fixture, "gone");
+        fs::remove_dir_all(gone).unwrap();
+        assert_eq!(fixture.with(worktrees::prune), Ok(()));
+        assert_eq!(worktree_list(&fixture).len(), 2);
+        assert_eq!(fixture.kinds(), []);
+    }
+}
+
+/// Also when it is written in another way, and whatever `force` says.
+#[test]
+fn only_another_linked_worktree_is_removed() {
+    let mut fixture = Fixture::with_conflict("ops-worktree-not-\u{E9}");
+    fs::create_dir(fixture.repo.join("folder")).unwrap();
+    fixture.write("folder/file", "1\n");
+    let linked = add_worktree(&fixture, "linked");
+    fs::create_dir(format!("{linked}/folder")).unwrap();
+    fs::create_dir(beside(&fixture, "plain")).unwrap();
+    let main = beside(&fixture, "repo");
+    let top = fixture.repo.clone();
+    let not_removed = |fixture: &Fixture, path: &str, expected: &OpsError| {
+        for links in [Links::Inside, Links::Refuse] {
+            for force in [false, true] {
+                let result = fixture.with(|repo| {
+                    repo.rules.links = links;
+                    worktrees::remove(repo, path, force)
+                });
+                assert_eq!(result.as_ref(), Err(expected));
+            }
+        }
+        assert!(top.join("folder/file").exists());
+        assert!(fs::exists(format!("{linked}/file")).unwrap());
+        assert_eq!(worktree_list(fixture).len(), 2);
+    };
+    not_removed(&fixture, &main, &OpsError::MainWorktree(main.clone()));
+    let separator = MAIN_SEPARATOR;
+    for path in [
+        &beside(&fixture, "plain"),
+        &beside(&fixture, "nowhere"),
+        &format!("{main}{separator}folder"),
+        &format!("{main}{separator}"),
+        &format!("{linked}{separator}"),
+        &format!("{main}{separator}..{separator}linked"),
+        &format!("{main}{separator}..{separator}repo"),
+        "../linked",
+        "linked",
+        "--force",
+        "",
+    ] {
+        not_removed(&fixture, path, &OpsError::NotAWorktree(path.into()));
+    }
+    // For the Mac the letter is the same with its accent apart.
+    if cfg!(target_os = "macos") {
+        for path in [
+            main.replace('\u{E9}', "e\u{301}"),
+            main.replace("e\u{301}", "\u{E9}"),
+        ] {
+            not_removed(&fixture, &path, &OpsError::MainWorktree(path.clone()));
+        }
+    }
+    // From the worktree itself and from a folder in it, however they are written.
+    let current = OpsError::CurrentWorktree(linked.clone());
+    let mut folders = vec![linked.clone(), format!("{linked}/folder")];
+    let in_capitals = beside(&fixture, "LINKED");
+    folders.extend(fs::exists(&in_capitals).unwrap().then_some(in_capitals));
+    // The same folder again, without a link that anybody could resolve. No name at all on Windows.
+    let on_volume = format!("/System/Volumes/Data{linked}");
+    folders.extend(
+        std::path::Path::new(&on_volume)
+            .exists()
+            .then_some(on_volume),
+    );
+    #[cfg(unix)]
+    for (link, target) in [("link", &linked), ("main link", &main)] {
+        std::os::unix::fs::symlink(target, beside(&fixture, link)).unwrap();
+    }
+    #[cfg(unix)]
+    folders.push(beside(&fixture, "link/folder"));
+    for folder in folders {
+        fixture.repo = folder.into();
+        not_removed(&fixture, &linked, &current);
+        not_removed(&fixture, &main, &OpsError::MainWorktree(main.clone()));
+    }
+
+    // Git lists what a file in its folder says, which anybody can write.
+    fixture.repo.clone_from(&top);
+    let third = add_worktree(&fixture, "third");
+    let file = top.join(".git/worktrees/linked/gitdir");
+    let mut names = vec![format!("{main}/../repo")];
+    let in_capitals = beside(&fixture, "REPO");
+    names.extend(fs::exists(&in_capitals).unwrap().then_some(in_capitals));
+    if cfg!(unix) {
+        names.push(beside(&fixture, "main link"));
+    }
+    fixture.repo = third.into();
+    for name in names {
+        fs::write(&file, format!("{name}/.git\n")).unwrap();
+        let list = fixture.run(&["worktree", "list", "--porcelain"]);
+        assert!(list.contains(&format!("worktree {name}\n")), "{list}");
+        let name = name.replace('/', MAIN_SEPARATOR_STR);
+        for force in [false, true] {
+            let result = fixture.with(|repo| worktrees::remove(repo, &name, force));
+            assert_eq!(result, Err(OpsError::MainWorktree(name.clone())));
+        }
+    }
+    assert!(top.join("folder/file").exists());
+}
+
+/// Git deletes the folder with all that is ignored in it, also another worktree and even the repository itself.
+#[test]
+fn a_worktree_with_another_one_in_it_is_not_removed() {
+    let mut fixture = Fixture::with_conflict("ops-worktree-nested");
+    let outer = add_worktree(&fixture, "outer");
+    let exclude = |fixture: &Fixture| {
+        let result = fixture.with(|repo| ignore(repo, "/inner/", IgnoreFile::InfoExclude));
+        assert_eq!(result, Ok(()));
+    };
+    exclude(&fixture);
+    let inner = add_worktree(&fixture, &format!("outer{MAIN_SEPARATOR}inner"));
+    fs::write(format!("{inner}/untracked"), "x").unwrap();
+    for force in [false, true] {
+        let result = fixture.with(|repo| worktrees::remove(repo, &outer, force));
+        assert_eq!(result, Err(OpsError::WorktreeInside(inner.clone())));
+    }
+    assert!(fs::exists(format!("{inner}/untracked")).unwrap());
+    // Nobody can look at a name that is not UTF-8.
+    #[cfg(unix)]
+    {
+        let file = fixture.repo.join(".git/worktrees/inner/gitdir");
+        let old = fs::read(&file).unwrap();
+        fs::write(&file, [outer.as_bytes(), b"/\xE9/.git\n"].concat()).unwrap();
+        let result = fixture.with(|repo| worktrees::remove(repo, &outer, true));
+        let shown = OpsError::WorktreeInside(format!("{outer}/\u{FFFD}"));
+        assert_eq!(result, Err(shown));
+        fs::write(&file, old).unwrap();
+    }
+    // Git may still know it when its folder is gone.
+    fs::remove_dir_all(&inner).unwrap();
+    assert_eq!(
+        fixture.with(|repo| worktrees::remove(repo, &outer, false)),
+        Ok(())
+    );
+
+    // The repository moves into its worktree.
+    let outer = add_worktree(&fixture, "outer2");
+    fs::rename(&fixture.repo, inner.replace("outer", "outer2")).unwrap();
+    let main = beside(&fixture, &format!("outer2{MAIN_SEPARATOR}inner"));
+    fixture.repo = main.clone().into();
+    fixture.run(&["worktree", "repair", &outer]);
+    let other = add_worktree(&fixture, "third");
+    fixture.repo = other.into();
+    for force in [false, true] {
+        let result = fixture.with(|repo| worktrees::remove(repo, &outer, force));
+        assert_eq!(result, Err(OpsError::WorktreeInside(main.clone())));
+    }
+    assert!(fs::exists(format!("{main}/.git/HEAD")).unwrap());
+}
+
+/// Wherever the folder of git is. A repository that has moved needs a repair first, and git says so.
+#[test]
+fn a_worktree_of_any_repository_is_removed() {
+    let remove =
+        |fixture: &Fixture, path: &str| fixture.with(|repo| worktrees::remove(repo, path, false));
+    for name in ["relative", "apart", "linked", "moved", "submodule"] {
+        let mut fixture = Fixture::with_conflict("ops-worktree-place");
+        let git_folder = beside(&fixture, "git");
+        match name {
+            "relative" => {
+                fixture.run(&["config", "worktree.useRelativePaths", "true"]);
+            }
+            "apart" => {
+                fixture.run(&["init", "-q", "--separate-git-dir", &git_folder]);
+            }
+            "linked" => {
+                #[cfg(unix)]
+                {
+                    let old = fixture.repo.join(".git");
+                    fs::rename(&old, &git_folder).unwrap();
+                    std::os::unix::fs::symlink(&git_folder, old).unwrap();
+                }
+            }
+            "submodule" => {
+                let own = fixture.repo.to_str().unwrap().to_owned();
+                fixture.repo = fixture.folder.join("super");
+                fs::create_dir(&fixture.repo).unwrap();
+                fixture.run(&["init", "-q"]);
+                let add = ["submodule", "--quiet", "add", &own, "sub"];
+                fixture.run(&[&["-c", "protocol.file.allow=always"], &add[..]].concat());
+                fixture.repo.push("sub");
+                fixture.run(&["branch", "other", "origin/other"]);
+            }
+            _ => {}
+        }
+        let [one, two] = ["one", "two"].map(|name| add_worktree(&fixture, name));
+        if name == "moved" {
+            let moved = fixture.folder.join("elsewhere");
+            fs::rename(&fixture.repo, &moved).unwrap();
+            fixture.repo = moved;
+            assert!(has_failed(&remove(&fixture, &one)));
+            assert!(fs::exists(format!("{one}/file")).unwrap());
+            fixture.run(&["worktree", "repair", &one, &two]);
+        }
+        assert_eq!(remove(&fixture, &one), Ok(()), "{name}");
+        let top = std::mem::replace(&mut fixture.repo, two.clone().into());
+        let three = add_worktree(&fixture, "three");
+        assert_eq!(remove(&fixture, &three), Ok(()), "{name}");
+        fixture.repo = top;
+        assert_eq!(remove(&fixture, &two), Ok(()), "{name}");
+        for path in [one, two, three] {
+            assert!(!fs::exists(path).unwrap(), "{name}");
+        }
+    }
+}
+
+/// Git forgets the worktree all the same, so the rest of its folder is the user's to delete.
+#[cfg(unix)]
+#[test]
+fn a_worktree_that_cannot_be_deleted_is_forgotten() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::with_conflict("ops-worktree-stuck");
+    let ignored = fixture.with(|repo| ignore(repo, "/stuck/", IgnoreFile::InfoExclude));
+    assert_eq!(ignored, Ok(()));
+    let path = add_worktree(&fixture, "linked");
+    let stuck = format!("{path}/stuck");
+    fs::create_dir(&stuck).unwrap();
+    fs::write(format!("{stuck}/x"), "x").unwrap();
+    let set_mode = |mode| fs::set_permissions(&stuck, fs::Permissions::from_mode(mode)).unwrap();
+    set_mode(0o555);
+    let remove = || fixture.with(|repo| worktrees::remove(repo, &path, false));
+    let (result, again) = (remove(), remove());
+    set_mode(0o755);
+    assert!(has_failed(&result), "{result:?}");
+    assert_eq!(again, Err(OpsError::NotAWorktree(path.clone())));
+    assert_eq!(worktree_list(&fixture).len(), 1);
+    assert!(fs::exists(format!("{stuck}/x")).unwrap());
+    assert!(!fs::exists(format!("{path}/file")).unwrap());
+}
+
+/// A cancel before a git leaves everything as it was.
+#[test]
+fn worktrees_change_nothing_after_a_cancel() {
+    for links in [Links::Inside, Links::Refuse] {
+        for last in 1..=3 {
+            let mut fixture = Fixture::with_conflict("ops-worktree-cancel");
+            fixture.rules.links = links;
+            let linked = add_worktree(&fixture, "linked");
+            let new = beside(&fixture, "new");
+            let operations: [(usize, Operation); 2] = [
+                (2, &|repo| {
+                    worktrees::add(repo, &new, &from_branch("other"), Some("new"))
+                }),
+                (3, &|repo| worktrees::remove(repo, &linked, true)),
+            ];
+            for (_, operation) in operations.into_iter().filter(|(count, _)| last <= *count) {
+                fixture.cancel = CancelToken::new();
+                let before = (fixture.everything(), worktree_list(&fixture));
+                let gits = Cell::new(0);
+                let mut prepare = |_: &mut _| {
+                    gits.set(gits.get() + 1);
+                    if gits.get() == last {
+                        fixture.cancel.cancel();
+                    }
+                };
+                let result = fixture.with_prepared(&mut prepare, operation);
+                assert_eq!((result, gits.get()), (Err(CANCELLED), last));
+                assert_eq!((fixture.everything(), worktree_list(&fixture)), before);
+                assert!(fs::exists(format!("{linked}/file")).unwrap());
+                assert!(!fs::exists(&new).unwrap());
+            }
+        }
+    }
+}
+
 // MARK: - Cost
 
 /// The user waits for each git. Those that a cancel stops and the others, without a journal: one asks for what git is
@@ -3369,6 +4259,57 @@ fn an_operation_starts_no_git_that_it_does_not_need() {
             let own = if name == "commit" { 2 } else { 0 };
             assert_eq!(gits.get() - own, expected, "{name} {links:?}");
             assert_eq!(fixture.late_gits.get(), 0, "{name}");
+        }
+    }
+}
+
+/// The same for what writes files and worktrees. The git that stages a resolved file runs by itself.
+#[test]
+fn files_and_worktrees_start_no_git_that_they_do_not_need() {
+    type Operation<'a> = &'a dyn Fn(&mut Repo, &str, &str) -> Result<(), OpsError>;
+    let rows: [(&str, [usize; 2], usize, Operation); 9] = [
+        ("resolve", [0, 2], 1, &|repo, _, _| {
+            resolve(repo, "file", None)
+        }),
+        ("merge tool", [1, 3], 0, &|repo, _, _| {
+            merge_tool(repo, "file", None)
+        }),
+        ("ignore", [1, 1], 0, &|repo, _, _| {
+            ignore(repo, "a", IgnoreFile::Gitignore)
+        }),
+        ("exclude", [1, 1], 0, &|repo, _, _| {
+            ignore(repo, "a", IgnoreFile::InfoExclude)
+        }),
+        ("optimize", [1, 1], 0, &|repo, _, _| optimize(repo)),
+        ("add branch", [2, 2], 0, &|repo, new, _| {
+            worktrees::add(repo, new, &from_branch("other"), None)
+        }),
+        ("add commit", [1, 1], 0, &|repo, new, head| {
+            worktrees::add(repo, new, &from_commit(head), None)
+        }),
+        ("remove", [3, 3], 0, &|repo, new, _| {
+            worktrees::remove(repo, &new.replace("new", "linked"), false)
+        }),
+        ("prune", [2, 2], 0, &|repo, _, _| worktrees::prune(repo)),
+    ];
+    for (name, expected, late, operation) in rows {
+        for (links, expected) in [Links::Inside, Links::Refuse].into_iter().zip(expected) {
+            let mut fixture = with_conflict_at("ops-files-gits", "file");
+            fixture.rules.links = links;
+            fixture.run(&["config", "merge.tool", "own"]);
+            fixture.run(&["config", "mergetool.own.cmd", "true"]);
+            fixture.run(&["config", "mergetool.own.trustExitCode", "true"]);
+            let linked = beside(&fixture, "linked");
+            fixture.run(&["worktree", "add", "-q", "--detach", &linked]);
+            let (new, head) = (beside(&fixture, "new"), fixture.run(&["rev-parse", "HEAD"]));
+            let gits = Cell::new(0);
+            let result = fixture.with_prepared(&mut |_| gits.set(gits.get() + 1), |repo| {
+                repo.journal = None;
+                operation(repo, &new, &head)
+            });
+            assert_eq!(result, Ok(()), "{name}");
+            let started = (gits.get(), fixture.late_gits.get());
+            assert_eq!(started, (expected, late), "{name} {links:?}");
         }
     }
 }
@@ -3641,6 +4582,266 @@ mod links {
 
     fn inside_link(path: &str) -> OpsError {
         OpsError::PathInsideLink(path.into())
+    }
+
+    /// A conflict in `d/x`, whose folder somebody then swaps for a link.
+    fn with_linked_conflict(links: Links) -> (Fixture, PathBuf) {
+        let mut fixture = with_conflict_at("ops-link-resolve", "d/x");
+        fixture.rules.links = links;
+        let outside = link_outside(&fixture, "d");
+        (fixture, outside)
+    }
+
+    #[test]
+    fn a_conflict_is_not_resolved_below_a_link() {
+        for links in [Links::Inside, Links::Refuse] {
+            let (fixture, outside) = with_linked_conflict(links);
+            for path in ["d/x", "d/new/y"] {
+                let operations: [Operation; 4] = [
+                    &|repo| resolve(repo, path, Some(b"x")),
+                    &|repo| resolve(repo, path, None),
+                    &|repo| write_conflict(repo.folder, path, repo.rules, b"x"),
+                    &|repo| merge_tool(repo, path, None),
+                ];
+                for operation in operations {
+                    assert_refused(&fixture, &inside_link(path), operation);
+                    assert_untouched(&outside);
+                }
+            }
+            assert_eq!(resolved(&fixture), [""; 0]);
+        }
+    }
+
+    /// The file itself became a link: it goes where the Mac app lets it go, and what it leads to stays.
+    #[test]
+    fn a_link_in_the_place_of_a_conflict_is_not_followed() {
+        for links in [Links::Inside, Links::Refuse] {
+            for target in ["outside/x", "outside", "nowhere"] {
+                for content in [Some(&b"both\n"[..]), None] {
+                    let mut fixture = with_conflict_at("ops-link-file", "file");
+                    fixture.rules.links = links;
+                    let outside = fixture.folder.join("outside");
+                    fs::create_dir(&outside).unwrap();
+                    fs::write(outside.join("x"), "OUTSIDE\n").unwrap();
+                    super::link(&fixture, "file", &format!("../{target}"));
+                    let resolve: Operation = &|repo| resolve(repo, "file", content);
+                    let refused = OpsError::UnsafePath("file".into());
+                    if links == Links::Refuse {
+                        assert_refused(&fixture, &refused, resolve);
+                        assert_refused(&fixture, &refused, &|repo| {
+                            write_conflict(repo.folder, "file", repo.rules, b"x")
+                        });
+                    }
+                    // The program writes through it.
+                    assert_refused(&fixture, &refused, &|repo| merge_tool(repo, "file", None));
+                    if links == Links::Inside {
+                        assert_eq!(fixture.with(resolve), Ok(()));
+                        let file = fixture.repo.join("file");
+                        assert!(!file.is_symlink());
+                        assert_eq!(fs::read(file).ok().as_deref(), content);
+                    }
+                    assert_untouched(&outside);
+                    assert!(!fixture.folder.join("nowhere").exists());
+                }
+            }
+        }
+        // The copy that git keeps.
+        let fixture = with_conflict_at("ops-link-orig", "file");
+        let outside = link_outside(&fixture, "file.orig");
+        let refused = OpsError::UnsafePath("file.orig".into());
+        assert_refused(&fixture, &refused, &|repo| merge_tool(repo, "file", None));
+        assert_untouched(&outside);
+    }
+
+    #[test]
+    fn a_line_is_not_written_through_a_link() {
+        for links in [Links::Inside, Links::Refuse] {
+            for (file, path, target) in [
+                (IgnoreFile::Gitignore, ".gitignore", "x"),
+                (IgnoreFile::Gitignore, ".gitignore", "nowhere"),
+                (IgnoreFile::InfoExclude, ".git/info/exclude", "x"),
+                (IgnoreFile::InfoExclude, ".git/info", ""),
+            ] {
+                let mut fixture = Fixture::new("ops-link-ignore");
+                fixture.commit("file", "1\n", "Add");
+                fixture.rules.links = links;
+                let outside = fixture.folder.join("outside");
+                fs::create_dir(&outside).unwrap();
+                fs::write(outside.join("x"), "OUTSIDE\n").unwrap();
+                let link = fixture.repo.join(path);
+                if link.is_dir() {
+                    fs::remove_dir_all(&link).unwrap();
+                }
+                super::link(&fixture, path, outside.join(target).to_str().unwrap());
+                let before = fixture.everything();
+                let result = fixture.with(|repo| ignore(repo, "/a", file));
+                assert!(matches!(result, Err(OpsError::UnsafePath(_))), "{result:?}");
+                assert_eq!(fixture.everything(), before);
+                assert_untouched(&outside);
+                assert!(link.is_symlink());
+            }
+        }
+    }
+
+    /// Git follows such a link: it empties the folder that it leads to, or with `Links::Refuse` could go into it.
+    #[test]
+    fn a_worktree_that_is_a_link_or_holds_one_is_not_removed() {
+        for links in [Links::Inside, Links::Refuse] {
+            for force in [false, true] {
+                let mut fixture = Fixture::with_conflict("ops-link-worktree");
+                fixture.rules.links = links;
+                let remove = |path: &str| fixture.with(|repo| worktrees::remove(repo, path, force));
+                let swapped = add_worktree(&fixture, "swapped");
+                let real = beside(&fixture, "real");
+                fs::rename(&swapped, &real).unwrap();
+                symlink(&real, &swapped).unwrap();
+                assert_eq!(remove(&swapped), Err(inside_link(&swapped)));
+                assert!(fs::exists(format!("{real}/file")).unwrap());
+                assert_eq!(worktree_list(&fixture).len(), 2);
+
+                let holding = add_worktree(&fixture, "holding");
+                fixture.run(&["config", "core.excludesFile", ".git/info/exclude"]);
+                let own = fixture.with(|repo| ignore(repo, "deep", IgnoreFile::InfoExclude));
+                assert_eq!(own, Ok(()));
+                fs::create_dir_all(format!("{holding}/deep/er")).unwrap();
+                let link = format!("{holding}/deep/er/j");
+                let outside = link_outside(&fixture, &link);
+                if links == Links::Refuse {
+                    assert_eq!(remove(&holding), Err(inside_link(&link)));
+                    assert!(fs::exists(format!("{holding}/file")).unwrap());
+                } else {
+                    // Git removes the link itself.
+                    assert_eq!(remove(&holding), Ok(()));
+                    assert!(!fs::exists(&holding).unwrap());
+                }
+                assert_untouched(&outside);
+            }
+        }
+    }
+
+    /// A folder on the way is swapped for a link to where another worktree has the same name. Git looks whether it is
+    /// the one that it knows.
+    #[test]
+    fn a_worktree_of_another_repository_is_not_removed() {
+        let fixture = Fixture::with_conflict("ops-link-foreign");
+        let other = Fixture::with_conflict("ops-link-foreign-other");
+        for fixture in [&fixture, &other] {
+            fs::create_dir(beside(fixture, "folder")).unwrap();
+            let path = beside(fixture, "folder/wt");
+            let add = |repo: &mut Repo| worktrees::add(repo, &path, &from_branch("other"), None);
+            assert_eq!(fixture.with(add), Ok(()));
+        }
+        let folder = beside(&fixture, "folder");
+        fs::rename(&folder, beside(&fixture, "moved")).unwrap();
+        symlink(beside(&other, "folder"), &folder).unwrap();
+        for force in [false, true] {
+            let path = format!("{folder}/wt");
+            let result = fixture.with(|repo| worktrees::remove(repo, &path, force));
+            assert!(has_failed(&result), "{result:?}");
+        }
+        assert!(fs::exists(beside(&other, "folder/wt/file")).unwrap());
+    }
+
+    /// Git takes what such a link leads to for its own: it deletes the worktree of another repository, and when that
+    /// folder is away, all that the other one knows of it, such as what is staged there.
+    #[test]
+    fn no_worktree_is_reached_through_a_link_in_the_folder_of_git() {
+        for (link, target) in [
+            ("repo/.git/worktrees/x", ".git/worktrees/foreign"),
+            ("repo/.git/worktrees", ".git/worktrees"),
+        ] {
+            for is_away in [false, true] {
+                let mut fixture = Fixture::with_conflict("ops-link-record");
+                let other = Fixture::with_conflict("ops-link-record-other");
+                let foreign = add_worktree(&other, "foreign");
+                let away = beside(&other, "away");
+                let link = beside(&fixture, link);
+                fs::create_dir_all(Path::new(&link).parent().unwrap()).unwrap();
+                symlink(other.repo.join(target), &link).unwrap();
+                assert_eq!(worktree_list(&fixture)[1].0, foreign);
+                if is_away {
+                    fs::rename(&foreign, &away).unwrap();
+                }
+                for links in [Links::Inside, Links::Refuse] {
+                    fixture.rules.links = links;
+                    let refused = Err(inside_link(&link));
+                    assert_eq!(fixture.with(worktrees::prune), refused);
+                    for force in [false, true] {
+                        let result = fixture.with(|repo| worktrees::remove(repo, &foreign, force));
+                        assert_eq!(result, refused);
+                    }
+                }
+                if is_away {
+                    fs::rename(&away, &foreign).unwrap();
+                }
+                assert!(fs::exists(format!("{foreign}/file")).unwrap());
+                assert!(other.repo.join(".git/worktrees/foreign/index").exists());
+            }
+        }
+    }
+
+    /// Git leaves what a link further below leads to alone, but it would follow a junction.
+    #[test]
+    fn a_link_of_the_users_template_is_in_the_way_only_where_git_follows_it() {
+        let mut fixture = Fixture::with_conflict("ops-link-template");
+        let hooks = fixture.folder.join("hooks");
+        fs::create_dir(&hooks).unwrap();
+        fs::write(hooks.join("own"), "x").unwrap();
+        for links in [Links::Refuse, Links::Inside] {
+            fixture.rules.links = links;
+            let path = add_worktree(&fixture, "new");
+            let submodule = fixture.repo.join(".git/worktrees/new/modules/sub");
+            fs::create_dir_all(&submodule).unwrap();
+            symlink(&hooks, submodule.join("hooks")).unwrap();
+            // Git removes a worktree with submodules only by force.
+            let results = [
+                fixture.with(worktrees::prune),
+                fixture.with(|repo| worktrees::remove(repo, &path, true)),
+            ];
+            let link = beside(&fixture, "repo/.git/worktrees/new/modules/sub/hooks");
+            if links == Links::Refuse {
+                assert_eq!(results, [(); 2].map(|()| Err(inside_link(&link))));
+                fixture.run(&["worktree", "remove", "--force", "--", &path]);
+            } else {
+                assert_eq!(results, [Ok(()), Ok(())]);
+            }
+            assert!(!fs::exists(&path).unwrap() && hooks.join("own").exists());
+            fixture.run(&["branch", "-D", "new"]);
+        }
+    }
+
+    #[test]
+    fn a_worktree_goes_below_a_link_only_where_the_rules_let_it() {
+        for links in [Links::Inside, Links::Refuse] {
+            let mut fixture = Fixture::with_conflict("ops-link-worktree-add");
+            fixture.rules.links = links;
+            let outside = fixture.folder.join("outside");
+            fs::create_dir_all(outside.join("deep")).unwrap();
+            symlink(&outside, fixture.folder.join("j")).unwrap();
+            for name in ["j/new", "j/deep/new"] {
+                let path = beside(&fixture, name);
+                let add: Operation =
+                    &|repo| worktrees::add(repo, &path, &from_branch("other"), None);
+                if links == Links::Refuse {
+                    assert_refused(&fixture, &inside_link(&path), add);
+                    assert!(!fs::exists(&path).unwrap());
+                } else {
+                    // Many Macs have a link on the way to the user's projects.
+                    assert_eq!(fixture.with(add), Ok(()));
+                    fixture.run(&["worktree", "remove", "--", &path]);
+                }
+            }
+            // The link itself is in the way, also one that leads nowhere.
+            symlink("nowhere", fixture.folder.join("dangling")).unwrap();
+            for name in ["j", "dangling"] {
+                let path = beside(&fixture, name);
+                let expected = invalid(NameKind::WorktreePath, &path);
+                assert_refused(&fixture, &expected, &|repo| {
+                    worktrees::add(repo, &path, &from_branch("other"), None)
+                });
+            }
+            assert!(!fixture.folder.join("nowhere").exists());
+        }
     }
 
     /// A link that git does not see as one, such as a junction, would lead it out.
@@ -4252,7 +5453,7 @@ mod links {
         fixture
     }
 
-    fn resolve(fixture: &Fixture) {
+    fn resolve_all(fixture: &Fixture) {
         fixture.write("file", "both\n");
         fixture.run(&["add", "file"]);
     }
@@ -4299,7 +5500,7 @@ mod links {
                 [verb, "other", "elsewhere"]
             };
             assert!(fixture.try_run(&args).is_none());
-            resolve(&fixture);
+            resolve_all(&fixture);
             fs::remove_file(fixture.repo.join(".git/sequencer/head")).unwrap();
             assert_stays(&fixture, operation, "j/x");
             // Back to HEAD is all that git does then.
@@ -4314,7 +5515,7 @@ mod links {
     fn a_rebase_replays_nothing_below_a_link() {
         let fixture = with_foreign("ops-link-to-do");
         stop(&fixture, &|repo| rebase(repo, "other", false));
-        resolve(&fixture);
+        resolve_all(&fixture);
         let list = fixture.repo.join(".git/rebase-merge/git-rebase-todo");
         let whole = fs::read_to_string(&list).unwrap();
         let id = |name: &str| fixture.run(&["rev-parse", name]);
@@ -4426,7 +5627,7 @@ mod links {
     fn a_rebase_without_its_list_does_not_go_on() {
         let fixture = with_foreign("ops-link-no-list");
         stop(&fixture, &|repo| rebase(repo, "other", false));
-        resolve(&fixture);
+        resolve_all(&fixture);
         fs::remove_file(fixture.repo.join(".git/rebase-merge/git-rebase-todo")).unwrap();
         assert_fails(&fixture, &|repo| {
             sequencer(repo, Some(Stopped::Rebase), Step::Continue)
@@ -4490,7 +5691,7 @@ mod links {
                 assert!(list.contains(&format!(" {label} # {subject}\n")), "{list}");
             }
             if step == Step::Continue {
-                resolve(&fixture);
+                resolve_all(&fixture);
             }
             let result = go_on(&fixture, Stopped::Rebase, step);
             assert_eq!(result, Ok(()), "{kind:?} {step:?}");
@@ -4632,7 +5833,7 @@ mod links {
                 let begin = ["rebase", "--apply", "--whitespace=fix", "-C1", "other"];
                 assert!(fixture.try_run(&begin).is_none());
                 if step == Step::Continue {
-                    resolve(&fixture);
+                    resolve_all(&fixture);
                 }
                 let outside = link_outside(&fixture, "j");
                 assert_refused(&fixture, &inside_link("j/new"), &|repo| {
@@ -4695,7 +5896,7 @@ mod links {
             assert!(fixture.try_run(&["rebase", "--apply", "other"]).is_none());
             assert!(fixture.repo.join("j").is_symlink());
             if step == Step::Continue {
-                resolve(&fixture);
+                resolve_all(&fixture);
             }
             assert_eq!(go_on(&fixture, Stopped::Rebase, step), Ok(()));
             assert_untouched(&fixture.folder.join("outside"));
@@ -4709,7 +5910,7 @@ mod links {
     fn a_rebase_of_patches_goes_nowhere_below_a_link() {
         let fixture = with_foreign("ops-link-apply");
         assert!(fixture.try_run(&["rebase", "--apply", "other"]).is_none());
-        resolve(&fixture);
+        resolve_all(&fixture);
         let folder = fixture.repo.join(".git/rebase-apply");
         let mail = folder.join("0002");
         let whole = fs::read_to_string(&mail).unwrap();
@@ -4781,7 +5982,7 @@ mod links {
         let picks = ["other", "elsewhere"];
         let args = ["cherry-pick", "--strategy=recursive", "-Xpatience"];
         assert!(fixture.try_run(&[&args[..], &picks].concat()).is_none());
-        resolve(&fixture);
+        resolve_all(&fixture);
         for (line, expected) in [
             ("strategy = ours", strategy),
             ("strategy = ort\n\tstrategy = other", strategy),
@@ -4805,7 +6006,7 @@ mod links {
 
         let fixture = with_foreign("ops-link-strategy");
         stop(&fixture, &|repo| rebase(repo, "other", false));
-        resolve(&fixture);
+        resolve_all(&fixture);
         for (file, text, expected) in [
             ("strategy", "octopus\n", strategy),
             ("strategy", "\n", strategy),
@@ -4883,7 +6084,7 @@ mod links {
                 let picks = ["cherry-pick", "other", "elsewhere"];
                 assert!(fixture.try_run(&picks).is_none());
             }
-            resolve(&fixture);
+            resolve_all(&fixture);
             fixture.run(&["config", "pull.twohead", "subtree"]);
             let OpsError::Unsupported(what) = &expected else {
                 unreachable!()

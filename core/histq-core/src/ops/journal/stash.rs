@@ -197,7 +197,7 @@ fn nothing(index: &str) -> Snapshot {
 }
 
 /// Whether no reader would see a second line, or an end, in `text`.
-pub(super) fn is_one_line(text: &str) -> bool {
+pub(in crate::ops) fn is_one_line(text: &str) -> bool {
     !text.contains([
         '\0', '\n', '\u{B}', '\u{C}', '\r', '\u{85}', '\u{2028}', '\u{2029}',
     ])

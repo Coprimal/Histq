@@ -320,7 +320,7 @@ pub fn parse_stashes(output: &[u8]) -> Vec<Stash<'_>> {
 
 // MARK: - Worktrees
 
-const WORKTREE_ARGUMENTS: [&str; 4] = ["worktree", "list", "--porcelain", "-z"];
+pub(crate) const WORKTREE_ARGUMENTS: [&str; 4] = ["worktree", "list", "--porcelain", "-z"];
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Worktrees<'a> {
