@@ -218,6 +218,7 @@ struct CoreBridgeTests {
         ("not_a_worktree", #"{"path":"/w"}"#, GitOperationError.notAWorktree("/w")),
         ("main_worktree", #"{"path":"/w"}"#, GitOperationError.mainWorktree("/w")),
         ("current_worktree", #"{"path":"/w"}"#, GitOperationError.currentWorktree("/w")),
+        ("worktree_inside", #"{"path":"/w"}"#, GitOperationError.worktreeInside("/w")),
         ("remote_group_loop", #"{"name":"all"}"#,
          GitOperationError.unsupported("the remote group all, which contains itself")),
         ("rebase_would_conflict", #"{"paths":["a"],"local_changes":true}"#,

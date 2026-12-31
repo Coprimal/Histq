@@ -1114,6 +1114,15 @@ struct UndoJournalTests {
         defer { fx.copy.remove() }
         let resolved = Data("resolved\n".utf8)
 
+        // Written without a resolve: still in conflict, and nothing goes outside the repository.
+        let chunks = Data("<<<<<<< A\n".utf8)
+        try GitOperations.writeResolution(chunks, to: "long.txt", cwd: fx.repo)
+        #expect(try fx.bytes("long.txt") == chunks)
+        #expect(try await fx.git(["status", "--porcelain", "--", "long.txt"]) == "UU long.txt")
+        #expect(throws: UndoError.unsafePath("../x")) {
+            try GitOperations.writeResolution(chunks, to: "../x", cwd: fx.repo)
+        }
+
         try await fx.ops.resolve(path: "long.txt", content: resolved)
         #expect(try await fx.git(["status", "--porcelain", "--", "long.txt"]) == "M  long.txt")
         #expect(try fx.journal.load().nextUndo == nil)

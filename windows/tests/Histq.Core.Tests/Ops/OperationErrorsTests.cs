@@ -35,6 +35,7 @@ public sealed class OperationErrorsTests
         ("not_a_worktree", """{"path":"/w"}""", Refused(GitOperationErrorKind.NotAWorktree, "/w")),
         ("main_worktree", """{"path":"/w"}""", Refused(GitOperationErrorKind.MainWorktree, "/w")),
         ("current_worktree", """{"path":"/w"}""", Refused(GitOperationErrorKind.CurrentWorktree, "/w")),
+        ("worktree_inside", """{"path":"/w/a"}""", Refused(GitOperationErrorKind.WorktreeInside, "/w/a")),
         ("remote_group_loop", """{"name":"all"}""",
             Refused(GitOperationErrorKind.Unsupported, "the remote group all, which contains itself")),
         ("rebase_would_conflict", """{"paths":["a"],"local_changes":true}""",

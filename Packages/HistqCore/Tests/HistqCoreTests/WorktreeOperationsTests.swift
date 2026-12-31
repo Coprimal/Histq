@@ -65,29 +65,14 @@ struct WorktreeOperationsTests {
         #expect(try await fx.worktrees().count == 5)
     }
 
-    @Test("worktree arguments end options before the path and the revision, and refuse injected values")
-    func addArguments() throws {
+    @Test("the path of a new worktree is refused for its text, for a missing parent and when something is there")
+    func newWorktreePath() throws {
         let parent = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().path
-        let path = parent + "/histq-wt-args-\(UUID().uuidString)"
-        #expect(try GitOperations.addWorktreeArguments(path: path, source: .branch("develop"), newBranch: nil)
-            == ["worktree", "add", "--end-of-options", path, "develop"])
-        #expect(try GitOperations.addWorktreeArguments(path: path, source: .commit("abc1234"), newBranch: nil)
-            == ["worktree", "add", "--detach", "--end-of-options", path, "abc1234"])
-        #expect(try GitOperations.addWorktreeArguments(path: path, source: .commit("abc1234"), newBranch: "x")
-            == ["worktree", "add", "-b", "x", "--end-of-options", path, "abc1234"])
-        #expect(GitOperations.removeWorktreeArguments(path: path, force: true)
-            == ["worktree", "remove", "--force", "--end-of-options", path])
-
-        #expect(throws: GitOperationError.invalidBranchName("--force")) {
-            try GitOperations.addWorktreeArguments(path: path, source: .commit("abc1234"), newBranch: "--force")
-        }
-        #expect(throws: GitOperationError.invalidObjectID("HEAD~1")) {
-            try GitOperations.addWorktreeArguments(path: path, source: .commit("HEAD~1"), newBranch: nil)
-        }
-        for bad in ["relative/wt", parent + "/a/../wt", parent + "/wt\nx", parent + "/missing-\(UUID())/wt", "/"] {
-            #expect(throws: GitOperationError.invalidWorktreePath(bad)) {
-                try GitOperations.addWorktreeArguments(path: bad, source: .branch("develop"), newBranch: nil)
-            }
+        try GitOperations.validateWorktreePath(parent + "/histq-wt-args-\(UUID().uuidString)")
+        for bad in [
+            "relative/wt", parent + "/a/../wt", parent + "/wt\nx", parent + "/missing-\(UUID())/wt", "/", parent,
+        ] {
+            #expect(throws: GitOperationError.invalidWorktreePath(bad)) { try GitOperations.validateWorktreePath(bad) }
         }
     }
 

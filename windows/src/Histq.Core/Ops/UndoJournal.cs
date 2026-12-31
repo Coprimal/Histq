@@ -851,7 +851,7 @@ public sealed partial class UndoJournal
     /// first (<see cref="RepoPath.CheckedFolders"/>); null when it is missing, a folder or anything else.</summary>
     private static FileKind? FileKindOf(string cwd, string path)
     {
-        var full = RepoPath.CheckedFolders(cwd, path, create: false);
+        var full = RepoPath.CheckedFolders(cwd, path);
         switch (RepoPath.Lstat(full))
         {
             case RepoPath.EntryKind.Link:
@@ -902,7 +902,7 @@ public sealed partial class UndoJournal
                 continue;
             }
 
-            var full = RepoPath.CheckedFolders(ops.Cwd, files[i].Path, create: false);
+            var full = RepoPath.CheckedFolders(ops.Cwd, files[i].Path);
             var target = WorkspaceDisk.Host.LinkTarget(full) ?? throw UndoError.UnsafePath(files[i].Path);
             if (OperatingSystem.IsWindows())
             {

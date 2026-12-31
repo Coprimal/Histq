@@ -35,6 +35,7 @@ internal static class OperationErrors
             "not_a_worktree" => Refused(GitOperationErrorKind.NotAWorktree, path),
             "main_worktree" => Refused(GitOperationErrorKind.MainWorktree, path),
             "current_worktree" => Refused(GitOperationErrorKind.CurrentWorktree, path),
+            "worktree_inside" => Refused(GitOperationErrorKind.WorktreeInside, path),
             "remote_group_loop" => Refused(
                 GitOperationErrorKind.Unsupported, $"the remote group {fields.Name}, which contains itself"),
             "rebase_would_conflict" => GitOperationError.RebaseWouldConflict(

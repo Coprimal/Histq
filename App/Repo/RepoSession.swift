@@ -7273,6 +7273,7 @@ final class RepoSession: Identifiable {
             case .notAWorktree(let path): "\(path) is not a worktree of this repository."
             case .mainWorktree: "The main worktree cannot be removed."
             case .currentWorktree: "This tab's own worktree cannot be removed from here."
+            case .worktreeInside(let path): "Another worktree is inside this one: \(path). Move or remove it first."
             case .rebaseWouldConflict(let paths, let localChanges):
                 (localChanges ? "Your uncommitted changes would conflict with the rebased branch"
                     : "The rebase would stop on conflicts")

@@ -165,8 +165,8 @@ public sealed class PathFlavorTests
     [InlineData(Posix, "a:b")]
     public void RepoPathAcceptsWorktreePaths(PathFlavor flavor, string path) => Assert.True(RepoPath.IsSafe(path, flavor));
 
-    // A leaf or a folder that is a link (a symlink; a junction on Windows) is refused for reads and writes, so no link
-    // can point either at another place; a write makes missing folders, a read makes nothing (security).
+    // A leaf or a folder that is a link (a symlink; a junction on Windows) is refused for a read, so no link can point it
+    // at another place; it makes nothing (security).
     [Fact]
     public void RepoPathRefusesLinkedLeavesAndFolders()
     {
@@ -180,16 +180,12 @@ public sealed class PathFlavorTests
             Fixtures.MakeFolderLink(Path.Combine(cwd, "leaf"), outside);
             Fixtures.MakeFolderLink(Path.Combine(cwd, "folder"), outside);
 
-            Assert.Equal(UndoError.UnsafePath("leaf"), Assert.Throws<UndoError>(() => RepoPath.SafeFileForWrite(cwd, "leaf")));
             Assert.Equal(UndoError.UnsafePath("leaf"), Assert.Throws<UndoError>(() => RepoPath.SafeFileForRead(cwd, "leaf")));
-            Assert.Throws<UndoError>(() => RepoPath.SafeFileForWrite(cwd, "folder/x"));
             Assert.Throws<UndoError>(() => RepoPath.SafeFileForRead(cwd, "folder/x"));
             Assert.Empty(Directory.EnumerateFileSystemEntries(outside));
 
             Assert.Equal(Path.Combine(cwd, "new", "x"), RepoPath.SafeFileForRead(cwd, "new/x"));
             Assert.False(Directory.Exists(Path.Combine(cwd, "new")));
-            Assert.Equal(Path.Combine(cwd, "new", "x"), RepoPath.SafeFileForWrite(cwd, "new/x"));
-            Assert.True(Directory.Exists(Path.Combine(cwd, "new")));
         }
         finally
         {

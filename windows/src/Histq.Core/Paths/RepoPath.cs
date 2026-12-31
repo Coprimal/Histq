@@ -22,14 +22,6 @@ public static class RepoPath
         Other,
     }
 
-    /// <summary>Windows device names, reserved with any extension and in any case (<c>con.txt</c>, <c>Aux</c>).</summary>
-    private static readonly HashSet<string> ReservedNames = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
-        "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "COM\u00B9", "COM\u00B2", "COM\u00B3",
-        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "LPT\u00B9", "LPT\u00B2", "LPT\u00B3",
-    };
-
     /// <summary>
     /// Whether <paramref name="relative"/> stays inside the worktree and out of every repository's <c>.git</c> (a nested
     /// one too), by <paramref name="flavor"/>'s rules (the host's by default). Both: not empty, no NUL, not absolute, no
@@ -54,33 +46,24 @@ public static class RepoPath
     public static bool IsLinkEntry(string path) => Lstat(path) == EntryKind.Link;
 
     /// <summary>
-    /// The full path of <paramref name="relative"/> under <paramref name="cwd"/> for a write: an
-    /// <see cref="IsSafe"/> path whose folders are checked from the worktree down without following links (each one
-    /// a real folder, made when missing) and whose leaf is not a link, so a journal file or a planted link cannot send
-    /// the write elsewhere. Throws <see cref="UndoError"/> (<see cref="UndoErrorKind.UnsafePath"/>) otherwise.
-    /// </summary>
-    public static string SafeFileForWrite(string cwd, string relative)
-    {
-        var full = CheckedFolders(cwd, relative, create: true);
-        return Lstat(full) == EntryKind.Link ? throw UndoError.UnsafePath(relative) : full;
-    }
-
-    /// <summary>
-    /// The full path of <paramref name="relative"/> under <paramref name="cwd"/> for a read: as
-    /// <see cref="SafeFileForWrite"/>, but nothing is created (a missing folder only means the file is not there).
+    /// The full path of <paramref name="relative"/> under <paramref name="cwd"/> for a read: an
+    /// <see cref="IsSafe"/> path whose folders are checked from the worktree down without following links (each one a
+    /// real folder, or missing, which only means the file is not there) and whose leaf is not a link, so a journal file
+    /// or a planted link cannot send the read elsewhere. Nothing is created. Throws <see cref="UndoError"/>
+    /// (<see cref="UndoErrorKind.UnsafePath"/>) otherwise.
     /// </summary>
     public static string SafeFileForRead(string cwd, string relative)
     {
-        var full = CheckedFolders(cwd, relative, create: false);
+        var full = CheckedFolders(cwd, relative);
         return Lstat(full) == EntryKind.Link ? throw UndoError.UnsafePath(relative) : full;
     }
 
     /// <summary>
     /// The full path of <paramref name="relative"/> under <paramref name="cwd"/> with its folders checked as
-    /// <see cref="SafeFileForWrite"/> does (made when <paramref name="create"/>), its leaf left to the caller (a
-    /// recorded symlink is read or removed as a link, never followed).
+    /// <see cref="SafeFileForRead"/> does, its leaf left to the caller (a recorded symlink is read or removed as a link,
+    /// never followed).
     /// </summary>
-    internal static string CheckedFolders(string cwd, string relative, bool create)
+    internal static string CheckedFolders(string cwd, string relative)
     {
         if (!IsText(cwd) || !IsText(relative))
         {
@@ -88,7 +71,7 @@ public static class RepoPath
         }
 
         var request = CoreMessage.Request(
-            "paths.checked_folders", new { cwd, path = relative, create, rules = Rules(PathFlavor.Host) });
+            "paths.checked_folders", new { cwd, path = relative, create = false, rules = Rules(PathFlavor.Host) });
         try
         {
             return NativeCore.Call(request, reply => reply.Decode<FolderReply>()).Path;
@@ -202,9 +185,9 @@ public static class RepoPath
     /// place (<see cref="Lstat"/>) are fine. <paramref name="allowTrueSymlinks"/>: on Windows a true symlink below
     /// <paramref name="folder"/> is fine too (<see cref="IsWindowsSymlink"/>: Git for Windows removes the link, not
     /// what it points at; <paramref name="folder"/> itself is refused whatever link it is), only for a real folder at a
-    /// file's path a forced write replaces; a worktree remove leaves it false (any folder link refused). A folder that
-    /// cannot be read is returned (fail closed). Used before a worktree remove, and by the submodule remove and update.
-    /// Not on the UI thread: it waits for the walk.
+    /// file's path a forced write replaces; a remove leaves it false (any folder link refused). A folder that
+    /// cannot be read is returned (fail closed). Used by the submodule remove and update, and before a clone's folder is
+    /// deleted. Not on the UI thread: it waits for the walk.
     /// </summary>
     public static string? FirstLinkIn(string folder, bool allowTrueSymlinks = false)
     {
@@ -270,38 +253,4 @@ public static class RepoPath
     private sealed record FolderReply(string Path);
 
     private sealed record LinkReply(string? Link);
-
-    /// <summary>The components of <paramref name="relative"/>, empty ones kept: split on <c>/</c>, and on <c>\</c> too
-    /// by Windows rules.</summary>
-    internal static string[] Parts(string relative, PathFlavor flavor) =>
-        flavor == PathFlavor.Windows ? relative.Split(['/', '\\']) : relative.Split('/');
-
-    /// <summary>One component by the Windows rules: no colon, no character NTFS forbids, no trailing dot or space, not
-    /// a reserved device name (the part before the first dot, its trailing spaces dropped), not <c>GIT~n</c>.</summary>
-    internal static bool IsSafeWindowsName(string part)
-    {
-        foreach (var c in part)
-        {
-            if (c < 0x20 || c is ':' or '<' or '>' or '"' or '|' or '?' or '*')
-            {
-                return false;
-            }
-        }
-
-        if (part[^1] is '.' or ' ')
-        {
-            return false;
-        }
-
-        var dot = part.IndexOf('.', StringComparison.Ordinal);
-        var stem = (dot < 0 ? part : part[..dot]).TrimEnd(' ');
-        if (ReservedNames.Contains(stem))
-        {
-            return false;
-        }
-
-        // The 8.3 short name Windows may give `.git` (GIT~1, or GIT~2 and up after a clash).
-        return !(part.Length > 4 && part.StartsWith("git~", StringComparison.OrdinalIgnoreCase)
-            && part[4..].All(char.IsAsciiDigit));
-    }
 }

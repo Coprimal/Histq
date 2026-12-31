@@ -1398,10 +1398,7 @@ public sealed class UndoJournalTests
         using var fx = await Repo.CreateAsync();
         var (series, _) = await MailSeriesAsync(fx, conflicting: true);
         await Assert.ThrowsAsync<GitError>(() => fx.Ops.ApplyMailboxAsync(series, 2, Token));
-        var start = await fx.Journal.BeginResolveAsync("am-a.txt", fx.Ops);
-        Assert.NotNull(start);
-        await ResolveAsync(fx, "am-a.txt");
-        await fx.Journal.FinishResolveAsync(start, "Resolve am-a.txt", fx.Ops);
+        await fx.Ops.ResolveAsync("am-a.txt", "resolved\n"u8.ToArray(), Token);
         Assert.NotNull((await fx.Journal.LoadAsync(fx.Ops)).NextResolveUndo);
         var head = await fx.GitAsync("rev-parse", "HEAD");
 
@@ -1553,6 +1550,10 @@ public sealed class UndoJournalTests
         Assert.Equal("M  long.txt", await fx.GitAsync("status", "--porcelain", "--", "long.txt"));
         Assert.Equal("resolved\n"u8.ToArray(), fx.Bytes("long.txt"));
         Assert.True(File.Exists(await fx.GitAsync("rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD")));
+
+        // No bytes are an empty file; only null deletes it.
+        await fx.Ops.ResolveAsync("add.txt", [], Token);
+        Assert.Empty(fx.Bytes("add.txt"));
     }
 
     // Undo of a resolved file refuses and changes nothing once the file was edited (Swift 879).

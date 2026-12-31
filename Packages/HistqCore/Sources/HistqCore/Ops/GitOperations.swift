@@ -45,6 +45,8 @@ public enum GitOperationError: Error, Equatable, Sendable {
     case mainWorktree(String)
     /// The worktree the operations run in (removing it deletes the caller's folder).
     case currentWorktree(String)
+    /// This worktree, which can be the main one, is in the folder of the one to remove, so git would delete it too.
+    case worktreeInside(String)
     /// A rebase with stashed local changes was rolled back: a commit did not replay cleanly (`localChanges` false) or
     /// the changes did not apply cleanly to the rebased branch (true). `paths` are the conflicted files.
     case rebaseWouldConflict(paths: [String], localChanges: Bool)
@@ -86,6 +88,7 @@ extension CoreFailure {
         case "not_a_worktree": return GitOperationError.notAWorktree(text("path"))
         case "main_worktree": return GitOperationError.mainWorktree(text("path"))
         case "current_worktree": return GitOperationError.currentWorktree(text("path"))
+        case "worktree_inside": return GitOperationError.worktreeInside(text("path"))
         case "remote_group_loop":
             return GitOperationError.unsupported("the remote group \(text("name")), which contains itself")
         case "rebase_would_conflict":
@@ -1187,93 +1190,52 @@ public struct GitOperations: Sendable {
     /// Adds a worktree at `path` (absolute; its parent must exist and it must not) checking out `source`, or a new
     /// branch `newBranch` started there. Not journaled: undo never touches another worktree's files.
     public func addWorktree(at path: String, from source: WorktreeSource, newBranch: String? = nil) async throws {
-        if let newBranch { try await validateBranchName(newBranch) }
-        if case .branch(let name) = source {
-            // A short name: `refs/heads/x` would be taken as a commit and detach. Checked as a ref that exists, so a
-            // name git would DWIM into a remote-tracking branch or a commit never gets that far.
-            guard Self.isSafeName(name), await checkRefFormat("refs/heads/\(name)") else {
-                throw GitOperationError.invalidBranchName(name)
-            }
+        struct Fields: Encodable {
+            let path: String
+            let source: [String: String]
+            let new_branch: GitInvocation.OrNull<String>
         }
-        let args = try Self.addWorktreeArguments(path: path, source: source, newBranch: newBranch)
-        try await lane { ops in
-            if case .branch(let name) = source {
-                let exists = try await ops.exec(
-                    ["show-ref", "--verify", "--quiet", "refs/heads/\(name)"], allowedExitCodes: [0, 1])
-                guard exists.exitCode == 0 else { throw GitOperationError.invalidBranchName(name) }
-            }
-            try await ops.exec(args)
+        let source = switch source {
+        case .branch(let name): ["branch": name]
+        case .commit(let id): ["commit": id]
         }
+        try await change("worktree.add", Fields(path: path, source: source, new_branch: .init(value: newBranch)))
     }
 
-    /// `worktree add [-b <new> | --detach] --end-of-options <path> <commit-ish>`: the path and the revision can never
-    /// be read as options. Throws for a bad path, a commit that is not an object id, or a new branch name with a
-    /// leading `-` (`addWorktree` also checks it with `check-ref-format`).
-    public static func addWorktreeArguments(path: String, source: WorktreeSource, newBranch: String?) throws
-        -> [String]
-    {
-        try validateWorktreePath(path)
-        var args = ["worktree", "add"]
-        if let newBranch {
-            guard isSafeName(newBranch) else { throw GitOperationError.invalidBranchName(newBranch) }
-            args += ["-b", newBranch]
-        }
-        let revision: String
-        switch source {
-        case .branch(let name):
-            guard isSafeName(name) else { throw GitOperationError.invalidBranchName(name) }
-            revision = name
-        case .commit(let id):
-            guard isObjectID(id) else { throw GitOperationError.invalidObjectID(id) }
-            if newBranch == nil { args.append("--detach") }
-            revision = id
-        }
-        return args + ["--end-of-options", path, revision]
-    }
-
-    /// A new worktree's folder: absolute, not `/`, no control characters, no `.`/`..` component, its parent an
-    /// existing folder and itself not there yet.
+    /// A new worktree's folder: its text is right (the core's rule: absolute, not `/`, no control or format
+    /// characters, no empty, `.` or `..` name), its parent is a folder and nothing is there yet.
     public static func validateWorktreePath(_ path: String) throws {
-        let components = path.split(separator: "/", omittingEmptySubsequences: false).dropFirst()
-        guard path.hasPrefix("/"), path.count > 1, !path.hasSuffix("/"),
-              !path.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }),
-              !components.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." })
-        else { throw GitOperationError.invalidWorktreePath(path) }
+        struct Request: Encodable {
+            let kind = "worktree"
+            let path: String
+            let rules = GitInvocation.Platform().path_rules
+        }
+        struct Reply: Decodable { let valid: Bool }
+        let valid = RustCore.must {
+            try RustCore.call(CoreMessage("ops.check_path", Request(path: path))) { try $0.decode(Reply.self).valid }
+        }
         var isFolder: ObjCBool = false
         let parent = (path as NSString).deletingLastPathComponent
-        guard FileManager.default.fileExists(atPath: parent, isDirectory: &isFolder), isFolder.boolValue,
+        guard valid, FileManager.default.fileExists(atPath: parent, isDirectory: &isFolder), isFolder.boolValue,
               (try? FileManager.default.attributesOfItem(atPath: path)) == nil
         else { throw GitOperationError.invalidWorktreePath(path) }
     }
 
-    /// Removes the linked worktree `path` (as `git worktree list` gives it) and its folder. Refuses the main worktree
-    /// and the one these operations run in (git would delete the folder under the caller), and any path the list,
-    /// read in the same lane, does not have. Git refuses a worktree with changes or untracked files unless `force`;
-    /// pass it only after the user chose to lose them.
+    /// Removes the linked worktree `path` (as `git worktree list` gives it) and its folder, with all that is ignored
+    /// there. Refuses the main worktree, the one these operations run in, one with another worktree inside, one that is
+    /// a link now, and any path the list does not have. Git refuses a worktree with changes or untracked files unless
+    /// `force`; pass it only after the user chose to lose them.
     public func removeWorktree(_ path: String, force: Bool = false) async throws {
-        try await lane { ops in
-            let listed = try await ops.exec(StashWorktreeReader.worktreeArguments).stdout
-            guard let worktree = StashWorktreeReader.parseWorktrees(listed).first(where: { $0.path == path }) else {
-                throw GitOperationError.notAWorktree(path)
-            }
-            guard !worktree.isMain else { throw GitOperationError.mainWorktree(path) }
-            let target = URL(filePath: path).resolvingSymlinksInPath().path
-            let here = ops.cwd.resolvingSymlinksInPath().path
-            guard here != target, !here.hasPrefix(target.hasSuffix("/") ? target : target + "/") else {
-                throw GitOperationError.currentWorktree(path)
-            }
-            try await ops.exec(Self.removeWorktreeArguments(path: path, force: force))
+        struct Fields: Encodable {
+            let path: String
+            let force: Bool
         }
-    }
-
-    /// `worktree remove [--force] --end-of-options <path>`.
-    public static func removeWorktreeArguments(path: String, force: Bool) -> [String] {
-        ["worktree", "remove"] + (force ? ["--force"] : []) + ["--end-of-options", path]
+        try await change("worktree.remove", Fields(path: path, force: force))
     }
 
     /// Drops the records of worktrees whose folder is gone (`git worktree prune`).
     public func pruneWorktrees() async throws {
-        try await write(["worktree", "prune"])
+        try await change("worktree.prune", [String: String]())
     }
 
     // MARK: - Maintenance
@@ -1283,91 +1245,43 @@ public struct GitOperations: Sendable {
     /// working tree. Outside the lane, so the writes started meanwhile don't wait minutes behind it: git takes its own
     /// `commit-graph-chain.lock` (as `git maintenance` does when it runs the same write beside other commands).
     public func optimizeRepository() async throws {
-        try await exec(["commit-graph", "write", "--reachable", "--split", "--changed-paths"])
+        _ = try await runOp("ops.optimize", [String: String]())
     }
 
     // MARK: - Ignore
 
     /// Where `ignore(pattern:in:)` adds its line.
-    public enum IgnoreFile: Sendable {
+    public enum IgnoreFile: String, Sendable {
         /// The `.gitignore` at the worktree's top level (committed, shared).
         case gitignore
         /// `info/exclude` in the git dir (`rev-parse --git-path`; a linked worktree uses the main repo's): this clone only.
-        case infoExclude
+        case infoExclude = "info_exclude"
     }
 
-    /// Appends `pattern` as one line to `file`, in one lane. The existing bytes stay as they are (a missing final
-    /// newline is added first); the result is written to a temp file and renamed, keeping the file's mode. A
-    /// symlinked file or `info` folder throws `UndoError.unsafePath` (a missing `info` folder is made); an empty
-    /// pattern or one with a line break throws `GitOperationError.unsupported`. Not journaled: undo covers refs, the
-    /// index and HEAD, not this file.
+    /// Appends `pattern` as one line to `file`. The existing bytes stay as they are (a missing final newline is added
+    /// first), and so does the file's mode; a file that somebody else changes meanwhile is an error. A symlinked file
+    /// or `info` folder throws `UndoError.unsafePath` (a missing `info` folder is made); an empty pattern or one with a
+    /// line break throws `GitOperationError.unsupported`. Not journaled: undo covers refs, the index and HEAD, not this
+    /// file.
     public func ignore(pattern: String, in file: IgnoreFile) async throws {
-        guard !pattern.isEmpty, !pattern.contains(where: \.isNewline) else {
-            throw GitOperationError.unsupported("an ignore pattern that is empty or has a line break")
-        }
-        try await lane { ops in
-            let args = switch file {
-            case .gitignore: ["rev-parse", "--show-toplevel"]
-            // Not `--path-format=absolute`: it resolves a symlinked `info` folder, which must be refused instead.
-            case .infoExclude: ["rev-parse", "--git-path", "info/exclude"]
-            }
-            let text = try await ops.exec(args).text
-            let path = text.hasSuffix("\n") ? String(text.dropLast()) : text
-            let target = switch file {
-            case .gitignore: URL(filePath: path, directoryHint: .isDirectory).appending(path: ".gitignore")
-            case .infoExclude:
-                // Relative to cwd as a folder (a cwd URL without a trailing slash would resolve against its parent).
-                URL(filePath: path, relativeTo: URL(filePath: ops.cwd.path, directoryHint: .isDirectory)).absoluteURL
-            }
-            try Self.appendLine(Data((pattern + "\n").utf8), to: target)
-        }
-    }
-
-    /// Appends `line` to `file` (atomic write, mode kept): refuses a symlinked file or parent folder, makes a missing
-    /// parent folder, adds a final newline to content that lacks one.
-    private static func appendLine(_ line: Data, to file: URL) throws {
-        var info = stat()
-        let folder = file.deletingLastPathComponent().path
-        if lstat(folder, &info) != 0 {
-            guard errno == ENOENT, mkdir(folder, 0o755) == 0 else { throw UndoError.unsafePath(file.path) }
-        } else if info.st_mode & S_IFMT != S_IFDIR {
-            throw UndoError.unsafePath(file.path)
-        }
-        var content = Data()
-        var mode: mode_t?
-        if lstat(file.path, &info) == 0 {
-            guard info.st_mode & S_IFMT == S_IFREG else { throw UndoError.unsafePath(file.path) }
-            content = try Data(contentsOf: file)
-            mode = info.st_mode & 0o7777
-        } else if errno != ENOENT {
-            throw UndoError.unsafePath(file.path)
-        }
-        if let last = content.last, last != UInt8(ascii: "\n") { content.append(UInt8(ascii: "\n")) }
-        content.append(line)
-        try content.write(to: file, options: .atomic)
-        if let mode { try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: file.path) }
+        try await change("ops.ignore", ["pattern": pattern, "file": file.rawValue])
     }
 
     /// The ignore line for one file, anchored at the top level: `/<path>` (`path` relative to the worktree's top
     /// level, as `git status` gives it).
-    public static func ignorePattern(file path: String) -> String { "/" + ignoreEscaped(path) }
+    public static func ignorePattern(file path: String) -> String { ignorePattern(["file": path]) }
 
     /// The ignore line for every file ending in `.<ext>`, in any folder: `*.<ext>`.
-    public static func ignorePattern(extension ext: String) -> String { "*." + ignoreEscaped(ext) }
+    public static func ignorePattern(extension ext: String) -> String { ignorePattern(["extension": ext]) }
 
     /// The ignore line for one folder (relative to the top level, no trailing slash), anchored: `/<dir>/`.
-    public static func ignorePattern(folder path: String) -> String { "/" + ignoreEscaped(path) + "/" }
+    public static func ignorePattern(folder path: String) -> String { ignorePattern(["folder": path]) }
 
-    /// `text` with gitignore's special characters backslash-escaped so it matches only itself: `\ * ? [` anywhere, a
-    /// leading `#` (comment) or `!` (negation), and each trailing space (git trims unescaped ones).
-    private static func ignoreEscaped(_ text: String) -> String {
-        let kept = text.count - text.reversed().prefix { $0 == " " }.count
-        var escaped = ""
-        for (offset, char) in text.enumerated() {
-            if "\\*?[".contains(char) || offset == 0 && "#!".contains(char) || offset >= kept { escaped.append("\\") }
-            escaped.append(char)
+    private static func ignorePattern(_ ignored: [String: String]) -> String {
+        struct Reply: Decodable { let pattern: String }
+        return RustCore.must {
+            try RustCore.call(CoreMessage("ops.ignore_pattern", ignored)) { try $0.decode(Reply.self).pattern }
         }
-        return escaped
     }
 
     // MARK: - Merge, rebase, cherry-pick, revert, reset
@@ -1468,35 +1382,31 @@ public struct GitOperations: Sendable {
 
     // MARK: - Conflicts
 
-    /// Resolves the conflicted `path` (relative to `cwd`): writes `content` to it (`writeResolution`; nil deletes it)
-    /// and stages it, in one lane. While a merge, rebase, cherry-pick or revert is stopped, undo puts the conflict back
+    /// Resolves the conflicted `path` (relative to `cwd`): writes `content` to it as `writeResolution` does (nil
+    /// deletes it) and stages it. While a merge, rebase, cherry-pick or revert is stopped, undo puts the conflict back
     /// as long as that operation is still at the same stop.
     public func resolve(path: String, content: Data?) async throws {
-        try await lane { ops in
-            let start = await ops.journal?.beginResolve(path, ops: ops)
-            try Self.writeResolution(content, to: path, cwd: ops.cwd)
-            try await ops.exec(["--literal-pathspecs", "add", "-A", "--", path])
-            if let start { await ops.journal?.finishResolve(start, title: "Resolve \(path)", ops: ops) }
+        struct Fields: Encodable {
+            let path: String
+            let delete: Bool
         }
+        try await change("ops.resolve", Fields(path: path, delete: content == nil), bytes: content ?? Data())
     }
 
-    /// Writes a resolution into the working tree: atomically (a temporary file renamed over the old one, so a crash
-    /// never leaves half a file and a symlink is replaced, not followed), keeping the old file's permissions. nil
-    /// deletes the file. `path` must stay inside `cwd` (`UndoJournal.safeFile`: no absolute path, no `..`, no `.git`,
-    /// no folder that is a symlink out; missing folders are created).
-    public static func writeResolution(_ content: Data?, to path: String, cwd: URL) throws {
-        let file = try UndoJournal.safeFile(path, in: cwd)
-        let fm = FileManager.default
-        // attributesOfItem does not follow a symlink at the file itself; the atomic write and the removal replace or
-        // remove that link, never its target.
-        let attributes = try? fm.attributesOfItem(atPath: file.path)
-        guard let content else {
-            if attributes != nil { try fm.removeItem(at: file) }
-            return
+    /// Writes a conflicted file and leaves it in conflict: never half a file, the old one's permissions stay, and a
+    /// symlink is replaced, not followed. `path` must stay inside `cwd`, out of `.git` and behind no link; missing
+    /// folders are created. Writes to the disk on this thread and takes no lane.
+    public static func writeResolution(_ content: Data, to path: String, cwd: URL) throws {
+        struct Request: Encodable {
+            let cwd: String
+            let path: String
+            let rules = RepoRules()
         }
-        try content.write(to: file, options: .atomic)
-        if attributes?[.type] as? FileAttributeType == .typeRegular, let mode = attributes?[.posixPermissions] {
-            try fm.setAttributes([.posixPermissions: mode], ofItemAtPath: file.path)
+        do {
+            let request = Request(cwd: cwd.path, path: path)
+            try RustCore.call(CoreMessage("ops.write_conflict", request, bytes: content)) { _ in }
+        } catch {
+            throw GitError.from(error)
         }
     }
 
@@ -1732,10 +1642,6 @@ public struct GitOperations: Sendable {
 
     // MARK: - Helpers
 
-    private static func isSafeName(_ name: String) -> Bool {
-        !name.isEmpty && !name.hasPrefix("-")
-    }
-
     func checkRefFormat(_ ref: String) async -> Bool {
         let result = try? await runner.run(["check-ref-format", ref], cwd: cwd, env: env, allowedExitCodes: [0, 1])
         return result?.exitCode == 0
@@ -1865,19 +1771,13 @@ public struct GitOperations: Sendable {
         }
     }
 
-    /// One write in the lane.
-    @discardableResult
-    private func write(_ args: [String], stdin: Data? = nil, network: Bool = false) async throws -> GitResult {
-        try await lane { ops in try await ops.exec(args, stdin: stdin, network: network) }
-    }
-
     /// Runs `body` in the runner's write lane. `body` must only call `exec`, never another public operation.
     func lane<T: Sendable>(_ body: @escaping @Sendable (GitOperations) async throws -> T) async throws -> T {
         let ops = self
         return try await runner.mutate { try await body(ops) }
     }
 
-    /// Runs one command without taking the lane: only call it from inside `lane` (or for `optimizeRepository`).
+    /// Runs one command without taking the lane: only call it from inside `lane`.
     /// `extraEnv` adds to the environment of this one command; `environment` replaces it (a token-carrying command).
     @discardableResult
     func exec(
@@ -2003,18 +1903,19 @@ private struct CheckoutFields<Target: Encodable & Sendable>: Encodable {
     let autostash: String
 }
 
-/// The REPO of histq_core.h but for its GIT, with the rules of the Mac, beside the `fields` of the op itself.
-private struct RepoRequest<Fields: Encodable>: Encodable {
-    struct Rules: Encodable {
-        let path = GitInvocation.Platform().path_rules
-        /// Git itself never writes through a link here.
-        let links = "inside"
-        let directory_renames = true
-        let autostash_config = true
-        let listed_remotes = false
-        let protocol_from_user = true
-    }
+/// The "rules" of a REPO of histq_core.h, those of the Mac.
+private struct RepoRules: Encodable {
+    let path = GitInvocation.Platform().path_rules
+    /// Git itself never writes through a link here.
+    let links = "inside"
+    let directory_renames = true
+    let autostash_config = true
+    let listed_remotes = false
+    let protocol_from_user = true
+}
 
+/// The REPO of histq_core.h but for its GIT, beside the `fields` of the op itself.
+private struct RepoRequest<Fields: Encodable>: Encodable {
     let journal: UndoJournal?
     let fields: Fields
 
@@ -2025,6 +1926,6 @@ private struct RepoRequest<Fields: Encodable>: Encodable {
         var container = encoder.container(keyedBy: Key.self)
         try container.encode(journal?.file.path, forKey: .journal)
         try container.encode(UndoJournal.Limits(entries: journal?.limit ?? 0), forKey: .limits)
-        try container.encode(Rules(), forKey: .rules)
+        try container.encode(RepoRules(), forKey: .rules)
     }
 }

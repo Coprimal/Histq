@@ -1,9 +1,9 @@
 // The user-initiated writes of a worktree: commit, amend, edit HEAD's message, stage, unstage, discard, remove
 // untracked files, ignore, and undo and redo (checkout, branches and tags are in GitOperations.Refs.cs, the stash
 // operations in GitOperations.Stash.cs, merge, rebase, cherry-pick, revert, reset and continue/abort/skip in
-// GitOperations.History.cs). Commit, amend, edit message, stage, unstage, undo, redo and the public operations of
-// GitOperations.Refs.cs, .History.cs, .Stash.cs, .Patch.cs and .Rebase.cs are ops of the Rust core (OPERATIONS and UNDO
-// in histq_core.h), which also records them; the others still run here.
+// GitOperations.History.cs). Commit, amend, edit message, stage, unstage, ignore, optimize, undo, redo and the public
+// operations of GitOperations.Refs.cs, .History.cs, .Stash.cs, .Patch.cs, .Rebase.cs, .Conflicts.cs and .Worktrees.cs
+// are ops of the Rust core (OPERATIONS and UNDO in histq_core.h), which also records them; the others still run here.
 // Each public operation takes the runner's write lane (GitRunner.MutateAsync) exactly once; a lane body only calls
 // ExecAsync, never another public operation or PatchBuilder.ApplyAsync (a nested MutateAsync deadlocks), so hunk and
 // line apply are called by the session directly.
@@ -105,6 +105,10 @@ public enum GitOperationErrorKind
     /// <summary>The worktree the operations run in (removing it deletes the caller's folder).
     /// <see cref="GitOperationError.Value"/> is its path.</summary>
     CurrentWorktree,
+
+    /// <summary>Another worktree, or the main one, is in the folder of the worktree to remove, and git would delete it
+    /// too. <see cref="GitOperationError.Value"/> is the path of the one inside.</summary>
+    WorktreeInside,
 
     /// <summary>A pull of a branch that is not checked out stopped on conflicts before changing it:
     /// <see cref="GitOperationError.Value"/> is the branch, <see cref="GitOperationError.Paths"/> the conflicted files
@@ -216,6 +220,8 @@ public sealed class GitOperationError : Exception, IEquatable<GitOperationError>
         GitOperationErrorKind.NotAWorktree => $"{value} is not a worktree of this repository.",
         GitOperationErrorKind.MainWorktree => "The main worktree cannot be removed.",
         GitOperationErrorKind.CurrentWorktree => "This tab's own worktree cannot be removed from here.",
+        GitOperationErrorKind.WorktreeInside =>
+            $"Another worktree is inside this one: {value}. Move or remove it first.",
         GitOperationErrorKind.PullWouldConflict =>
             $"Pulling {value} would stop on conflicts"
             + (paths.Count == 0 ? "" : " in " + PathList(paths))
@@ -559,114 +565,32 @@ public sealed partial class GitOperations
 
     /// <summary>
     /// Appends <paramref name="pattern"/> as one line to <paramref name="file"/>, in one lane. The existing bytes stay as
-    /// they are (a missing final newline is added first; CRLF lines are kept); the result is written to a temp file and
-    /// moved over, keeping the file's mode. A symlinked file or parent folder (a junction too), or one on a share the
-    /// worktree is not on, throws <see cref="UndoError"/> (<see cref="UndoErrorKind.UnsafePath"/>; a missing
-    /// <c>info</c> folder is made); an empty pattern or one with a line break throws <see cref="GitOperationError"/>.
-    /// Not journaled: undo covers refs, the index and HEAD, not this file.
+    /// they are (a missing final newline is added first; CRLF lines are kept), and so does the file's mode; a missing
+    /// <c>info</c> folder is made. A symlinked file or parent folder (a junction too) throws <see cref="UndoError"/>
+    /// (<see cref="UndoErrorKind.UnsafePath"/>), a file somebody else changes meanwhile an <see cref="IOException"/>; an
+    /// empty pattern or one with a line break throws <see cref="GitOperationError"/>. Not journaled: undo covers refs,
+    /// the index and HEAD, not this file.
     /// </summary>
-    public Task IgnoreAsync(string pattern, IgnoreFile file, CancellationToken ct = default)
-    {
-        if (pattern.Length == 0 || pattern.Any(c => c is '\n' or '\r' or '\v' or '\f' or '\u0085' or '\u2028' or '\u2029'))
-        {
-            throw new GitOperationError(GitOperationErrorKind.Unsupported, "an ignore pattern that is empty or has a line break");
-        }
-
-        return LaneAsync(async ops =>
-        {
-            // Not `--path-format=absolute` for the exclude file: it resolves a symlinked `info` folder, which must be
-            // refused instead.
-            string[] args = file == IgnoreFile.Gitignore
-                ? ["rev-parse", "--show-toplevel"]
-                : ["rev-parse", "--git-path", "info/exclude"];
-            var text = (await ops.ExecAsync(args).ConfigureAwait(false)).Text;
-            var printed = text.EndsWith('\n') ? text[..^1] : text;
-            var path = file == IgnoreFile.Gitignore || PathFlavor.Host.IsAbsolute(printed) || PathFlavor.Host.IsUncOrDevice(printed)
-                ? printed
-                : Path.Combine(ops.Cwd, printed);
-            var local = LocalPath(path, ops.Cwd) ?? throw UndoError.UnsafePath(path);
-            var target = file == IgnoreFile.Gitignore ? Path.Combine(local, ".gitignore") : Path.GetFullPath(local);
-            AppendLine(Encoding.UTF8.GetBytes(pattern + "\n"), target);
-            return true;
-        }, ct);
-    }
+    public Task IgnoreAsync(string pattern, IgnoreFile file, CancellationToken ct = default) =>
+        WriteOpAsync(
+            "ops.ignore",
+            new() { ["pattern"] = pattern, ["file"] = file == IgnoreFile.Gitignore ? "gitignore" : "info_exclude" }, ct);
 
     /// <summary>The ignore line for one file, anchored at the top level: <c>/&lt;path&gt;</c> (<paramref name="path"/>
     /// relative to the worktree's top level, as <c>git status</c> gives it).</summary>
-    public static string IgnorePatternForFile(string path) => "/" + IgnoreEscaped(path);
+    public static string IgnorePatternForFile(string path) => IgnorePattern(new { file = path });
 
     /// <summary>The ignore line for every file ending in <c>.&lt;ext&gt;</c>, in any folder.</summary>
-    public static string IgnorePatternForExtension(string extension) => "*." + IgnoreEscaped(extension);
+    public static string IgnorePatternForExtension(string extension) => IgnorePattern(new { extension });
 
     /// <summary>The ignore line for one folder (relative to the top level, no trailing slash), anchored:
     /// <c>/&lt;dir&gt;/</c>.</summary>
-    public static string IgnorePatternForFolder(string path) => "/" + IgnoreEscaped(path) + "/";
+    public static string IgnorePatternForFolder(string path) => IgnorePattern(new { folder = path });
 
-    /// <summary>Appends <paramref name="line"/> to <paramref name="file"/> (atomic write, mode kept off Windows): refuses
-    /// a linked file or parent folder, makes a missing parent folder, adds a final newline to content that lacks
-    /// one.</summary>
-    private static void AppendLine(byte[] line, string file)
-    {
-        var folder = Path.GetDirectoryName(file) ?? throw UndoError.UnsafePath(file);
-        switch (RepoPath.Lstat(folder))
-        {
-            case RepoPath.EntryKind.Directory:
-                break;
-            case RepoPath.EntryKind.Missing when Path.GetDirectoryName(folder) is { } parent
-                                                 && RepoPath.Lstat(parent) == RepoPath.EntryKind.Directory:
-                Directory.CreateDirectory(folder);
-                break;
-            default:
-                throw UndoError.UnsafePath(file);
-        }
+    private static string IgnorePattern<T>(T ignored) =>
+        NativeCore.Call(CoreMessage.Request("ops.ignore_pattern", ignored), reply => reply.Decode<Ignored>()).Pattern;
 
-        var content = new List<byte>();
-        UnixFileMode? mode = null;
-        switch (RepoPath.Lstat(file))
-        {
-            case RepoPath.EntryKind.File:
-                content.AddRange(File.ReadAllBytes(file));
-                mode = OperatingSystem.IsWindows() ? null : File.GetUnixFileMode(file);
-                break;
-            case RepoPath.EntryKind.Missing:
-                break;
-            default:
-                throw UndoError.UnsafePath(file);
-        }
-
-        if (content.Count > 0 && content[^1] != (byte)'\n')
-        {
-            content.Add((byte)'\n');
-        }
-
-        content.AddRange(line);
-        AtomicFile.Write(file, [.. content]);
-        if (!OperatingSystem.IsWindows())
-        {
-            // A new file gets 644, as git writes it (AtomicFile makes it 600).
-            File.SetUnixFileMode(file, mode ?? (UnixFileMode)0b110_100_100);
-        }
-    }
-
-    /// <summary><paramref name="text"/> with gitignore's special characters backslash-escaped so it matches only
-    /// itself: <c>\ * ? [</c> anywhere, a leading <c>#</c> or <c>!</c>, and each trailing space.</summary>
-    private static string IgnoreEscaped(string text)
-    {
-        var kept = text.TrimEnd(' ').Length;
-        var escaped = new StringBuilder();
-        for (var offset = 0; offset < text.Length; offset++)
-        {
-            var c = text[offset];
-            if (c is '\\' or '*' or '?' or '[' || (offset == 0 && c is '#' or '!') || offset >= kept)
-            {
-                escaped.Append('\\');
-            }
-
-            escaped.Append(c);
-        }
-
-        return escaped.ToString();
-    }
+    private sealed record Ignored(string Pattern);
 
     // Undo and redo.
 
@@ -688,21 +612,16 @@ public sealed partial class GitOperations
         return LaneAsync(ops => journal.StepAsync(direction, ops), ct);
     }
 
-    // Maintenance (ported from GitOperations.swift at d4ecc67, optimizeRepository 1159-1167).
-
-    /// <summary>Optimize Repository's fixed arguments: the commit-graph of every reachable commit, with changed-path
-    /// Bloom filters, written as a split chain. No user text ever reaches them.</summary>
-    public static IReadOnlyList<string> OptimizeRepositoryArguments { get; } =
-        ["commit-graph", "write", "--reachable", "--split", "--changed-paths"];
+    // Maintenance.
 
     /// <summary>
-    /// Writes the commit-graph (<see cref="OptimizeRepositoryArguments"/>) so the log and the graph read faster in big
-    /// repos. No timeout (a local write has none; a huge repo takes minutes) and not journaled: it changes no ref, index
-    /// or working tree. Outside the write lane, so the writes started meanwhile do not wait minutes behind it: git takes
-    /// its own <c>commit-graph-chain.lock</c> (as <c>git maintenance</c> does when it runs the same write beside other
-    /// commands).
+    /// Writes the commit-graph of every reachable commit, with changed-path Bloom filters and as a split chain, so the
+    /// log and the graph read faster in big repos. No timeout (a huge repo takes minutes) and not journaled: it changes no
+    /// ref, index or working tree. Outside the write lane, so the writes started meanwhile do not wait minutes behind it:
+    /// git takes its own <c>commit-graph-chain.lock</c> (as <c>git maintenance</c> does when it runs the same write beside
+    /// other commands).
     /// </summary>
-    public Task OptimizeRepositoryAsync() => ExecAsync(OptimizeRepositoryArguments);
+    public Task OptimizeRepositoryAsync() => RunOpAsync("ops.optimize", [], static _ => true);
 
     // Validation.
 
@@ -740,7 +659,8 @@ public sealed partial class GitOperations
     /// <summary>
     /// Runs the op <paramref name="name"/> of OPERATIONS or UNDO in histq_core.h, its gits in <see cref="Cwd"/> with
     /// <see cref="Env"/>, and makes its value with <paramref name="unpack"/>. <paramref name="fields"/>: what its
-    /// request has besides the REPO, with the names of the header; <paramref name="bytes"/>: its byte section.
+    /// request has besides the REPO, with the names of the header, or "rules" of its own; <paramref name="bytes"/>: its
+    /// byte section.
     /// <paramref name="journal"/>: another one than <see cref="Journal"/>. <paramref name="writes"/>: only call it from
     /// inside the lane then, and what it did counts more than a cancel (<see cref="NativeCore.WriteAsync"/>). Throws what
     /// <see cref="OperationErrors"/> makes.
@@ -757,7 +677,7 @@ public sealed partial class GitOperations
                 ["git"] = git,
                 ["journal"] = journal?.File,
                 ["limits"] = UndoJournal.Limits(journal?.Limit ?? 0),
-                ["rules"] = RepoRules,
+                ["rules"] = fields.GetValueOrDefault("rules", RepoRules),
             }, unpack, Runner, Cwd, Env, ct, bytes: bytes, mapError: OperationErrors.Of, writes: writes);
     }
 
@@ -774,9 +694,11 @@ public sealed partial class GitOperations
         WriteOpAsync(name, fields, static _ => true, ct, bytes);
 
     /// <summary>The RULES of a REPO: those of Windows, also where the tests run on the Mac.</summary>
-    private static readonly object RepoRules = new
+    private static readonly object RepoRules = RulesFor(PathFlavor.Windows);
+
+    private static object RulesFor(PathFlavor paths) => new
     {
-        Path = "windows",
+        Path = RepoPath.Rules(paths),
         // Git for Windows takes a junction for a plain folder and writes through it.
         Links = "refuse",
         DirectoryRenames = false,
@@ -857,8 +779,6 @@ public sealed partial class GitOperations
             return null;
         }
     }
-
-    private static bool IsSafeName(string name) => name.Length > 0 && !name.StartsWith('-');
 
     /// <summary>
     /// Inside the lane, before a pathless discard: refuses with <see cref="GitOperationErrorKind.PathInsideLink"/> when a
@@ -963,7 +883,7 @@ public sealed partial class GitOperations
     {
         try
         {
-            var folder = RepoPath.CheckedFolders(Cwd, path, create: false);
+            var folder = RepoPath.CheckedFolders(Cwd, path);
             return RepoPath.Lstat(folder) == RepoPath.EntryKind.Directory
                 && RepoPath.Lstat(Path.Combine(folder, ".git")) is RepoPath.EntryKind.File or RepoPath.EntryKind.Directory;
         }

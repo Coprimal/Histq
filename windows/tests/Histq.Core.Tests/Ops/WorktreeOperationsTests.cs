@@ -3,9 +3,8 @@
 // short name, never detached), from a commit it is detached, an option-looking folder name stays a folder; remove
 // refuses the main worktree, the caller's own and a dirty one unless forced; prune drops a worktree whose folder is
 // gone. A journaled merge run in a linked worktree records into that worktree's journal and undoes there, without
-// touching the main worktree. Path rules: the Windows ones (UNC and device paths, an alternate data stream's colon,
-// reserved names) checked as strings on every OS. Security (junctions): Git for Windows takes a junction for a plain
-// folder, so `git worktree remove` would delete the files it points at; a remove (forced too) of a worktree holding a
+// touching the main worktree. Security (junctions): Git for Windows takes a junction for a plain folder, so
+// `git worktree remove` would delete the files it points at; a remove (forced too) of a worktree holding a
 // folder link (directly or deeper) or whose folder is one is refused with PathInsideLink and the outside files stay,
 // and an add below a link is refused. A junction on Windows, a folder symlink elsewhere (the guard refuses both); on
 // Windows a true folder symlink inside the worktree is refused too (the remove is strict, unlike a forced write).
@@ -92,102 +91,46 @@ public sealed class WorktreeOperationsTests
         Assert.Equal(5, (await fx.WorktreesAsync()).Count);
     }
 
-    // Swift 68.
+    // Swift 68: a value that git could take for an option or another revision, and a path that cannot be a new folder, are
+    // refused before anything is made; the form's check says the same of the path.
     [Fact]
-    public void AddArgumentsEndOptionsAndRefuseInjectedValues()
+    public async Task AddRefusesInjectedValuesAndBadPaths()
     {
-        var parent = Fixtures.MakeTempDirectory("HistqWorktreeArgs");
-        try
+        using var fx = await Repo.CreateAsync();
+        var parent = fx.Copy.Root;
+        var path = fx.InRoot("wt-args");
+        var develop = new GitOperations.WorktreeSource.Branch("develop");
+        var commit = new GitOperations.WorktreeSource.Commit("abc1234");
+        Assert.Equal(
+            new GitOperationError(GitOperationErrorKind.InvalidBranchName, "--force"),
+            await Assert.ThrowsAsync<GitOperationError>(() => fx.Ops.AddWorktreeAsync(path, commit, "--force", Token)));
+        Assert.Equal(
+            new GitOperationError(GitOperationErrorKind.InvalidBranchName, "-b"),
+            await Assert.ThrowsAsync<GitOperationError>(() => fx.Ops.AddWorktreeAsync(
+                path, new GitOperations.WorktreeSource.Branch("-b"), ct: Token)));
+        Assert.Equal(
+            new GitOperationError(GitOperationErrorKind.InvalidObjectID, "HEAD~1"),
+            await Assert.ThrowsAsync<GitOperationError>(() => fx.Ops.AddWorktreeAsync(
+                path, new GitOperations.WorktreeSource.Commit("HEAD~1"), ct: Token)));
+        var separator = Path.DirectorySeparatorChar;
+        string[] bad =
+        [
+            "relative/wt", $"{parent}{separator}a{separator}..{separator}wt", $"{parent}{separator}wt\nx",
+            Path.Combine(parent, $"missing-{Guid.NewGuid():N}", "wt"), Path.GetPathRoot(parent)!,
+            path + separator, parent,
+        ];
+        foreach (var invalid in bad)
         {
-            var path = Path.Combine(parent, $"histq-wt-args-{Guid.NewGuid():N}");
-            var develop = new GitOperations.WorktreeSource.Branch("develop");
-            var commit = new GitOperations.WorktreeSource.Commit("abc1234");
+            var refused = new GitOperationError(GitOperationErrorKind.InvalidWorktreePath, invalid);
+            Assert.Equal(refused, Assert.Throws<GitOperationError>(() => GitOperations.ValidateWorktreePath(invalid)));
             Assert.Equal(
-                ["worktree", "add", "--end-of-options", path, "develop"],
-                GitOperations.AddWorktreeArguments(path, develop, null));
-            Assert.Equal(
-                ["worktree", "add", "--detach", "--end-of-options", path, "abc1234"],
-                GitOperations.AddWorktreeArguments(path, commit, null));
-            Assert.Equal(
-                ["worktree", "add", "-b", "x", "--end-of-options", path, "abc1234"],
-                GitOperations.AddWorktreeArguments(path, commit, "x"));
-            Assert.Equal(
-                ["worktree", "remove", "--force", "--end-of-options", path],
-                GitOperations.RemoveWorktreeArguments(path, force: true));
-            Assert.Equal(
-                ["worktree", "remove", "--end-of-options", path], GitOperations.RemoveWorktreeArguments(path, force: false));
+                refused,
+                await Assert.ThrowsAsync<GitOperationError>(() => fx.Ops.AddWorktreeAsync(invalid, develop, ct: Token)));
+        }
 
-            Assert.Equal(
-                new GitOperationError(GitOperationErrorKind.InvalidBranchName, "--force"),
-                Assert.Throws<GitOperationError>(() => GitOperations.AddWorktreeArguments(path, commit, "--force")));
-            Assert.Equal(
-                new GitOperationError(GitOperationErrorKind.InvalidBranchName, "-b"),
-                Assert.Throws<GitOperationError>(() => GitOperations.AddWorktreeArguments(
-                    path, new GitOperations.WorktreeSource.Branch("-b"), null)));
-            Assert.Equal(
-                new GitOperationError(GitOperationErrorKind.InvalidObjectID, "HEAD~1"),
-                Assert.Throws<GitOperationError>(() => GitOperations.AddWorktreeArguments(
-                    path, new GitOperations.WorktreeSource.Commit("HEAD~1"), null)));
-            var separator = Path.DirectorySeparatorChar;
-            string[] bad =
-            [
-                "relative/wt", $"{parent}{separator}a{separator}..{separator}wt", $"{parent}{separator}wt\nx",
-                Path.Combine(parent, $"missing-{Guid.NewGuid():N}", "wt"), Path.GetPathRoot(parent)!,
-                path + separator, parent,
-            ];
-            foreach (var invalid in bad)
-            {
-                Assert.Equal(
-                    new GitOperationError(GitOperationErrorKind.InvalidWorktreePath, invalid),
-                    Assert.Throws<GitOperationError>(() => GitOperations.AddWorktreeArguments(invalid, develop, null)));
-            }
-        }
-        finally
-        {
-            Fixtures.RemoveTempDirectory(parent);
-        }
+        GitOperations.ValidateWorktreePath(path);
+        Assert.Equal(2, (await fx.WorktreesAsync()).Count);
     }
-
-    // The string rules of a new worktree's path, by each OS's rules on every OS: Windows takes a drive path only (no
-    // UNC, device or drive-relative path), no colon beyond the drive (an alternate data stream), no reserved device name.
-    [Theory]
-    [InlineData(PathFlavor.Windows, @"C:\work\wt", true)]
-    [InlineData(PathFlavor.Windows, "C:/work/-wt series", true)]
-    [InlineData(PathFlavor.Windows, @"d:\wt", true)]
-    [InlineData(PathFlavor.Windows, @"\\server\share\wt", false)]
-    [InlineData(PathFlavor.Windows, "//server/share/wt", false)]
-    [InlineData(PathFlavor.Windows, @"\\?\C:\work\wt", false)]
-    [InlineData(PathFlavor.Windows, @"\\.\pipe\wt", false)]
-    [InlineData(PathFlavor.Windows, @"\??\C:\work\wt", false)]
-    [InlineData(PathFlavor.Windows, @"C:\work\wt:stream", false)]
-    [InlineData(PathFlavor.Windows, @"C:\work\wt::$DATA", false)]
-    [InlineData(PathFlavor.Windows, @"C:\work\CON", false)]
-    [InlineData(PathFlavor.Windows, @"C:\work\nul.txt", false)]
-    [InlineData(PathFlavor.Windows, @"C:\LPT1\wt", false)]
-    [InlineData(PathFlavor.Windows, @"C:\work\wt.", false)]
-    [InlineData(PathFlavor.Windows, @"C:\work\wt ", false)]
-    [InlineData(PathFlavor.Windows, @"C:\work\w?t", false)]
-    [InlineData(PathFlavor.Windows, "C:wt", false)]
-    [InlineData(PathFlavor.Windows, @"\work\wt", false)]
-    [InlineData(PathFlavor.Windows, "/work/wt", false)]
-    [InlineData(PathFlavor.Windows, @"C:\", false)]
-    [InlineData(PathFlavor.Windows, @"C:\work\", false)]
-    [InlineData(PathFlavor.Windows, @"C:\work\\wt", false)]
-    [InlineData(PathFlavor.Windows, @"C:\work\..\wt", false)]
-    [InlineData(PathFlavor.Windows, "C:/work/./wt", false)]
-    [InlineData(PathFlavor.Windows, "C:\\work\\w\u0001t", false)]
-    [InlineData(PathFlavor.Windows, "C:\\work\\w\u202Et", false)]
-    [InlineData(PathFlavor.Posix, "/work/wt", true)]
-    [InlineData(PathFlavor.Posix, "/work/w:t", true)]
-    [InlineData(PathFlavor.Posix, "/", false)]
-    [InlineData(PathFlavor.Posix, "/work/", false)]
-    [InlineData(PathFlavor.Posix, "work/wt", false)]
-    [InlineData(PathFlavor.Posix, "/work//wt", false)]
-    [InlineData(PathFlavor.Posix, "/work/../wt", false)]
-    [InlineData(PathFlavor.Posix, "/work/wt\nx", false)]
-    [InlineData(PathFlavor.Posix, "", false)]
-    public void WorktreePathRules(PathFlavor flavor, string path, bool valid) =>
-        Assert.Equal(valid, GitOperations.IsWorktreePathText(path, flavor));
 
     // Swift 94.
     [Fact]

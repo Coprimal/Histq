@@ -178,8 +178,6 @@ public struct UndoJournal: Sendable {
             var blob: String
             var kind: UntrackedFile.FileKind
         }
-        /// The index modes recorded: a gitlink (submodule) is left out.
-        static let modes: Set<String> = ["100644", "100755", "120000"]
         var index: IndexEntry?
         var file: File?
     }
@@ -442,65 +440,7 @@ public struct UndoJournal: Sendable {
         state.pending = nil
     }
 
-    // MARK: - Recording resolves (inside the operation's write lane)
-
-    /// The operation in progress and the conflicted `path` (relative to `ops.cwd`) from the top level, right before it
-    /// is resolved. nil when it cannot be undone: no operation (a conflicting stash pop), or the path is not unmerged
-    /// with both sides (`checkout -m` cannot rebuild a conflict where one side deleted the file).
-    func beginResolve(_ path: String, ops cwdOps: GitOperations) async -> (key: OperationKey, path: String)? {
-        guard let top = try? await Self.topLevel(cwdOps), let key = try? await Self.operationKey(top.ops),
-            let unmerged = try? await top.ops.exec(
-                ["--literal-pathspecs", "ls-files", "-u", "-z", "--", top.prefix + path]).text
-        else { return nil }
-        // `<mode> <blob> <stage>\t<path>` records.
-        let stages = Set(unmerged.split(separator: "\0").compactMap {
-            $0.split(separator: "\t").first?.split(separator: " ").last
-        })
-        guard stages.contains("2"), stages.contains("3") else { return nil }
-        return (key, top.prefix + path)
-    }
-
-    /// Records the resolved state of the path `beginResolve` returned (its blobs stored) as a resolve entry of that
-    /// operation, never through `append`: `pending` and the main lists stay as they are.
-    func finishResolve(_ start: (key: OperationKey, path: String), title: String, ops cwdOps: GitOperations) async {
-        guard let ops = try? await Self.topLevel(cwdOps).ops,
-            let resolved = try? await Self.pathStates([start.path], ops: ops)[start.path]
-        else { return }
-        var state = (try? load()) ?? State()
-        var resolves = state.resolves.flatMap { $0.operation == start.key ? $0 : nil } ?? Resolves(operation: start.key)
-        let unused = Snapshot(head: Head(ref: nil, commit: nil), refs: [], index: String(repeating: "0", count: 40))
-        resolves.undo.append(Entry(
-            id: UUID(), kind: .resolve, title: title, date: Date(), mode: .index, before: unused, after: unused,
-            content: nil, paths: [StashedPath(path: start.path, before: PathState(), after: resolved)]))
-        if resolves.undo.count > limit { resolves.undo.removeFirst(resolves.undo.count - limit) }
-        resolves.redo = []
-        state.resolves = resolves
-        try? save(state)
-    }
-
     // MARK: - Snapshots
-
-    /// The operation in progress (`OperationKey`); nil when there is none.
-    static func operationKey(_ ops: GitOperations) async throws -> OperationKey? {
-        let operation = try await RepoState.readOperation(runner: ops.runner, cwd: ops.cwd, env: ops.env)
-        guard operation != .none else { return nil }
-        func oid(_ name: String) async throws -> String? {
-            trimmed(try await ops.exec(["rev-parse", "-q", "--verify", name], allowedExitCodes: [0, 1]).text)
-        }
-        var stop: String?
-        for name in ["MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"] where stop == nil {
-            stop = try await oid(name)
-        }
-        // `git am` writes none of them, and a skip into the next conflict keeps HEAD: the patch number tells the
-        // stops apart.
-        if operation == .am {
-            let path = try await ops.exec(
-                ["rev-parse", "--path-format=absolute", "--git-path", "rebase-apply/next"]).text
-            let next = trimmed(path).flatMap { try? String(contentsOf: URL(filePath: $0), encoding: .utf8) }
-            stop = next.flatMap(trimmed)
-        }
-        return OperationKey(operation: String(describing: operation), stop: stop, head: try await oid("HEAD"))
-    }
 
     static func headRef(_ ops: GitOperations) async throws -> String? {
         let text = try await ops.exec(["symbolic-ref", "-q", "HEAD"], allowedExitCodes: [0, 1]).text
@@ -623,43 +563,6 @@ public struct UndoJournal: Sendable {
         return (root, lines.count > 1 ? lines[1] : "")
     }
 
-    /// The state of each of `paths` (top-level relative), the file blobs stored. A path left out cannot be recorded: a
-    /// conflict, a submodule or another mode, a folder, or one `lstat` cannot read.
-    static func pathStates(_ paths: [String], ops: GitOperations) async throws -> [String: PathState] {
-        var index: [String: PathState.IndexEntry] = [:]
-        var skipped = Set<String>()
-        // `<mode> <blob> <stage>\t<path>`, matched by exact path (a pathspec `a` would also match `a/b`).
-        for record in try await ops.exec(["ls-files", "--stage", "-z"]).text.split(separator: "\0") {
-            let parts = record.split(separator: "\t", maxSplits: 1)
-            let fields = parts.first?.split(separator: " ") ?? []
-            guard parts.count == 2, fields.count == 3 else { continue }
-            let path = String(parts[1])
-            if fields[2] == "0", PathState.modes.contains(String(fields[0])) {
-                index[path] = PathState.IndexEntry(mode: String(fields[0]), blob: String(fields[1]))
-            } else {
-                skipped.insert(path)
-            }
-        }
-        var states: [String: PathState] = [:]
-        var files: [(path: String, kind: UntrackedFile.FileKind)] = []
-        for path in paths where !skipped.contains(path) {
-            var info = stat()
-            guard lstat(ops.cwd.appending(path: path, directoryHint: .notDirectory).path, &info) == 0 else {
-                if errno == ENOENT || errno == ENOTDIR { states[path] = PathState(index: index[path], file: nil) }
-                continue
-            }
-            switch info.st_mode & S_IFMT {
-            case S_IFLNK: files.append((path, .symlink))
-            case S_IFREG: files.append((path, info.st_mode & 0o111 != 0 ? .executable : .regular))
-            default: continue
-            }
-        }
-        for (file, blob) in zip(files, try await hashes(of: files, ops: ops)) {
-            states[file.path] = PathState(index: index[file.path], file: PathState.File(blob: blob, kind: file.kind))
-        }
-        return states
-    }
-
     /// The blob ids of worktree files, which it stores. Regular files go to `hash-object --no-filters` (the
     /// bytes on disk, exactly as restore writes them back) in batches, so thousands of untracked files do not mean
     /// thousands of processes inside the write lane; a symlink is hashed as its target path, like git stores it.
@@ -682,41 +585,6 @@ public struct UndoJournal: Sendable {
             blobs[index] = trimmed(try await ops.exec(flags + ["--stdin"], stdin: Data(target.utf8)).text)
         }
         return blobs.map { $0 ?? "" }
-    }
-
-    // MARK: - Paths
-
-    /// A recorded path that stays inside the worktree and out of every repository's `.git` (a nested one too): not
-    /// absolute, no empty, `.` or `..` component, and no component that names `.git` on a case-insensitive file
-    /// system (APFS and HFS+ fold case; HFS+ also ignores the invisible code points git's `is_hfs_dotgit` drops).
-    static func isSafePath(_ path: String) -> Bool {
-        struct Request: Encodable {
-            let path: String
-            let rules = "macos"
-        }
-        struct Reply: Decodable { let safe: Bool }
-        return RustCore.must {
-            try RustCore.call(CoreMessage("paths.safe", Request(path: path))) { try $0.decode(Reply.self).safe }
-        }
-    }
-
-    /// The URL of a file to write, inside `cwd`: an `isSafePath` path without a symlinked folder (each parent is
-    /// checked with lstat from the worktree down and created when missing), so a planted link cannot send the write
-    /// elsewhere.
-    static func safeFile(_ path: String, in cwd: URL) throws -> URL {
-        guard isSafePath(path) else { throw UndoError.unsafePath(path) }
-        let parts = path.split(separator: "/", omittingEmptySubsequences: false)
-        var folder = cwd
-        for part in parts.dropLast() {
-            folder = folder.appending(path: String(part), directoryHint: .isDirectory)
-            var info = stat()
-            if lstat(folder.path, &info) != 0 {
-                guard errno == ENOENT, mkdir(folder.path, 0o755) == 0 else { throw UndoError.unsafePath(path) }
-            } else if info.st_mode & S_IFMT != S_IFDIR {
-                throw UndoError.unsafePath(path)
-            }
-        }
-        return cwd.appending(path: path, directoryHint: .notDirectory)
     }
 
     static func trimmed(_ text: String) -> String? {

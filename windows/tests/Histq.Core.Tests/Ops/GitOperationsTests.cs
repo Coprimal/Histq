@@ -911,17 +911,7 @@ public sealed class GitOperationsTests
     [Fact]
     public async Task MergeToolRefusesANameThatIsNotAPlainName()
     {
-        foreach (var name in new[] { "qa", "vimdiff", "qa-tool", "my.tool_2", "a.b_c", "1x" })
-        {
-            Assert.True(GitOperations.IsMergeToolName(name), name);
-        }
-
         string[] refused = ["-x", "a b", ".x", "_x", "x;y", "x/y", "x=y", "\u00e9", "x\n", " qa"];
-        foreach (var name in refused)
-        {
-            Assert.False(GitOperations.IsMergeToolName(name), name);
-        }
-
         using var fx = await Repo.CreateAsync("conflict");
         var stages = await fx.GitAsync("ls-files", "-s", "--", "add.txt");
         var noGit = new GitOperations(
@@ -930,6 +920,12 @@ public sealed class GitOperationsTests
         {
             var error = await Assert.ThrowsAsync<GitOperationError>(() => noGit.RunMergeToolAsync("add.txt", name, Token));
             Assert.Equal(GitOperationErrorKind.Unsupported, error.Kind);
+        }
+
+        // These get as far as the git that cannot start.
+        foreach (var name in new[] { "qa", "vimdiff", "qa-tool", "my.tool_2", "a.b_c", "1x" })
+        {
+            await Assert.ThrowsAsync<GitError>(() => noGit.RunMergeToolAsync("add.txt", name, Token));
         }
 
         Assert.Equal(stages, await fx.GitAsync("ls-files", "-s", "--", "add.txt"));
@@ -2026,7 +2022,7 @@ public sealed class GitOperationsTests
     }
 
     // Optimize Repository (GitOperations.swift 1159-1167 at d4ecc67): it runs outside the write lane, so it finishes while
-    // another write holds the lane, and writes the split commit-graph chain with its fixed arguments.
+    // another write holds the lane, and writes the split commit-graph chain with changed-path Bloom filters.
     [Fact]
     public async Task OptimizeRepositoryRunsOutsideTheWriteLane()
     {
@@ -2049,12 +2045,13 @@ public sealed class GitOperationsTests
             await lane;
         }
 
-        var chain = Path.Combine(
+        var graphs = Path.Combine(
             (await fx.GitAsync("rev-parse", "--path-format=absolute", "--git-common-dir")).Trim(),
-            "objects", "info", "commit-graphs", "commit-graph-chain");
-        Assert.True(File.Exists(chain));
-        Assert.Equal(["commit-graph", "write", "--reachable", "--split", "--changed-paths"],
-            GitOperations.OptimizeRepositoryArguments);
+            "objects", "info", "commit-graphs");
+        Assert.True(File.Exists(Path.Combine(graphs, "commit-graph-chain")));
+        // The chunk with the filters.
+        Assert.NotEqual(
+            -1, File.ReadAllBytes(Assert.Single(Directory.GetFiles(graphs, "*.graph"))).AsSpan().IndexOf("BDAT"u8));
     }
 
     /// <summary>Runs <paramref name="operation"/>, which must be refused with

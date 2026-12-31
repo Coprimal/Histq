@@ -329,7 +329,10 @@ enum FailureHints {
         if case .deleteBranch(let name, false) = failure.write, failure.message.contains("not fully merged") {
             return Hint(text: "\(name) has commits that no other branch has.", action: .forceDelete(name))
         }
-        if case .removeWorktree(let path, false) = failure.write, failure.message.contains("modified or untracked") {
+        // Only git says so: another error can have these words in a path.
+        if case .removeWorktree(let path, false) = failure.write, failure.error is GitError,
+           failure.message.contains("modified or untracked")
+        {
             return Hint(text: "The worktree has uncommitted changes or untracked files.",
                         action: .forceRemoveWorktree(path))
         }

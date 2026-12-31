@@ -16,6 +16,10 @@ All notable changes to Histq for Windows are listed here. Windows ships in the s
 - When a stash ends a stopped merge whose pull had set your changes aside, Histq now names the stash that holds them.
 - An interactive rebase is refused when the branch has changed since its list was read. Before, a new commit was dropped from the branch without a word.
 - Interactive rebase: a commit without changes now takes its new message.
+- Security: a repository from someone else could make Remove Worktree and Prune delete a worktree of another repository, or its records, through a link in its git folder. This is now refused.
+- Removing a worktree is refused when another worktree, or the repository itself, is inside its folder. Before, git could delete that one with all its files.
+- Ignoring a file no longer overwrites a change that another program makes to the ignore file at the same moment: it shows an error, and you can try again.
+- Resolving a conflict or ignoring a file is refused on a network drive where Windows cannot tell where the file really is, as saving in the file editor already is.
 
 ## [0.9.1] - 2026-12-29
 

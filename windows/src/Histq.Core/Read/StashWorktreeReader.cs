@@ -56,8 +56,6 @@ public sealed record Worktree(
 
 public static class StashWorktreeReader
 {
-    public static IReadOnlyList<string> WorktreeArguments { get; } = ["worktree", "list", "--porcelain", "-z"];
-
     /// <summary>
     /// The stashes, newest first. <paramref name="env"/> must be the read environment built by
     /// <see cref="GitInvocation.ReadEnvironmentAsync"/> for this <paramref name="cwd"/>. Throws <see cref="GitError"/>.
@@ -104,7 +102,7 @@ public static class StashWorktreeReader
     private readonly record struct PackedStash(
         long Time, PackedRange Hash, PackedRange Base, PackedRange Message, PackedRange OtherParents);
 
-    /// <summary>The worktrees of an output of <see cref="WorktreeArguments"/>. <paramref name="flavor"/>'s path rules
+    /// <summary>The worktrees of an output of <c>git worktree list --porcelain -z</c>. <paramref name="flavor"/>'s path rules
     /// decide which paths are refused (<see cref="IsRefusedPath"/>).</summary>
     internal static WorktreeList ParseWorktrees(ReadOnlySpan<byte> output, PathFlavor flavor) =>
         NativeCore.Call(
