@@ -25,7 +25,7 @@ use repository::{Fixture, continuing, discard, plan, whole_worktree};
 /// Records the gits of `body`, which end at the first one that fails, and gives whether none did.
 fn operation(fixture: &Fixture, plan: &Plan, body: &[&[&str]]) -> bool {
     fixture.with(|repo| {
-        let start = begin(repo, plan, false);
+        let start = begin(repo, plan, false).unwrap();
         let succeeded = body.iter().all(|args| fixture.try_run(args).is_some());
         if let Some(start) = start {
             finish(repo, plan, start, succeeded);
@@ -342,11 +342,11 @@ fn a_cancel_or_a_bad_journal_stops_no_recording_halfway() {
     assert_eq!(timeout, Some(Duration::from_secs(30)));
     let merge = plan(Kind::Merge, "Merge other", Mode::Carry);
     fixture.with(|repo| {
-        let start = begin(repo, &merge, true).unwrap();
+        let start = begin(repo, &merge, true).unwrap().unwrap();
         assert!(fixture.try_run(MERGE[0]).is_none());
         fixture.cancel.cancel();
         finish(repo, &merge, start, false);
-        assert!(begin(repo, &merge, false).is_none());
+        assert!(begin(repo, &merge, false).unwrap().is_none());
     });
     assert!(fixture.state().pending.is_some());
 
@@ -615,7 +615,7 @@ fn no_link_and_no_name_leads_out() {
         );
         script::write(&fixture.program, &script);
         let start = fixture.with(|repo| begin(repo, &untracked, false));
-        start.is_some()
+        matches!(start, Ok(Some(_)))
     };
     assert!(listed(&fixture, r"new\0dir\0nested/\0"));
     for listing in [

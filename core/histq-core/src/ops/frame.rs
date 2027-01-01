@@ -68,7 +68,7 @@ pub fn journaled(
 
     // Not always empty: without a stashed edit of `.gitignore`, git lists what that ignored.
     let left = (saved.as_ref()).and_then(|_| repo.without_cancel(status));
-    let start = begin(repo, plan, has_no_operation);
+    let start = begin(repo, plan, has_no_operation)?;
     let result = body(repo, saved.as_deref());
     if let Some(start) = start {
         finish(repo, plan, start, result.is_ok());

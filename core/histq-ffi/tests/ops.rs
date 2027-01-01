@@ -1075,6 +1075,8 @@ fn an_operation_with_something_else_is_refused() {
     let others = other_operations(&id, folder.to_str().unwrap());
     let history = history.chain(others).chain(file_operations("/new"));
     let history = history.chain(submodule_operations());
+    let discards = discards();
+    let history = history.chain(discards.map(|(name, fields, ..)| (name, fields)));
     rows.extend(history.map(|(name, fields)| (name, fields, String::new())));
     for (name, fields, _) in rows {
         let with = |field: &str, value: Value| {
@@ -1358,7 +1360,10 @@ fn an_operation_on_a_remote_with_something_else_is_refused() {
         error
     };
     let rows = remote_operations(&id).into_iter();
-    let rows = rows.chain(submodule_remote_operations(&id));
+    let discard = ("ops.discard", json!({"paths": ["file"]}), json!({}));
+    let rows = rows
+        .chain(submodule_remote_operations(&id))
+        .chain([discard]);
     for (name, fields, _) in rows.chain(background_operations()) {
         let right = fixture.remote_request(name, &fields);
         let mut with_other = right.clone();
@@ -1568,6 +1573,133 @@ fn an_operation_on_submodules_that_is_refused_says_why() {
     let remove = fixture.request("submodule.remove", &json!({"path": "lib", "force": true}));
     assert_eq!(failure(&remove), invalid("not_a_submodule", "lib"));
     assert_eq!(fixture.everything(), before);
+}
+
+// MARK: - Discard
+
+/// The discards that go to no remote, with their titles and what git says is changed after them.
+fn discards() -> [(&'static str, Value, &'static str, &'static str); 4] {
+    let all = |untracked: bool, unstaged_only: bool| {
+        let fields = json!({"untracked": untracked, "unstaged_only": unstaged_only});
+        ("ops.discard_all", fields)
+    };
+    let rows = [
+        ("ops.remove_untracked", json!({"paths": ["b"]})),
+        all(false, true),
+        all(false, false),
+        all(true, false),
+    ];
+    let [untracked, unstaged, changes, everything] = rows;
+    [
+        (untracked, "Delete untracked files", "M  file\n M new\n?? a"),
+        (
+            unstaged,
+            "Discard all unstaged changes",
+            "M  file\n?? a\n?? b",
+        ),
+        (changes, "Discard all changes", "?? a\n?? b"),
+        (everything, "Discard all changes", ""),
+    ]
+    .map(|((name, fields), title, left)| (name, fields, title, left))
+}
+
+#[test]
+fn changes_are_thrown_away_as_the_request_says() {
+    let fixture = Fixture::new("discard");
+    let last = || {
+        let state = state(&fs::read(&fixture.journal).unwrap());
+        let last = state["undo"].as_array().unwrap().last().unwrap().clone();
+        (last["kind"].clone(), last["title"].clone())
+    };
+    let status = || git(&fixture.repo, &["status", "--porcelain"]);
+    fs::write(fixture.repo.join("file"), "3\n").unwrap();
+    git(&fixture.repo, &["add", "file"]);
+    for path in ["new", "a", "b"] {
+        fs::write(fixture.repo.join(path), "mine\n").unwrap();
+    }
+    let before = status();
+    for (name, fields, title, left) in discards() {
+        let reply = done(&fixture.request(name, &fields));
+        assert_eq!(reply, json!({}), "{name} {fields}");
+        assert_eq!(status(), left, "{name} {fields}");
+        assert_eq!(last(), (json!("discard"), json!(title)));
+        done(&fixture.step("undo"));
+        assert_eq!(status(), before, "{name} {fields}");
+    }
+
+    let [old, new] = fixture.add_submodule();
+    let head = || git(&fixture.repo.join("lib"), &["rev-parse", "HEAD"]);
+    assert_eq!(head(), old);
+    let discard = fixture.submodule_request("ops.discard", &json!({"paths": ["new", "lib"]}));
+    assert_eq!(done(&discard), json!({}));
+    assert_eq!(head(), new);
+    assert_eq!(last(), (json!("discard"), json!("Discard changes")));
+    assert_eq!(fs::read(fixture.repo.join("new")).unwrap(), b"x\n");
+}
+
+#[test]
+fn a_discard_that_is_refused_says_why() {
+    let fixture = Fixture::new("discard-why");
+    let [old, _] = fixture.add_submodule();
+    // Then git says that it is not initialized.
+    git(
+        &fixture.repo,
+        &["config", "--remove-section", "submodule.lib"],
+    );
+    fs::write(fixture.repo.join("file"), "mine\n").unwrap();
+    fs::write(fixture.repo.join("announced"), "mine\n").unwrap();
+    let before = fixture.everything();
+    let paths = |path: &str| json!({ "paths": [path] });
+    let unsafe_path = |path: &str| error("unsafe_path", &json!({"path": path}));
+    let nothing = json!({"paths": []});
+    let no_paths = error("no_paths", &json!({}));
+    for (name, fields, expected) in [
+        ("ops.discard", nothing.clone(), no_paths.clone()),
+        ("ops.discard", paths("../x"), unsafe_path("../x")),
+        ("ops.remove_untracked", nothing, no_paths),
+        (
+            "ops.remove_untracked",
+            paths(".git/x"),
+            unsafe_path(".git/x"),
+        ),
+    ] {
+        let request = if name == "ops.discard" {
+            fixture.submodule_request(name, &fields)
+        } else {
+            fixture.request(name, &fields)
+        };
+        let failure = failure(&request);
+        assert_eq!(failure, expected, "{name} {fields}");
+        assert_eq!(fixture.everything(), before, "{name} {fields}");
+    }
+
+    git(
+        &fixture.repo,
+        &["update-index", "--assume-unchanged", "file"],
+    );
+    let all = json!({"untracked": false, "unstaged_only": false});
+    let failed = failure(&fixture.request("ops.discard_all", &all));
+    let what = "discarding the changes of file, which git was told to overlook";
+    assert_eq!(failed, error("unsupported", &json!({"value": what})));
+    git(
+        &fixture.repo,
+        &["update-index", "--no-assume-unchanged", "file"],
+    );
+    assert_eq!(fixture.everything(), before);
+
+    let journal = fs::read(&fixture.journal).unwrap();
+    // The files are done by then, without an entry: git cannot save them with this one.
+    git(&fixture.repo, &["add", "-N", "announced"]);
+    let message = "The submodule at lib is not initialized.";
+    let failures = json!([{"path": "lib", "message": message}]);
+    let expected = json!({"failures": failures, "skipped": []});
+    let fields = json!({"paths": ["file", "lib"]});
+    let failed = failure(&fixture.submodule_request("ops.discard", &fields));
+    assert_eq!(failed, error("submodules_failed", &expected));
+    assert_eq!(fs::read(&fixture.journal).unwrap(), journal);
+    assert_eq!(fs::read(fixture.repo.join("file")).unwrap(), b"2\n");
+    let head = git(&fixture.repo.join("lib"), &["rev-parse", "HEAD"]);
+    assert_eq!(head, old);
 }
 
 // MARK: - Clone

@@ -637,6 +637,12 @@ enum StartRequest<'a> {
     OpsRevert(ops::InRepo<ops::Revert>),
     #[serde(rename = "ops.reset")]
     OpsReset(ops::InRepo<ops::Reset>),
+    #[serde(rename = "ops.discard")]
+    OpsDiscard(ops::InRepo<ops::OnRemote<ops::Discard>>),
+    #[serde(rename = "ops.discard_all")]
+    OpsDiscardAll(ops::InRepo<ops::DiscardAll>),
+    #[serde(rename = "ops.remove_untracked")]
+    OpsRemoveUntracked(ops::InRepo<ops::Discard>),
     #[serde(rename = "ops.sequencer")]
     OpsSequencer(ops::InRepo<ops::Sequencer>),
     #[serde(rename = "ops.stash_push")]
@@ -817,6 +823,9 @@ pub fn run_op(op: &Op, request: Message) -> Result<Message, Error> {
         StartRequest::OpsCherryPick(change) => change.run(op, &request),
         StartRequest::OpsRevert(change) => change.run(op, &request),
         StartRequest::OpsReset(change) => change.run(op, &request),
+        StartRequest::OpsDiscard(change) => change.run(op, &request),
+        StartRequest::OpsDiscardAll(change) => change.run(op, &request),
+        StartRequest::OpsRemoveUntracked(change) => change.remove_untracked(op, &request),
         StartRequest::OpsSequencer(change) => change.run(op, &request),
         StartRequest::OpsStashPush(push) => push.run(op, &request),
         StartRequest::OpsStashApply(apply) => apply.run(op, &request),

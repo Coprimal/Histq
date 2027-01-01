@@ -17,6 +17,7 @@
  *   {"merge.source": ...}           final: the versions of a file in conflict, see MERGES
  *   {"repo_state.read": ...}        final: what the repository is in the middle of, see OPERATIONS
  *   {"ops.stage": ...} and twelve more stage, commit, check out and change branches and tags, see OPERATIONS
+ *   {"ops.discard": ...} and two more throw changes away, see OPERATIONS
  *   {"ops.stash_push": ...} and seven more stash, apply patches and rebase interactively, see OPERATIONS
  *   {"ops.resolve": ...} and three more write files and optimize, {"worktree.add": ...} and two more change
  *                                   worktrees, see OPERATIONS
@@ -1447,7 +1448,9 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *   {"ops.revert": {REPO, "commit": "<hash>", "mainline": MAINLINE}}
  *   {"ops.reset": {REPO, "revision": "v1", "mode": "soft" | "mixed" | "hard", "expected_head": HEAD_NAME}}
  *       "soft" keeps the index and the files, "mixed" the files; "hard" throws away what has changed in tracked files,
- *       and an undo brings it back. It also replaces an untracked file where "revision" has one, and that is lost.
+ *       and an undo brings it back. It also deletes untracked and ignored files in the place of what "revision" has.
+ *       An undo brings those back too, but not when they are too many for the "limits" or in a repository, nor a file
+ *       in the place of a submodule or those in the place of a link.
  *   {"ops.sequencer": {REPO, "operation": OPERATION, "step": "continue" | "abort" | "skip"}}
  *       OPERATION as "repo_state.read" tells it; "no_operation" for null. "skip" goes on without the commit or patch
  *       that it stopped on, "unsupported" for a merge. What is completed is recorded as the one operation that had
@@ -1455,6 +1458,45 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *       an op that has stopped in a way that cannot be read, or that goes on with a merge strategy other than "ort",
  *       "recursive" and "resolve", or with the merge option "subtree". An "am", and a rebase of "git rebase --apply",
  *       is checked with "inside" too: "path_inside_link", and "unsupported" for one that cannot be read.
+ *
+ * What throws changes away. When there is an entry, an undo brings all of it back. The apps ask first, since not every
+ * discard has one, see below.
+ *
+ *   {"ops.discard": {REPO, NETWORK, "paths": PATHS}}
+ *       Puts the files back to what is staged; an untracked one stays. Then it puts the submodules in "paths" that are
+ *       checked out back on the commit that is staged, as "submodule.update" does with "restoring", and not those in
+ *       them. Only that can go to a remote. A submodule is one only by its own path, not by that of a folder around it.
+ *       "submodules_failed" is about those alone, also one whose ".git" is no repository: the files are discarded and
+ *       recorded by then, and all other submodules are back. After a cancel, or when the files failed, no submodule has
+ *       moved.
+ *   {"ops.discard_all": {REPO, "untracked": true, "unstaged_only": false}}
+ *       All changes, staged or not, in the whole worktree. "unstaged_only": what is staged stays, and only the folder
+ *       "cwd" counts. "untracked": also the untracked files, but not the ignored ones, in the folder "cwd". A file that
+ *       only a change of a ".gitignore" ignores stays.
+ *   {"ops.remove_untracked": {REPO, "paths": PATHS}}
+ *       Deletes them, and folders with all untracked files in them. A tracked, an ignored or a missing file and a
+ *       repository stay, without an error.
+ *
+ *   Git deletes what is in the way of a file that it writes, such as a folder with ignored files. That is recorded too.
+ *   When any of them fails or is cancelled halfway, the entry is there all the same, and an undo brings back what is
+ *   gone by then. That undo is refused as long as a file is half there, as when git was killed, and when a file and a
+ *   folder had changed places; it works once a hard reset is done. Nothing is recorded when nothing has changed.
+ *
+ *   Without an entry, and with no word of it in the reply, these run: any discard while a merge, a rebase, a
+ *   cherry-pick, a revert or an "am" has stopped; one of tracked files when git cannot save them, as with a conflict, a
+ *   file of "add --intent-to-add", a folder that is a link now, or before the first commit; more than "content_paths"
+ *   files, or an entry over "entry", see LIMITS; all of a discard that has an untracked file with a name that Windows
+ *   cannot have, there; and any without a "journal", or with one that cannot be read.
+ *
+ *   Refused with "unsupported" before anything has changed, with a "journal" or without: a file where a submodule was;
+ *   a repository, or a folder with one, where a file was; the changes of a file that git was told to overlook
+ *   ("update-index --assume-unchanged"); a ".git" that is no repository in an untracked folder that goes as a whole;
+ *   and what is in the way of a file when it gets no entry. With "untracked" also a folder in the place of a staged
+ *   file, when it has a ".git" in it, when a ".gitignore" has changed too, or when a new submodule is staged that has
+ *   files in its folder. "unsafe_path" for a path with "..", an empty name or a .git in it, and for one of the index
+ *   that leads out of the worktree. With "refuse" "path_inside_link" for one below a link, for a ".." and an empty name
+ *   in "paths" too, and for the first file of the index in a folder that is a link now when untracked files go there. A
+ *   cancel before the first change ends the op too, also while it is being recorded.
  *
  * Stashes. All worktrees share them, so each is named by its commit, whatever its number is by now:
  * "stash_not_found" when no stash has this commit any more.

@@ -3,28 +3,31 @@
 //! The objects that an entry names are in the repository, but no ref keeps them: a ref would be pushed by a mirror and
 //! shown by every log. Git deletes such objects after two weeks at the earliest, so an undo looks for them first.
 //!
-//! A recording never fails an operation. What cannot be recorded cannot be undone, and that is all.
+//! A recording fails no operation: what cannot be recorded cannot be undone, and that is all. Only a discard stops when
+//! it is cancelled here, or when it would delete more than the user was asked about.
 
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
-use super::file::{Change, Limits, append, update};
+use super::file::{Change, Limits, LoadError, append, fits, load, update};
+use super::lost::{in_the_way, no_way_back, require_no_git_folder};
+use super::step::{Changed, Known, RAW, Side, changed_files, changes};
 use super::{Content, Entry, FileKind, Head, Kind, Mode, Pending, RefValue, Snapshot};
 use super::{UntrackedFile, Upstream};
 use crate::base::paths::{PathRules, is_safe_path};
+use crate::git_env::guard::joined;
 use crate::git_env::listings::{Gits, lines};
 use crate::git_env::signature::EntryKind;
 use crate::ops::guards::{listed_paths, local_top, top_level};
 use crate::ops::repo_state::{Operation, operation};
 use crate::ops::{
-    MALFORMED, OpsError, Repo, is_full_id, only_id, only_text, run, run_allowing, write_command,
+    MALFORMED, OpsError, Repo, Rules, batches, is_full_id, only_id, only_text, run, run_allowing,
+    write_command,
 };
+use crate::process::GitError;
 use crate::read::log::is_ref_name;
-use crate::repo_paths::{self, checked_folders};
-
-/// For one `hash-object`: a command line has an end.
-const MAX_HASHED: usize = 200;
+use crate::repo_paths::{checked_folders, kind};
 
 /// What the journal has to know of an operation.
 pub struct Plan<'a> {
@@ -53,6 +56,7 @@ impl<'a> Plan<'a> {
 }
 
 /// What a discard throws away. The paths start at the folder of the gits, and `.` is that folder.
+#[derive(Default)]
 pub struct Scope {
     /// Of tracked files.
     pub paths: Vec<String>,
@@ -60,6 +64,12 @@ pub struct Scope {
     pub untracked: Option<Vec<String>>,
     /// All tracked files go, whatever `paths` says.
     pub is_whole_worktree: bool,
+    /// From the top: files that git does not track and that go too, because they are in the way of what it writes.
+    pub in_the_way: Vec<String>,
+    /// From the top: tracked files that were not on the disk. A stash has one that was only staged all the same.
+    pub gone: Vec<String>,
+    /// The commit of a hard reset. What is in its way is looked for here, and left out when it cannot be recorded.
+    pub reset_to: Option<String>,
 }
 
 /// What an operation started from.
@@ -78,14 +88,52 @@ pub enum Start {
 
 /// Records what the operation of `plan` starts from. `None` when it cannot be recorded: it runs all the same, and a
 /// later undo refuses because the repository has moved on. With `no_operation` the caller knows that none is in
-/// progress.
-pub fn begin(repo: &mut Repo, plan: &Plan, no_operation: bool) -> Option<Start> {
-    repo.journal?;
-    let gits = &mut repo.gits;
-    if !no_operation && let Some(operation) = operation(gits, repo.folder).ok()? {
-        return Some(Start::Continuing(operation));
+/// progress. An error when a discard may not run.
+pub fn begin(repo: &mut Repo, plan: &Plan, no_operation: bool) -> Result<Option<Start>, OpsError> {
+    // Nothing is added to a journal that cannot be read, and a discard has to know that before.
+    let is_recorded = (repo.journal).is_some_and(|file| {
+        plan.kind != Kind::Discard
+            || !matches!(load(file, repo.limits), Err(LoadError::Unreadable(_)))
+    });
+    let started = is_recorded.then(|| try_begin(repo, plan, no_operation));
+    let start = match started {
+        Some(Err(OpsError::Git(GitError::Cancelled))) if plan.kind == Kind::Discard => {
+            return Err(GitError::Cancelled.into());
+        }
+        Some(Ok(start)) => start,
+        _ => None,
+    };
+    if !matches!(start, Some(Start::Fresh { .. }))
+        && plan.kind == Kind::Discard
+        && let Some(scope) = &plan.discards
+    {
+        require_as_asked(&mut repo.gits, repo.folder, scope)?;
     }
-    let head = head(gits).ok()?;
+    Ok(start)
+}
+
+/// Refuses a discard without an entry that deletes more than the user was asked about.
+fn require_as_asked(gits: &mut Gits, folder: &str, scope: &Scope) -> Result<(), OpsError> {
+    if let Some(path) = scope.in_the_way.first() {
+        return Err(no_way_back(path));
+    }
+    let Some(untracked) = &scope.untracked else {
+        return Ok(());
+    };
+    let (top, prefix) = top_level(gits, folder)?;
+    let scope: Vec<_> = (untracked.iter())
+        .map(|path| from_top(path, &prefix))
+        .collect();
+    gits.inside(&top, |gits| require_no_git_folder(gits, &top, &scope))
+}
+
+/// `None` for what is known to be in no entry, and an error for all else that keeps it from being recorded.
+fn try_begin(repo: &mut Repo, plan: &Plan, no_operation: bool) -> Result<Option<Start>, OpsError> {
+    let gits = &mut repo.gits;
+    if !no_operation && let Some(operation) = operation(gits, repo.folder)? {
+        return Ok(Some(Start::Continuing(operation)));
+    }
+    let head = head(gits)?;
     let mut names: Vec<String> = plan.refs.iter().map(|&name| name.into()).collect();
     if let Some(name) = &head.reference
         && name.starts_with("refs/heads/")
@@ -93,29 +141,49 @@ pub fn begin(repo: &mut Repo, plan: &Plan, no_operation: bool) -> Option<Start> 
     {
         names.push(name.clone());
     }
-    let before = capture(gits, &names, plan.refs, head, HashMap::new()).ok()?;
+    let before = capture(gits, &names, plan.refs, head, HashMap::new())?;
     let content = match &plan.discards {
-        Some(scope) => Some(content(
-            gits,
-            repo.folder,
-            scope,
-            repo.limits,
-            repo.rules.path,
-        )?),
+        Some(scope) => {
+            let content = content(gits, repo.folder, scope, repo.limits, repo.rules.path)?;
+            let Some(mut content) = content else {
+                return Ok(None);
+            };
+            // What is in the way must not cost a reset its whole entry, and a discard may not run without one then.
+            let entry = Entry {
+                content: Some(content.clone()),
+                ..Entry::new(
+                    plan.kind,
+                    plan.title,
+                    plan.mode,
+                    before.clone(),
+                    before.clone(),
+                )
+            };
+            if !fits(&entry, repo.limits) {
+                if !scope.in_the_way.is_empty() {
+                    return Ok(None);
+                }
+                if scope.reset_to.is_some() {
+                    content.untracked.clear();
+                    content.removes_untracked = false;
+                }
+            }
+            Some(content)
+        }
         None => None,
     };
-    Some(Start::Fresh {
+    Ok(Some(Start::Fresh {
         names,
         before,
         content,
-    })
+    }))
 }
 
 /// Records the operation of `plan` once it has ended, also with an error or after a cancel. One that stopped becomes an
 /// entry only when a later one completes it.
 pub fn finish(repo: &mut Repo, plan: &Plan, start: Start, succeeded: bool) {
     let Some(file) = repo.journal else { return };
-    let (folder, limits) = (repo.folder, repo.limits);
+    let (folder, limits, rules) = (repo.folder, repo.limits, repo.rules);
     // Without an entry nobody can undo it, but it is done.
     let _: Result<(), OpsError> = repo.without_cancel(|gits| match start {
         Start::Fresh {
@@ -123,7 +191,13 @@ pub fn finish(repo: &mut Repo, plan: &Plan, start: Start, succeeded: bool) {
             before,
             content,
         } => {
-            let entry = |after| Entry {
+            let content = match content {
+                Some(content) if plan.kind == Kind::Discard && content.paths.is_empty() => {
+                    Some(without_left(gits, folder, content, rules.path)?)
+                }
+                content => content,
+            };
+            let entry = |content, after| Entry {
                 content,
                 ..Entry::new(plan.kind, plan.title, plan.mode, before.clone(), after)
             };
@@ -134,7 +208,7 @@ pub fn finish(repo: &mut Repo, plan: &Plan, start: Start, succeeded: bool) {
                         index: index(gits)?,
                         ..before.clone()
                     };
-                    add(file, limits, &before, entry(after));
+                    add(file, limits, &before, entry(content, after));
                 }
             } else if let Some(operation) = operation(gits, folder)? {
                 let pending = Pending {
@@ -148,10 +222,32 @@ pub fn finish(repo: &mut Repo, plan: &Plan, start: Start, succeeded: bool) {
                     state.pending = Some(pending);
                     Change::Other
                 });
-            } else if succeeded {
+            } else {
                 let head = head(gits)?;
-                let after = capture(gits, &names, plan.refs, head, HashMap::new())?;
-                add(file, limits, &before, entry(after));
+                let mut after = capture(gits, &names, plan.refs, head, HashMap::new())?;
+                let mut is_done = succeeded;
+                if !succeeded
+                    && plan.kind == Kind::Discard
+                    && let (Some(scope), Some(content)) = (&plan.discards, &content)
+                {
+                    let (top, _) = top_level(gits, folder)?;
+                    // A reset writes the index last. The entry says where it was going: an undo goes on from files that
+                    // are as HEAD has them.
+                    let is_stopped = scope.is_whole_worktree && after.index == before.index;
+                    let target = match &before.head.commit {
+                        Some(commit) if is_stopped => tree_of(gits, commit)?,
+                        _ => None,
+                    };
+                    is_done = gits.inside(&top, |gits| {
+                        !is_same(&before, &after)
+                            || !has_content(gits, &top, content, &scope.gone, rules)
+                                .unwrap_or_default()
+                    });
+                    after.index = target.unwrap_or(after.index);
+                }
+                if is_done {
+                    add(file, limits, &before, entry(content, after));
+                }
             }
             Ok(())
         }
@@ -160,6 +256,62 @@ pub fn finish(repo: &mut Repo, plan: &Plan, start: Start, succeeded: bool) {
             complete(gits, folder, file, limits, completes.then_some(started))
         }
     });
+}
+
+/// `content` without the files that are still there. For one, `git clean` leaves a folder in the place of a file that the
+/// index has, and a redo would delete what is in it.
+fn without_left(
+    gits: &mut Gits,
+    folder: &str,
+    mut content: Content,
+    rules: PathRules,
+) -> Result<Content, OpsError> {
+    let (top, _) = top_level(gits, folder)?;
+    let is_left = |path: &str| matches!(look(&top, path, rules), Some(Look::File(_)));
+    content.untracked.retain(|file| !is_left(&file.path));
+    Ok(content)
+}
+
+fn tree_of(gits: &mut Gits, commit: &str) -> Result<Option<String>, OpsError> {
+    let tree = format!("{commit}^{{tree}}");
+    only_id(&run(gits, &["rev-parse", "-q", "--verify", &tree])?)
+}
+
+/// Whether all of `content` is still in the worktree `top`, but for the files that were `gone` before. The gits run
+/// there.
+fn has_content(
+    gits: &mut Gits,
+    top: &str,
+    content: &Content,
+    gone: &[String],
+    rules: Rules,
+) -> Result<bool, OpsError> {
+    let files = content.untracked.iter();
+    let files = files.map(|file| match look(top, &file.path, rules.path)? {
+        Look::File(file) => Some(file),
+        _ => None,
+    });
+    let Some(files) = files.collect::<Option<Vec<_>>>() else {
+        return Ok(false);
+    };
+    let blobs = content.untracked.iter().map(|file| &file.blob);
+    if !hashes(gits, &files)?.iter().eq(blobs) {
+        return Ok(false);
+    }
+    let Some(stash) = &content.stash else {
+        return Ok(true);
+    };
+    let changed = changed_files(gits, top, stash, content, rules)?;
+    // Git compares no file that the index does not have, and says that it is missing. No discard touches one, or it is in
+    // `untracked`.
+    let is_here = |file: &Changed| match kind(&joined(top, &file.path)) {
+        EntryKind::Missing => false,
+        EntryKind::Folder => file.old == Side::Submodule,
+        _ => true,
+    };
+    let is_as_before =
+        |file: &Changed| file.new == Side::Missing && (gone.contains(&file.path) || is_here(file));
+    Ok(changed.iter().all(is_as_before))
 }
 
 /// Adds the entry of an operation that changed something.
@@ -385,21 +537,17 @@ pub(super) fn is_plain_remote(remote: &str) -> bool {
 
 // MARK: - The files of a discard
 
-/// Saves what a discard throws away. `None` for a path that an undo would refuse, on a branch without a commit, and
-/// when there are too many paths.
+/// Saves what a discard throws away. `None` for a path that an undo would refuse, and when there are too many. An error
+/// when git cannot save it, as on a branch without a commit.
 fn content(
     gits: &mut Gits,
     folder: &str,
     scope: &Scope,
     limits: Limits,
     rules: PathRules,
-) -> Option<Content> {
-    let (top, prefix) = top_level(gits, folder).ok()?;
-    let from_top = |path: &String| match (&**path, prefix.strip_suffix('/')) {
-        (".", None) => ".".into(),
-        (".", Some(folder)) => folder.into(),
-        (path, _) => format!("{prefix}{path}"),
-    };
+) -> Result<Option<Content>, OpsError> {
+    let (top, prefix) = top_level(gits, folder)?;
+    let from_top = |path: &String| from_top(path, &prefix);
     let paths: Vec<String> = if scope.is_whole_worktree {
         vec![".".into()]
     } else {
@@ -407,38 +555,118 @@ fn content(
     };
     let is_safe = |path: &String| path == "." || is_safe_path(path, rules);
     if is_over(paths.len(), limits) || !paths.iter().all(is_safe) {
-        return None;
+        return Ok(None);
     }
     gits.inside(&top, |gits| {
         let stash = if paths.is_empty() {
             None
         } else {
             let git = write_command(gits, &["stash", "create"]);
-            only_id(&git.run(gits.cancel).ok()?.stdout).ok()?
+            only_id(&git.run(gits.cancel)?.stdout)?
         };
-        let mut untracked = Vec::new();
+        let mut files = Vec::new();
         if let Some(scope) = scope.untracked.as_ref().filter(|scope| !scope.is_empty()) {
             let scope: Vec<_> = scope.iter().map(from_top).collect();
-            let files = untracked_files(gits, &top, &scope, limits, rules)?;
-            let blobs = hashes(gits, &files).ok()?;
-            untracked = files
-                .into_iter()
-                .zip(blobs)
-                .map(|(file, blob)| UntrackedFile {
-                    path: file.path,
-                    blob,
-                    kind: file.kind,
-                    directory: file.directory,
-                })
-                .collect();
+            require_no_git_folder(gits, &top, &scope)?;
+            match untracked_files(gits, &top, &scope, limits, rules)? {
+                Some(untracked) => files = untracked,
+                None => return Ok(None),
+            }
         }
-        Some(Content {
+        let known: Vec<_> = files.iter().map(|file| file.path.clone()).collect();
+        let known = Known::new(known.iter().map(|path| &**path));
+        let in_the_way = scope.in_the_way.iter();
+        for path in in_the_way.filter(|path| !known.has(&top, path, rules)) {
+            match look(&top, path, rules) {
+                Some(Look::File(file)) => files.push(file),
+                _ => return Ok(None),
+            }
+        }
+        if is_over(files.len(), limits) {
+            return Ok(None);
+        }
+        let mut untracked = as_untracked(gits, files)?;
+        // The reset runs all the same.
+        if let Some(target) = &scope.reset_to {
+            let found = in_the_way_of(gits, &top, target, limits, rules);
+            untracked = found.unwrap_or_default();
+        }
+        let removes_untracked = scope.untracked.is_some() || !untracked.is_empty();
+        Ok(Some(Content {
             stash,
             paths,
             untracked,
-            removes_untracked: scope.untracked.is_some(),
-        })
+            removes_untracked,
+        }))
     })
+}
+
+/// `path` of a scope, from the top. The folder of the gits is at `prefix`.
+fn from_top(path: &str, prefix: &str) -> String {
+    match (path.trim_end_matches('/'), prefix.strip_suffix('/')) {
+        (".", None) => ".".into(),
+        (".", Some(folder)) => folder.into(),
+        (path, _) => format!("{prefix}{path}"),
+    }
+}
+
+fn as_untracked(gits: &mut Gits, files: Vec<Found>) -> Result<Vec<UntrackedFile>, OpsError> {
+    let blobs = hashes(gits, &files)?;
+    let files = files.into_iter().zip(blobs);
+    let files = files.map(|(file, blob)| UntrackedFile {
+        path: file.path,
+        blob,
+        kind: file.kind,
+        directory: file.directory,
+    });
+    Ok(files.collect())
+}
+
+/// The files that git does not track and that a hard reset to `target` deletes to make room.
+fn in_the_way_of(
+    gits: &mut Gits,
+    top: &str,
+    target: &str,
+    limits: Limits,
+    rules: PathRules,
+) -> Result<Vec<UntrackedFile>, OpsError> {
+    let options = [
+        "--no-ext-diff",
+        "--no-relative",
+        "--ignore-submodules=dirty",
+    ];
+    let args = [
+        &["diff-index"],
+        RAW,
+        &options,
+        &["--end-of-options", target, "--"],
+    ];
+    let changed = changes(&run(gits, &args.concat())?)?;
+    let written = || {
+        changed
+            .iter()
+            .map(|file| (&*file.path, file.old, file.was_link))
+    };
+    // One that the index does not have is missing here, whatever is in its place.
+    let known = changed.iter().filter(|file| file.new != Side::Missing);
+    let known = Known::new(known.map(|file| &*file.path));
+    if in_the_way(top, written(), &known, rules).files.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Now it takes a listing to tell the user's own files from those that git tracks.
+    let tracked = listed_paths(&run(gits, &["ls-files", "-z"])?)?;
+    let tracked = Known::new(tracked.iter().map(|path| &**path));
+    let paths = in_the_way(top, written(), &tracked, rules).files;
+    if is_over(paths.len(), limits) {
+        return Ok(Vec::new());
+    }
+    let files = paths
+        .iter()
+        .filter_map(|path| match look(top, path, rules)? {
+            Look::File(file) => Some(file),
+            _ => None,
+        });
+    as_untracked(gits, files.collect())
 }
 
 /// The untracked files in `scope`; `None` as for `content`. A repository in the worktree is none: `git clean` leaves it
@@ -449,30 +677,34 @@ fn untracked_files(
     scope: &[String],
     limits: Limits,
     rules: PathRules,
-) -> Option<Vec<Found>> {
-    let mut args = vec![
-        "--literal-pathspecs",
-        "ls-files",
-        "-z",
-        "--others",
-        "--exclude-standard",
-        "--",
-    ];
-    args.extend(scope.iter().map(|path| &**path));
-    let mut paths = listed_paths(&run(gits, &args).ok()?).ok()?;
+) -> Result<Option<Vec<Found>>, OpsError> {
+    let mut paths = Vec::new();
+    for scope in batches(scope) {
+        let mut args = vec![
+            "--literal-pathspecs",
+            "ls-files",
+            "-z",
+            "--others",
+            "--exclude-standard",
+            "--",
+        ];
+        args.extend(scope.iter().map(|path| &**path));
+        paths.extend(listed_paths(&run(gits, &args)?)?);
+    }
     paths.retain(|path| !path.ends_with('/'));
     if is_over(paths.len(), limits) {
-        return None;
+        return Ok(None);
     }
     let mut files = Vec::new();
     for path in paths {
-        match look(top, &path, rules)? {
-            Look::File(file) => files.push(file),
+        match look(top, &path, rules) {
+            Some(Look::File(file)) => files.push(file),
             // Gone since, or nothing that git would have as a file.
-            Look::Missing | Look::Other => {}
+            Some(Look::Missing | Look::Other) => {}
+            None => return Ok(None),
         }
     }
-    Some(files)
+    Ok(Some(files))
 }
 
 /// Whether so many paths are not recorded.
@@ -491,7 +723,7 @@ pub(super) enum Look {
 pub(super) struct Found {
     /// From the top.
     pub path: String,
-    full: String,
+    pub full: String,
     pub kind: FileKind,
     pub directory: Option<bool>,
 }
@@ -500,7 +732,7 @@ pub(super) struct Found {
 /// way: git would read through a link there.
 pub(super) fn look(top: &str, path: &str, rules: PathRules) -> Option<Look> {
     let full = checked_folders(top, path, false, rules)?;
-    let (kind, directory) = match repo_paths::kind(&full) {
+    let (kind, directory) = match kind(&full) {
         EntryKind::Missing => return Some(Look::Missing),
         EntryKind::Folder | EntryKind::Other => return Some(Look::Other),
         EntryKind::Link { is_folder, .. } => {
@@ -533,20 +765,29 @@ fn is_executable(_file: &str) -> bool {
 /// Stores `files` and gives their blobs. No filter runs, since an undo writes the same bytes back. A link is stored as
 /// its target, as git has it. The gits run in the top of the worktree.
 pub(super) fn hashes(gits: &mut Gits, files: &[Found]) -> Result<Vec<String>, OpsError> {
+    blobs(gits, files, &["-w", "--no-filters"])
+}
+
+/// Those that `git add` would store, unless `options` of `hash-object` say else.
+pub(super) fn blobs(
+    gits: &mut Gits,
+    files: &[Found],
+    options: &[&str],
+) -> Result<Vec<String>, OpsError> {
     let mut blobs = vec![String::new(); files.len()];
     let (links, regular): (Vec<_>, Vec<_>) =
         (files.iter().zip(&mut blobs)).partition(|(file, _)| file.kind == FileKind::Symlink);
-    let mut regular = regular.into_iter().peekable();
-    while regular.peek().is_some() {
-        let batch: Vec<_> = regular.by_ref().take(MAX_HASHED).collect();
-        let mut args = vec!["hash-object", "-w", "--no-filters", "--"];
-        args.extend(batch.iter().map(|(file, _)| &*file.path));
+    let paths: Vec<_> = regular.iter().map(|(file, _)| file.path.clone()).collect();
+    let mut regular = regular.into_iter();
+    for batch in batches(&paths) {
+        let mut args = [&["hash-object"], options, &["--"]].concat();
+        args.extend(batch.iter().map(|path| &**path));
         let output = write_command(gits, &args).run(gits.cancel)?.stdout;
         let ids = lines(&output)?;
         if ids.len() != batch.len() {
             return Err(MALFORMED);
         }
-        for ((_, blob), id) in batch.into_iter().zip(ids) {
+        for (id, (_, blob)) in ids.into_iter().zip(regular.by_ref()) {
             *blob = only_id(id)?.ok_or(MALFORMED)?;
         }
     }
@@ -561,7 +802,7 @@ pub(super) fn hashes(gits: &mut Gits, files: &[Found]) -> Result<Vec<String>, Op
                 }
             }
         }
-        let mut git = write_command(gits, &["hash-object", "-w", "--stdin"]);
+        let mut git = write_command(gits, &[&["hash-object"], options, &["--stdin"]].concat());
         git.stdin = Some(target);
         *blob = only_id(&git.run(gits.cancel)?.stdout)?.ok_or(MALFORMED)?;
     }

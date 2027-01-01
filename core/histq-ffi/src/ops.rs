@@ -9,6 +9,7 @@ use histq_core::base::paths::PathRules;
 use histq_core::git_env::listings::Gits;
 use histq_core::git_env::{AskPassMissing, nullable};
 use histq_core::ops::clone;
+use histq_core::ops::discard;
 use histq_core::ops::files::{self, IgnoreFile, Ignored};
 use histq_core::ops::history::{self, MergeMode, ResetMode, Step as SequencerStep};
 use histq_core::ops::index::{self, Signing};
@@ -571,6 +572,43 @@ impl InRepo<Reset> {
         self.change(op, request, |repo, fields| {
             let expected_head = fields.expected_head.as_deref();
             history::reset(repo, &fields.revision, fields.mode, expected_head)
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Discard {
+    paths: Vec<String>,
+}
+
+impl InRepo<OnRemote<Discard>> {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        self.fetch(op, request, |repo, network, fields| {
+            discard::discard(repo, network, &fields.paths)
+        })
+    }
+}
+
+impl InRepo<Discard> {
+    pub fn remove_untracked(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        self.change(op, request, |repo, fields| {
+            discard::remove_untracked(repo, &fields.paths)
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DiscardAll {
+    untracked: bool,
+    unstaged_only: bool,
+}
+
+impl InRepo<DiscardAll> {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        self.change(op, request, |repo, fields| {
+            discard::discard_all(repo, fields.untracked, fields.unstaged_only)
         })
     }
 }

@@ -159,7 +159,7 @@ pub fn append_resolve(
     true
 }
 
-fn fits(entry: &Entry, limits: Limits) -> bool {
+pub(super) fn fits(entry: &Entry, limits: Limits) -> bool {
     let is_within = |limit| size(entry).is_ok_and(|size| size <= limit);
     limits.entry.is_none_or(is_within)
 }

@@ -137,6 +137,30 @@ pub fn update(
     report.finish()
 }
 
+/// For a discard: puts the submodules at `paths`, which have a `.git`, back on the commits that the index has. The paths
+/// start at `top`, that of the worktree. One whose path is refused is a failure like any other.
+pub(super) fn restore(
+    repo: &mut Repo,
+    network: &Network,
+    top: &str,
+    paths: &[String],
+) -> Result<(), OpsError> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let request = Update {
+        paths: Vec::new(),
+        initialize: false,
+        recursive: false,
+        restoring: true,
+    };
+    let mut report = Report::default();
+    in_folder(repo, top, &[], |repo| {
+        Level::top(repo, network)?.update(&request, paths, &mut report)
+    })?;
+    report.finish().map(drop)
+}
+
 /// Why a submodule was left alone after its pointer moved.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "reason", rename_all = "snake_case")]
@@ -522,37 +546,15 @@ impl<'a, 'b, N> Level<'a, 'b, N> {
         let mut around = self.around.clone();
         around.push(self.folders.common.clone());
         let prefix = format!("{}{path}/", self.prefix);
-        let Repo {
-            gits,
-            uncancelled,
-            limits,
-            rules,
-            ..
-        } = &mut *self.repo;
-        let rules = *rules;
-        let mut new = || moved((gits.new)(), &folder, &variables, rules.path);
-        let mut new_late = || moved((uncancelled.new)(), &folder, &variables, rules.path);
-        let mut repo = Repo {
-            gits: Gits {
-                new: &mut new,
-                cancel: gits.cancel,
-            },
-            uncancelled: Gits {
-                new: &mut new_late,
-                cancel: uncancelled.cancel,
-            },
-            folder: &folder,
-            journal: None,
-            limits: *limits,
-            rules,
-        };
-        work(&mut Level {
-            repo: &mut repo,
-            network,
-            prefix,
-            folders,
-            around,
-            gitlinks: None,
+        in_folder(self.repo, &folder, &variables, |repo| {
+            work(&mut Level {
+                repo,
+                network,
+                prefix,
+                folders,
+                around,
+                gitlinks: None,
+            })
         })
     }
 
@@ -673,9 +675,13 @@ impl Level<'_, '_, &Network> {
         report: &mut Report,
     ) -> Result<bool, OpsError> {
         let path = &*target.path;
-        if !request.restoring
-            && let Some(mode) = self.other_mode(&target.name)?
-        {
+        if request.restoring {
+            require_folder(self.repo, &self.prefix, path, false)?;
+            // Git names no submodule in its message.
+            if leads_nowhere(self.repo, path) {
+                return Err(invalid(Invalid::NotOwnRepository, path));
+            }
+        } else if let Some(mode) = self.other_mode(&target.name)? {
             let path = self.shown(path);
             report.skipped.push(Skipped { path, mode });
             return Ok(false);
@@ -1021,6 +1027,39 @@ impl Level<'_, '_, &Network> {
     }
 }
 
+/// Runs `work` with the gits of `repo` in `folder`, as `moved` has them, and without a journal.
+fn in_folder<T>(
+    repo: &mut Repo,
+    folder: &str,
+    variables: &[(&str, &str)],
+    work: impl FnOnce(&mut Repo) -> T,
+) -> T {
+    let Repo {
+        gits,
+        uncancelled,
+        limits,
+        rules,
+        ..
+    } = repo;
+    let rules = *rules;
+    let mut new = || moved((gits.new)(), folder, variables, rules.path);
+    let mut new_late = || moved((uncancelled.new)(), folder, variables, rules.path);
+    work(&mut Repo {
+        gits: Gits {
+            new: &mut new,
+            cancel: gits.cancel,
+        },
+        uncancelled: Gits {
+            new: &mut new_late,
+            cancel: uncancelled.cancel,
+        },
+        folder,
+        journal: None,
+        limits: *limits,
+        rules,
+    })
+}
+
 /// `git` in the `folder` of a submodule, with these `variables` and no other value for one of them.
 fn moved(
     mut git: GitCommand,
@@ -1251,6 +1290,17 @@ fn has_dot_git(repo: &Repo, path: &str) -> bool {
 fn is_damaged(repo: &Repo, path: &str) -> bool {
     let dot_git = joined(&joined(repo.folder, path), ".git");
     kind(&dot_git) == EntryKind::Folder && !is_git_folder(&dot_git)
+}
+
+/// Whether the `.git` of the submodule at `path` is there, but certainly no repository.
+fn leads_nowhere(repo: &Repo, path: &str) -> bool {
+    match git_folder_of(&joined(repo.folder, path)) {
+        Ok(Some(named)) => {
+            is_damaged(repo, path) || kind(&joined(&named, "HEAD")) == EntryKind::Missing
+        }
+        Ok(None) => false,
+        Err(()) => true,
+    }
 }
 
 /// The git folder of the submodule `name`, in the `git_folder` of the worktree around it. It can be missing.

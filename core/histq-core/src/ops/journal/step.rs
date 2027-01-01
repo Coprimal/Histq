@@ -18,7 +18,7 @@ use serde::Deserialize;
 
 use super::file::{self, Change, Limits, update};
 use super::record::{
-    Look, capture, hashes, head, head_and_top, is_over, is_plain_remote, is_same, look,
+    Found, Look, capture, hashes, head, head_and_top, is_over, is_plain_remote, is_same, look,
 };
 use super::stash::{MODES, is_one_line, operation_key, path_states, stashes};
 use super::{
@@ -33,7 +33,8 @@ use crate::ops::guards::{
     listed_paths, require_no_links, require_safe, require_writes_inside, top_level,
 };
 use crate::ops::{
-    MALFORMED, OpsError, Repo, Rules, command, is_full_id, run, without_fsmonitor, write_command,
+    MALFORMED, OpsError, Repo, Rules, batches, command, is_full_id, run, without_fsmonitor,
+    write_command,
 };
 use crate::process::{GitCommand, GitError, run_together};
 use crate::read::log::is_ref_name;
@@ -351,7 +352,7 @@ fn below_another(paths: Vec<&str>, rules: PathRules) -> Option<&str> {
 }
 
 /// The folders on the way to `path`, from the top down.
-fn folders_of(path: &str, rules: PathRules) -> impl Iterator<Item = &str> {
+pub(super) fn folders_of(path: &str, rules: PathRules) -> impl Iterator<Item = &str> {
     let ends = path.match_indices(move |c| is_separator(c, rules));
     ends.map(|(end, _)| &path[..end])
 }
@@ -457,12 +458,11 @@ fn step_snapshot(repo: &mut Repo, direction: Direction, entry: &Entry) -> Result
     require_objects(gits, &objects)?;
 
     let (work, links) = gits.inside(&top, |gits| {
-        let mut moved = Vec::new();
-        if lists_moved {
-            let listing = ["--no-relative", &from.index, &to.index];
-            moved = changes(&run(gits, &[&["diff-tree", "-r"], RAW, &listing].concat())?)?;
-            refuse_links(&top, moved.iter().map(|file| &*file.path), rules)?;
-        }
+        let moved = if lists_moved {
+            moved_files(gits, &top, &from.index, &to.index, rules)?
+        } else {
+            Vec::new()
+        };
         let work = match content {
             Some(content) => {
                 let indexes = (&*now.index, &*from.index, &*to.index);
@@ -594,29 +594,37 @@ fn move_head(gits: &mut Gits, from: &Head, to: &Head, message: &str) -> Result<(
 // MARK: - The files of a discard
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Side {
+pub(super) enum Side {
     Missing,
     File,
     Submodule,
 }
 
 /// A path that is not the same on both sides of a listing. The later one is the worktree or the index to move to.
-struct Changed {
-    path: String,
-    old: Side,
-    new: Side,
+pub(super) struct Changed {
+    pub path: String,
+    pub old: Side,
+    pub new: Side,
+    pub was_link: bool,
     old_blob: String,
 }
 
-const RAW: &[&str] = &["--raw", "--no-abbrev", "-z", "--no-renames"];
+pub(super) const RAW: &[&str] = &["--raw", "--no-abbrev", "-z", "--no-renames"];
 
-/// What a listing with `RAW` has: `:<mode> <mode> <id> <id> <letter>`, then the path.
-fn changes(output: &[u8]) -> Result<Vec<Changed>, OpsError> {
-    let side = |mode| match mode {
+pub(super) fn side(mode: &str) -> Side {
+    match mode {
         "000000" => Side::Missing,
         "160000" => Side::Submodule,
         _ => Side::File,
-    };
+    }
+}
+
+pub(super) fn is_link(mode: &str) -> bool {
+    mode == "120000"
+}
+
+/// What a listing with `RAW` has: `:<mode> <mode> <id> <id> <letter>`, then the path.
+pub(super) fn changes(output: &[u8]) -> Result<Vec<Changed>, OpsError> {
     let records = listed_paths(output)?;
     let changes = records.chunks(2).map(|change| {
         let [fields, path] = change else {
@@ -626,17 +634,19 @@ fn changes(output: &[u8]) -> Result<Vec<Changed>, OpsError> {
         let [old, new, old_blob, ..] = fields[..] else {
             return Err(MALFORMED);
         };
+        let old = old.strip_prefix(':').ok_or(MALFORMED)?;
         Ok(Changed {
             path: path.clone(),
-            old: side(old.strip_prefix(':').ok_or(MALFORMED)?),
+            old: side(old),
             new: side(new),
+            was_link: is_link(old),
             old_blob: old_blob.into(),
         })
     });
     changes.collect()
 }
 
-fn refuse_links<'a>(
+pub(super) fn refuse_links<'a>(
     top: &str,
     paths: impl Iterator<Item = &'a str>,
     rules: Rules,
@@ -647,8 +657,22 @@ fn refuse_links<'a>(
     }
 }
 
+/// The files that `read-tree` changes when the index goes from `from` to `to`.
+fn moved_files(
+    gits: &mut Gits,
+    top: &str,
+    from: &str,
+    to: &str,
+    rules: Rules,
+) -> Result<Vec<Changed>, OpsError> {
+    let listing = ["--no-relative", from, to];
+    let moved = changes(&run(gits, &[&["diff-tree", "-r"], RAW, &listing].concat())?)?;
+    refuse_links(top, moved.iter().map(|file| &*file.path), rules)?;
+    Ok(moved)
+}
+
 /// The files of `content.paths` in the worktree that are not as `stash` has them.
-fn changed_files(
+pub(super) fn changed_files(
     gits: &mut Gits,
     top: &str,
     stash: &str,
@@ -669,8 +693,27 @@ fn diff_command(gits: &mut Gits, source: Option<&str>, content: &Content) -> Git
     args.extend(["--no-ext-diff", "--no-relative"]);
     args.extend(source);
     args.push("--");
-    args.extend(content.paths.iter().map(|path| &**path));
+    args.extend(pathspecs(content));
     command(gits, &args, &[0])
+}
+
+/// The paths of `content` for a git, or all when no command line holds them. `sort_out` does the rest then.
+fn pathspecs(content: &Content) -> Vec<&str> {
+    match batches(&content.paths)[..] {
+        [] | [_] => content.paths.iter().map(|path| &**path).collect(),
+        _ => vec!["."],
+    }
+}
+
+/// Keeps what is at the paths of `content`, or in a folder there.
+fn sort_out<T>(listed: &mut Vec<T>, path: impl Fn(&T) -> &str, content: &Content, rules: Rules) {
+    if batches(&content.paths).len() > 1 {
+        let paths: HashSet<_> = content.paths.iter().map(|path| &**path).collect();
+        listed.retain(|item| {
+            let mut folders = folders_of(path(item), rules.path);
+            paths.contains(path(item)) || folders.any(|folder| paths.contains(folder))
+        });
+    }
 }
 
 /// The files in the `output` of a `diff_command`. The paths come from the journal and, below them, from the index and the
@@ -682,6 +725,7 @@ fn listed_changes(
     rules: Rules,
 ) -> Result<Vec<Changed>, OpsError> {
     let mut changed = changes(output)?;
+    sort_out(&mut changed, |file| &file.path, content, rules);
     let names: Vec<_> = changed.iter().map(|file| file.path.clone()).collect();
     require_safe(&names, rules.path)?;
     let paths = content.paths.iter().filter(|path| *path != ".");
@@ -706,7 +750,7 @@ fn tracked_and_changed(
         return Ok((Letters::new(), Vec::new(), Vec::new()));
     }
     let mut listing = vec!["--literal-pathspecs", "ls-files", "-v", "-z", "--"];
-    listing.extend(content.paths.iter().map(|path| &**path));
+    listing.extend(pathspecs(content));
     let listing = command(gits, &listing, &[0]);
     let index = diff_command(gits, None, content);
     let stash = (content.stash.as_deref()).map(|stash| diff_command(gits, Some(stash), content));
@@ -721,12 +765,14 @@ fn tracked_and_changed(
         let (letter, path) = str::from_utf8(file).ok()?.split_once(' ')?;
         Some((path.into(), letter.into()))
     });
+    let mut tracked: Vec<(String, String)> = tracked.collect();
+    sort_out(&mut tracked, |(path, _)| path, content, rules);
     let index = listed_changes(&index.stdout, top, content, rules)?;
     let stash = match stash {
         Some(output) => listed_changes(&output.stdout, top, content, rules)?,
         None => Vec::new(),
     };
-    Ok((tracked.collect(), index, stash))
+    Ok((tracked.into_iter().collect(), index, stash))
 }
 
 /// What is left to do for the files of a discard.
@@ -738,6 +784,8 @@ struct Work {
     taken_out: HashSet<String>,
     /// The files that git does not track and that are there as they were before the discard.
     present: HashSet<String>,
+    /// Those that a reset wrote before it was stopped, and that the index does not have.
+    written: Vec<String>,
 }
 
 /// Each file must be as the discard found it or as it left it: a step that stopped halfway leaves some of both. All that
@@ -754,6 +802,7 @@ fn check_files(
 ) -> Result<Work, OpsError> {
     let is_undo = direction == Direction::Undo;
     let (tracked, from_index, from_stash) = tracked_and_changed(gits, top, content, rules)?;
+    let all_rules = rules;
     let rules = rules.path;
     // Git can have been told to overlook a file. One that a sparse checkout leaves away is not there to lose.
     let is_compared = |path: &str| match tracked.get(path).map(|letter| &**letter) {
@@ -783,6 +832,27 @@ fn check_files(
         content.stash.is_some()
             && (!unlike_stash.contains(path) || file.new == Side::Missing && places.contains(path))
     };
+    // A reset that was stopped has not written the index yet, and its files are as the commit has them. Without a stash
+    // nothing was there to discard, and nothing would bring the files back.
+    let is_stopped = is_undo && index == to && from != to && content.stash.is_some();
+    let unlike_from = if is_stopped && !from_index.iter().all(is_known) {
+        let changed = changed_files(gits, top, from, content, all_rules)?.into_iter();
+        // Git takes the folder of a submodule for missing when the index has a file there.
+        let changed = changed
+            .filter(|file| file.old != Side::Submodule || !is_empty_folder(top, &file.path, rules));
+        Some(changed.map(|file| file.path).collect::<HashSet<_>>())
+    } else {
+        None
+    };
+    let is_reset = |file: &Changed| {
+        // Git deletes a file before it writes the new one.
+        let is_gone = (file.old, file.new) == (Side::File, Side::Missing);
+        let is_like = |unlike: &HashSet<String>| is_gone || !unlike.contains(&file.path);
+        unlike_from.as_ref().is_some_and(is_like)
+            && (file.new != Side::Missing
+                || has_room(top, &file.path, &Known::new([]), rules)
+                || is_empty_folder(top, &file.path, rules))
+    };
     let is_in_git = |file: &Changed| match (file.old, file.new) {
         (_, Side::Missing) => true,
         (Side::File, Side::Submodule) => is_empty_folder(top, &file.path, rules),
@@ -790,7 +860,7 @@ fn check_files(
     };
     // Git would not bring back a file that it was told to overlook, and `read-tree` stops at one that was edited.
     let is_overlooked = |path: &str| tracked.contains_key(path) && !is_compared(path);
-    if !from_index.iter().all(is_known)
+    if !(from_index.iter()).all(|file| is_known(file) || is_reset(file))
         || !from_stash.iter().all(is_in_git)
         || places.iter().any(|path| is_overlooked(path))
         || moved.iter().any(|file| is_overlooked(&file.path))
@@ -806,6 +876,15 @@ fn check_files(
     let leaving = lost.clone().map(|file| &*file.path);
     let leaving = Known::new(leaving.filter(|path| tracked.contains_key(*path)));
     let is_link = |kind| kind == FileKind::Symlink;
+    // A reset that was stopped has written some of these as the commit has them.
+    let resets = lost
+        .clone()
+        .filter(|file| is_stopped && file.old == Side::File);
+    let resets: HashMap<_, _> = resets.map(|file| (&*file.path, file)).collect();
+    let reset_blob = |path: &str, found: &Found| {
+        let file = resets.get(path)?;
+        (file.was_link == is_link(found.kind)).then_some(&file.old_blob)
+    };
     for file in &content.untracked {
         let is_fine = match look(top, &file.path, rules) {
             None => match on_the_way(top, &file.path, rules) {
@@ -822,9 +901,12 @@ fn check_files(
             Some(Look::File(found)) => {
                 let is_same = is_link(found.kind) == is_link(file.kind)
                     && found.directory.unwrap_or(false) == file.directory.unwrap_or(false);
-                blobs.push(&file.blob);
+                blobs.push([
+                    is_same.then_some(&file.blob),
+                    reset_blob(&file.path, &found),
+                ]);
                 files.push(found);
-                is_same
+                true
             }
             Some(Look::Other) => has_only(top, &file.path, &new, rules),
         };
@@ -836,7 +918,7 @@ fn check_files(
     let coming = coming.map(|file| &*file.path);
     let coming = Known::new(coming.chain(recorded.iter().copied()));
     let lost = lost.filter(|file| !coming.has(top, &file.path, rules));
-    let taken_out: HashSet<_> = lost.map(|file| file.path.clone()).collect();
+    let mut taken_out: HashSet<_> = lost.map(|file| file.path.clone()).collect();
     // Git was told to forget these too. They are gone only when `read-tree` was here before.
     let missing = from_stash
         .iter()
@@ -847,7 +929,7 @@ fn check_files(
         match look(top, &file.path, rules) {
             _ if can_write(top, &file.path, sides, &Known::new([]), rules) => {}
             Some(Look::File(found)) => {
-                blobs.push(&file.old_blob);
+                blobs.push([Some(&file.old_blob), None]);
                 files.push(found);
             }
             _ => return refused(UndoError::RepositoryChanged),
@@ -860,9 +942,17 @@ fn check_files(
     let written: HashSet<_> = written
         .flat_map(|file| folders_of(&file.path, rules))
         .collect();
-    let is_left = |file: &Changed| match look(top, &file.path, rules) {
+    let mut is_left = |file: &Changed| match look(top, &file.path, rules) {
         // An undo that stopped later can have put it back from the stash.
-        Some(Look::File(_)) => !(is_undo && unlike_stash.contains(&*file.path)),
+        Some(Look::File(_)) if is_undo && unlike_stash.contains(&*file.path) => false,
+        Some(Look::File(found)) => match reset_blob(&file.path, &found) {
+            Some(blob) => {
+                blobs.push([None, Some(blob)]);
+                files.push(found);
+                false
+            }
+            None => true,
+        },
         // The folder of a submodule stays.
         Some(Look::Other) => {
             !is_undo && file.old != Side::Submodule && !written.contains(&*file.path)
@@ -870,12 +960,22 @@ fn check_files(
         _ => false,
     };
     let mut lost = moved.iter().filter(|file| taken_out.contains(&file.path));
-    if index == to && (!is_undo && from != to && !from_index.is_empty() || lost.any(is_left)) {
+    if index == to && (!is_undo && from != to && !from_index.is_empty() || lost.any(&mut is_left)) {
         return refused(UndoError::RepositoryChanged);
     }
     // This stores them again too, just before a redo throws them away.
-    if !hashes(gits, &files)?.iter().eq(blobs) {
-        return refused(UndoError::RepositoryChanged);
+    let (mut present, mut reset_files) = (HashSet::new(), Vec::new());
+    let found = hashes(gits, &files)?;
+    for ((file, found), [own, reset]) in files.into_iter().zip(&found).zip(blobs) {
+        if own == Some(found) {
+            present.insert(file.path);
+        } else if let Some(blob) = reset
+            && (blob == found || is_checked_out(gits, &file, blob)?)
+        {
+            reset_files.push(file.path);
+        } else {
+            return refused(UndoError::RepositoryChanged);
+        }
     }
 
     let compared = tracked.iter().filter(|(_, letter)| *letter == "H");
@@ -894,22 +994,38 @@ fn check_files(
     if !(writes.iter()).all(|(path, sides)| can_write(top, path, *sides, &going, rules)) {
         return refused(UndoError::RepositoryChanged);
     }
+    // The reset took these out instead.
+    let reset = from_index.iter().filter(|file| file.new == Side::Missing);
+    let reset = reset.filter(|file| !is_known(file) && is_reset(file));
+    taken_out.extend(reset.map(|file| file.path.clone()));
     Ok(Work {
         changed: if is_undo { from_stash } else { from_index },
-        present: files.into_iter().map(|file| file.path).collect(),
+        present,
         taken_out,
+        written: reset_files,
     })
 }
 
+/// Whether `file` has the bytes that git writes for `blob`, as with `core.autocrlf`. Not whether `git add` would store
+/// that blob: a filter can leave out something of the user.
+fn is_checked_out(gits: &mut Gits, file: &Found, blob: &str) -> Result<bool, OpsError> {
+    if file.kind == FileKind::Symlink {
+        return Ok(false);
+    }
+    let path = format!("--path={}", file.path);
+    let written = run(gits, &["cat-file", "--filters", &path, blob])?;
+    Ok(fs::read(&file.full).is_ok_and(|bytes| bytes == written))
+}
+
 /// Paths of which it is known what is there.
-struct Known<'a> {
+pub(super) struct Known<'a> {
     paths: HashSet<&'a str>,
     /// Only made for a path that is not one of them.
     by_lowercase: OnceCell<HashMap<String, Vec<&'a str>>>,
 }
 
 impl<'a> Known<'a> {
-    fn new(paths: impl IntoIterator<Item = &'a str>) -> Self {
+    pub fn new(paths: impl IntoIterator<Item = &'a str>) -> Self {
         Self {
             paths: paths.into_iter().collect(),
             by_lowercase: OnceCell::new(),
@@ -918,7 +1034,7 @@ impl<'a> Known<'a> {
 
     /// Whether `path` is one of them, or differs from one only in case and leads to the same file. On a disk that tells
     /// case apart it leads to another one, which can be the user's.
-    fn has(&self, top: &str, path: &str, rules: PathRules) -> bool {
+    pub fn has(&self, top: &str, path: &str, rules: PathRules) -> bool {
         if self.paths.contains(path) {
             return true;
         }
@@ -976,7 +1092,11 @@ fn is_empty_folder(top: &str, path: &str, rules: PathRules) -> bool {
 }
 
 /// What stands in the place of a folder on the way to `path`.
-fn on_the_way<'a>(top: &str, path: &'a str, rules: PathRules) -> Option<(&'a str, EntryKind)> {
+pub(super) fn on_the_way<'a>(
+    top: &str,
+    path: &'a str,
+    rules: PathRules,
+) -> Option<(&'a str, EntryKind)> {
     folders_of(path, rules).find_map(|folder| {
         match kind(&checked_folders(top, folder, false, rules)?) {
             EntryKind::Folder | EntryKind::Missing => None,
@@ -1034,6 +1154,10 @@ fn restore(
         is_ours && !places.contains(&*file.path)
     });
     let changed: Vec<_> = changed.map(|file| &*file.path).collect();
+    // The commit has them, and they can be in the way of the others.
+    for path in &work.written {
+        remove_file(top, path, rules)?;
+    }
     let mut result = restore_files(gits, content.stash.as_deref(), &changed);
     // What is now in the place of a folder was found to be in git, or git has just written it. All of them go before the
     // first file comes back: none of those may.

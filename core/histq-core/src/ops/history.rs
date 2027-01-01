@@ -288,9 +288,9 @@ pub fn reset(
     let recorded = if is_hard { Mode::Discard } else { Mode::Index };
     let plan = Plan {
         discards: is_hard.then(|| Scope {
-            paths: Vec::new(),
-            untracked: None,
             is_whole_worktree: true,
+            reset_to: Some(revision.into()),
+            ..Scope::default()
         }),
         ..Plan::new(Kind::Reset, &title, recorded)
     };

@@ -1,6 +1,5 @@
 //! Undo and redo of every kind of operation, with a real git: all that the operation changed comes back, and goes
-//! again. A discard, which the core does not have yet, is plain git commands here. Then what undo and redo refuse, and
-//! that a refusal changes nothing.
+//! again. Then what undo and redo refuse, and that a refusal changes nothing.
 
 mod repository;
 #[cfg(unix)]
@@ -9,13 +8,14 @@ mod script;
 use std::fs;
 
 use histq_core::base::paths::PathRules;
+use histq_core::ops::discard;
 use histq_core::ops::files;
 use histq_core::ops::frame::{Autostash, journaled};
 use histq_core::ops::history::{
-    ResetMode, Step, cherry_pick, merge, rebase, reset, revert, sequencer,
+    self, ResetMode, Step, cherry_pick, merge, rebase, reset, revert, sequencer,
 };
 use histq_core::ops::index::{Signing, amend, commit, stage, unstage};
-use histq_core::ops::journal::record::{Plan, Scope};
+use histq_core::ops::journal::record::Plan;
 use histq_core::ops::journal::step::{Direction, UndoError, load, step};
 use histq_core::ops::journal::{Entry, Kind, Mode};
 use histq_core::ops::patch::apply_mails;
@@ -32,9 +32,7 @@ use histq_core::read::log::is_ref_name;
 use histq_core::read::submodules::Links;
 use serde_json::{Value, json};
 
-use repository::{
-    Everything, Fixture, RULES, continuing, discard, network, plan, run_all, whole_worktree,
-};
+use repository::{Everything, Fixture, RULES, continuing, network, plan, run_all, whole_worktree};
 
 fn go(fixture: &Fixture, direction: Direction) -> Result<Entry, OpsError> {
     fixture.with(|repo| step(repo, direction))
@@ -126,11 +124,7 @@ fn undo_and_redo_bring_everything_back() {
     write_untracked(&fixture);
     fixture.run(&["rm", "-q", "--cached", "file"]);
     fixture.write("file", "forgotten\n");
-    let gits: [&[&str]; 2] = [&["reset", "-q", "--hard"], &["clean", "-q", "-f", "-d"]];
-    let plan = discard(whole_worktree());
-    let steps_of_discard = steps(&fixture, || {
-        assert_eq!(operation(&fixture, &plan, &gits), Ok(()));
-    });
+    let steps_of_discard = steps(&fixture, || discard_all(&fixture, true));
     check(Kind::Discard, steps_of_discard);
 
     // The operations themselves. Git begins those without changed files only in a clean index.
@@ -309,13 +303,8 @@ fn steps_from_a_folder_of_the_worktree() {
     let before = fixture.everything();
     let operations: [&dyn Fn(&Fixture); 3] = [
         &|fixture| {
-            let folder = Scope {
-                paths: vec![".".into()],
-                is_whole_worktree: false,
-                ..whole_worktree()
-            };
-            let body: &[&[&str]] = &[&["restore", "."], &["clean", "-q", "-f", "-d"]];
-            assert_eq!(operation(fixture, &discard(folder), body), Ok(()));
+            let result = fixture.with(|repo| discard::discard_all(repo, true, true));
+            assert_eq!(result, Ok(()));
         },
         &|fixture| fixture.save_stash(),
         &|fixture| {
@@ -380,9 +369,7 @@ fn with_swap(
     }
     fixture.write("edited", "2\n");
     let before = fixture.everything();
-    let body: &[&[&str]] = &[&["reset", "-q", "--hard"], &["clean", "-q", "-f", "-d"]];
-    let result = operation(&fixture, &discard(whole_worktree()), body);
-    assert_eq!(result, Ok(()));
+    discard_all(&fixture, true);
     let after = fixture.everything();
     (fixture, before, after)
 }
@@ -413,18 +400,33 @@ fn a_file_that_became_a_folder_comes_back_and_the_other_way_round() {
     }
 }
 
-const ALL: &[&[&str]] = &[&["reset", "-q", "--hard"], &["clean", "-q", "-f", "-d"]];
-
-/// Runs `body` as a discard of all changes, with or without the untracked files.
-fn discard_all(fixture: &Fixture, body: &[&[&str]], with_untracked: bool) {
-    let mut scope = whole_worktree();
-    if !with_untracked {
-        scope.untracked = None;
-    }
-    assert_eq!(operation(fixture, &discard(scope), body), Ok(()));
+/// Discards all changes, with or without the untracked files.
+fn discard_all(fixture: &Fixture, with_untracked: bool) {
+    let result = fixture.with(|repo| discard::discard_all(repo, with_untracked, false));
+    assert_eq!(result, Ok(()));
 }
 
-/// Undoes and redoes a discard. What is at `kept` stays all the time, and all else is as before or after it.
+/// As 0.9.1 recorded it, also where the core refuses to discard. Its entries are still there after an update.
+fn discard_all_as_0_9_1(fixture: &Fixture, with_untracked: bool) {
+    let mut scope = whole_worktree();
+    let mut body: Vec<&[&str]> = vec![&["reset", "-q", "--hard"]];
+    if with_untracked {
+        body.push(&["clean", "-q", "-f", "-d"]);
+    } else {
+        scope.untracked = None;
+    }
+    assert_eq!(
+        operation(fixture, &repository::discard(scope), &body),
+        Ok(())
+    );
+}
+
+fn reset_to_the_commit_before(fixture: &Fixture) {
+    let result = fixture.with(|repo| reset(repo, "HEAD~1", ResetMode::Hard, None));
+    assert_eq!(result, Ok(()));
+}
+
+/// Undoes and redoes a discard or a reset. What is at `kept` stays all the time, and all else is as before or after it.
 fn assert_steps_keep(fixture: &Fixture, kept: &str, before: &Everything, after: &Everything) {
     let is_kept = |path: &str| path == kept || path.starts_with(&format!("{kept}/"));
     let now = fixture.everything().files;
@@ -437,8 +439,7 @@ fn assert_steps_keep(fixture: &Fixture, kept: &str, before: &Everything, after: 
         let mut expected = state.clone();
         expected.files.retain(|path, _| !is_kept(path));
         expected.files.extend(mine.clone());
-        let result = go(fixture, direction).map(|entry| entry.kind);
-        assert_eq!(result, Ok(Kind::Discard), "{direction:?}");
+        assert!(go(fixture, direction).is_ok(), "{direction:?}");
         assert_eq!(fixture.everything(), expected, "{direction:?}");
     }
 }
@@ -464,7 +465,8 @@ fn a_file_that_git_was_told_to_forget_is_the_users() {
     ];
     for change in changes {
         let (fixture, before) = forget("exit-forget");
-        discard_all(&fixture, &[&["restore", "--worktree", "--", "."]], false);
+        let result = fixture.with(|repo| discard::discard_all(repo, false, true));
+        assert_eq!(result, Ok(()));
         let after = fixture.everything();
         change(&fixture);
         assert_steps_keep(&fixture, "file", &before, &after);
@@ -472,13 +474,13 @@ fn a_file_that_git_was_told_to_forget_is_the_users() {
 
     // Here it is one of the files that go.
     let (fixture, before) = forget("exit-forget-all");
-    discard_all(&fixture, ALL, true);
+    discard_all(&fixture, true);
     let after = fixture.everything();
     assert_steps_keep(&fixture, "nothing", &before, &after);
 
-    // Git writes over it, and only the stash knows what it was. A redo would do that to it again.
+    // Git writes over it, and with 0.9.1 only the stash knew what it was. A redo would do that to it again.
     let (fixture, before) = forget("exit-forget-reset");
-    discard_all(&fixture, &[&["reset", "-q", "--hard"]], false);
+    discard_all_as_0_9_1(&fixture, false);
     go(&fixture, Direction::Undo).unwrap();
     assert_eq!(fixture.everything(), before);
     let changed = UndoError::RepositoryChanged;
@@ -491,7 +493,7 @@ fn an_edit_that_git_was_told_to_overlook_stays() {
     let fixture = with_history("exit-overlook");
     change_files(&fixture);
     let before = fixture.everything();
-    discard_all(&fixture, ALL, true);
+    discard_all(&fixture, true);
     let after = fixture.everything();
     fixture.run(&["update-index", "--assume-unchanged", "file"]);
     fixture.write("file", "mine\n");
@@ -505,7 +507,7 @@ fn an_edit_of_an_announced_file_that_git_was_told_to_overlook_stays() {
         let fixture = with_history("exit-announced");
         fixture.commit("new", "1\n", "New");
         fixture.run(&["rm", "-q", "--cached", "new"]);
-        discard_all(&fixture, &[&["reset", "-q", "--hard", "HEAD~1"]], false);
+        reset_to_the_commit_before(&fixture);
         fixture.write("new", "mine\n");
         fixture.run(&["add", "-N", "new"]);
         fixture.run(&["update-index", option, "new"]);
@@ -524,7 +526,7 @@ fn an_announced_repository_that_git_was_told_to_ignore_stays() {
     let fixture = with_history("exit-announced");
     fixture.commit("new", "1\n", "New");
     fixture.run(&["rm", "-q", "--cached", "new"]);
-    discard_all(&fixture, &[&["reset", "-q", "--hard", "HEAD~1"]], false);
+    reset_to_the_commit_before(&fixture);
     put_away(&fixture, "new");
     make_repository(&fixture, "new");
     fixture.run(&["add", "-N", "new"]);
@@ -557,9 +559,9 @@ fn a_sparse_checkout_is_undone_and_redone() {
         let state = || (fixture.everything(), fixture.run(&["ls-files", "-v"]));
         let before = state();
         if is_reset {
-            discard_all(&fixture, &[&["reset", "-q", "--hard", "HEAD~1"]], false);
+            reset_to_the_commit_before(&fixture);
         } else {
-            discard_all(&fixture, ALL, true);
+            discard_all(&fixture, true);
         }
         let after = state();
         for (direction, expected) in [
@@ -601,7 +603,7 @@ fn a_submodule_is_undone_and_redone() {
     for (fixture, with_untracked) in [(staged, true), (moved, true), (forgotten, false)] {
         fixture.write("edited", "2\n");
         let before = fixture.everything();
-        discard_all(&fixture, ALL, with_untracked);
+        discard_all(&fixture, with_untracked);
         let after = fixture.everything();
         assert_steps_keep(&fixture, "nothing", &before, &after);
     }
@@ -672,7 +674,11 @@ fn what_is_in_the_place_of_a_submodule_stays() {
         }
         fixture.write("edited", "2\n");
         let before = fixture.everything();
-        discard_all(&fixture, ALL, true);
+        if is_staged {
+            discard_all(&fixture, true);
+        } else {
+            discard_all_as_0_9_1(&fixture, true);
+        }
         let after = fixture.everything();
         assert_steps_keep(&fixture, "nothing", &before, &after);
         go(&fixture, Direction::Redo).unwrap();
@@ -684,7 +690,7 @@ fn what_is_in_the_place_of_a_submodule_stays() {
     let fixture = with_submodule("refuse-submodule", "a/sub");
     put_away(&fixture, "a");
     fixture.write("edited", "2\n");
-    discard_all(&fixture, ALL, true);
+    discard_all(&fixture, true);
     go(&fixture, Direction::Undo).unwrap();
     put(&fixture, "a");
     assert_refused(&fixture, Direction::Redo, &expected, "a file on the way");
@@ -842,11 +848,7 @@ fn with_discard(name: &str) -> Fixture {
     let fixture = with_history(name);
     change_files(&fixture);
     fixture.write("untracked", "x");
-    let body: &[&[&str]] = &[&["reset", "-q", "--hard"], &["clean", "-q", "-f", "-d"]];
-    assert_eq!(
-        operation(&fixture, &discard(whole_worktree()), body),
-        Ok(())
-    );
+    discard_all(&fixture, true);
     fixture
 }
 
@@ -1071,26 +1073,21 @@ fn a_discard_is_not_stepped_over_what_came_since() {
     let forget: Change = &|fixture| {
         fixture.run(&["rm", "-q", "-r", "main", "d"]);
     };
-    let older: &[&[&str]] = &[&["reset", "-q", "--hard", "HEAD~1"]];
-    type Row<'a> = (
-        &'a str,
-        Change<'a>,
-        &'a [&'a [&'a str]],
-        Direction,
-        Change<'a>,
-    );
+    let all: Change = &|fixture| discard_all(fixture, false);
+    let older: Change = &reset_to_the_commit_before;
+    type Row<'a> = (&'a str, Change<'a>, Change<'a>, Direction, Change<'a>);
     let rows: [Row; 10] = [
         (
             "a folder",
             &|fixture| put_away(fixture, "main"),
-            ALL,
+            all,
             redo,
             &|fixture| put(fixture, "main/mine"),
         ),
         (
             "a repository",
             &|fixture| put_away(fixture, "main"),
-            ALL,
+            all,
             redo,
             &|fixture| {
                 put(fixture, "main/mine");
@@ -1098,10 +1095,10 @@ fn a_discard_is_not_stepped_over_what_came_since() {
                 fixture.run(&["-C", "main", "commit", "-q", "--allow-empty", "-m", "x"]);
             },
         ),
-        ("a file", forget, ALL, redo, &|fixture| {
+        ("a file", forget, all, redo, &|fixture| {
             fixture.write("main", "mine")
         }),
-        ("a file as a folder", forget, ALL, redo, &|fixture| {
+        ("a file as a folder", forget, all, redo, &|fixture| {
             fixture.write("d", "mine")
         }),
         (
@@ -1117,7 +1114,7 @@ fn a_discard_is_not_stepped_over_what_came_since() {
         (
             "an overlooked edit",
             &|fixture| fixture.write("main", "2\n"),
-            ALL,
+            all,
             undo,
             &|fixture| {
                 fixture.run(&["update-index", "--assume-unchanged", "main"]);
@@ -1127,7 +1124,7 @@ fn a_discard_is_not_stepped_over_what_came_since() {
         (
             "an edit of a file that a sparse checkout would leave away",
             &|fixture| fixture.write("main", "2\n"),
-            ALL,
+            all,
             undo,
             &|fixture| {
                 fixture.run(&["update-index", "--skip-worktree", "main"]);
@@ -1137,7 +1134,7 @@ fn a_discard_is_not_stepped_over_what_came_since() {
         (
             "an overlooked edit after it",
             &|fixture| fixture.write("main", "2\n"),
-            ALL,
+            all,
             redo,
             &|fixture| {
                 fixture.run(&["update-index", "--assume-unchanged", "main"]);
@@ -1150,7 +1147,7 @@ fn a_discard_is_not_stepped_over_what_came_since() {
                 fixture.write("main", "2\n");
                 fixture.run(&["add", "main"]);
             },
-            ALL,
+            all,
             redo,
             &|fixture| {
                 fixture.run(&["update-index", "--assume-unchanged", "main"]);
@@ -1163,7 +1160,7 @@ fn a_discard_is_not_stepped_over_what_came_since() {
                 fixture.write("new", "2\n");
                 fixture.run(&["add", "new"]);
             },
-            ALL,
+            all,
             redo,
             &|fixture| {
                 fixture.run(&["update-index", "--assume-unchanged", "new"]);
@@ -1171,13 +1168,13 @@ fn a_discard_is_not_stepped_over_what_came_since() {
             },
         ),
     ];
-    for (why, prepare, body, direction, change) in rows {
+    for (why, prepare, operation, direction, change) in rows {
         let fixture = with_history("refuse-since");
         put(&fixture, "d/x");
         fixture.commit("other", "1\n", "Other");
         prepare(&fixture);
         fixture.write("edited", "2\n");
-        discard_all(&fixture, body, false);
+        operation(&fixture);
         if direction == redo {
             go(&fixture, undo).unwrap();
         }
@@ -1188,7 +1185,7 @@ fn a_discard_is_not_stepped_over_what_came_since() {
     // Such a discard has no stash to compare with.
     let fixture = with_history("refuse-since");
     fixture.write("untracked", "x");
-    discard_all(&fixture, ALL, true);
+    discard_all(&fixture, true);
     go(&fixture, undo).unwrap();
     fixture.write("edited", "mine");
     let expected = UndoError::RepositoryChanged;
@@ -1200,6 +1197,7 @@ fn a_discard_is_not_stepped_over_what_came_since() {
 fn a_step_is_not_finished_when_the_user_moved_the_index() {
     let (undo, redo) = (Direction::Undo, Direction::Redo);
     let reset: &[&str] = &["reset", "-q"];
+    let forget: &[&str] = &["rm", "-q", "--cached", "main"];
     type Row<'a> = (&'a str, &'a dyn Fn(&Fixture), Direction, &'a [&'a str]);
     let rows: [Row; 4] = [
         ("a new file", &|fixture| put(fixture, "new"), redo, reset),
@@ -1219,7 +1217,7 @@ fn a_step_is_not_finished_when_the_user_moved_the_index() {
             "a file that is to go",
             &|fixture| put_away(fixture, "main"),
             undo,
-            &["rm", "-q", "--cached", "main"],
+            forget,
         ),
     ];
     for (why, change, direction, user) in rows {
@@ -1230,13 +1228,34 @@ fn a_step_is_not_finished_when_the_user_moved_the_index() {
             put_away(&fixture, "d");
             put(&fixture, "d/x");
         }
-        discard_all(&fixture, ALL, true);
+        discard_all(&fixture, true);
         if direction == redo {
             go(&fixture, undo).unwrap();
         }
         fixture.run(user);
+        if direction == undo {
+            fixture.write("main", "mine\n");
+        }
         assert_refused(&fixture, direction, &UndoError::RepositoryChanged, why);
     }
+
+    // Nothing was discarded with this one, so no stash would bring the files back.
+    let fixture = with_history("refuse-reset");
+    let hard = |repo: &mut Repo| history::reset(repo, "HEAD~1", ResetMode::Hard, None);
+    let result = fixture.with(hard);
+    assert_eq!(result, Ok(()));
+    fixture.run(&["reset", "-q", "ORIG_HEAD"]);
+    assert_refused(&fixture, undo, &UndoError::RepositoryChanged, "a reset");
+
+    // A reset that was stopped leaves the same. The commit has the file, so it can go.
+    let fixture = with_history("exit-index");
+    put_away(&fixture, "main");
+    fixture.run(&["add", "-A"]);
+    let before = fixture.everything();
+    discard_all(&fixture, true);
+    fixture.run(forget);
+    go(&fixture, undo).unwrap();
+    assert_eq!(fixture.everything(), before);
 }
 
 /// An entry has only the branches that the operation can move.
@@ -1288,8 +1307,6 @@ fn with_renamed_case(name: &str) -> Fixture {
     fixture
 }
 
-const TO_UPPER: &[&[&str]] = &[&["reset", "-q", "--hard", "HEAD~1"]];
-
 #[test]
 fn a_name_that_changed_only_in_case_comes_back() {
     for is_reset in [true, false] {
@@ -1302,9 +1319,9 @@ fn a_name_that_changed_only_in_case_comes_back() {
             let before = fixture.everything();
             assert!(before.files.contains_key("dir/sub/b"));
             if is_reset {
-                discard_all(&fixture, TO_UPPER, false);
+                reset_to_the_commit_before(&fixture);
             } else {
-                discard_all(&fixture, ALL, true);
+                discard_all(&fixture, true);
             }
             let after = fixture.everything();
             assert!(after.files.contains_key("Dir/sub/b"));
@@ -1321,7 +1338,11 @@ fn an_untracked_file_whose_name_changed_only_in_case_comes_back() {
         fixture.run(&["rm", "-q", "--cached", "foo"]);
         fixture.write("foo", text);
         let before = fixture.everything();
-        discard_all(&fixture, ALL, true);
+        discard_all(&fixture, true);
+        // Not also by the name that git has: on Windows an undo would leave the file with that one.
+        let recorded = fixture.last().content.unwrap().untracked;
+        let names: Vec<_> = recorded.iter().map(|file| &*file.path).collect();
+        assert_eq!(names, ["foo"]);
         let after = fixture.everything();
         assert_steps_keep(&fixture, "nothing", &before, &after);
     }
@@ -1345,7 +1366,7 @@ fn an_edit_stays_when_a_name_changes_only_in_case() {
     for (why, change) in changes {
         let fixture = with_renamed_case("refuse-case");
         fixture.run(&["commit", "-q", "-m", "Lower"]);
-        discard_all(&fixture, TO_UPPER, false);
+        reset_to_the_commit_before(&fixture);
         change(&fixture);
         assert_refused(&fixture, Direction::Undo, &changed, why);
     }
@@ -1354,7 +1375,7 @@ fn an_edit_stays_when_a_name_changes_only_in_case() {
     if tells_case_apart(&fixture) {
         // They are two files here.
         fixture.run(&["commit", "-q", "-m", "Lower"]);
-        discard_all(&fixture, TO_UPPER, false);
+        reset_to_the_commit_before(&fixture);
         fixture.write("foo", "Foo\n");
         assert_refused(&fixture, Direction::Undo, &changed, "another file");
         return;
@@ -1364,7 +1385,7 @@ fn an_edit_stays_when_a_name_changes_only_in_case() {
     fixture.run(&["reset", "-q", "--hard"]);
     let both = format!("100644,{blob},foo");
     fixture.run(&["update-index", "--add", "--cacheinfo", &both]);
-    discard_all(&fixture, ALL, false);
+    discard_all(&fixture, false);
     overlook(&fixture);
     assert_refused(&fixture, Direction::Undo, &changed, "both names");
 }
@@ -1389,17 +1410,9 @@ fn an_ignored_file_stays() {
             fixture.run(&["add", "-f", path]);
             if is_reset {
                 fixture.run(&["commit", "-q", "-m", "Log"]);
-                let hard = Plan {
-                    kind: Kind::Reset,
-                    ..discard(Scope {
-                        untracked: None,
-                        ..whole_worktree()
-                    })
-                };
-                let body: &[&[&str]] = &[&["reset", "-q", "--hard", "HEAD~1"]];
-                assert_eq!(operation(&fixture, &hard, body), Ok(()));
+                reset_to_the_commit_before(&fixture);
             } else {
-                discard_all(&fixture, ALL, true);
+                discard_all(&fixture, true);
             }
             let _ = fs::remove_dir(fixture.repo.join("d"));
             fs::create_dir_all(fixture.repo.join(mine).parent().unwrap()).unwrap();
@@ -1413,7 +1426,7 @@ fn an_ignored_file_stays() {
     let fixture = with_submodule("refuse-ignored", "sub");
     fixture.run(&["rm", "-q", "--cached", "sub"]);
     put_away(&fixture, "sub");
-    discard_all(&fixture, ALL, true);
+    discard_all(&fixture, true);
     go(&fixture, Direction::Undo).unwrap();
     ignore(&fixture, "sub\n");
     fixture.write("sub", "mine");
@@ -1638,7 +1651,7 @@ fn refuses_an_entry_that_nobody_recorded() {
     let fixture = with_history("refuse-mode");
     fixture.write("new", "x");
     fixture.run(&["add", "new"]);
-    discard_all(&fixture, ALL, false);
+    discard_all(&fixture, false);
     fixture.write("new", "mine");
     let recorded = fs::read(fixture.journal()).unwrap();
     for (place, value) in [
@@ -1658,7 +1671,7 @@ fn refuses_an_entry_that_nobody_recorded() {
     let fixture = with_history("refuse-kind");
     change_files(&fixture);
     let before = fixture.everything();
-    discard_all(&fixture, ALL, true);
+    discard_all(&fixture, true);
     tamper(&fixture, "kind", &json!("commit"));
     go(&fixture, Direction::Undo).unwrap();
     assert_eq!(fixture.everything(), before);
@@ -1884,7 +1897,7 @@ mod links {
         let before = fixture.everything();
         let modes = ["secret", "program"].map(|path| before.files[path].0);
         assert_eq!(modes, [0o600, 0o700]);
-        discard_all(&fixture, ALL, true);
+        discard_all(&fixture, true);
         go(&fixture, Direction::Undo).unwrap();
         assert_eq!(fixture.everything(), before);
     }
@@ -1915,12 +1928,8 @@ mod links {
             fixture.rules = rules;
             fs::create_dir(fixture.repo.join("d")).unwrap();
             fixture.write("d/x", "mine");
-            let body: &[&[&str]] = &[&["clean", "-q", "-f", "-d"]];
-            let untracked = Scope {
-                is_whole_worktree: false,
-                ..whole_worktree()
-            };
-            assert_eq!(operation(&fixture, &discard(untracked), body), Ok(()));
+            let result = fixture.with(|repo| discard::remove_untracked(repo, &["d".into()]));
+            assert_eq!(result, Ok(()));
             let outside = swap(&fixture, "d");
             assert_refused(&fixture, Direction::Undo, &expected, "discard");
             assert_untouched(&outside);
@@ -1961,21 +1970,19 @@ mod links {
     fn git_writes_nothing_through_a_link() {
         for links in [Links::Inside, Links::Refuse] {
             // The undo of the reset writes `d/x`, that of the discard restores it.
-            for (kind, plan) in [
-                (Kind::Merge, plan(Kind::Merge, "Merge", Mode::Carry)),
-                (Kind::Discard, discard(whole_worktree())),
-            ] {
+            for kind in [Kind::Merge, Kind::Discard] {
                 let mut fixture = with_history("links-git");
                 fixture.rules.links = links;
                 fs::create_dir(fixture.repo.join("d")).unwrap();
                 fixture.commit("d/x", "1\n", "Folder");
-                let body: &[&[&str]] = if kind == Kind::Merge {
-                    &[&["reset", "-q", "--hard", "HEAD~1"]]
+                if kind == Kind::Merge {
+                    let body: &[&[&str]] = &[&["reset", "-q", "--hard", "HEAD~1"]];
+                    let plan = plan(kind, "Merge", Mode::Carry);
+                    assert_eq!(operation(&fixture, &plan, body), Ok(()));
                 } else {
                     fixture.write("d/x", "2\n");
-                    &[&["reset", "-q", "--hard"]]
-                };
-                assert_eq!(operation(&fixture, &plan, body), Ok(()));
+                    discard_all(&fixture, false);
+                }
                 let outside = swap(&fixture, "d");
                 let before = fixture.everything();
                 let result = go(&fixture, Direction::Undo);
@@ -2004,11 +2011,8 @@ mod links {
         ] {
             let mut fixture = with_history("links-target");
             symlink(target, fixture.repo.join("link")).unwrap();
-            let body: &[&[&str]] = &[&["clean", "-q", "-f"]];
-            assert_eq!(
-                operation(&fixture, &discard(whole_worktree()), body),
-                Ok(())
-            );
+            let result = fixture.with(|repo| discard::remove_untracked(repo, &["link".into()]));
+            assert_eq!(result, Ok(()));
             fixture.rules.path = PathRules::Windows;
             if !is_fine {
                 let expected = UndoError::UnsafePath("link".into());
@@ -2034,13 +2038,13 @@ mod links {
             fs::remove_file(fixture.repo.join("d")).unwrap();
             put(&fixture, "d/x");
             let before = fixture.everything();
-            let body: &[&[&str]] = &[&["reset", "-q", "--hard"], &["clean", "-q", "-f", "-d"]];
-            let result = operation(&fixture, &discard(whole_worktree()), body);
-            assert_eq!(result, Ok(()));
             if is_committed {
+                // The core refuses this one.
+                discard_all_as_0_9_1(&fixture, true);
                 let expected = UndoError::UnsafePath("d/x".into());
                 assert_refused(&fixture, Direction::Undo, &expected, "a link");
             } else {
+                discard_all(&fixture, true);
                 let after = fixture.everything();
                 go(&fixture, Direction::Undo).unwrap();
                 assert_eq!(fixture.everything(), before);
@@ -2132,7 +2136,8 @@ mod links {
         }
         symlink("nowhere", fixture.repo.join("link")).unwrap();
         let before = fixture.everything();
-        discard_all(&fixture, ALL, true);
+        // The core refuses to discard what is in the place of `sub`.
+        discard_all_as_0_9_1(&fixture, true);
         let after = fixture.everything();
         (fixture, before, after)
     }
@@ -2210,15 +2215,7 @@ mod links {
         make_repository(&fixture, "sub");
         change_files(&fixture);
         let before = fixture.everything();
-        let hard = Plan {
-            kind: Kind::Reset,
-            ..discard(Scope {
-                untracked: None,
-                ..whole_worktree()
-            })
-        };
-        let body: &[&[&str]] = &[&["reset", "-q", "--hard", "HEAD~1"]];
-        assert_eq!(operation(&fixture, &hard, body), Ok(()));
+        reset_to_the_commit_before(&fixture);
         let after = fixture.everything();
         let (refs, files) = ("update-ref*", "*' restore '*");
         for (direction, patterns, expected) in [
@@ -2245,7 +2242,7 @@ mod links {
         fixture.run(&["commit", "-q", "-m", "Lower"]);
         fixture.write("foo", "2\n");
         let before = fixture.everything();
-        discard_all(&fixture, TO_UPPER, false);
+        reset_to_the_commit_before(&fixture);
         let after = fixture.everything();
         for pattern in ["update-ref*", "*' restore '*"] {
             for (direction, expected) in [(Direction::Undo, &before), (Direction::Redo, &after)] {
@@ -2262,7 +2259,7 @@ mod links {
         let mut fixture = with_renamed_case("links-case");
         fixture.run(&["rm", "-q", "--cached", "foo"]);
         fixture.write("edited", "2\n");
-        discard_all(&fixture, ALL, true);
+        discard_all(&fixture, true);
         fixture.late_program = Some(stand_in(&fixture, "*' restore '*", "exit 1"));
         assert!(has_failed(&go(&fixture, Direction::Undo)));
         fixture.late_program = None;

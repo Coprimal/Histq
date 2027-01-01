@@ -10,6 +10,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use histq_core::base::paths::PathRules;
+use histq_core::ops::discard;
+use histq_core::ops::journal::Kind;
+use histq_core::ops::journal::step::{Direction, step};
 use histq_core::ops::network::Network;
 use histq_core::ops::submodules::{
     self, AutoUpdate, Failure, Invalid, LeftAlone, Reason, Skipped, Update,
@@ -18,7 +21,7 @@ use histq_core::ops::{OpsError, Repo};
 use histq_core::process::{CancelToken, GitCommand, GitError};
 use histq_core::read::submodules::Links;
 
-use repository::{Everything, Fixture, has_failed, network, use_base};
+use repository::{Everything, Fixture, has_failed, link_folder, network, use_base};
 
 type Done = Result<(), OpsError>;
 type Updated = Result<Vec<Skipped>, OpsError>;
@@ -32,22 +35,6 @@ const WITH_LINKS: &[Links] = if cfg!(windows) {
 } else {
     &BOTH
 };
-
-#[cfg(unix)]
-fn link_folder(target: &Path, link: &Path) {
-    std::os::unix::fs::symlink(target, link).unwrap();
-}
-
-/// A junction, which every user can make.
-#[cfg(windows)]
-fn link_folder(target: &Path, link: &Path) {
-    let made = std::process::Command::new("cmd")
-        .args(["/C", "mklink", "/J"])
-        // It takes a `/` for the start of an option.
-        .args([link, target].map(|path| path.to_str().unwrap().replace('/', "\\")))
-        .output();
-    assert!(made.unwrap().status.success(), "{link:?}");
-}
 
 fn link_file(target: &Path, link: &Path) {
     #[cfg(unix)]
@@ -2561,12 +2548,242 @@ fn an_auto_update_moves_only_what_nobody_has_touched() {
     }
 }
 
+// MARK: - Discard
+
+impl Super {
+    fn discard(&self, paths: &[&str]) -> Done {
+        let paths: Vec<_> = paths.iter().map(|&path| path.into()).collect();
+        self.run(|repo, network| discard::discard(repo, network, &paths))
+    }
+}
+
+/// The files first, then the submodules that are checked out, whatever their update mode is.
+#[test]
+fn a_discard_puts_moved_submodules_back() {
+    for &links in WITH_LINKS {
+        let own = Super::with_links("sub-discard", links);
+        let lib = own.source("lib");
+        let sub = own.add(&lib, "libs/sub");
+        let recorded = own.head(&sub);
+        let moved = own.commit_here(&sub);
+        let config = |key: &str, value: &str| own.fixture.run(&["config", key, value]);
+        for mode in ["checkout", "none", "rebase"] {
+            config("submodule.libs/sub.update", mode);
+            own.git(&sub, &["checkout", "-q", &moved]);
+            own.fixture.write("file", "mine\n");
+            assert_eq!(own.discard(&["file", "libs/sub"]), Ok(()), "{mode}");
+            assert_eq!(own.head(&sub), recorded, "{mode}");
+            assert_eq!(own.fixture.run(&["status", "--porcelain"]), "", "{mode}");
+        }
+        assert_eq!(own.fixture.kinds(), [Kind::Discard; 3]);
+
+        // Nothing is recorded of a submodule alone: an undo could not move it.
+        own.git(&sub, &["checkout", "-q", &moved]);
+        assert_eq!(own.discard(&["libs/sub/"]), Ok(()));
+        assert_eq!(own.head(&sub), recorded);
+        assert_eq!(own.fixture.kinds().len(), 3);
+
+        // Not in the config: a failure only where there was something to do. The changes in it stay.
+        fs::write(sub.join("file"), "mine\n").unwrap();
+        own.fixture
+            .run(&["config", "--remove-section", "submodule.libs/sub"]);
+        assert_eq!(own.discard(&["libs/sub"]), Ok(()));
+        assert_eq!(fs::read_to_string(sub.join("file")).unwrap(), "mine\n");
+        own.git(&sub, &["checkout", "-q", "-f", &moved]);
+        own.fixture.write("file", "mine\n");
+        let before = own.everywhere();
+        let expected = "The submodule at libs/sub is not initialized.";
+        let result = own.discard(&["file", "libs/sub"]);
+        assert_eq!(result, failed("libs/sub", expected).map(drop));
+        // The files are discarded and recorded all the same.
+        assert_eq!(own.head(&sub), moved);
+        assert_eq!(own.fixture.kinds().len(), 4);
+        let undone = own.fixture.with(|repo| step(repo, Direction::Undo));
+        assert!(undone.is_ok(), "{undone:?}");
+        assert_eq!(own.everywhere(), before);
+    }
+}
+
+/// The user asked for this one by its name.
+#[test]
+fn a_discard_says_when_a_submodule_has_no_repository() {
+    for rules in [PathRules::Posix, PathRules::Windows] {
+        let mut own = Super::new("sub-discard-broken");
+        own.fixture.rules.path = rules;
+        let lib = own.source("lib");
+        let sub = own.add(&lib, "libs/sub");
+        fs::remove_file(sub.join(".git")).unwrap();
+        let refuses = |why: &str| {
+            let expected = "libs/sub has no usable repository of its own.";
+            let result = own.discard(&["libs/sub"]);
+            let expected = failed("libs/sub", expected).map(drop);
+            assert_eq!(result, expected, "{rules:?} {why}");
+        };
+        fs::create_dir(sub.join(".git")).unwrap();
+        refuses("an empty folder");
+        fs::write(sub.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        refuses("a part of one");
+        fs::remove_dir_all(sub.join(".git")).unwrap();
+        fs::write(sub.join(".git"), "gitdir: ../../gone\n").unwrap();
+        refuses("a file that leads nowhere");
+    }
+}
+
+#[test]
+fn a_discard_from_a_folder_puts_its_submodules_back() {
+    let mut own = Super::new("sub-discard-folder");
+    let lib = own.source("lib");
+    let sub = own.add(&lib, "libs/sub");
+    let recorded = own.head(&sub);
+    own.commit_here(&sub);
+    own.fixture.repo = own.fixture.repo.join("libs");
+    assert_eq!(own.discard(&["sub"]), Ok(()));
+    assert_eq!(own.head(&sub), recorded);
+}
+
+/// One that is in the config, but not checked out, has nothing to go back to.
+#[test]
+fn a_discard_clones_no_submodule() {
+    let own = Super::new("sub-discard-gone");
+    let lib = own.source("lib");
+    let sub = own.add(&lib, "lib-here");
+    own.submodule(&["deinit", "-q", "-f", "lib-here"]);
+    fs::remove_dir_all(own.modules("lib-here")).unwrap();
+    own.submodule(&["init", "-q", "lib-here"]);
+    let before = own.everywhere();
+    let (result, verbs) = own.verbs(
+        |_| (),
+        |repo, network| discard::discard(repo, network, &["lib-here".into()]),
+    );
+    assert_eq!((result, own.everywhere()), (Ok(()), before));
+    assert_eq!(verbs, ["rev-parse", "ls-files"]);
+    assert!(!sub.join(".git").exists());
+}
+
+/// `-lib` is one that the core gives to no git.
+#[test]
+fn a_submodule_with_a_refused_path_does_not_keep_the_others_from_going_back() {
+    let own = Super::new("sub-discard-refused");
+    let lib = own.source("lib");
+    let good = own.add(&lib, "good");
+    let bad = own.folder("-lib");
+    own.git(
+        &own.fixture.repo,
+        &["clone", "-q", "--", "../lib", "./-lib"],
+    );
+    own.git(&bad, &["checkout", "-q", "--detach"]);
+    own.point("-lib", &own.head(&bad));
+    own.write_entry("bad", "-lib", "../lib");
+    own.commit_entries();
+    let recorded = own.head(&good);
+    let moved = [&good, &bad].map(|folder| {
+        let here = own.commit_here(folder);
+        own.git(folder, &["checkout", "-q", &here]);
+        here
+    });
+    own.fixture.write("file", "mine\n");
+    let result = own.discard(&["-lib", "file", "good"]);
+    let failures = failures(result.map(|()| Vec::new()));
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert_eq!(failures[0].0, "-lib");
+    assert_eq!(own.head(&good), recorded);
+    assert_eq!(own.head(&bad), moved[1]);
+    assert_eq!(own.fixture.kinds(), [Kind::Discard]);
+    assert_eq!(own.fixture.run(&["diff", "--name-only", "--", "file"]), "");
+}
+
+/// No submodule moves after a cancel, or when the files could not be discarded.
+#[test]
+fn a_submodule_moves_only_after_the_files() {
+    let has_waited = Cell::new(false);
+    for last in 1.. {
+        let own = Super::new("sub-discard-cancel");
+        let lib = own.source("lib");
+        let sub = own.add(&lib, "lib-here");
+        let moved = own.commit_here(&sub);
+        own.git(&sub, &["checkout", "-q", &moved]);
+        own.fixture.write("file", "mine\n");
+        let before = own.everywhere();
+        let gits = Cell::new(0);
+        let mut prepare = |_: &mut _| {
+            gits.set(gits.get() + 1);
+            if gits.get() == last {
+                own.fixture.cancel.cancel();
+            }
+        };
+        let paths = ["file".to_owned(), "lib-here".to_owned()];
+        let result = own.fixture.with_prepared(&mut prepare, |repo| {
+            discard::discard(repo, &own.network, &paths)
+        });
+        if gits.get() < last {
+            assert_eq!(result, Ok(()));
+            assert_ne!(own.head(&sub), moved);
+            break;
+        }
+        assert_eq!(result, Err(OpsError::Git(GitError::Cancelled)), "{last}");
+        // The checkout itself may be done.
+        if own.fixture.kinds().is_empty() {
+            assert_eq!(own.everywhere(), before, "{last}");
+        } else {
+            assert_eq!(own.fixture.run(&["diff", "--name-only", "--", "file"]), "");
+            has_waited.set(has_waited.get() || own.head(&sub) == moved);
+        }
+    }
+
+    assert!(has_waited.get());
+
+    let own = Super::new("sub-discard-failed");
+    let lib = own.source("lib");
+    let sub = own.add(&lib, "lib-here");
+    let moved = own.commit_here(&sub);
+    own.git(&sub, &["checkout", "-q", &moved]);
+    let result = own.discard(&["missing", "lib-here"]);
+    assert!(has_failed(&result), "{result:?}");
+    assert_eq!(own.head(&sub), moved);
+    assert!(own.fixture.kinds().is_empty());
+}
+
+/// Git would take the repository around it for that of the submodule. And a link in it leads out.
+#[test]
+fn a_discard_touches_no_submodule_that_is_not_one() {
+    let own = Super::new("sub-discard-own");
+    let lib = own.source("lib");
+    let sub = own.add(&lib, "lib-here");
+    fs::write(sub.join(".git"), "gitdir: ../.git\n").unwrap();
+    let before = own.everywhere();
+    assert_eq!(own.discard(&["lib-here"]), not_own("lib-here").map(drop));
+    assert_eq!(own.everywhere(), before);
+
+    let own = Super::with_links("sub-discard-link", Links::Refuse);
+    let lib = own.source("lib");
+    let sub = own.add(&lib, "lib-here");
+    let moved = own.commit_here(&sub);
+    own.git(&sub, &["checkout", "-q", &moved]);
+    let outside = own.fixture.folder.join("outside");
+    fs::create_dir(&outside).unwrap();
+    link_folder(&outside, &sub.join("link"));
+    let refused = OpsError::PathInsideLink("lib-here/link".into());
+    own.fixture.write("file", "mine\n");
+    assert_eq!(own.discard(&["file", "lib-here"]), Err(refused));
+    assert_eq!(own.head(&sub), moved);
+    assert_eq!(own.fixture.kinds(), [Kind::Discard]);
+}
+
 // MARK: - Cost
 
 /// The user waits for each git. Those that a cancel stops, and the others.
 #[test]
 fn a_change_of_a_submodule_starts_no_git_that_it_does_not_need() {
-    let rows: [(&str, usize, usize, Operation); 9] = [
+    let rows: [(&str, usize, usize, Operation); 11] = [
+        // Those of an update, and before it the top and the entries.
+        ("discard of one", 11, 0, &|repo, network| {
+            discard::discard(repo, network, &["lib".into()])
+        }),
+        // And for the files the changes, what git is in the middle of, and the discard.
+        ("discard with a file", 14, 0, &|repo, network| {
+            repo.journal = None;
+            discard::discard(repo, network, &["file".into(), "lib".into()])
+        }),
         ("update, up to date", 12, 0, &|repo, network| {
             let request = Update {
                 recursive: false,

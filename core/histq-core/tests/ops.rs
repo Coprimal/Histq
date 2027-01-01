@@ -1320,31 +1320,153 @@ fn a_reset_keeps_what_its_mode_says() {
     }
 }
 
-/// The loss is known, and git asks for nothing.
+/// Git deletes it without a word, also an ignored one and a whole folder. Then undo brings it back.
 #[test]
-fn a_hard_reset_replaces_an_untracked_file_in_its_way() {
-    let fixture = Fixture::new("ops-reset-untracked");
-    fixture.commit("file", "1\n", "Add");
-    fixture.run(&["checkout", "-q", "-b", "target"]);
-    fixture.commit("in-the-way", "TARGET\n", "Target");
-    fixture.run(&["checkout", "-q", "main"]);
-    fixture.write("file", "2\n");
-    fixture.write("in-the-way", "MINE\n");
-    fixture.write("untracked", "x\n");
-    let mut before = fixture.everything();
+fn what_is_in_the_way_of_a_hard_reset_comes_back() {
+    let with_target = |name: &str| {
+        let fixture = Fixture::new(name);
+        fixture.commit("file", "1\n", "Add");
+        fixture.run(&["checkout", "-q", "-b", "target"]);
+        fs::create_dir(fixture.repo.join("d")).unwrap();
+        fixture.write("d/x", "TARGET\n");
+        fixture.write("f", "TARGET\n");
+        fixture.commit("in-the-way", "TARGET\n", "Target");
+        fixture.run(&["checkout", "-q", "main"]);
+        fs::write(fixture.repo.join(".git/info/exclude"), "*.log\nd\n").unwrap();
+        fixture.write("file", "2\n");
+        fixture.write("untracked", "x\n");
+        fixture
+    };
+    let folder = |fixture: &Fixture, path: &str| {
+        fs::create_dir_all(fixture.repo.join(path)).unwrap();
+    };
+    let changes: [&dyn Fn(&Fixture); 5] = [
+        &|_| (),
+        &|fixture| fixture.write("in-the-way", "a\r\nb"),
+        // The target has files in a folder here.
+        &|fixture| fixture.write("d", "MINE\n"),
+        // And here a file.
+        &|fixture| {
+            folder(fixture, "f/in");
+            fixture.write("f/in/mine", "MINE\n");
+            fixture.write("f/mine.log", "MINE\n");
+        },
+        // The index has this one, but no longer.
+        &|fixture| {
+            fixture.write("in-the-way", "MINE\n");
+            fixture.run(&["add", "in-the-way"]);
+            fixture.run(&["rm", "-q", "--cached", "in-the-way"]);
+        },
+    ];
+    for (number, change) in changes.into_iter().enumerate() {
+        for is_in_folder in [false, true] {
+            let mut fixture = with_target("ops-reset-in-the-way");
+            change(&fixture);
+            #[cfg(unix)]
+            if number == 1 {
+                use std::os::unix::fs::PermissionsExt;
 
+                let file = fixture.repo.join("in-the-way");
+                fs::set_permissions(file, PermissionsExt::from_mode(0o755)).unwrap();
+            }
+            let before = fixture.everything();
+            let top = fixture.repo.clone();
+            if is_in_folder {
+                folder(&fixture, "below");
+                fixture.repo.push("below");
+            }
+            let result = fixture.with(|repo| reset(repo, "target", ResetMode::Hard, None));
+            fixture.repo = top;
+            assert_eq!(result, Ok(()));
+            let after = fixture.everything();
+            for path in ["in-the-way", "d/x", "f"] {
+                assert_eq!(after.files[path].1, b"TARGET\n", "{number}");
+            }
+            assert_eq!(after.files["untracked"], before.files["untracked"]);
+            // Only what was in the way.
+            let content = fixture.last().content.unwrap();
+            let expected = [0, 1, 1, 2, 1][number];
+            assert_eq!(content.untracked.len(), expected, "{number}");
+            for (direction, expected) in [
+                (Direction::Undo, &before),
+                (Direction::Redo, &after),
+                (Direction::Undo, &before),
+            ] {
+                let result = fixture.with(|repo| step(repo, direction));
+                assert!(result.is_ok(), "{number} {direction:?} {result:?}");
+                assert_eq!(&fixture.everything(), expected, "{number} {direction:?}");
+            }
+        }
+    }
+
+    // What no entry can have goes, as with git, and the rest of the entry is there.
+    let size = Cell::new(0);
+    let limited: [&dyn Fn(&mut Fixture); 3] = [
+        &|fixture| fixture.limits.content_paths = Some(1),
+        &|fixture| fixture.limits.entry = Some(size.get() + 50),
+        &|fixture| {
+            fs::remove_file(fixture.repo.join("f/1")).unwrap();
+            fs::remove_file(fixture.repo.join("f/2")).unwrap();
+            fixture.run(&["init", "-q", "f"]);
+        },
+    ];
+    for (number, limit) in limited.into_iter().enumerate() {
+        let mut fixture = with_target("ops-reset-limit");
+        folder(&fixture, "f");
+        for name in ["1", "2"] {
+            fixture.write(&format!("f/{name}"), "MINE\n");
+        }
+        limit(&mut fixture);
+        let mut before = fixture.everything();
+        let result = fixture.with(|repo| reset(repo, "target", ResetMode::Hard, None));
+        assert_eq!(result, Ok(()), "{number}");
+        let entry = serde_json::to_vec(&fixture.last()).unwrap();
+        size.set(entry.len().try_into().unwrap());
+        let undone = fixture.with(|repo| step(repo, Direction::Undo));
+        assert!(undone.is_ok(), "{number} {undone:?}");
+        before.files.retain(|path, _| !path.starts_with("f/"));
+        assert_eq!(fixture.everything(), before, "{number}");
+    }
+
+    // An undo writes nothing below a link, so these are left out too.
+    #[cfg(unix)]
+    {
+        let fixture = with_target("ops-reset-link");
+        fixture.run(&["checkout", "-q", "-f", "target"]);
+        std::os::unix::fs::symlink("nowhere", fixture.repo.join("link")).unwrap();
+        fixture.commit("other", "1\n", "Link");
+        fixture.run(&["checkout", "-q", "main"]);
+        fixture.write("file", "2\n");
+        folder(&fixture, "link");
+        fixture.write("link/mine", "MINE\n");
+        fixture.write("in-the-way", "MINE\n");
+        let mut before = fixture.everything();
+        let result = fixture.with(|repo| reset(repo, "target", ResetMode::Hard, None));
+        assert_eq!(result, Ok(()));
+        let undone = fixture.with(|repo| step(repo, Direction::Undo));
+        assert!(undone.is_ok(), "{undone:?}");
+        before.files.remove("link/mine");
+        assert_eq!(fixture.everything(), before);
+    }
+
+    // It is no part of the entry, because undo would refuse that one.
+    let fixture = with_target("ops-reset-submodule");
+    fixture.run(&["checkout", "-q", "-f", "target"]);
+    let id = fixture.run(&["rev-parse", "HEAD"]);
+    let entry = format!("160000,{id},sub");
+    fixture.run(&["update-index", "--add", "--cacheinfo", &entry]);
+    fixture.run(&["commit", "-q", "-m", "Sub"]);
+    fixture.run(&["checkout", "-q", "main"]);
+    let _ = fs::remove_dir(fixture.repo.join("sub"));
+    fixture.write("file", "2\n");
+    fixture.write("sub", "MINE\n");
+    let mut before = fixture.everything();
     let result = fixture.with(|repo| reset(repo, "target", ResetMode::Hard, None));
     assert_eq!(result, Ok(()));
-    let after = fixture.everything();
-    assert_eq!(after.files["in-the-way"].1, b"TARGET\n");
-    assert_eq!(after.files["untracked"], before.files["untracked"]);
-
-    fixture.with(|repo| step(repo, Direction::Undo)).unwrap();
-    // The user's file is lost: the entry has only what was changed in tracked files.
-    before.files.remove("in-the-way");
+    let undone = fixture.with(|repo| step(repo, Direction::Undo));
+    assert!(undone.is_ok(), "{undone:?}");
+    before.files.remove("sub");
     assert_eq!(fixture.everything(), before);
-    fixture.with(|repo| step(repo, Direction::Redo)).unwrap();
-    assert_eq!(fixture.everything(), after);
 }
 
 /// Each of them has nothing to work with, or makes the first commit.

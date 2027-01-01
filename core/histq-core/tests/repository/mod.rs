@@ -250,7 +250,9 @@ impl Fixture {
         let mut files = BTreeMap::new();
         read_files(&self.repo, "", &mut files);
         Everything {
-            head: self.run(&["rev-parse", "HEAD", "--symbolic-full-name", "HEAD"]),
+            // Only the name on a branch without a commit.
+            head: (self.try_run(&["rev-parse", "HEAD", "--symbolic-full-name", "HEAD"]))
+                .unwrap_or_else(|| self.run(&["symbolic-ref", "HEAD"])),
             refs: refs.map(Into::into).collect(),
             config: config.into_iter().map(Into::into).collect(),
             index: self.run(&["ls-files", "-s"]),
@@ -275,7 +277,7 @@ pub struct Everything {
     pub files: BTreeMap<String, (u32, Vec<u8>)>,
 }
 
-fn read_files(folder: &Path, prefix: &str, files: &mut BTreeMap<String, (u32, Vec<u8>)>) {
+pub fn read_files(folder: &Path, prefix: &str, files: &mut BTreeMap<String, (u32, Vec<u8>)>) {
     for entry in fs::read_dir(folder).unwrap() {
         let entry = entry.unwrap();
         let name = entry.file_name().into_string().unwrap();
@@ -334,10 +336,26 @@ pub fn discard(scope: Scope) -> Plan<'static> {
 
 pub fn whole_worktree() -> Scope {
     Scope {
-        paths: Vec::new(),
         untracked: Some(vec![".".into()]),
         is_whole_worktree: true,
+        ..Scope::default()
     }
+}
+
+#[cfg(unix)]
+pub fn link_folder(target: &Path, link: &Path) {
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+/// A junction, which every user can make.
+#[cfg(windows)]
+pub fn link_folder(target: &Path, link: &Path) {
+    let made = process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        // It takes a `/` for the start of an option.
+        .args([link, target].map(|path| path.to_str().unwrap().replace('/', "\\")))
+        .output();
+    assert!(made.unwrap().status.success(), "{link:?}");
 }
 
 /// What a host sends for `fixture`, without an account.

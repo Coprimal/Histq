@@ -6,6 +6,7 @@
 
 mod autostash;
 pub mod clone;
+pub mod discard;
 pub mod files;
 pub mod frame;
 pub mod guards;

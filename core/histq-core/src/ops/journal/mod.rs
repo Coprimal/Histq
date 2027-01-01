@@ -6,6 +6,7 @@
 //! texts, such as ids and paths, are untrusted.
 
 pub mod file;
+pub mod lost;
 pub mod record;
 pub mod stash;
 pub mod step;
