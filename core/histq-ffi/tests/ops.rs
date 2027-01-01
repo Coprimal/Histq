@@ -6,13 +6,15 @@ mod host;
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use histq_core::diff::patch_file::PatchFileError;
 use histq_core::git_env::listings::ListingError;
 use histq_core::ops::clone::Left;
+use histq_core::ops::demo::NoDemo;
+use histq_core::ops::init::Unfit;
 use histq_core::ops::journal::step::UndoError;
 use histq_core::ops::network::{RemoteFailure, Withheld};
 use histq_core::ops::rebase_todo::TodoError;
@@ -1807,6 +1809,170 @@ fn a_clone_that_is_cancelled_says_what_it_leaves() {
     }
 }
 
+// MARK: - New repositories
+
+/// The fields of the error that `request` has as an invalid message once `change` was done to it.
+fn refused_fields(
+    request: &Value,
+    fail: impl Fn(&Value) -> Value,
+    change: impl FnOnce(&mut Value),
+) -> Value {
+    let mut request = request.clone();
+    change(
+        request
+            .as_object_mut()
+            .unwrap()
+            .values_mut()
+            .next()
+            .unwrap(),
+    );
+    let error = fail(&request);
+    assert_eq!(error["kind"], "invalid_message", "{request} {error}");
+    error["fields"].clone()
+}
+
+/// `request` without each of its `keys`, with another type for it, and with one more.
+fn assert_exact(request: &Value, keys: &[&str], fail: impl Fn(&Value) -> Value) {
+    for key in keys {
+        refused_fields(request, &fail, |all| {
+            all.as_object_mut().unwrap().remove(*key).unwrap();
+        });
+        refused_fields(request, &fail, |all| all[key] = json!(1));
+    }
+    refused_fields(request, &fail, |all| all["x"] = json!(1));
+}
+
+#[test]
+fn a_folder_becomes_a_repository_unless_it_is_protected() {
+    let fixture = Fixture::new("init");
+    let git = &fixture.request("x", &json!({}))["x"]["git"];
+    let top = fixture.repo.parent().unwrap();
+    let request = |name: &str, protected: Value| json!({"init.run": {"git": git, "folder": top.join(name), "protected": protected}});
+    assert_eq!(done(&request("new", json!(null))), json!({}));
+    let protected = json!({"home": top.join("me"), "roots": [top.join("system")], "exact": []});
+    assert_eq!(done(&request("other", protected.clone())), json!({}));
+    for name in ["new", "other"] {
+        assert!(top.join(name).join(".git/HEAD").is_file(), "{name}");
+    }
+    for (name, reason) in [
+        ("me", "home"),
+        ("system/new", "protected_folder"),
+        ("none/new", "no_parent"),
+    ] {
+        let fields = json!({"reason": reason, "path": top.join(name)});
+        let result = failure(&request(name, protected.clone()));
+        assert_eq!(result, error("init_refused", &fields));
+    }
+
+    // These would count from the folder of this process. There is no git that could do it.
+    for folder in ["new", ""] {
+        let fields = refused_fields(&request("last", json!(null)), failure, |init| {
+            init["folder"] = json!(folder);
+            init["git"]["program"] = json!(top.join("no-git"));
+        });
+        assert_eq!(fields, json!({"field": "folder"}));
+    }
+
+    let valid = request("last", protected);
+    assert_exact(&valid, &["git", "folder", "protected"], failure);
+    for key in ["home", "roots", "exact"] {
+        refused_fields(&valid, failure, |init| {
+            let protected = init["protected"].as_object_mut().unwrap();
+            protected.remove(key).unwrap();
+        });
+    }
+    refused_fields(&valid, failure, |init| init["protected"]["x"] = json!(1));
+    assert!(!top.join("last").exists());
+}
+
+#[test]
+fn a_demo_is_made_with_the_dates_of_the_request() {
+    let fixture = Fixture::new("demo");
+    let new_git = &fixture.request("x", &json!({}))["x"]["git"];
+    let parent = fixture.repo.with_file_name("demos");
+    let dates: Vec<_> = (0..18)
+        .map(|at| format!("{} +0100", 1_700_000_000 + at))
+        .collect();
+    let request = json!({"demo.create": {"git": new_git, "parent": parent, "dates": dates}});
+
+    assert_exact(&request, &["git", "parent", "dates"], failure);
+    let refused = |change: &dyn Fn(&mut Value)| refused_fields(&request, failure, change);
+    let field = |name: &str| json!({"field": name});
+    assert_eq!(
+        refused(&|demo| demo["parent"] = json!("demos")),
+        field("parent")
+    );
+    assert_eq!(
+        refused(&|demo| demo["dates"][17] = json!("now")),
+        field("dates")
+    );
+    refused(&|demo| demo["dates"] = json!(dates[1..]));
+    refused(&|demo| demo["dates"].as_array_mut().unwrap().push(json!(dates[0])));
+    assert!(!parent.exists());
+
+    let reply = done(&request);
+    let folder = reply["folder"].as_str().unwrap();
+    assert_eq!(Path::new(folder).parent(), Some(&*parent));
+    let repo = Path::new(folder).join("histq-demo");
+    assert_eq!(reply, json!({"folder": folder, "repo": repo}));
+    let log = ["log", "--format=%at", "main"];
+    let last = git(&repo, &log);
+    assert!(last.starts_with("1700000016\n"), "{last}");
+}
+
+#[test]
+fn a_demo_is_removed_only_when_it_is_one() {
+    let fixture = Fixture::new("demo-remove");
+    let top = fixture.repo.parent().unwrap();
+    let demos = top.join("demos");
+    let mark = |name: &str| {
+        fs::create_dir_all(demos.join(name)).unwrap();
+        fs::write(demos.join(name).join(".histq-demo"), "").unwrap();
+    };
+    mark("demo-1");
+    mark("demo-2");
+    fs::create_dir(demos.join("demo-3")).unwrap();
+    let call = |request: &Value| {
+        let (code, json, bytes) = call_core(request, &[]);
+        assert!(bytes.is_empty());
+        (code, serde_json::from_str::<Value>(&json).unwrap())
+    };
+    let fail = |request: &Value| {
+        let (code, error) = call(request);
+        assert_eq!(code, 1, "{request} {error}");
+        error
+    };
+    let homes = json!([top.join("me")]);
+    let remove = |name: &str| json!({"demo.remove": {"folder": demos.join(name), "parent": demos, "homes": homes}});
+    let sweep = json!({"demo.sweep": {"parent": demos, "homes": homes}});
+
+    let refused = remove("demo-1");
+    assert_exact(&refused, &["folder", "parent", "homes"], fail);
+    assert_exact(&sweep, &["parent", "homes"], fail);
+    for (request, keys) in [(&refused, &["folder", "parent"][..]), (&sweep, &["parent"])] {
+        for key in keys {
+            let fields = refused_fields(request, fail, |all| all[key] = json!("demos"));
+            assert_eq!(fields, json!({"field": key}));
+        }
+        for homes in [json!([]), json!(["me"]), json!([top, ""])] {
+            let fields = refused_fields(request, fail, |all| all["homes"] = homes);
+            assert_eq!(fields, json!({"field": "homes"}));
+        }
+    }
+    let not_a_demo = error(
+        "demo_refused",
+        &json!({"reason": "not_a_demo", "path": demos.join("demo-3")}),
+    );
+    assert_eq!(fail(&remove("demo-3")), not_a_demo);
+    assert!(demos.join("demo-1/.histq-demo").is_file());
+
+    assert_eq!(call(&remove("demo-1")), (0, json!({})));
+    assert!(!demos.join("demo-1").exists() && demos.join("demo-2").exists());
+    let left = json!({"left": [{"path": demos.join("demo-3"), "error": not_a_demo}]});
+    assert_eq!(call(&sweep), (0, left));
+    assert!(!demos.join("demo-2").exists() && demos.join("demo-3").exists());
+}
+
 /// A git of our own says that it could not sign in, with a token in the URL.
 #[cfg(unix)]
 #[test]
@@ -2288,6 +2454,8 @@ fn every_error_has_its_kind() {
             OpsError::SubmodulesFailed { .. } => "submodules_failed",
             OpsError::InvalidSubmodule { .. } => "invalid_submodule",
             OpsError::AskPassMissing => "ask_pass_missing",
+            OpsError::DemoRefused { .. } => "demo_refused",
+            OpsError::InitRefused { .. } => "init_refused",
         }
     }
     fn reason_of(error: &UndoError) -> &'static str {
@@ -2417,6 +2585,29 @@ fn every_error_has_its_kind() {
         let value = "-".into();
         (OpsError::InvalidSubmodule { what, value }, named(name))
     });
+    let refused = |reason: &str| json!({"reason": reason, "path": "a/b"});
+    let demos = [
+        (NoDemo::NotADemo, "not_a_demo"),
+        (NoDemo::WrongParent, "wrong_parent"),
+        (NoDemo::ProtectedFolder, "protected_folder"),
+        (NoDemo::LinkOnPath, "link_on_path"),
+    ];
+    let demos = demos.map(|(reason, name)| {
+        let path = path();
+        (OpsError::DemoRefused { reason, path }, refused(name))
+    });
+    let inits = [
+        (Unfit::NetworkOrDevicePath, "network_or_device_path"),
+        (Unfit::NotAFullPath, "not_a_full_path"),
+        (Unfit::Root, "root"),
+        (Unfit::Home, "home"),
+        (Unfit::ProtectedFolder, "protected_folder"),
+        (Unfit::NoParent, "no_parent"),
+    ];
+    let inits = inits.map(|(reason, name)| {
+        let path = path();
+        (OpsError::InitRefused { reason, path }, refused(name))
+    });
     let keys = || vec!["a.b".to_owned()];
     let name = || "a".to_owned();
     let reasons = [
@@ -2463,7 +2654,7 @@ fn every_error_has_its_kind() {
         let path = path();
         (OpsError::CloneLeft { path, left, error }, fields)
     });
-    let rows = rows.into_iter().chain(submodules);
+    let rows = rows.into_iter().chain(submodules).chain(demos).chain(inits);
     for (row, fields) in rows.chain(withheld).chain(left) {
         let expected = error(kind_of(&row), &fields);
         assert_eq!(json!(Error::from(row)), expected);

@@ -6,12 +6,14 @@
 
 mod autostash;
 pub mod clone;
+pub mod demo;
 pub mod discard;
 pub mod files;
 pub mod frame;
 pub mod guards;
 pub mod history;
 pub mod index;
+pub mod init;
 pub mod journal;
 pub mod network;
 pub mod patch;
@@ -39,6 +41,8 @@ use crate::git_env::AskPassMissing;
 use crate::git_env::guard::add_config;
 use crate::git_env::listings::{Gits, ListingError};
 use crate::ops::clone::Left;
+use crate::ops::demo::NoDemo;
+use crate::ops::init::Unfit;
 use crate::ops::journal::file::Limits;
 use crate::ops::journal::step::UndoError;
 use crate::ops::network::{RemoteFailure, Tags, Withheld};
@@ -200,6 +204,16 @@ pub enum OpsError {
         left: Left,
         /// Why it failed.
         error: Box<OpsError>,
+    },
+    /// The demo at `path` was not removed, and nothing in it was touched.
+    DemoRefused {
+        reason: NoDemo,
+        path: String,
+    },
+    /// No repository was made at `path`, and nothing else either.
+    InitRefused {
+        reason: Unfit,
+        path: String,
     },
     /// Git lists no worktree at this path.
     NotAWorktree(String),

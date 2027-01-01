@@ -88,13 +88,13 @@ pub fn clone(
 /// What tells a folder from another one that is at the same place later. Not every system has both, and some give the
 /// identity of a folder that is gone to a new one.
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Made {
+pub(super) struct Made {
     identity: Option<(u64, u64)>,
     created: Option<SystemTime>,
 }
 
 impl Made {
-    fn read(folder: &str) -> Self {
+    pub fn read(folder: &str) -> Self {
         let entry = fs::symlink_metadata(folder);
         Self {
             identity: identity(folder),
@@ -102,8 +102,9 @@ impl Made {
         }
     }
 
-    fn is_known(self) -> bool {
-        self.identity.is_some() || self.created.is_some()
+    /// Whether this is still the folder at the same place. In doubt it is not.
+    pub fn is_still(self, folder: &str) -> bool {
+        (self.identity.is_some() || self.created.is_some()) && Self::read(folder) == self
     }
 }
 
@@ -119,7 +120,7 @@ fn remove_unfinished(folder: &str, made: Made) -> Result<(), Left> {
         Ok(Some(link)) => return Err(Left::HoldsLink { link }),
         _ => {}
     }
-    if !made.is_known() || Made::read(folder) != made {
+    if !made.is_still(folder) {
         return Err(Left::Replaced);
     }
     let path = Path::new(folder);

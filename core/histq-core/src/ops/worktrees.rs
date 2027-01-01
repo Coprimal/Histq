@@ -192,7 +192,7 @@ pub fn remove(repo: &mut Repo, path: &str, force: bool) -> Result<(), OpsError> 
 }
 
 /// Whether `folder` is `target` or below it, however the two are written. A folder that is gone goes by its text.
-fn is_in(folder: &str, target: &str) -> bool {
+pub(super) fn is_in(folder: &str, target: &str) -> bool {
     let real = |path: &str| real_path(path).unwrap_or_else(|| path.into());
     let (folder, target) = (real(folder), real(target));
     let key = as_key(&target);

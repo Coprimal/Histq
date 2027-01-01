@@ -721,6 +721,10 @@ enum StartRequest<'a> {
     PullBranch(ops::InRepo<ops::OnRemote<ops::PullBranch>>),
     #[serde(rename = "clone.run")]
     CloneRun(ops::Clone),
+    #[serde(rename = "init.run")]
+    InitRun(ops::Init),
+    #[serde(rename = "demo.create")]
+    DemoCreate(ops::CreateDemo),
     #[serde(rename = "remote_tags.read")]
     RemoteTagsRead(ops::InRepo<ops::OnRemote<ops::WholeRemote>>),
     #[serde(rename = "remote_tags.background")]
@@ -865,6 +869,8 @@ pub fn run_op(op: &Op, request: Message) -> Result<Message, Error> {
         StartRequest::PullRun(pull) => pull.run(op, &request),
         StartRequest::PullBranch(pull) => pull.run(op, &request),
         StartRequest::CloneRun(clone) => clone.run(op, &request),
+        StartRequest::InitRun(init) => init.run(op, &request),
+        StartRequest::DemoCreate(demo) => demo.run(op, &request),
         StartRequest::RemoteTagsRead(read) => read.read_tags(op, &request),
         StartRequest::RemoteTagsBackground(read) => read.background_tags(op, &request),
         StartRequest::PushBranch(push) => push.run(op, &request),
@@ -1070,6 +1076,10 @@ enum CallRequest<'a> {
     OpsCheckPath(ops::CheckPath<'a>),
     #[serde(rename = "ops.check_url", borrow)]
     OpsCheckUrl(ops::CheckUrl<'a>),
+    #[serde(rename = "demo.remove", borrow)]
+    DemoRemove(ops::RemoveDemo<'a>),
+    #[serde(rename = "demo.sweep", borrow)]
+    DemoSweep(ops::SweepDemos<'a>),
     #[serde(rename = "undo.read")]
     UndoRead(ops::ReadJournal),
     #[serde(rename = "read_env.cache")]
@@ -1200,6 +1210,8 @@ fn run_call_on(json: &[u8], bytes: &[u8]) -> Result<Message, Error> {
         CallRequest::OpsIgnorePattern(ignored) => Ok(ops::ignore_pattern(&ignored)),
         CallRequest::OpsCheckPath(request) => Ok(request.run()),
         CallRequest::OpsCheckUrl(request) => Ok(request.run()),
+        CallRequest::DemoRemove(request) => request.run(),
+        CallRequest::DemoSweep(request) => request.run(),
         CallRequest::UndoRead(request) => request.run(),
         CallRequest::ReadEnvCache {} => Ok(git_env::new_driver_cache()),
         CallRequest::GuardNew(request) => Ok(request.run()),

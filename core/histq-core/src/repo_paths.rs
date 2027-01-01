@@ -39,6 +39,24 @@ fn joined(folder: &str, name: &str) -> String {
     format!("{folder}{separator}{name}")
 }
 
+/// The absolute `path` in its one form, by its text alone: as `standardized`, and on Windows without the dots and spaces
+/// that the system drops at the end of a name. On a Mac `/private` stays. `None` for a relative path.
+pub(crate) fn full_path(path: &str) -> Option<String> {
+    if !paths::is_absolute(path, PathRules::HOST) {
+        return None;
+    }
+    #[cfg(unix)]
+    return Some(paths::standardized(path, PathRules::Posix));
+    #[cfg(windows)]
+    return {
+        let full = std::path::absolute(path).ok()?.into_os_string();
+        Some(paths::standardized(
+            &full.into_string().ok()?,
+            PathRules::HOST,
+        ))
+    };
+}
+
 /// What stands at the absolute `path` itself, not at what a link there leads to; `Other` for a relative path.
 pub fn kind(path: &str) -> EntryKind {
     let (root, _) = paths::root(path, PathRules::HOST);

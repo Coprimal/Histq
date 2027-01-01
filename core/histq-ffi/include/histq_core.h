@@ -26,6 +26,7 @@
  *                                   OPERATIONS
  *   {"submodule.update": ...} and six more change submodules, see OPERATIONS
  *   {"clone.run": ...}      items: as those of "git.stream", see OPERATIONS
+ *   {"init.run": ...}               makes a repository, and {"demo.create": ...} that of the tour, see OPERATIONS
  *   {"undo.load": ...}              final: the history, and {"undo.step": ...} undoes or redoes, see UNDO
  *   {"search.add_log": ...}         also for hc_call, see THE COMMIT SEARCH
  *   {"paths.first_link_in": ...}    final: {"link":null}, see PATH GUARDS
@@ -1685,6 +1686,31 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *       "clone_left" says what is still there, when nothing was at "folder" before. Without it nothing is left. What is
  *       in a folder that was there before is not told.
  *
+ * Two more without REPO. The "timeout_ms" of GIT counts only as said here. Its args go to each git: send none.
+ *
+ *   {"init.run": {"git": GIT, "folder": "/work/a", "protected": PROTECTED}}
+ *       PROTECTED = {"home": "C:\\Users\\me" | null, "roots": ["C:\\Windows"], "exact": ["C:\\ProgramData"]} | null
+ *       final: {}. Makes a repository in "folder", which is made when only that one is missing. Files in it stay, and
+ *       one that is a repository already stays as it is. GIT has the environment of a write, its "cwd" means nothing,
+ *       and its "timeout_ms" counts: leave it out for no limit. Take the turn in the lane that the folder will have.
+ *       "init_refused" before git runs, and nothing was made: the folder is "home", one of "exact", one of "roots" or
+ *       below it, a root, no full path, on a server or a device, or without the folder that should hold it. It is
+ *       looked at as given, in its full form, and with its links followed; where a link leads to a server or nowhere,
+ *       git decides. A path that is itself one of a server or a device is refused before anything there is touched. A
+ *       path in PROTECTED that is not a full one on a drive means nothing. With null nothing is refused.
+ *       After a cancel or a timeout a part of .git can be there.
+ *   {"demo.create": {"git": GIT, "parent": "/data/demos", "dates": ["1700000000 +0100", ...]}}
+ *       final: {"folder":"/data/demos/demo-0a1b2c3d","repo":"/data/demos/demo-0a1b2c3d/histq-demo"}
+ *       Makes the repository of the tour in a new folder in "parent", which is absolute and made when it is missing:
+ *       branches, a merge, a tag, a stash, a linked worktree beside it, and changes. "dates" are those of its 18 steps
+ *       in their order, each "<unix seconds> <+hhmm>", with seconds from 100000000 on. GIT has any environment: the
+ *       core takes all variables of git out, and git sees no config, hook or home of the user. Its "cwd" and
+ *       "timeout_ms" mean nothing: each git has 30 s. Needs no turn in the lane.
+ *       After any failure, also a cancel, the new folder is gone again; when the system does not let it go,
+ *       "demo.sweep" takes the rest. "parent" stays. A cancel that comes too late gives the reply: then the demo is
+ *       there, and the host removes it. Give "parent" with its links resolved: below a link a demo is made, but
+ *       "demo.remove" and "demo.sweep" refuse it.
+ *
  *   {"ops.check_name": {REPO, "kind": "branch" | "tag" | "remote", "name": "topic"}}
  *       final: {"valid":true}, whether a new one may have this name. Runs no git, needs no turn, and records nothing.
  *
@@ -1835,6 +1861,19 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *   {"ops.check_url": {"kind": "submodule" | "remote", "url": "../a.git", "rules": RULES}}
  *       reply: {"valid":true}. For "submodule": "https://", "ssh://", "[user@]host:path", "./" or "../", and nothing
  *       that git or ssh would run or take for an option. For "remote" as in "remote.add"; the rules mean nothing then.
+ *   {"demo.remove": {"folder": "/data/demos/demo-0a1b2c3d", "parent": "/data/demos", "homes": ["/Users/me"]}}
+ *       reply: {}. Removes the demo with all that is in it, for good. A link in it goes, and what it leads to stays.
+ *       "parent" is where the host keeps its demos, and "homes" are the folders of the user, at least one. All are
+ *       absolute. "demo_refused" when anything speaks against it, and nothing was removed. After a "disk" a part can be
+ *       gone, and the same request, or "demo.sweep", takes the rest. But an empty folder can stay for good, when only
+ *       that one could not be deleted.
+ *       This and "demo.sweep" wait for the disk and try again for a while when a file is in use, so keep them away from
+ *       the main thread.
+ *   {"demo.sweep": {"parent": "/data/demos", "homes": ["/Users/me"]}}
+ *       reply: {"left":[{"path":"/data/demos/demo-1","error":{"kind":"disk","fields":{...}}}]}
+ *       Removes every demo in "parent", also those that are in use: for a start of the app, before it makes one. "left"
+ *       are the folders and files with the name of a demo that stay, each with a whole error of the table below. No
+ *       "parent" is no error. "demo_refused" with the path of "parent" when it is behind a link.
  *
  * The errors of all ops with a REPO, beside those of a git and "listing_malformed":
  *   "invalid_name" {what, value}    "what" is "branch", "tag", "remote", "object_id", "remote_url", "refspec",
@@ -1885,6 +1924,13 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *                                to remove it), "not_a_folder", "holds_link" with one more field {link}, "replaced"
  *                                (it can be another folder by now), "not_a_clone" (it has files, but no .git), "disk" with
  *                                one more field {text}: the system did not let it go, and a part can be gone
+ *   "init_refused" {reason, path}    see "init.run". "path" is the "folder" as given, and "reason" is
+ *                                "network_or_device_path", "not_a_full_path", "root", "home", "protected_folder" or
+ *                                "no_parent"
+ *   "demo_refused" {reason, path}    see "demo.remove". "path" as given, and "reason" is "not_a_demo" (no real folder,
+ *                                or without the file .histq-demo that tells one), "wrong_parent" (not directly in
+ *                                "parent"), "protected_folder" (a root, a home, or a folder that holds one) or
+ *                                "link_on_path" (a folder on the way is a link or cannot be read)
  *   "submodules_failed" {failures, skipped}    [{"path":"libs/a","message":"..."}]: each with what git said, or a
  *                                sentence in English, for the user. "skipped" as in the reply of "submodule.update". All
  *                                others were updated
@@ -1895,8 +1941,9 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *                                "not_own_repository" (in its folder is no repository, or the one around it)
  *   "remote_group_loop" {name}   a fetch of this group of remotes would never end
  *   "ask_pass_missing"           see NETWORK
- * A journal or a "folder" that is not absolute is an "invalid_message" with the field "journal" or "folder". So are a
- * "hooks_folder" and a "root_folder".
+ * A journal or a "folder" that is not absolute is an "invalid_message" with the field "journal" or "folder", but for
+ * that of "init.run" with "protected". So are a "hooks_folder", a "root_folder" and a "parent". Of a demo also "homes"
+ * without a folder or with one that is not absolute, and "dates" with one in another form.
  */
 
 /*

@@ -294,6 +294,8 @@ fn message(error: &OpsError) -> String {
         | OpsError::NoCommonHistory
         | OpsError::FolderExists(_)
         | OpsError::CloneLeft { .. }
+        | OpsError::DemoRefused { .. }
+        | OpsError::InitRefused { .. }
         | OpsError::NotAWorktree(_)
         | OpsError::MainWorktree(_)
         | OpsError::CurrentWorktree(_)
@@ -391,7 +393,7 @@ impl GitFolders {
     }
 }
 
-fn is_same_folder(one: &str, other: &str) -> bool {
+pub(super) fn is_same_folder(one: &str, other: &str) -> bool {
     one == other
         || real_path(one).is_some_and(|one| real_path(other) == Some(one))
         || is_same_file(one, other)

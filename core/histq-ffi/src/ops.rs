@@ -9,10 +9,12 @@ use histq_core::base::paths::PathRules;
 use histq_core::git_env::listings::Gits;
 use histq_core::git_env::{AskPassMissing, nullable};
 use histq_core::ops::clone;
+use histq_core::ops::demo;
 use histq_core::ops::discard;
 use histq_core::ops::files::{self, IgnoreFile, Ignored};
 use histq_core::ops::history::{self, MergeMode, ResetMode, Step as SequencerStep};
 use histq_core::ops::index::{self, Signing};
+use histq_core::ops::init::{self, Protected};
 use histq_core::ops::journal::file::Limits;
 use histq_core::ops::journal::step::{self, Direction, UndoError};
 use histq_core::ops::journal::{Date, Kind, State};
@@ -86,6 +88,12 @@ impl From<OpsError> for Error {
                 let all = Self::new("clone_left").with("path", path);
                 all.with("error", nested(*error)).with_all(json!(left))
             }
+            OpsError::DemoRefused { reason, path } => Self::new("demo_refused")
+                .with("reason", json!(reason))
+                .with("path", path),
+            OpsError::InitRefused { reason, path } => Self::new("init_refused")
+                .with("reason", json!(reason))
+                .with("path", path),
             OpsError::NotAWorktree(path) => Self::new("not_a_worktree").with("path", path),
             OpsError::MainWorktree(path) => Self::new("main_worktree").with("path", path),
             OpsError::CurrentWorktree(path) => Self::new("current_worktree").with("path", path),
@@ -1501,6 +1509,109 @@ impl Clone {
             Ok(())
         })?;
         Ok(Message::new(&Done {}, Vec::new()))
+    }
+}
+
+// MARK: - New repositories
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Init {
+    git: Git,
+    folder: String,
+    #[serde(deserialize_with = "nullable")]
+    protected: Option<Protected>,
+}
+
+impl Init {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        self.git.refuse_all_but_log_options()?;
+        // With `protected` this has its own reason.
+        if self.protected.is_none() {
+            require_absolute(self.folder.as_ref(), "folder")?;
+        }
+        self.git.run_with(op, request, |new_git| {
+            let protected = self.protected.as_ref();
+            Ok(init::init(new_git(), &self.folder, protected, op.cancel())?)
+        })?;
+        Ok(Message::new(&Done {}, Vec::new()))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CreateDemo {
+    git: Git,
+    parent: String,
+    dates: [String; demo::DATES],
+}
+
+impl CreateDemo {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        self.git.refuse_all_but_log_options()?;
+        require_absolute(self.parent.as_ref(), "parent")?;
+        if !self.dates.iter().all(|date| demo::is_date(date)) {
+            return Err(Error::invalid_field("dates"));
+        }
+        let demo = self.git.run_with_uncancelled(op, request, |gits, _| {
+            Ok(demo::create(gits, &self.parent, &self.dates)?)
+        })?;
+        Ok(Message::new(&demo, Vec::new()))
+    }
+}
+
+/// The homes of a request that removes demos. Without one nobody could say what must stay.
+fn homes<'a>(homes: &'a [Text]) -> Result<Vec<&'a str>, Error> {
+    if homes.is_empty() {
+        return Err(Error::invalid_field("homes"));
+    }
+    homes
+        .iter()
+        .map(|home| require_absolute(home.as_ref().as_ref(), "homes").map(|()| home.as_ref()))
+        .collect()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RemoveDemo<'a> {
+    #[serde(borrow)]
+    folder: Text<'a>,
+    #[serde(borrow)]
+    parent: Text<'a>,
+    #[serde(borrow)]
+    homes: Vec<Text<'a>>,
+}
+
+impl RemoveDemo<'_> {
+    pub fn run(&self) -> Result<Message, Error> {
+        require_absolute(self.folder.as_ref().as_ref(), "folder")?;
+        require_absolute(self.parent.as_ref().as_ref(), "parent")?;
+        demo::remove(&self.folder, &self.parent, &homes(&self.homes)?)?;
+        Ok(Message::new(&Done {}, Vec::new()))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SweepDemos<'a> {
+    #[serde(borrow)]
+    parent: Text<'a>,
+    #[serde(borrow)]
+    homes: Vec<Text<'a>>,
+}
+
+#[derive(Serialize)]
+struct Swept {
+    left: Vec<Value>,
+}
+
+impl SweepDemos<'_> {
+    pub fn run(&self) -> Result<Message, Error> {
+        require_absolute(self.parent.as_ref().as_ref(), "parent")?;
+        let left = demo::sweep(&self.parent, &homes(&self.homes)?)?.into_iter();
+        let left = left.map(|(path, error)| json!({"path": path, "error": nested(error)}));
+        let left = left.collect();
+        Ok(Message::new(&Swept { left }, Vec::new()))
     }
 }
 
