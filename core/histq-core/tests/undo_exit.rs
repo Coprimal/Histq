@@ -32,7 +32,9 @@ use histq_core::read::log::is_ref_name;
 use histq_core::read::submodules::Links;
 use serde_json::{Value, json};
 
-use repository::{Everything, Fixture, RULES, continuing, network, plan, run_all, whole_worktree};
+use repository::{
+    Everything, Fixture, RULES, continuing, git_is_before, network, plan, run_all, whole_worktree,
+};
 
 fn go(fixture: &Fixture, direction: Direction) -> Result<Entry, OpsError> {
     fixture.with(|repo| step(repo, direction))
@@ -222,12 +224,20 @@ fn undo_and_redo_bring_everything_back() {
     assert_eq!(parts, ["main", "=======", "other"]);
     steps.before.files.insert("file".into(), conflict.clone());
     check(Kind::Resolve, steps);
-    let mut steps = self::steps(&fixture, || {
+    let delete = || {
         let result = fixture.with(|repo| files::resolve(repo, "file", None));
         assert_eq!(result, Ok(()));
-    });
-    steps.before.files.insert("file".into(), conflict);
-    check(Kind::Resolve, steps);
+    };
+    if git_is_before(43) {
+        // It cannot bring back a conflict that ended without the file.
+        delete();
+        let gone = OpsError::UndoFailed(UndoError::ConflictGone);
+        assert_eq!(go(&fixture, Direction::Undo).unwrap_err(), gone);
+    } else {
+        let mut steps = self::steps(&fixture, delete);
+        steps.before.files.insert("file".into(), conflict);
+        check(Kind::Resolve, steps);
+    }
 
     kinds.sort_by_key(|kind| format!("{kind:?}"));
     kinds.dedup();

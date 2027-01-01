@@ -14,7 +14,13 @@ use histq_core::read::submodules::Links;
 use histq_core::toolchain::GitVersion;
 
 use super::*;
-use crate::repository::RULES;
+use crate::repository::{RULES, git_is_before};
+
+/// Whether the git of the tests can do this without a checkout. `a_pull_into_a_branch_needs_a_checkout_with_an_old_git`
+/// looks at what an older one says.
+fn works_in_memory(mode: PullMode) -> bool {
+    !git_is_before(if mode == PullMode::Rebase { 44 } else { 38 })
+}
 
 const MODES: [PullMode; 3] = [
     PullMode::FastForward,
@@ -379,6 +385,9 @@ fn a_pull_of_two_branches_merges_both() {
 /// The commits of somebody else: git also has a text for the editor about them, which `git merge --no-edit` leaves out.
 #[test]
 fn a_merge_of_a_pull_thanks_nobody() {
+    if !works_in_memory(PullMode::FastForward) {
+        return;
+    }
     for comment in ["#", ";", "auto"] {
         let messages = [true, false].map(|is_plain| {
             let remote = Remote::new("pull-credits");
@@ -782,6 +791,9 @@ fn a_cancel_of_a_pull_loses_nothing() {
 #[test]
 fn a_cancel_of_a_pull_into_another_branch_leaves_it() {
     for mode in [PullMode::FastForward, PullMode::Rebase] {
+        if !works_in_memory(mode) {
+            continue;
+        }
         let mut moved = Vec::new();
         for last in 0.. {
             let mut remote = Remote::new("pull-branch-cancel");
@@ -1067,6 +1079,9 @@ fn a_pull_moves_a_branch_that_nobody_has_checked_out() {
 
 #[test]
 fn a_branch_that_has_diverged_is_merged_or_rebased_in_memory() {
+    if !works_in_memory(PullMode::FastForward) {
+        return;
+    }
     let remote = Remote::new("pull-branch-merge");
     let (ours, theirs) = diverge(&remote);
     let files = remote.fixture.everything().files;
@@ -1086,6 +1101,9 @@ fn a_branch_that_has_diverged_is_merged_or_rebased_in_memory() {
     let tree = remote.fixture.run(&["ls-tree", "--name-only", "dev"]);
     assert_eq!(tree, "file\nnew\nown");
 
+    if !works_in_memory(PullMode::Rebase) {
+        return;
+    }
     // What `replay` cannot do.
     remote.publish("main", "newer", "1\n");
     let result = remote.pull_into("dev", PullMode::Rebase);
@@ -1123,6 +1141,25 @@ fn a_branch_that_has_diverged_is_merged_or_rebased_in_memory() {
     assert_eq!(remote.log("dev", "%P %s"), format!("{theirs} Own"));
 }
 
+/// And then nothing but the fetch has happened.
+#[test]
+fn a_pull_into_a_branch_needs_a_checkout_with_an_old_git() {
+    for mode in [PullMode::FastForward, PullMode::Rebase] {
+        if works_in_memory(mode) {
+            continue;
+        }
+        let remote = Remote::new("pull-branch-before");
+        let (ours, theirs) = diverge(&remote);
+        let result = remote.pull_into("dev", mode);
+        assert!(
+            matches!(&result, Err(OpsError::PullNeedsCheckout { branch, .. }) if branch == "dev"),
+            "{result:?}"
+        );
+        assert_eq!(remote.id("dev"), ours);
+        assert_eq!(remote.id("origin/main"), theirs);
+    }
+}
+
 #[test]
 fn a_pull_into_a_branch_that_cannot_be_done_changes_only_what_was_fetched() {
     let refused = |remote: &Remote, mode, version: Option<GitVersion>| {
@@ -1145,6 +1182,9 @@ fn a_pull_into_a_branch_that_cannot_be_done_changes_only_what_was_fetched() {
         (PullMode::FastForward, vec!["file".to_owned()]),
         (PullMode::Rebase, Vec::new()),
     ] {
+        if !works_in_memory(mode) {
+            continue;
+        }
         let branch = "dev".into();
         let expected = OpsError::PullWouldConflict { branch, paths };
         assert_eq!(refused(&remote, mode, None), expected);
@@ -1242,6 +1282,9 @@ mod programs {
 
     #[test]
     fn a_branch_that_moves_meanwhile_keeps_its_new_place() {
+        if !works_in_memory(PullMode::FastForward) {
+            return;
+        }
         let mut remote = Remote::new("pull-branch-moves");
         let (ours, _) = diverge(&remote);
         let first = remote.id("main");
@@ -1255,6 +1298,9 @@ mod programs {
 
     #[test]
     fn a_merge_in_memory_is_signed_as_the_config_says() {
+        if !works_in_memory(PullMode::FastForward) {
+            return;
+        }
         let remote = Remote::new("pull-branch-signed");
         diverge(&remote);
         let gpg = remote.fixture.folder.join("gpg");
@@ -1287,6 +1333,9 @@ mod programs {
             before(&mut remote, verb, &script);
             assert_eq!(remote.pull(mode, false, false), Ok(Pulled::Done));
             assert_eq!(remote.id("main"), theirs, "{mode:?}");
+        }
+        if !works_in_memory(PullMode::FastForward) {
+            return;
         }
         // Into another branch: the message is of the commit too.
         let mut remote = Remote::new("pull-branch-replaced");

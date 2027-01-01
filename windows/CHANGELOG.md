@@ -5,6 +5,7 @@ All notable changes to Histq for Windows are listed here. Windows ships in the s
 ## [Unreleased]
 
 ### Fixed
+- Checking out a branch, a commit or the files of one, creating a branch and checking it out, resetting, and taking back a Stash & Rebase that conflicts now work with git older than 2.44. Before, they failed with git's error. Removing a remote now also works with git older than 2.39.
 - Undo of a discard no longer overwrites a file that changed since, such as one that was removed from the index and edited: it refuses, or leaves the file alone.
 - Undo and redo of a discard also work when a file had become a folder, or a folder a file, and when a file was removed from the index but kept.
 - Redo refuses when the branch it goes to has moved since, instead of going to another commit.

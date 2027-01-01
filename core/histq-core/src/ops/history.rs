@@ -13,11 +13,11 @@ use super::journal::record::{Plan, Scope, clear_pending};
 use super::journal::{Kind, Mode};
 use super::repo_state::{Operation, conflicts, operation};
 use super::{
-    MALFORMED, NameKind, OpsError, Repo, command, only_id, only_text, require_name, run,
-    run_allowing, short_revision, write_command,
+    MALFORMED, NameKind, OpsError, Repo, command, end_of_options, failure, only_id, only_text,
+    require_name, run, run_allowing, short_revision, write_command,
 };
 use crate::git_env::listings::Gits;
-use crate::process::GitError;
+use crate::process::{FailureClass, GitError};
 use crate::read::log::is_ref_name;
 
 /// For a git that would ask for a message in an editor, and wait for it here.
@@ -186,8 +186,8 @@ fn rebase_or_roll_back(repo: &mut Repo, onto: &str, stash: &str) -> Result<(), O
     repo.without_cancel(|gits| {
         let conflicts = conflicts(gits);
         let is_clean = applied.is_ok() && conflicts.as_ref().is_ok_and(Vec::is_empty);
-        let end = ["--end-of-options", &original, "--"];
-        let target: &[&str] = if is_clean { &[] } else { &end };
+        let original = [&*original, "--"];
+        let target: &[&str] = if is_clean { &[] } else { &original };
         let reset = [&["reset", "-q", "--hard"], target].concat();
         if write_command(gits, &reset).run(gits.cancel).is_err() {
             return Err(kept());
@@ -234,6 +234,7 @@ pub fn cherry_pick(
         [commit] => format!("Cherry-pick {}", short_revision(commit)),
         _ => format!("Cherry-pick {} commits", commits.len()),
     };
+    require_no_options(commits)?;
     let mainline = valid_mainline(mainline)?;
     let plan = Plan::new(Kind::CherryPick, &title, Mode::Carry);
     let mut args = [repo.rules.merge_config(), &["cherry-pick"]].concat();
@@ -246,6 +247,7 @@ pub fn cherry_pick(
 
 /// `mainline` as in `cherry_pick`: the side of a merge that stays.
 pub fn revert(repo: &mut Repo, commit: &str, mainline: Option<i64>) -> Result<(), OpsError> {
+    require_no_options(&[commit.into()])?;
     let mainline = valid_mainline(mainline)?;
     let title = format!("Revert {}", short_revision(commit));
     let plan = Plan::new(Kind::Revert, &title, Mode::Carry);
@@ -255,6 +257,17 @@ pub fn revert(repo: &mut Repo, commit: &str, mainline: Option<i64>) -> Result<()
     args.extend(["--end-of-options", commit]);
     let guard = |repo: &mut Repo| require_picks_inside(repo, &[commit.into()], mainline.as_deref());
     journaled_git(repo, &plan, None, guard, &args, None)
+}
+
+/// Before git 2.44 a cherry-pick and a revert read options behind `--end-of-options` too, and `--output=` writes a file.
+fn require_no_options(commits: &[String]) -> Result<(), OpsError> {
+    match commits.iter().find(|commit| commit.starts_with('-')) {
+        Some(commit) => Err(failure(
+            FailureClass::Other,
+            format!("fatal: bad revision '{commit}'"),
+        )),
+        None => Ok(()),
+    }
 }
 
 fn valid_mainline(mainline: Option<i64>) -> Result<Option<String>, OpsError> {
@@ -299,7 +312,12 @@ pub fn reset(
         ResetMode::Mixed => "--mixed",
         ResetMode::Hard => "--hard",
     };
-    let args = ["reset", "-q", flag, "--end-of-options", revision, "--"];
+    let args = [
+        &["reset", "-q", flag],
+        end_of_options(revision),
+        &[revision, "--"],
+    ]
+    .concat();
     let guard = |repo: &mut Repo| {
         require_head(repo, expected_head)?;
         if is_hard {

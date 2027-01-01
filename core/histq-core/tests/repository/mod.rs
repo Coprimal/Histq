@@ -20,6 +20,7 @@ use histq_core::ops::network::Network;
 use histq_core::ops::{OpsError, Repo, Rules};
 use histq_core::process::{CancelToken, FinishedHook, GitCommand, GitError, StopMode};
 use histq_core::read::submodules::Links;
+use histq_core::toolchain::GitVersion;
 
 pub const RULES: Rules = Rules {
     path: PathRules::HOST,
@@ -64,6 +65,16 @@ pub fn git_program() -> PathBuf {
     let path = env::var_os("PATH").unwrap();
     let mut gits = env::split_paths(&path).map(|folder| folder.join("git.exe"));
     gits.find(|git| git.is_file()).expect("git on the PATH")
+}
+
+/// Whether the git of the tests is older than 2.`minor`, and so cannot do what a test needs.
+pub fn git_is_before(minor: i32) -> bool {
+    let output = process::Command::new(git_program())
+        .arg("--version")
+        .output();
+    let output = String::from_utf8(output.unwrap().stdout).unwrap();
+    let version = GitVersion::parse(&output).expect("a version of git");
+    (version.major, version.minor) < (2, minor)
 }
 
 impl Fixture {

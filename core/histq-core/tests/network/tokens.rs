@@ -3,6 +3,7 @@
 //! says.
 
 use std::cell::Cell;
+use std::mem;
 use std::os::unix::fs::symlink;
 use std::time::{Duration, Instant};
 
@@ -56,7 +57,7 @@ done
 
 /// A git that keeps a log. A file `before-<verb>` is a script that runs first.
 const GIT: &str = r#"
-{ echo GIT; for arg; do printf 'arg %s\n' "$arg"; done; env | sed 's/^/env /'; } >> "$FOLDER/gits"
+{ echo GIT; for arg; do printf 'arg %s\n' "$arg"; done; env | sed 's/^/env /'; echo END; } >> "$FOLDER/gits"
 if test -f "$FOLDER/before-$1"; then . "$FOLDER/before-$1"; fi
 exec "$REAL" "$@"
 "#;
@@ -200,18 +201,20 @@ impl Hosts {
         self.fixture.with_prepared(&mut prepare, work)
     }
 
-    /// Those since the last start.
+    /// Those since the last start, without one that a cancel ended while it wrote itself down.
     fn gits(&self) -> Vec<Ran> {
         let log = self.read("gits");
         let mut gits: Vec<Ran> = Vec::new();
+        let (mut args, mut env) = (Vec::new(), String::new());
         for line in log.lines() {
             if line == "GIT" {
-                let (args, env) = (Vec::new(), String::new());
+                (args, env) = (Vec::new(), String::new());
+            } else if line == "END" {
+                let (args, env) = (mem::take(&mut args), mem::take(&mut env));
                 gits.push(Ran { args, env });
             } else if let Some(arg) = line.strip_prefix("arg ") {
-                gits.last_mut().unwrap().args.push(arg.into());
+                args.push(arg.into());
             } else {
-                let env = &mut gits.last_mut().unwrap().env;
                 env.push_str(line);
                 env.push('\n');
             }

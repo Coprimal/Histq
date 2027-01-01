@@ -5,6 +5,7 @@ All notable changes to Histq are listed here. `scripts/publish-release.sh` uses 
 ## [Unreleased]
 
 ### Fixed
+- Checking out a branch, a commit or the files of one, creating a branch and checking it out, resetting, and taking back a Stash & Rebase that conflicts now work with git older than 2.44, such as the one in older Command Line Tools of Xcode. Before, they failed with git's error. Removing a remote now also works with git older than 2.39.
 - Security: applying a patch could write outside the repository through a linked folder in it. This is now refused, also for Continue and Skip of a stopped patch, and for a rebase or a pull with rebase when git's `rebase.backend` is set to `apply`.
 - Undo of a discard no longer overwrites a file that changed since, such as one that was removed from the index and edited: it refuses, or leaves the file alone.
 - Undo and redo of a discard also work when a file had become a folder, or a folder a file, and when a file was removed from the index but kept.

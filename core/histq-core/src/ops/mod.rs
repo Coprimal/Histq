@@ -352,6 +352,16 @@ fn is_set(gits: &mut Gits, name: &str) -> Result<bool, GitError> {
     Ok(run_allowing(gits, &args, &[0, 1])?.trim_ascii() == b"true")
 }
 
+/// What keeps `value` from being an option of `checkout`, `reset` or `remote remove`: nothing, unless it starts like
+/// one. Before git 2.44 the first two take an `--end-of-options` for a revision, and the last one does before 2.39.
+fn end_of_options(value: &str) -> &'static [&'static str] {
+    if value.starts_with('-') {
+        &["--end-of-options"]
+    } else {
+        &[]
+    }
+}
+
 /// The git that writes for `args`, then `rest`, a `--` and `paths`. It reads the paths from stdin when no command line
 /// holds them.
 fn write_to_paths(gits: &mut Gits, args: &[&str], rest: &[&str], paths: &[String]) -> GitCommand {

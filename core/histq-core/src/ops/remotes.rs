@@ -1,7 +1,7 @@
 //! The remotes in the config, and which branch a local one follows. Nothing here goes to a remote, and nothing is
 //! recorded.
 
-use super::{NameKind, OpsError, Repo, require_name, write_command};
+use super::{NameKind, OpsError, Repo, end_of_options, require_name, write_command};
 use crate::git_env::listings::remote_names;
 
 /// The caller has the turn in the lane, here and in all that follow.
@@ -14,7 +14,8 @@ pub fn add(repo: &mut Repo, name: &str, url: &str) -> Result<(), OpsError> {
 /// Its remote-tracking branches go too.
 pub fn remove(repo: &mut Repo, name: &str) -> Result<(), OpsError> {
     require_listed(repo, name)?;
-    write(repo, &["remote", "remove", "--end-of-options", name])
+    let args = [&["remote", "remove"], end_of_options(name), &[name]].concat();
+    write(repo, &args)
 }
 
 pub fn rename(repo: &mut Repo, name: &str, new_name: &str) -> Result<(), OpsError> {

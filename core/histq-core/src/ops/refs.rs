@@ -6,7 +6,9 @@ use super::frame::{Autostash, journaled_git};
 use super::guards::{require_checkout_inside, require_paths, require_replaces_inside};
 use super::journal::record::Plan;
 use super::journal::{Kind, Mode};
-use super::{NameKind, OpsError, Repo, require_name, short_revision, write_to_paths};
+use super::{
+    NameKind, OpsError, Repo, end_of_options, require_name, short_revision, write_to_paths,
+};
 
 // MARK: - Checkouts
 
@@ -38,23 +40,24 @@ pub enum Changes {
 
 /// The caller has the turn in the lane, here and in all that follow.
 pub fn checkout(repo: &mut Repo, target: &Target, changes: Changes) -> Result<(), OpsError> {
-    let end = "--end-of-options";
     let full_name;
     let (shown, revision, refs, args) = match target {
         Target::Branch(name) => {
             require_name(NameKind::Branch, name)?;
             full_name = format!("refs/heads/{name}");
-            let args = vec!["checkout", end, name, "--"];
+            let args = [&["checkout"], end_of_options(name), &[name, "--"]].concat();
             (&**name, &full_name, vec![], args)
         }
         Target::Tracking { branch, name } => {
             require_name(NameKind::Branch, name)?;
             full_name = format!("refs/heads/{name}");
-            let args = vec!["checkout", "--track", "-b", name, end, branch, "--"];
+            let create = ["checkout", "--track", "-b", name];
+            let args = [&create, end_of_options(branch), &[branch, "--"]].concat();
             (&**name, branch, vec![&*full_name], args)
         }
         Target::Commit(revision) => {
-            let args = vec!["checkout", "--detach", end, revision, "--"];
+            let detach = ["checkout", "--detach"];
+            let args = [&detach, end_of_options(revision), &[revision, "--"]].concat();
             (short_revision(revision), revision, vec![], args)
         }
     };
@@ -77,7 +80,7 @@ pub fn checkout_files(repo: &mut Repo, paths: &[String], revision: &str) -> Resu
     }
     require_replaces_inside(repo, revision, paths)?;
     let args = ["--literal-pathspecs", "checkout"];
-    let rest = ["--end-of-options", revision];
+    let rest = [end_of_options(revision), &[revision]].concat();
     write_to_paths(&mut repo.gits, &args, &rest, paths).run(repo.gits.cancel)?;
     Ok(())
 }
@@ -102,7 +105,8 @@ pub fn create_branch(
         ..Plan::new(Kind::CreateBranch, &title, Mode::Carry)
     };
     let guard = |repo: &mut Repo| require_checkout_inside(repo, from, Changes::Carry);
-    let args = ["checkout", "-b", name, "--end-of-options", from, "--"];
+    let create = ["checkout", "-b", name];
+    let args = [&create, end_of_options(from), &[from, "--"]].concat();
     journaled_git(repo, &plan, None, guard, &args, None)
 }
 

@@ -808,10 +808,13 @@ fn a_submodule_counts_with_its_own_repository() {
     assert_eq!(at("libs/lib"), good);
     // Git can take another git folder then. The second key counts only with this version.
     git(repo, &["config", "core.repositoryformatversion", "1"]);
+    let config = &repo.join(".git/config");
+    let text = fs::read(config).unwrap();
     for key in ["submodule.lib.gitdir", "extensions.submodulePathConfig"] {
         git(repo, &["config", key, "true"]);
         assert_eq!(at("libs/lib"), json!({"lookup_failed": {}}), "{key}");
-        git(repo, &["config", "--unset", key]);
+        // A git that does not know the second one opens no such repository, also not to unset it.
+        fs::write(config, &text).unwrap();
     }
 
     let checked_out = &repo.join("libs/lib");
