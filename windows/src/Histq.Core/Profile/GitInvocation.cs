@@ -225,7 +225,7 @@ public static partial class GitInvocation
         Build(profile, @base, Sent(access ?? Access.Write), credentials ?? []);
 
     /// <summary><see cref="Environment"/> for an <c>ACCESS</c> of histq_core.h.</summary>
-    private static Dictionary<string, string> Build(
+    internal static Dictionary<string, string> Build(
         Profile? profile, IReadOnlyDictionary<string, string> @base, object access,
         IReadOnlyList<GitCredential> credentials)
     {
@@ -378,7 +378,6 @@ public static partial class GitInvocation
     {
         Access.WriteAccess => "write",
         Access.ReadAccess read => new { Read = new { read.FilterDrivers, read.DiffDrivers } },
-        Access.NetworkAccess { Kind: NetworkKind.Push push } => new { Network = new { Push = new { push.HooksPath } } },
         Access.NetworkAccess => new { Network = "fetch" },
         Access.BackgroundFetchAccess fetch => new
         {

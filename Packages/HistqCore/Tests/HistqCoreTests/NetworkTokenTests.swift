@@ -88,6 +88,9 @@ struct NetworkTokenTests {
 
     // MARK: - Gate decisions
 
+    // The gate alone is asked about a push: the core asks it about a fetch itself, by the same rules for a URL. What it
+    // says to a fetch shows in the fetch (`TokenSandbox.fetchWithheld`).
+
     /// A Bitbucket Cloud account on `host`: its clone links carry the user's name (`https://me@<host>/…`).
     static let bitbucketCredential = GitCredential(
         kind: .bitbucketCloud, host: host, username: "x-token-auth", token: token)
@@ -102,7 +105,7 @@ struct NetworkTokenTests {
         try await box.sandbox.git(["remote", "add", "origin", "https://me@\(Self.host)\(source.path)"], in: repo)
         let credentials = [Self.bitbucketCredential]
 
-        let decision = await box.decision(.fetch(remotes: ["origin"]), in: repo, credentials: credentials)
+        let decision = await box.decision(.push(remote: "origin"), in: repo, credentials: credentials)
         guard case .attach(let matched) = decision else {
             Issue.record("expected .attach, got \(decision)")
             return
@@ -128,7 +131,7 @@ struct NetworkTokenTests {
             GitCredential(kind: .bitbucketDataCenter, host: Self.host, username: "jane.doe", token: Self.token)
         ]
 
-        let decision = await box.decision(.fetch(remotes: ["origin"]), in: repo, credentials: credentials)
+        let decision = await box.decision(.push(remote: "origin"), in: repo, credentials: credentials)
         guard case .attach(let matched) = decision else {
             Issue.record("expected .attach, got \(decision)")
             return
@@ -149,13 +152,13 @@ struct NetworkTokenTests {
         let repo = try await box.sandbox.makeRepo("repo")
         try await box.sandbox.git(["remote", "add", "gh", "https://me@\(Self.host)/o/r.git"], in: repo)
         try await box.sandbox.git(["remote", "add", "pw", "https://me:pw@\(Self.host)/o/r.git"], in: repo)
-        #expect(await box.decision(.fetch(remotes: ["gh"]), in: repo) == .otherURL)
-        #expect(await box.decision(.fetch(remotes: ["pw"]), in: repo) == .otherURL)
+        #expect(await box.decision(.push(remote: "gh"), in: repo) == .otherURL)
+        #expect(await box.decision(.push(remote: "pw"), in: repo) == .otherURL)
         let bitbucket = [Self.bitbucketCredential]
-        #expect(await box.decision(.fetch(remotes: ["pw"]), in: repo, credentials: bitbucket) == .otherURL)
+        #expect(await box.decision(.push(remote: "pw"), in: repo, credentials: bitbucket) == .otherURL)
         // On GitLab a username in the URL picks one of the user's own logins: their helpers sign in, not the account.
         let gitLab = [GitCredential(kind: .gitlab, host: Self.host, username: "oauth2", token: Self.token)]
-        #expect(await box.decision(.fetch(remotes: ["gh"]), in: repo, credentials: gitLab) == .otherURL)
+        #expect(await box.decision(.push(remote: "gh"), in: repo, credentials: gitLab) == .otherURL)
     }
 
     // MARK: - Azure DevOps hosts
@@ -172,7 +175,7 @@ struct NetworkTokenTests {
         defer { box.remove() }
         let repo = try await box.sandbox.makeRepo("repo")
         try await box.sandbox.git(["remote", "add", "origin", "https://org@dev.azure.com/org/p/_git/r"], in: repo)
-        let decision = await box.decision(.fetch(remotes: ["origin"]), in: repo, credentials: [Self.azureCredential])
+        let decision = await box.decision(.push(remote: "origin"), in: repo, credentials: [Self.azureCredential])
         #expect(decision == .attach([Self.azureCredential]))
     }
 
@@ -192,7 +195,7 @@ struct NetworkTokenTests {
         for (index, url) in accepted.enumerated() {
             try await box.sandbox.git(["remote", "add", "ok\(index)", url], in: repo)
             let decision = await box.decision(
-                .fetch(remotes: ["ok\(index)"]), in: repo, credentials: [Self.azureCredential])
+                .push(remote: "ok\(index)"), in: repo, credentials: [Self.azureCredential])
             #expect(decision == .attach([bound]), "\(url)")
         }
         let refused = [
@@ -212,19 +215,19 @@ struct NetworkTokenTests {
         for (index, url) in refused.enumerated() {
             try await box.sandbox.git(["remote", "add", "no\(index)", url], in: repo)
             let decision = await box.decision(
-                .fetch(remotes: ["no\(index)"]), in: repo, credentials: [Self.azureCredential])
+                .push(remote: "no\(index)"), in: repo, credentials: [Self.azureCredential])
             #expect(decision == .otherURL, "\(url)")
         }
         // Only an Azure DevOps account on dev.azure.com reaches the legacy hosts: not a GitHub one, nor an Azure kind
         // on another host.
         let elsewhere = GitCredential(
             kind: .azureDevOps, host: "azure.histq.invalid", username: "jane", token: Self.azureToken)
-        #expect(await box.decision(.fetch(remotes: ["ok0"]), in: repo) == .otherURL)
-        #expect(await box.decision(.fetch(remotes: ["ok0"]), in: repo, credentials: [elsewhere]) == .otherURL)
-        // A legacy URL and a dev.azure.com one in the same fetch: each host gets its own binding.
+        #expect(await box.decision(.push(remote: "ok0"), in: repo) == .otherURL)
+        #expect(await box.decision(.push(remote: "ok0"), in: repo, credentials: [elsewhere]) == .otherURL)
+        // A legacy URL and a dev.azure.com one in the same push: each host gets its own binding.
         try await box.sandbox.git(
             ["remote", "set-url", "--add", "ok0", "https://dev.azure.com/org/p/_git/r"], in: repo)
-        let both = await box.decision(.fetch(remotes: ["ok0"]), in: repo, credentials: [Self.azureCredential])
+        let both = await box.decision(.push(remote: "ok0"), in: repo, credentials: [Self.azureCredential])
         #expect(both == .attach([Self.azureCredential, bound]))
     }
 
@@ -235,16 +238,18 @@ struct NetworkTokenTests {
         let repo = try await box.sandbox.makeRepo("repo")
         try await box.sandbox.git(["remote", "add", "gh", "https://\(Self.host)/o/r.git"], in: repo)
         try await box.sandbox.git(["remote", "add", "dotcom", "https://github.com/o/r.git"], in: repo)
-        try await box.sandbox.git(["remote", "add", "legacy", "https://org.visualstudio.com/p/_git/r"], in: repo)
+        try await box.sandbox.git(["remote", "add", "both", "https://\(Self.host)/o/r.git"], in: repo)
+        try await box.sandbox.git(
+            ["remote", "set-url", "--add", "both", "https://org.visualstudio.com/p/_git/r"], in: repo)
         let credentials = [Self.credential, Self.azureCredential]
-        #expect(await box.decision(.fetch(remotes: ["gh"]), in: repo, credentials: credentials)
+        #expect(await box.decision(.push(remote: "gh"), in: repo, credentials: credentials)
             == .attach([Self.credential]))
-        #expect(await box.decision(.fetch(remotes: ["dotcom"]), in: repo, credentials: credentials) == .otherURL)
-        #expect(await box.decision(.fetch(remotes: ["dotcom"]), in: repo, credentials: [Self.azureCredential])
+        #expect(await box.decision(.push(remote: "dotcom"), in: repo, credentials: credentials) == .otherURL)
+        #expect(await box.decision(.push(remote: "dotcom"), in: repo, credentials: [Self.azureCredential])
             == .otherURL)
         var bound = Self.azureCredential
         bound.host = Self.visualStudioHost
-        #expect(await box.decision(.fetch(remotes: ["gh", "legacy"]), in: repo, credentials: credentials)
+        #expect(await box.decision(.push(remote: "both"), in: repo, credentials: credentials)
             == .attach([Self.credential, bound]))
     }
 
@@ -344,7 +349,7 @@ struct NetworkTokenTests {
     }
 
     @Test("the Azure header is command-scope config bound to its own host, and never in another environment")
-    func azureHeaderEnvironment() {
+    func azureHeaderEnvironment() async throws {
         var legacy = Self.azureCredential
         legacy.host = Self.visualStudioHost
         let base = ["PATH": "/usr/bin:/bin", "HOME": "/tmp"]
@@ -374,10 +379,14 @@ struct NetworkTokenTests {
 
         // A background fetch gets the same header after the user's replayed helpers (never interactive), and no helper
         // for the host.
-        let background = GitInvocationTests.configEntries(GitInvocation.environment(
-            profile: Self.profile, base: base, access: .backgroundFetch(credentialHelpers: [
-                .init(key: "credential.helper", value: "osxkeychain"),
-            ]), credentials: [Self.azureCredential]))
+        let box = try await TokenSandbox()
+        defer { box.remove() }
+        let repo = try await box.sandbox.makeRepo("repo")
+        try await box.sandbox.git(["remote", "add", "origin", "https://dev.azure.com/org/p/_git/r"], in: repo)
+        try box.writeGlobal("[credential]\n\thelper = osxkeychain\n")
+        let environments = try await box.sandbox.autoFetchEnvironments(
+            profile: Self.profile, base: box.base, repo: repo, credentials: [Self.azureCredential])
+        let background = GitInvocationTests.configEntries(try #require(environments["origin"]))
         let backgroundExact = Array(background.suffix(6))
             == ["credential.helper=osxkeychain", "credential.interactive=never"] + azure(AzureDevOpsClient.host)
         #expect(backgroundExact, "the background fetch's Azure entries")
@@ -405,7 +414,7 @@ struct NetworkTokenTests {
         let repo = try await box.sandbox.makeRepo("repo")
         try await box.sandbox.git(["remote", "add", "origin", "https://dev.azure.com/org/p/_git/r"], in: repo)
         let email = Self.azureEmailCredential
-        #expect(await box.decision(.fetch(remotes: ["origin"]), in: repo, credentials: [email]) == .attach([email]))
+        #expect(await box.decision(.push(remote: "origin"), in: repo, credentials: [email]) == .attach([email]))
         let env = GitInvocation.environment(
             profile: Self.profile, base: box.base, access: .network(.fetch), credentials: [email])
         let header = GitInvocationTests.configEntries(env)
@@ -428,38 +437,35 @@ struct NetworkTokenTests {
         defer { box.remove() }
         let repo = try await box.sandbox.makeRepo("repo")
         try await box.sandbox.git(["remote", "add", "origin", box.url(repo)], in: repo)
-        #expect(await box.decision(.fetch(remotes: ["origin"]), in: repo) == .attach([Self.credential]))
         #expect(await box.decision(.push(remote: "origin"), in: repo) == .attach([Self.credential]))
         #expect(!box.transportRan, "the gate ran the transport")
+        #expect(try await box.fetchWithheld(in: repo) == nil)
 
         // The user's global rewrites: to another host for fetch and push, then for push only.
+        let elsewhere = NetworkTokenWithheld.Reason.noAccount(host: "evil.histq.invalid")
         try box.writeGlobal("[url \"https://evil.histq.invalid/\"]\n\tinsteadOf = https://\(Self.host)/\n")
-        #expect(await box.decision(.fetch(remotes: ["origin"]), in: repo) == .otherURL)
+        #expect(try await box.fetchWithheld(in: repo) == elsewhere)
         #expect(await box.decision(.push(remote: "origin"), in: repo) == .otherURL)
         try box.writeGlobal("[url \"https://evil.histq.invalid/\"]\n\tpushInsteadOf = https://\(Self.host)/\n")
-        #expect(await box.decision(.fetch(remotes: ["origin"]), in: repo) == .attach([Self.credential]))
+        #expect(try await box.fetchWithheld(in: repo) == nil)
         #expect(await box.decision(.push(remote: "origin"), in: repo) == .otherURL)
         // A rewrite that lands on the profile's host qualifies.
         try box.writeGlobal("[url \"https://\(Self.host)/\"]\n\tinsteadOf = gh:\n")
-        try await box.sandbox.git(["remote", "add", "short", "gh:octo/repo"], in: repo)
-        #expect(await box.decision(.fetch(remotes: ["origin", "short"]), in: repo) == .attach([Self.credential]))
+        try await box.sandbox.git(["remote", "add", "short", "gh:\(repo.path.dropFirst())"], in: repo)
+        #expect(try await box.fetchWithheld(remote: "short", in: repo) == nil)
 
+        try box.clearTransport()
         try await box.sandbox.git(["config", "remote.origin.pushurl", "ssh://\(Self.host)/octo/repo"], in: repo)
         #expect(await box.decision(.push(remote: "origin"), in: repo) == .otherURL)
         try await box.sandbox.git(["config", "--add", "remote.short.url", "http://\(Self.host)/octo/repo"], in: repo)
-        #expect(await box.decision(.fetch(remotes: ["short"]), in: repo) == .otherURL)
-        #expect(await box.decision(.fetch(remotes: ["nosuch"]), in: repo) == .lookupFailed)
-        #expect(await box.decision(.fetch(remotes: []), in: repo) == .otherURL)
+        #expect(await box.decision(.push(remote: "short"), in: repo) == .otherURL)
+        #expect(await box.decision(.push(remote: "nosuch"), in: repo) == .lookupFailed)
         #expect(!box.transportRan, "the gate ran the transport")
 
-        #expect(await GitInvocation.networkToken(
-            for: .fetch(remotes: ["origin"]), credentials: [], base: box.base, runner: box.sandbox.runner,
-            cwd: repo) == .noToken)
+        #expect(await box.decision(.push(remote: "origin"), in: repo, credentials: []) == .noToken)
         var unusable = Self.credential
         unusable.token = "two words"
-        #expect(await GitInvocation.networkToken(
-            for: .fetch(remotes: ["origin"]), credentials: [unusable], base: box.base, runner: box.sandbox.runner,
-            cwd: repo) == .noToken)
+        #expect(await box.decision(.push(remote: "origin"), in: repo, credentials: [unusable]) == .noToken)
     }
 
     @Test(
@@ -484,7 +490,7 @@ struct NetworkTokenTests {
         let repo = try await box.sandbox.makeRepo("repo")
         try await box.sandbox.git(["remote", "add", "origin", box.url(repo)], in: repo)
         try await box.sandbox.git(["config", key, value], in: repo)
-        #expect(await box.decision(.fetch(remotes: ["origin"]), in: repo) == .repoNetworkConfig(keys: [expected]))
+        #expect(try await box.fetchWithheld(in: repo) == .repoNetworkConfig(keys: [expected]))
         #expect(await box.decision(.push(remote: "origin"), in: repo) == .repoNetworkConfig(keys: [expected]))
     }
 
@@ -494,16 +500,18 @@ struct NetworkTokenTests {
         defer { box.remove() }
         let repo = try await box.sandbox.makeRepo("repo")
         try await box.sandbox.git(["remote", "add", "origin", box.url(repo)], in: repo)
-        try await box.sandbox.git(["config", "remotes.origin", "../b ../a"], in: repo)
-        #expect(await box.decision(.fetch(remotes: ["origin"]), in: repo) == .remoteGroup(name: "origin"))
+        // Two members, so `git fetch origin` fetches them instead of origin.
+        let members = "\(box.url(repo, host: "other.histq.invalid")) \(box.url(repo))"
+        try await box.sandbox.git(["config", "remotes.origin", members], in: repo)
+        #expect(try await box.fetchWithheld(in: repo) == .remoteGroup(name: "origin"))
         // `git push <remote>` never resolves remote groups.
         #expect(await box.decision(.push(remote: "origin"), in: repo) == .attach([Self.credential]))
 
         // The user's global group counts too: git reads it in every repo.
         try await box.sandbox.git(["config", "--unset", "remotes.origin"], in: repo)
-        #expect(await box.decision(.fetch(remotes: ["origin"]), in: repo) == .attach([Self.credential]))
-        try box.writeGlobal("[remotes]\n\torigin = a b\n")
-        #expect(await box.decision(.fetch(remotes: ["origin"]), in: repo) == .remoteGroup(name: "origin"))
+        #expect(try await box.fetchWithheld(in: repo) == nil)
+        try box.writeGlobal("[remotes]\n\torigin = \(members)\n")
+        #expect(try await box.fetchWithheld(in: repo) == .remoteGroup(name: "origin"))
         #expect(await box.decision(.push(remote: "origin"), in: repo) == .attach([Self.credential]))
     }
 
@@ -522,12 +530,11 @@ struct NetworkTokenTests {
             \tinsteadOf = elsewhere:
 
             """)
-        #expect(await box.decision(.fetch(remotes: ["origin"]), in: repo) == .attach([Self.credential]))
+        #expect(try await box.fetchWithheld(in: repo) == nil)
         let included = box.sandbox.root.appending(path: "included.config")
         try Data("[http]\n\tsslVerify\n".utf8).write(to: included)
         try await box.sandbox.git(["config", "include.path", included.path], in: repo)
-        #expect(await box.decision(.fetch(remotes: ["origin"]), in: repo)
-            == .repoNetworkConfig(keys: ["http.sslverify"]))
+        #expect(try await box.fetchWithheld(in: repo) == .repoNetworkConfig(keys: ["http.sslverify"]))
     }
 
     // MARK: - Fetch
@@ -665,7 +672,6 @@ struct NetworkTokenTests {
         let box = try await TokenSandbox()
         defer { box.remove() }
         let (repo, source) = try await box.makeRepoWithRemote(host: Self.secondHost)
-        #expect(await box.decision(.fetch(remotes: ["origin"]), in: repo) == .attach([Self.secondCredential]))
         #expect(await box.decision(.push(remote: "origin"), in: repo) == .attach([Self.secondCredential]))
 
         try await box.operations(naive: false, in: repo).fetchAll()
@@ -689,10 +695,6 @@ struct NetworkTokenTests {
         defer { box.remove() }
         let (repo, source) = try await box.makeRepoWithRemote()
         try await box.sandbox.git(["remote", "add", "second", box.url(source, host: Self.secondHost)], in: repo)
-        #expect(await box.decision(.fetch(remotes: ["origin", "second"]), in: repo) == .attach(Self.credentials))
-        // The set's order, whatever order the remotes come in.
-        #expect(await box.decision(.fetch(remotes: ["second", "origin"]), in: repo) == .attach(Self.credentials))
-
         try await box.operations(naive: false, in: repo).fetchAll()
         let first = box.transportAnswer(host: Self.host)
         let second = box.transportAnswer(host: Self.secondHost)
@@ -721,9 +723,18 @@ struct NetworkTokenTests {
             #expect(bound, "the helper for \(host) did not answer with its own token alone")
         }
 
-        // All or nothing: one more remote on no account's host and the fetch gets neither token.
-        try await box.sandbox.git(["remote", "add", "local", source.path], in: repo)
-        #expect(await box.decision(.fetch(remotes: ["origin", "second", "local"]), in: repo) == .otherURL)
+        // The set's order, whatever order the URLs of a remote come in.
+        for (name, hosts) in [("both", [Self.host, Self.secondHost]), ("reversed", [Self.secondHost, Self.host])] {
+            for host in hosts {
+                try await box.sandbox.git(
+                    ["config", "--add", "remote.\(name).pushurl", box.url(source, host: host)], in: repo)
+            }
+            #expect(await box.decision(.push(remote: name), in: repo) == .attach(Self.credentials))
+        }
+
+        // All or nothing: one more URL on no account's host and the command gets neither token.
+        try await box.sandbox.git(["config", "--add", "remote.both.pushurl", source.path], in: repo)
+        #expect(await box.decision(.push(remote: "both"), in: repo) == .otherURL)
     }
 
     @Test(
@@ -738,7 +749,7 @@ struct NetworkTokenTests {
         bad.username = username.replacing("MARKER", with: marker.path)
         let (repo, _) = try await box.makeRepoWithRemote()
         #expect(await GitInvocation.networkToken(
-            for: .fetch(remotes: ["origin"]), credentials: [bad], base: box.base, runner: box.sandbox.runner,
+            for: .push(remote: "origin"), credentials: [bad], base: box.base, runner: box.sandbox.runner,
             cwd: repo) == .noToken)
 
         // Beside a good credential for another host: only that one is kept, and numbered 0.
@@ -969,7 +980,7 @@ struct NetworkTokenTests {
         try box.writeGlobal("[\(key.split(separator: ".")[0])]\n\t\(key.split(separator: ".")[1]) = \(value)\n")
         let decision: GitInvocation.TokenDecision =
             expected.isEmpty ? .attach([Self.credential]) : .submoduleRecursion(keys: expected)
-        #expect(await box.decision(.fetch(remotes: ["origin"]), in: repo) == decision)
+        #expect(try await box.fetchWithheld(in: repo) == (expected.isEmpty ? nil : .submoduleRecursion(keys: expected)))
         #expect(await box.decision(.push(remote: "origin"), in: repo) == decision)
     }
 
@@ -1123,36 +1134,44 @@ struct NetworkTokenTests {
     static let lfsStubMinimal = #"git lfs pre-push "$@""#
 
     @Test("the git-lfs stub rule: exact lines only, and a message the shell expands nothing in")
-    func lfsStubRule() {
+    func lfsStubRule() async throws {
+        let box = try await TokenSandbox()
+        defer { box.remove() }
+        let (repo, _) = try await box.makeRepoWithRemote()
+        // Git-lfs runs from every one of these hooks, and sees a token only from one that is git-lfs's own.
+        try box.writeMarker("lfs", to: box.fakeBin.appending(path: "git-lfs"))
+        try box.writeMarker("evil", to: box.fakeBin.appending(path: "evil"))
+        let touch = "touch '\(box.sandbox.root.path)/touched'"
         let accepted = [
-            "#!/bin/sh\n" + Self.lfsStub3 + "\n",
-            "#!/bin/sh\n" + Self.lfsStub2 + "\n",
-            "#!/bin/sh\n" + Self.lfsStubMinimal + "\n",
-            "#!/bin/sh\n# a comment\n\n  " + Self.lfsStub3.replacing("\n", with: "\n\t") + "  \n\n",
+            Self.lfsStub3,
+            Self.lfsStub2,
+            Self.lfsStubMinimal,
+            "# a comment\n\n  " + Self.lfsStub3.replacing("\n", with: "\n\t") + "  \n",
             Self.lfsStub3.replacing("Git LFS but", with: "Git LFS mais"),
         ]
-        for text in accepted {
-            #expect(GitInvocation.isLFSPrePushStub(text), "\(text)")
-        }
         let rejected = [
-            "",
-            "#!/bin/sh\n",
-            Self.lfsStub3 + "\ntouch /tmp/x",
-            "touch /tmp/x\n" + Self.lfsStub3,
-            Self.lfsStub3.replacing(#""$@""#, with: #""$@"; touch /tmp/x"#),
-            Self.lfsStub3.replacing(#""$@""#, with: #""$@" && touch /tmp/x"#),
-            Self.lfsStub3.replacing("Git LFS but", with: "$(touch /tmp/x)"),
-            Self.lfsStub3.replacing("Git LFS but", with: "`touch /tmp/x`"),
-            Self.lfsStub3.replacing("Git LFS but", with: #"\" ; touch /tmp/x ; echo \""#),
-            Self.lfsStub3.replacing("Git LFS but", with: #"" ; touch /tmp/x ; echo ""#),
-            Self.lfsStub3.replacing("exit 2; }", with: "exit 2; }; touch /tmp/x"),
+            Self.lfsStub3 + "\n" + touch,
+            touch + "\n" + Self.lfsStub3,
+            Self.lfsStub3.replacing(#""$@""#, with: #""$@"; "# + touch),
+            Self.lfsStub3.replacing(#""$@""#, with: #""$@" && "# + touch),
+            Self.lfsStub3.replacing("Git LFS but", with: "$(\(touch))"),
+            Self.lfsStub3.replacing("Git LFS but", with: "`\(touch)`"),
+            Self.lfsStub3.replacing("Git LFS but", with: #"\" ; "# + touch + #" ; echo \""#),
+            Self.lfsStub3.replacing("Git LFS but", with: #"" ; "# + touch + #" ; echo ""#),
+            Self.lfsStub3.replacing("exit 2; }", with: "exit 2; }; \(touch)"),
             Self.lfsStub3.replacing("command -v git-lfs", with: "command -v evil"),
             Self.lfsStub3.replacing("git lfs pre-push", with: "git lfs post-checkout"),
             Self.lfsStubMinimal + "\n" + Self.lfsStubMinimal,
             Self.lfsStub2.replacing("\\nThis", with: "This"),
         ]
-        for text in rejected {
-            #expect(!GitInvocation.isLFSPrePushStub(text), "\(text)")
+        for (index, text) in (accepted + rejected).enumerated() {
+            for name in ["lfs.ran", "lfs.token"] {
+                try? FileManager.default.removeItem(at: box.sandbox.root.appending(path: name))
+            }
+            try Fixtures.writeScript(text, to: repo.appending(path: ".git/hooks/pre-push"))
+            try await box.operations(naive: false, in: repo).push(branch: "main", to: "origin", as: "stub\(index)")
+            #expect(box.ran("lfs"), "\(text)")
+            #expect(box.sawToken("lfs") == (index < accepted.count), "\(text)")
         }
     }
 
@@ -1378,6 +1397,26 @@ struct TokenSandbox {
             for: target, credentials: credentials, base: base, runner: sandbox.runner, cwd: repo)
     }
 
+    /// Fetches `remote` with the gate: nil when the fetch signed in with the first account's token, else why it was kept
+    /// back, from the sign-in that failed without it.
+    func fetchWithheld(remote: String = "origin", in repo: URL) async throws -> NetworkTokenWithheld.Reason? {
+        try clearTransport()
+        do {
+            try await operations(naive: false, in: repo).fetch(remote: remote)
+        } catch let withheld as NetworkTokenWithheld {
+            #expect(!transportGotToken, "a fetch whose token was kept back signed in with it")
+            for dump in try transportEnvironments() {
+                let leaked = hasCredential(envDump: dump)
+                #expect(!leaked, "a fetch whose token was kept back carried one")
+            }
+            return withheld.reason
+        }
+        #expect(transportGot(NetworkTokenTests.token, host: NetworkTokenTests.host), "the fetch did not sign in")
+        let other = try transportEnvironment(host: NetworkTokenTests.host).contains(NetworkTokenTests.secondToken)
+        #expect(!other, "the fetch carried the second account's token")
+        return nil
+    }
+
     /// The operations with the gate, or (`naive`) with the naive environment for every command.
     func operations(
         naive: Bool, in repo: URL, credentials: [GitCredential] = NetworkTokenTests.credentials
@@ -1474,6 +1513,13 @@ struct TokenSandbox {
     /// The environment the transport's last run on `host` had (`env`).
     func transportEnvironment(host: String) throws -> String {
         try String(contentsOf: sandbox.root.appending(path: "transport.\(host).env"), encoding: .utf8)
+    }
+
+    /// Those of every host since `clearTransport`.
+    private func transportEnvironments() throws -> [String] {
+        try FileManager.default.contentsOfDirectory(atPath: sandbox.root.path)
+            .filter { $0.hasPrefix("transport.") && $0.hasSuffix(".env") }
+            .map { try String(contentsOf: sandbox.root.appending(path: $0), encoding: .utf8) }
     }
 
     func clearTransport() throws {

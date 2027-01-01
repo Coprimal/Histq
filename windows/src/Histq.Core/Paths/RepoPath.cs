@@ -2,7 +2,7 @@
 // untrusted file outside the repo) or listed by git must stay inside the worktree and out of every `.git`, and no link
 // may lead a read or a write elsewhere (on Windows to `\\host\share`, which sends the user's credentials to the host).
 // The checks are the core's (the "paths." calls of histq_core.h), and this file asks it. A path with half a character
-// (a name of Windows can hold one, JSON cannot) is refused here. Git's listings are read here.
+// (a name of Windows can hold one, JSON cannot) is refused here.
 
 namespace Histq.Core;
 
@@ -116,35 +116,6 @@ public static class RepoPath
         return below.Count == paths.Count ? below : [.. paths.Select(_ => true)];
     }
 
-    /// <summary>The first of <paramref name="paths"/> that <see cref="IsBelowLink"/> (its leaf aside); null without
-    /// one.</summary>
-    internal static string? FirstBelowLink(string cwd, IReadOnlyList<string> paths) =>
-        paths.Zip(AreBelowLink(cwd, paths)).FirstOrDefault(path => path.Second).First;
-
-    /// <summary>
-    /// The paths of a NUL-separated git listing (<c>-z</c>: raw bytes, never quoted), empty fields dropped, each with
-    /// its first <paramref name="skip"/> bytes dropped (a status record's <c>XY </c>; a field no longer than that is
-    /// dropped). Decoded strictly: Git for Windows writes a name that is not UTF-8 under another name than a lossy
-    /// decode gives (0x80-0x9F as two hex digits, 0xA0-0xFF as U+00A0-U+00FF), so a link guard would read the wrong
-    /// entry; such a path throws <see cref="GitOperationErrorKind.UnreadablePath"/> (<see cref="DecodeListed"/>).
-    /// </summary>
-    internal static List<string> ListedPaths(ReadOnlySpan<byte> listing, int skip = 0)
-    {
-        var paths = new List<string>();
-        while (listing.Length > 0)
-        {
-            var end = listing.IndexOf((byte)0);
-            var field = end < 0 ? listing : listing[..end];
-            listing = end < 0 ? [] : listing[(end + 1)..];
-            if (field.Length > skip)
-            {
-                paths.Add(DecodeListed(field[skip..]));
-            }
-        }
-
-        return paths;
-    }
-
     /// <summary><paramref name="path"/> (a path git listed, raw bytes) as text when it is valid UTF-8; else throws
     /// <see cref="GitOperationErrorKind.UnreadablePath"/> with the path quoted as git quotes it (<see cref="Escaped"/>),
     /// so a guard never checks another name than the one git writes.</summary>
@@ -173,31 +144,6 @@ public static class RepoPath
         }
 
         return text.ToString();
-    }
-
-    /// <summary>
-    /// The first folder link git could follow out of <paramref name="folder"/> before it deletes or overwrites the
-    /// files there (Git for Windows takes a junction for a plain folder: <c>git worktree remove</c> deleted the files
-    /// it points at): <paramref name="folder"/> itself when it is a link or not a folder, else the full path of the
-    /// first folder link (a junction, a folder symlink, a mount point) anywhere below it, hidden and system folders
-    /// too; null when there is none or <paramref name="folder"/> is missing. Every real folder below is walked, read
-    /// without following any link; a file link (git removes the link itself) and a reparse point that names no other
-    /// place (<see cref="Lstat"/>) are fine. <paramref name="allowTrueSymlinks"/>: on Windows a true symlink below
-    /// <paramref name="folder"/> is fine too (<see cref="IsWindowsSymlink"/>: Git for Windows removes the link, not
-    /// what it points at; <paramref name="folder"/> itself is refused whatever link it is), only for a real folder at a
-    /// file's path a forced write replaces; a remove leaves it false (any folder link refused). A folder that
-    /// cannot be read is returned (fail closed). The ops of the core walk by themselves; this is their walk for the
-    /// tests. Not on the UI thread: it waits for the walk.
-    /// </summary>
-    public static string? FirstLinkIn(string folder, bool allowTrueSymlinks = false)
-    {
-        if (!IsText(folder))
-        {
-            return folder;
-        }
-
-        var request = CoreMessage.Request("paths.first_link_in", new { folder, allowTrueSymlinks });
-        return NativeCore.RunAsync(request, reply => reply.Decode<LinkReply>().Link).GetAwaiter().GetResult();
     }
 
     /// <summary>
@@ -251,6 +197,4 @@ public static class RepoPath
     private sealed record BelowReply(IReadOnlyList<bool> BelowLink);
 
     private sealed record FolderReply(string Path);
-
-    private sealed record LinkReply(string? Link);
 }

@@ -211,7 +211,16 @@ public sealed partial class GitOperations
     /// </summary>
     public Task<IReadOnlyList<SkippedSubmodule>> UpdateSubmodulesAsync(
         IReadOnlyList<string> paths, bool initialize, bool recursive, CancellationToken ct = default) =>
-        WriteOpAsync("submodule.update", UpdateRequest(paths, initialize, recursive, restoring: false), SkippedOf, ct);
+        WriteOpAsync(
+            "submodule.update",
+            OnRemote(new()
+            {
+                ["paths"] = SubmodulePaths(paths),
+                ["initialize"] = initialize,
+                ["recursive"] = recursive,
+                ["restoring"] = false,
+                ["rules"] = SubmoduleRules,
+            }), static reply => reply.Decode<UpdateReply>().Skipped, ct);
 
     /// <summary>
     /// The submodule step of a clone: initializes and clones every submodule of the new repo at <paramref name="folder"/>,
@@ -377,42 +386,6 @@ public sealed partial class GitOperations
 
     // Helpers.
 
-    /// <summary>
-    /// <see cref="UpdateSubmodulesAsync"/> for a discard, inside the caller's lane: it takes none itself, and gives the
-    /// failures back. <paramref name="prefix"/> goes before each path of the result. <paramref name="restoring"/>: the
-    /// configured update mode is not skipped, and a submodule that is not initialized but checked out away from its
-    /// recorded commit is a failure, not left alone. A refusal (<see cref="GitOperationError"/>) is thrown.
-    /// </summary>
-    internal async Task<SubmoduleUpdateFailure> UpdateLevelAsync(
-        IReadOnlyList<string> paths, bool initialize, bool recursive, string prefix, bool restoring = false)
-    {
-        SubmoduleUpdateFailure report;
-        try
-        {
-            report = new([], await RunOpAsync(
-                "submodule.update", UpdateRequest(paths, initialize, recursive, restoring), SkippedOf, writes: true)
-                .ConfigureAwait(false));
-        }
-        catch (SubmoduleUpdateFailure failure)
-        {
-            report = failure;
-        }
-
-        return new SubmoduleUpdateFailure(
-            [.. report.Failures.Select(entry => entry with { Path = prefix + entry.Path })],
-            [.. report.Skipped.Select(entry => entry with { Path = prefix + entry.Path })]);
-    }
-
-    private Dictionary<string, object?> UpdateRequest(
-        IReadOnlyList<string> paths, bool initialize, bool recursive, bool restoring) => OnRemote(new()
-    {
-        ["paths"] = SubmodulePaths(paths),
-        ["initialize"] = initialize,
-        ["recursive"] = recursive,
-        ["restoring"] = restoring,
-        ["rules"] = SubmoduleRules,
-    });
-
     /// <summary>Those of this computer, also where the tests run on the Mac: a <c>file://</c> or drive URL is refused only
     /// on Windows.</summary>
     private static readonly object SubmoduleRules = RulesFor(PathFlavor.Host);
@@ -429,8 +402,6 @@ public sealed partial class GitOperations
         RepoPath.Lstat(Path.Combine(cwd, ".gitmodules")) == RepoPath.EntryKind.File;
 
     // The replies: "Submodules" in histq_core.h.
-
-    private static IReadOnlyList<SkippedSubmodule> SkippedOf(CoreView reply) => reply.Decode<UpdateReply>().Skipped;
 
     private sealed record UpdateReply(IReadOnlyList<SkippedSubmodule> Skipped);
 

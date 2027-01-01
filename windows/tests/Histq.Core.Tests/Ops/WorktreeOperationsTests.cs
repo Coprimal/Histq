@@ -228,12 +228,11 @@ public sealed class WorktreeOperationsTests
         Assert.Equal("OUTSIDE\n", await File.ReadAllTextAsync(keep, Token));
     }
 
-    // Security (Windows, true symlink): the remove stays strict, unlike a forced write (RepoPath.FirstLinkIn without
-    // allowTrueSymlinks): a true folder symlink (IO_REPARSE_TAG_SYMLINK) inside a linked worktree to a folder outside
-    // the repo is refused with PathInsideLink naming the link, forced or not, before git runs; the outside file, the
-    // link and the worktree stay. A junction at the same place is classified as no true symlink and found by the walk
-    // either way. Skipped off Windows (only Windows tells a true symlink from a junction) and where Windows refuses a
-    // symlink.
+    // Security (Windows, true symlink): the remove stays strict, unlike a forced write: a true folder symlink
+    // (IO_REPARSE_TAG_SYMLINK) inside a linked worktree to a folder outside the repo is refused with PathInsideLink
+    // naming the link, forced or not, before git runs; the outside file, the link and the worktree stay. A junction at
+    // the same place is classified as no true symlink. Skipped off Windows (only Windows tells a true symlink from a
+    // junction) and where Windows refuses a symlink.
     [Fact]
     public async Task RemoveRefusesAWorktreeHoldingATrueSymlink()
     {
@@ -247,7 +246,6 @@ public sealed class WorktreeOperationsTests
         var link = Path.Combine(linked.Path, "sym");
         Fixtures.MakeFolderLink(link, outside);
         Assert.False(RepoPath.IsWindowsSymlink(link));
-        Assert.Equal(link, RepoPath.FirstLinkIn(linked.Path, allowTrueSymlinks: true));
         Directory.Delete(link);
         try
         {
@@ -259,8 +257,6 @@ public sealed class WorktreeOperationsTests
         }
 
         Assert.True(RepoPath.IsWindowsSymlink(link));
-        Assert.Null(RepoPath.FirstLinkIn(linked.Path, allowTrueSymlinks: true));
-        Assert.Equal(link, RepoPath.FirstLinkIn(linked.Path));
         var refused = new GitOperationError(GitOperationErrorKind.PathInsideLink, link);
 
         Assert.Equal(
@@ -320,46 +316,6 @@ public sealed class WorktreeOperationsTests
         Assert.Single(await fx.WorktreesAsync(), entry => !entry.IsMain);
     }
 
-    // The walk RepoPath.FirstLinkIn: a missing folder and a tree of real folders (a hidden one too) have no link; a folder
-    // link anywhere below is found, the folder itself when it is a link or a file; a file link is fine.
-    [Fact]
-    public void FirstLinkInWalksEveryFolderBelow()
-    {
-        var root = Fixtures.MakeTempDirectory("HistqFirstLinkIn");
-        try
-        {
-            var tree = Path.Combine(root, "tree");
-            var hidden = Path.Combine(tree, ".hidden");
-            Directory.CreateDirectory(Path.Combine(hidden, "deep"));
-            Directory.CreateDirectory(Path.Combine(tree, "a", "b"));
-            File.WriteAllText(Path.Combine(tree, "a", "b", "file.txt"), "x");
-            if (OperatingSystem.IsWindows())
-            {
-                File.SetAttributes(hidden, FileAttributes.Directory | FileAttributes.Hidden | FileAttributes.System);
-            }
-
-            var outside = Path.Combine(root, "outside");
-            Directory.CreateDirectory(outside);
-            Assert.Null(RepoPath.FirstLinkIn(Path.Combine(root, "missing")));
-            Assert.Null(RepoPath.FirstLinkIn(tree));
-            Assert.Equal(Path.Combine(tree, "a", "b", "file.txt"), RepoPath.FirstLinkIn(Path.Combine(tree, "a", "b", "file.txt")));
-
-            if (TryFileLink(Path.Combine(tree, "a", "file-link"), Path.Combine(tree, "a", "b", "file.txt")))
-            {
-                Assert.Null(RepoPath.FirstLinkIn(tree));
-            }
-
-            var link = Path.Combine(hidden, "deep", "junc");
-            Fixtures.MakeFolderLink(link, outside);
-            Assert.Equal(link, RepoPath.FirstLinkIn(tree));
-            Assert.Equal(link, RepoPath.FirstLinkIn(link));
-        }
-        finally
-        {
-            Fixtures.RemoveTempDirectory(root);
-        }
-    }
-
     /// <summary>Makes the folder link <paramref name="link"/> to a new folder outside the repo holding <c>keep.txt</c>
     /// ("OUTSIDE\n"), and returns that file's full path.</summary>
     private static string MakeLinkOutside(Repo fx, string link)
@@ -370,19 +326,5 @@ public sealed class WorktreeOperationsTests
         File.WriteAllText(keep, "OUTSIDE\n");
         Fixtures.MakeFolderLink(link, outside);
         return keep;
-    }
-
-    /// <summary>A file symlink; false when Windows refuses it (no Developer Mode or admin).</summary>
-    private static bool TryFileLink(string link, string target)
-    {
-        try
-        {
-            File.CreateSymbolicLink(link, target);
-            return true;
-        }
-        catch (Exception error) when (OperatingSystem.IsWindows() && error is IOException or UnauthorizedAccessException)
-        {
-            return false;
-        }
     }
 }

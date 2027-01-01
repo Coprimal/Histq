@@ -333,7 +333,7 @@ struct UndoJournalTests {
         defer { fx.copy.remove() }
         func hash(_ revision: String) async throws -> String { try await fx.git(["rev-parse", "--verify", revision]) }
         func operation() async throws -> RepoState.Operation {
-            try await RepoState.readOperation(runner: fx.copy.runner, cwd: fx.repo, env: fx.ops.env)
+            try await RepoState.read(runner: fx.copy.runner, cwd: fx.repo, env: fx.ops.env).operation
         }
         func commit(_ text: String, to path: String) async throws {
             try Data(text.utf8).write(to: fx.repo.appending(path: path))

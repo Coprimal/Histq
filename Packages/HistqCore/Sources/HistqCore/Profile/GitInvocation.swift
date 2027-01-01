@@ -22,26 +22,12 @@ public enum GitInvocation {
         /// An automatic read in a folder whose config names `filterDrivers` and `diffDrivers` (see
         /// `drivers(runner:cwd:env:)`).
         case read(filterDrivers: [String], diffDrivers: [String] = [])
-        /// A fetch nobody clicked, with what `credentialHelpers(runner:cwd:env:)` gave: the user's own helpers, and
-        /// the entries that turn off each hook in the config.
-        case backgroundFetch(credentialHelpers: [ConfigEntry])
     }
 
-    /// What a token-carrying command runs as. (A push runs in the core alone.)
+    /// What a token-carrying command runs as. (A push and a fetch run in the core alone.)
     public enum NetworkKind: Sendable, Equatable {
-        /// A fetch or a clone: no hook runs.
+        /// A clone: no hook runs.
         case fetch
-    }
-
-    /// One config entry as git lists it: `credential.https://github.com.helper` and its value.
-    public struct ConfigEntry: Sendable, Equatable {
-        public var key: String
-        public var value: String
-
-        public init(key: String, value: String) {
-            self.key = key
-            self.value = value
-        }
     }
 
     /// The base every invocation starts from: `path` as PATH, HOME, and the few inherited variables ssh and gpg
@@ -65,13 +51,13 @@ public enum GitInvocation {
         return call("git_env.base", request, Reply.self).env
     }
 
-    /// `base` plus the profile and, for reads, background fetches and token-carrying commands, their safety block.
+    /// `base` plus the profile and, for reads and token-carrying commands, their safety block.
     /// Config entries are appended after any `GIT_CONFIG_*` entries already in `base`; within command scope the last
     /// one wins.
     ///
-    /// `credentials` are the tokens git may use. Only `.network` and `.backgroundFetch` use them, and of those only the
-    /// ones that are nothing more than a host, a name and a token; every other access drops them. They do not check the
-    /// URLs: pass only the set the gate matched (`networkToken(for:...)`, `.attach`), as `cloneEnvironment` does.
+    /// `credentials` are the tokens git may use. Only `.network` uses them, and of those only the ones that are nothing
+    /// more than a host, a name and a token; every other access drops them. It does not check the URLs: pass only the
+    /// set the gate matched (`networkToken(for:...)`, `.attach`), as `cloneEnvironment` does.
     public static func environment(
         profile: Profile?, base: [String: String], access: Access = .write, credentials: [GitCredential] = []
     ) -> [String: String] {
@@ -169,29 +155,10 @@ public enum GitInvocation {
         return environment(profile: profile, base: base, access: .network(.fetch), credentials: matched)
     }
 
-    /// What a background fetch adds to the config. First the `credential.helper` and `credential.<url>.helper` entries
-    /// (empty resets included, in git's order) of every scope git reads in `cwd` but the repo's own (`local`,
-    /// `worktree`): system, global, command and `unknown`, which is where Apple's git keeps Xcode's `osxkeychain`. Then
-    /// `hook.<name>.enabled` as false for each hook in the config of any scope: git 2.54 and later run those whatever
-    /// `core.hooksPath` says. A value that is not valid UTF-8 and any git failure but "no match" throw, so a fetch
-    /// never runs with a partial list.
-    ///
-    /// Throws `BackgroundFetchError.repoSetsNetworkConfig` when the repo's own scopes set any `http.*` key
-    /// (`http.<url>.*` too) or a `remote.<name>.proxy`: a repo's proxy, `sslVerify=false`, `sslCAInfo` or `extraHeader`
-    /// could make a fetch nobody clicked hand the user's stored credentials to a third party. A fetch the user clicks
-    /// still runs with them. Remote groups do not block it: `GitOperations.backgroundFetchAll` leaves out only the
-    /// remotes named like a group.
-    public static func credentialHelpers(runner: GitRunner, cwd: URL, env: [String: String]) async throws
-        -> [ConfigEntry]
-    {
-        struct Reply: Decodable { let credential_helpers: [[String]] }
-        let reply = try await run("git_env.credential_helpers", runner: runner, cwd: cwd, env: env, Reply.self)
-        return reply.credential_helpers.map { ConfigEntry(key: $0[0], value: $0[1]) }
-    }
-
     public enum BackgroundFetchError: Error, Equatable, Sendable {
-        /// The repo's own config sets these `http.*` or `remote.<name>.proxy` keys, so it is not fetched unless
-        /// the user asks.
+        /// The repo's own config sets these `http.*` (`http.<url>.*` too) or `remote.<name>.proxy` keys, so it is not
+        /// fetched unless the user asks: a proxy, `sslVerify=false`, `sslCAInfo` or `extraHeader` of a repo could make
+        /// a fetch nobody clicked hand the user's stored credentials to a third party.
         case repoSetsNetworkConfig(keys: [String])
     }
 
@@ -200,8 +167,6 @@ public enum GitInvocation {
     /// What a network command contacts, for `networkToken(for:credentials:base:runner:cwd:)`. It encodes as the TARGET
     /// of histq_core.h.
     public enum NetworkTarget: Sendable, Equatable, Encodable {
-        /// A fetch from these remotes (by name): every fetch URL of each.
-        case fetch(remotes: [String])
         /// A push to this remote (by name): every push URL (`pushurl`, else `url`).
         case push(remote: String)
         /// A clone of this URL: there is no repository yet.
@@ -224,9 +189,6 @@ public enum GitInvocation {
         /// `url.<base>.insteadof`, `url.<base>.pushinsteadof`), any of which could send the token elsewhere or run a
         /// command that sees it.
         case repoNetworkConfig(keys: [String])
-        /// A fetch of the remote `name`, which a remote group of the same name (`remotes.<name>`, in any config scope)
-        /// shadows: `git fetch <name>` would fetch the group's members, URLs the gate did not check.
-        case remoteGroup(name: String)
         /// A URL the command contacts is not `https://<host>/…` for any credential's host (or there is none).
         case otherURL
         /// Git could not list the config or the URLs: no token, as for any doubt.
@@ -239,13 +201,12 @@ public enum GitInvocation {
 
     /// The gate of the credentials: any doubt is no token. `.attach` only when a credential is usable, the repo in
     /// `cwd` sets no network key of its own nor, with submodules, a recursion key that is on (not for a clone, nor for
-    /// a submodule fetch, whose caller never recurses), no remote a fetch names is also the name of a remote group in
-    /// any config scope, and every URL `target` contacts, as typed and after the rewrites git applies, passes
-    /// `isTokenURL(_:host:allowsUsername:)` for the host of one credential (a bare username for a Bitbucket or Azure
-    /// DevOps account), or is an Azure account's legacy `https://<org>.visualstudio.com/…`. All or nothing: one URL on
-    /// no credential's host and the command gets none. `.attach` carries the credentials of the hosts the URLs reach
-    /// alone. The git runs read config only, under a read environment (no transport at all), so the gate never touches
-    /// the network. A cancelled task gets `.lookupFailed`.
+    /// a submodule fetch, whose caller never recurses), and every URL `target` contacts, as typed and after the
+    /// rewrites git applies, passes `isTokenURL(_:host:allowsUsername:)` for the host of one credential (a bare username
+    /// for a Bitbucket or Azure DevOps account), or is an Azure account's legacy
+    /// `https://<org>.visualstudio.com/…`. All or nothing: one URL on no credential's host and the command gets none.
+    /// `.attach` carries the credentials of the hosts the URLs reach alone. The git runs read config only, under a read
+    /// environment (no transport at all), so the gate never touches the network. A cancelled task gets `.lookupFailed`.
     public static func networkToken(
         for target: NetworkTarget, credentials: [GitCredential], base: [String: String], runner: GitRunner, cwd: URL
     ) async -> TokenDecision {
@@ -261,12 +222,10 @@ public enum GitInvocation {
                 let host: String
             }
             struct Keys: Decodable { let keys: [String] }
-            struct Name: Decodable { let name: String }
             struct Empty: Decodable {}
             let attach: [Attached]?
             let no_token: Empty?
             let repo_network_config: Keys?
-            let remote_group: Name?
             let other_url: Empty?
             let submodule_recursion: Keys?
         }
@@ -283,7 +242,6 @@ public enum GitInvocation {
             })
         }
         if let config = reply.repo_network_config { return .repoNetworkConfig(keys: config.keys) }
-        if let group = reply.remote_group { return .remoteGroup(name: group.name) }
         if let recursion = reply.submodule_recursion { return .submoduleRecursion(keys: recursion.keys) }
         if reply.no_token != nil { return .noToken }
         return reply.other_url != nil ? .otherURL : .lookupFailed
@@ -303,16 +261,6 @@ public enum GitInvocation {
         }
         let request = Request(url: url, host: host, allows_username: allowsUsername)
         return call("git_env.is_token_url", request, Valid.self).valid
-    }
-
-    // MARK: - Pre-push hook
-
-    /// Whether `contents` is the pre-push hook `git lfs install` writes, once lines are trimmed of spaces and tabs
-    /// and blank and `#` lines (the shebang too) dropped. What is left must be exactly `git lfs pre-push "$@"`,
-    /// after (git-lfs 1.x and later) at most one line that only looks for git-lfs and prints a text in which the shell
-    /// expands nothing.
-    public static func isLFSPrePushStub(_ contents: String) -> Bool {
-        call("git_env.is_lfs_stub", [String: String](), bytes: Data(contents.utf8), Valid.self).valid
     }
 
     // MARK: - Reads
@@ -417,9 +365,6 @@ public enum GitInvocation {
             case .read(let filterDrivers, let diffDrivers):
                 try container.encode(["read": ["filter_drivers": filterDrivers, "diff_drivers": diffDrivers]])
             case .network(.fetch): try container.encode(["network": "fetch"])
-            case .backgroundFetch(let entries):
-                try container.encode(
-                    ["background_fetch": ["credential_helpers": entries.map { [$0.key, $0.value] }]])
             }
         }
     }
@@ -466,14 +411,12 @@ public enum GitInvocation {
     private struct Valid: Decodable { let valid: Bool }
 
     /// A call that no input can make fail. Should it ever, the app stops with the kind of the error and nothing else.
-    private static func call<R: Decodable>(
-        _ name: String, _ request: some Encodable, bytes: Data = Data(), _ type: R.Type
-    ) -> R {
-        RustCore.must { try RustCore.call(CoreMessage(name, request, bytes: bytes)) { try $0.decode() } }
+    private static func call<R: Decodable>(_ name: String, _ request: some Encodable, _ type: R.Type) -> R {
+        RustCore.must { try RustCore.call(CoreMessage(name, request)) { try $0.decode() } }
     }
 
     /// An op whose gits run in `cwd` with `env`; `fields`: what its request has besides the GIT. Throws `GitError`,
-    /// `ReadSafetyError`, `BackgroundFetchError` and, when the task is cancelled, `CancellationError`.
+    /// `ReadSafetyError` and, when the task is cancelled, `CancellationError`.
     static func run<R: Decodable>(
         _ name: String, _ fields: some Encodable = [String: String](), runner: GitRunner, cwd: URL,
         env: [String: String], _ type: R.Type

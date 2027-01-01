@@ -1645,43 +1645,12 @@ public sealed class UndoJournalTests
 }
 
 /// <summary>
-/// The journal's size caps (regression, review r2), on hand-made entries. They serialize megabytes, so they run in the
-/// collection of the file-watching tests, never beside them: the load would delay the watcher's events past their
-/// settle time.
+/// A file past the journal's size cap, of hand-made entries. It serializes megabytes, so it runs in the collection of
+/// the file-watching tests, never beside them: the load would delay the watcher's events past their settle time.
 /// </summary>
 [Collection(RepoWatcherTests.Collection)]
 public sealed class UndoJournalSizeTests
 {
-    // A save that would pass MaxFileSize drops the oldest entries but never the one just added, and the file reads
-    // back (regression, review r2).
-    [Fact]
-    public void SaveKeepsTheFileUnderItsCap()
-    {
-        var folder = Fixtures.MakeTempDirectory();
-        try
-        {
-            var journal = new UndoJournal(Path.Combine(folder, "undo.json"));
-            var state = new UndoJournal.State();
-            // About 1.7 MB each (under MaxEntrySize), 10 MB together.
-            state.UndoEntries.AddRange(Enumerable.Range(0, 6).Select(_ => BigEntry(20_000)));
-            var oldest = state.UndoEntries[0].Id;
-            var added = state.UndoEntries[^1];
-            Assert.True(
-                SwiftJson.Serialize(state, SwiftJsonFormatting.None, SwiftJson.Iso8601Options).Length > UndoJournal.MaxFileSize);
-
-            journal.Save(state, added);
-            Assert.True(new FileInfo(journal.File).Length <= UndoJournal.MaxFileSize);
-            var loaded = journal.Load();
-            Assert.Equal(added.Id, loaded.NextUndo?.Id);
-            Assert.InRange(loaded.Undo.Count, 1, 5);
-            Assert.DoesNotContain(loaded.Undo, entry => entry.Id == oldest);
-        }
-        finally
-        {
-            Fixtures.RemoveTempDirectory(folder);
-        }
-    }
-
     // The cap holds for a save alone: a file that grew past it, as one of the Mac can, is still read.
     [Fact]
     public void AFileOverItsCapIsStillRead()
@@ -1702,26 +1671,6 @@ public sealed class UndoJournalSizeTests
         {
             Fixtures.RemoveTempDirectory(folder);
         }
-    }
-
-    // An entry larger than MaxEntrySize is not appended and the history stays as it was, redo list and pending
-    // operation included (regression, review r2).
-    [Fact]
-    public void AppendRefusesAnOversizeEntry()
-    {
-        var journal = new UndoJournal(Path.Combine(Path.GetTempPath(), $"HistqUnused-{Guid.NewGuid():N}.json"));
-        var state = new UndoJournal.State();
-        var kept = BigEntry(1);
-        var redo = BigEntry(1);
-        state.UndoEntries.Add(kept);
-        state.RedoEntries.Add(redo);
-        state.Pending = new UndoJournal.Pending(UndoJournal.Kind.Commit, "Commit", UndoJournal.Mode.Index, kept.Before, "merge");
-
-        Assert.False(journal.Append(BigEntry(30_000), state));
-        Assert.Equal([kept.Id], state.Undo.Select(entry => entry.Id));
-        Assert.Equal([redo.Id], state.Redo.Select(entry => entry.Id));
-        Assert.NotNull(state.Pending);
-        Assert.True(journal.Append(BigEntry(1), state));
     }
 
     /// <summary>A discard entry recording <paramref name="files"/> untracked files (about 85 bytes each in the file).</summary>

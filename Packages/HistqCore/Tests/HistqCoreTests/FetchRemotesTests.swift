@@ -194,7 +194,7 @@ struct FetchRemotesTests {
         let controlLeaked = box.hasCredential(envDump: try box.transportEnvironment(host: Self.otherHost))
         #expect(controlLeaked, "positive control: fetching origin must reach the group's member on the other host")
 
-        #expect(await box.decision(.fetch(remotes: ["origin"]), in: repo) == .remoteGroup(name: "origin"))
+        #expect(try await box.fetchWithheld(in: repo) == .remoteGroup(name: "origin"))
         let ops = box.operations(naive: false, in: repo)
         for what in ["Fetch All", "Fetch origin"] {
             try box.clearTransport()
@@ -227,7 +227,6 @@ struct FetchRemotesTests {
         let (repo, source) = try await box.makeRepoWithRemote()
         try await box.sandbox.git(["remote", "add", "upstream", box.url(source)], in: repo)
         try await box.sandbox.git(["config", "remotes.all", "origin upstream"], in: repo)
-        #expect(await box.decision(.fetch(remotes: ["origin"]), in: repo) == .attach([NetworkTokenTests.credential]))
         #expect(await box.decision(.push(remote: "origin"), in: repo) == .attach([NetworkTokenTests.credential]))
 
         try await box.operations(naive: false, in: repo).fetch(remote: "origin")

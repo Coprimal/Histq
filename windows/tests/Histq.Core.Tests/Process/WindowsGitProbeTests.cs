@@ -289,7 +289,7 @@ public sealed class WindowsGitProbeTests
         }
     }
 
-    // (c) A token-carrying push (Network(Push), the core's pre-push wrapper in a HooksFolder) to a local bare repo runs
+    // (c) A token-carrying push (the core's pre-push wrapper in a HooksFolder) to a local bare repo runs
     // the repo's own pre-push hook, whose whole environment holds neither canary token (the GitHub-style one in
     // HISTQ_GIT_TOKEN_n, the Azure DevOps one in a GIT_CONFIG_VALUE_n header), no HISTQ_GIT_* variable, and the write
     // environment's GIT_CONFIG_COUNT. Only GIT_ALLOW_PROTOCOL=file is added by the test.
@@ -421,8 +421,8 @@ public sealed class WindowsGitProbeTests
                 },
                 copy.Runner, repo, writeEnv, Token);
             await File.WriteAllTextAsync(Path.Combine(hooks, "pre-push"), wrapper.Script, Token);
-            var env = GitInvocation.Environment(
-                null, @base, GitInvocation.Access.Network(new GitInvocation.NetworkKind.Push(hooks)), credentials);
+            var env = GitInvocation.Build(
+                null, @base, new { Network = new { Push = new { HooksPath = hooks } } }, credentials);
             // Not vacuous: the push's environment does carry both canaries.
             Assert.True(env.GetValueOrDefault("HISTQ_GIT_TOKEN_0") == github, "the GitHub-style token is not in the push env");
             Assert.True(

@@ -30,7 +30,7 @@ public sealed class AskPassMissingError(string path)
 
 public static partial class GitInvocation
 {
-    /// <summary>What a token-carrying command runs as.</summary>
+    /// <summary>What a token-carrying command runs as. (A push runs in the core alone.)</summary>
     public abstract record NetworkKind
     {
         private NetworkKind()
@@ -39,13 +39,6 @@ public static partial class GitInvocation
 
         /// <summary>A fetch or a clone: no hook runs.</summary>
         public sealed record Fetch : NetworkKind;
-
-        /// <summary>
-        /// A push: <c>core.hooksPath</c> is <paramref name="HooksPath"/>, a folder whose only hook runs the repo's own
-        /// pre-push hook without the token (<see cref="HooksFolder"/>), so the reference-transaction hook git
-        /// runs as it updates <c>refs/remotes/...</c> stays off.
-        /// </summary>
-        public sealed record Push(string HooksPath) : NetworkKind;
     }
 
     /// <summary>One config entry as git lists it: <c>credential.https://github.com.helper</c> and its value.</summary>
@@ -91,13 +84,6 @@ public static partial class GitInvocation
         /// named <c>Clone</c>).
         /// </summary>
         public sealed record CloneUrl(string Url) : NetworkTarget;
-
-        /// <summary>
-        /// A fetch (or clone) of the submodule at this path (relative to the top of the repo's worktree, as in
-        /// <c>.gitmodules</c>), one level only: the URL the repo's config gives it and, once it has a git folder, every
-        /// fetch URL of that repo.
-        /// </summary>
-        public sealed record Submodule(string Path) : NetworkTarget;
     }
 
     /// <summary>Whether a network command gets credentials, which, and why not.</summary>
@@ -294,7 +280,6 @@ public static partial class GitInvocation
         NetworkTarget.Fetch fetch => new { Fetch = new { fetch.Remotes } },
         NetworkTarget.Push push => new { Push = new { push.Remote } },
         NetworkTarget.CloneUrl clone => new { Clone = new { clone.Url } },
-        NetworkTarget.Submodule submodule => new { Submodule = new { submodule.Path } },
         _ => throw new ArgumentOutOfRangeException(nameof(target)),
     };
 

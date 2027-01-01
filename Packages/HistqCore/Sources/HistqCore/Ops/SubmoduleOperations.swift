@@ -147,11 +147,16 @@ extension GitOperations {
     public func updateSubmodules(_ paths: [String], initialize: Bool, recursive: Bool) async throws
         -> [SkippedSubmodule]
     {
-        let report = try await lane { ops in
-            try await ops.updateLevel(paths, initialize: initialize, recursive: recursive, prefix: "")
+        struct Fields: Encodable {
+            let paths: [String]
+            let initialize: Bool
+            let recursive: Bool
+            /// Only for a discard, which the core does itself.
+            let restoring = false
         }
-        guard report.failures.isEmpty else { throw report }
-        return report.skipped
+        struct Reply: Decodable { let skipped: [SkippedSubmodule] }
+        let fields = Fields(paths: paths, initialize: initialize, recursive: recursive)
+        return try await change("submodule.update", onRemote(fields)).decode(Reply.self).skipped
     }
 
     /// The submodule step of a clone: initializes and clones every submodule of the new repo at `folder`, level by
@@ -218,29 +223,6 @@ extension GitOperations {
     public func setSubmoduleBranch(_ path: String, branch: String) async throws {
         let fields: [String: String?] = ["path": path, "branch": branch.isEmpty ? nil : branch]
         try await change("submodule.set_branch", fields)
-    }
-
-    /// The update of `updateSubmodules`, and of the gitlinks of `discard`. Takes no lane: only call it from inside
-    /// `lane`. `restoring` (discard): the configured update mode is not skipped, and a submodule that is not initialized
-    /// but checked out away from its recorded commit is a failure, not left alone. `prefix` is always empty: the core
-    /// itself names a nested submodule from the top.
-    func updateLevel(
-        _ paths: [String], initialize: Bool, recursive: Bool, prefix: String, restoring: Bool = false
-    ) async throws -> SubmoduleUpdateFailure {
-        struct Fields: Encodable {
-            let paths: [String]
-            let initialize: Bool
-            let recursive: Bool
-            let restoring: Bool
-        }
-        struct Reply: Decodable { let skipped: [SkippedSubmodule] }
-        let fields = Fields(paths: paths, initialize: initialize, recursive: recursive, restoring: restoring)
-        do {
-            let reply = try await runOp("submodule.update", onRemote(fields), writes: true)
-            return SubmoduleUpdateFailure(failures: [], skipped: try reply.decode(Reply.self).skipped)
-        } catch let report as SubmoduleUpdateFailure {
-            return report
-        }
     }
 
     // MARK: - Submodule validation

@@ -4,10 +4,9 @@
 // placeholders the step never reads. A resolve entry (a conflicted file resolved while an operation is stopped) lives in
 // its own lists, tied to that operation, and steps only while that operation is still at the same stop.
 //
-// The Rust core records and steps both kinds; here are their shapes, which reading and validating the file needs.
+// The Rust core records and steps both kinds; here are their shapes, which reading the file needs.
 //
-// Ported from UndoJournal.swift at 52c12c9. Windows addition: every recorded path follows the Windows rules on every
-// host (RepoPath.IsSafe).
+// Ported from UndoJournal.swift at 52c12c9.
 using System.Text.Json.Serialization;
 
 namespace Histq.Core;
@@ -25,12 +24,6 @@ public sealed partial class UndoJournal
         [property: JsonPropertyName("index")] PathState.IndexEntry? Index = null,
         [property: JsonPropertyName("file")] PathState.FileState? File = null)
     {
-        /// <summary>The index modes recorded: a gitlink (submodule) is left out.</summary>
-        internal static readonly IReadOnlySet<string> Modes = new HashSet<string>(StringComparer.Ordinal)
-        {
-            "100644", "100755", "120000",
-        };
-
         internal sealed record IndexEntry(
             [property: JsonPropertyName("mode")] string Mode,
             [property: JsonPropertyName("blob")] string Blob);
@@ -96,51 +89,5 @@ public sealed partial class UndoJournal
 
         [JsonIgnore]
         public Entry? NextResolveRedo => Resolves is { Redo.Count: > 0 } resolves ? resolves.Redo[^1] : null;
-    }
-
-    // Validation of the untrusted file.
-
-    /// <summary>The stash part of <see cref="Validate"/>: a full-length stash id (the null id of
-    /// <c>update-index</c> is built from it) and a one-line message; every recorded path's index mode one of
-    /// <see cref="PathState.Modes"/>, its blobs full object ids, and the path itself safe by the Windows rules (no NUL,
-    /// which would end it early in <c>update-index -z</c> input), each path once.</summary>
-    private static void ValidateStash(Entry entry)
-    {
-        if (entry.Stash is { } stash
-            && (stash.Hash is null || stash.Message is null || !IsFullObjectID(stash.Hash)
-                || stash.Message.Any(c => c is '\n' or '\v' or '\f' or '\r' or '\0' or '\u0085' or '\u2028' or '\u2029')))
-        {
-            throw new UndoError(UndoErrorKind.UnreadableJournal);
-        }
-
-        if (entry.Paths is not { } paths)
-        {
-            return;
-        }
-
-        if (paths.Count > MaxContentPaths || paths.Any(path => path?.Path is null || path.Before is null || path.After is null)
-            || paths.Select(path => path.Path).Distinct(StringComparer.Ordinal).Count() != paths.Count)
-        {
-            throw new UndoError(UndoErrorKind.UnreadableJournal);
-        }
-
-        foreach (var path in paths)
-        {
-            foreach (var state in new[] { path.Before, path.After })
-            {
-                if ((state.Index is { } index
-                     && (index.Mode is null || index.Blob is null || !PathState.Modes.Contains(index.Mode)
-                         || !IsFullObjectID(index.Blob)))
-                    || (state.File is { } file && (file.Blob is null || !IsFullObjectID(file.Blob))))
-                {
-                    throw new UndoError(UndoErrorKind.UnreadableJournal);
-                }
-            }
-
-            if (!RepoPath.IsSafe(path.Path, PathFlavor.Windows))
-            {
-                throw UndoError.UnsafePath(path.Path);
-            }
-        }
     }
 }

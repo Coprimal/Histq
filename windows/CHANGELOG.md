@@ -35,6 +35,11 @@ All notable changes to Histq for Windows are listed here. Windows ships in the s
 - Adding, removing or changing a submodule is refused when `.gitmodules` is a link.
 - Updating a submodule that is not checked out no longer writes over files that you put in its folder. It is refused until the folder is empty.
 - Removing a submodule with its changes, while `.gitmodules` has changes that are not staged, no longer empties the submodule before git refuses.
+- A discard is refused, and changes nothing, when it would delete more than it says: a file in the place of a submodule, a repository in the place of a file, a change that git was told to overlook (`git update-index --assume-unchanged`), or untracked files in the place of a tracked file that undo could not bring back.
+- Undo of a discard also brings back untracked files that were in the place of a tracked file, and undo of a hard reset brings back the untracked and ignored files that the reset replaced.
+- A discard that fails halfway can be undone.
+- Discarding all changes with the untracked files keeps files that only your changed `.gitignore` ignores. Before, they were deleted, and undo did not bring them back.
+- Security: deleting untracked files no longer deletes files outside of the repository through a junction that took the place of a tracked folder. This is now refused.
 
 ## [0.9.1] - 2026-12-29
 

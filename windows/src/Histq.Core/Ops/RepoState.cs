@@ -1,6 +1,6 @@
 // What the repository is in the middle of (a stopped merge, rebase, cherry-pick, revert or `git am`), its conflicted
 // paths and the names of the conflict editor's A and B panes, read by the Rust core: the operation alone, in one git
-// process, for the writes and the undo journal; all three (Snapshot, three or more processes) for the operation banner
+// process, for the writes; all three (Snapshot, three or more processes) for the operation banner
 // and the conflict editor. During a rebase git replays the branch's commits on top of the upstream, so stage :2
 // ("ours", pane A) is the upstream and stage :3 ("theirs", pane B) is the commit being replayed: the labels follow the
 // stages, not the checked-out branch. The Swift side is RepoState.swift.
@@ -53,14 +53,6 @@ public static class RepoState
         public Operation InProgress =>
             Operation is null ? RepoState.Operation.None : Enum.Parse<Operation>(Operation, ignoreCase: true);
     }
-
-    /// <summary>
-    /// The files and folders whose presence <see cref="ReadOperationAsync"/> reads as an operation in progress
-    /// (<c>rebase-apply/applying</c>, a <c>git am</c>, lives inside <c>rebase-apply</c>): none of them present means none
-    /// is in progress.
-    /// </summary>
-    internal static readonly string[] OperationMarkers =
-        ["MERGE_HEAD", "rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD", "REVERT_HEAD"];
 
     /// <summary>
     /// The operation in progress in the worktree at <paramref name="cwd"/>, with one git. Throws <see cref="GitError"/>

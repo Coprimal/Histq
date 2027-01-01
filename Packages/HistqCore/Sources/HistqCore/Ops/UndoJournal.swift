@@ -1,22 +1,9 @@
-// Undo and redo of local operations (task 9.1): the recording and the file's format are here, while the Rust core reads
-// the file, undoes and redoes. Before and after each undoable operation `GitOperations` takes a snapshot of HEAD (its
-// branch or detached commit), the local branches the operation touches, the index (as a tree from `write-tree`) and,
-// for a discard, the content it throws away (`stash create` for tracked files, `hash-object -w` for untracked ones).
-// Undo puts the before-snapshot back, redo the after-snapshot, both only while the repository still is in the other
-// snapshot's state: a commit made in a terminal (or anything else the journal did not see) makes them refuse with
-// `UndoError.repositoryChanged` instead of overwriting work.
+// The undo journal of a worktree: where its file is, and what it has as values for the app, such as the title of the next
+// undo. The Rust core (core/histq-core/src/ops/journal) records the operations, and it reads, checks and writes the
+// file, undoes and redoes.
 //
 // Storage: one JSON file per worktree, at a URL the caller gives (the app keys it like `ProfileStore.repoKey`
 // under its state folder). Nothing is written inside `.git` except through git's own object and ref commands.
-//
-// Reachability (a decision, not an oversight): the journal adds no refs. A ref such as `refs/histq/undo/<id>` would
-// keep its objects safe from `git gc`, but `push --mirror` pushes every ref (it would publish discarded content)
-// and every other tool's `log --all` would show it. Instead the journal relies on git's defaults: objects it
-// created (stash and index commits, trees, blobs) are fresh, and `gc` only prunes unreachable objects older than
-// `gc.pruneExpire` (2 weeks); undone commits stay in the reflog. The expiry counts from an object's own mtime, not
-// from when it became unreachable, so an old commit whose only ref was a deleted branch (and that is in no reflog)
-// can go at the next `gc`. Undo and redo therefore check every object they need first (`cat-file --batch-check`)
-// and refuse with `UndoError.objectsMissing` rather than restore half a state.
 //
 // Known limits: a deleted or renamed branch gets its ref and upstream (`branch.<name>.remote`/`.merge`) back, not
 // its reflog or its other `branch.<name>.*` settings; a merge, rebase, cherry-pick or revert that stops on
@@ -67,9 +54,6 @@ public struct UndoJournal: Sendable {
         case createBranch, deleteBranch, renameBranch, discard
         case createTag, deleteTag, stage, unstage
         case stashSave, stashDrop, stashApply, stashPop, resolve
-
-        /// Stage and unstage change the index alone: no ref, no HEAD, no operation in progress.
-        var changesIndexOnly: Bool { self == .stage || self == .unstage }
     }
 
     /// Operations that change something the journal cannot take back, with the reason for the greyed Undo tooltip.
@@ -100,15 +84,6 @@ public struct UndoJournal: Sendable {
         case discard
     }
 
-    /// What a discard throws away: the tracked `paths` (literal pathspecs relative to `cwd`, `.` for its folder) and,
-    /// when it removes untracked files, the untracked files under `untrackedPaths` (relative to `cwd` too, as `clean`
-    /// reads them). `wholeWorktree`: the tracked part is the whole worktree whatever folder `cwd` is (`reset --hard`).
-    struct ContentScope: Sendable {
-        var paths: [String]
-        var untrackedPaths: [String]?
-        var wholeWorktree = false
-    }
-
     struct Head: Codable, Equatable, Sendable {
         /// The full branch ref HEAD points at; nil when detached.
         var ref: String?
@@ -135,12 +110,6 @@ public struct UndoJournal: Sendable {
         var refs: [RefValue]
         /// The index as a tree (`write-tree`).
         var index: String
-
-        /// Same HEAD, branch commits and index (upstreams are restored, never compared: setting one is not journaled).
-        func matches(_ other: Snapshot) -> Bool {
-            head == other.head && index == other.index
-                && refs.map { [$0.name, $0.oid ?? ""] } == other.refs.map { [$0.name, $0.oid ?? ""] }
-        }
     }
 
     struct UntrackedFile: Codable, Equatable, Sendable {
@@ -150,8 +119,7 @@ public struct UndoJournal: Sendable {
         var kind: FileKind
     }
 
-    /// The before-state of the files a discard touched. Paths are relative to the worktree's top level, and every
-    /// check, restore and redo of them runs from there (`topLevel`): a discard made from a subfolder comes back whole.
+    /// The before-state of the files a discard touched. Paths are relative to the worktree's top level.
     struct Content: Codable, Equatable, Sendable {
         /// `stash create` of the tracked changes (its tree is the working tree); nil when there were none.
         var stash: String?
@@ -322,280 +290,5 @@ public struct UndoJournal: Sendable {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         return decoder
-    }
-
-    func save(_ state: State) throws {
-        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        try encoder.encode(state).write(to: file, options: .atomic)
-    }
-
-    // MARK: - Recording (inside the operation's write lane)
-
-    /// The state an operation starts from.
-    enum Start: Sendable {
-        /// A new operation: its before-snapshot (with its discarded content).
-        case fresh(names: [String], before: Snapshot, content: Content?)
-        /// A merge, rebase, cherry-pick or revert (`RepoState.Operation`, described) was already in progress.
-        /// `completes`: the operation is a commit, continue or skip, which may complete it.
-        case continuing(operation: String, completes: Bool)
-    }
-
-    /// Takes the before-snapshot. nil when the operation cannot be journaled (the index has conflicts, the branch
-    /// has no commit to stash against...): it still runs, and the next undo refuses because the state moved on.
-    /// `noOperation`: the caller already found none of `RepoState.readOperation`'s files (no operation in progress).
-    func begin(
-        _ ops: GitOperations, refs: [String], content scope: ContentScope?, completesOperation: Bool,
-        noOperation: Bool = false
-    ) async -> Start? {
-        // `RepoState.Operation.none`, not `Optional.none`.
-        guard let operation = noOperation
-            ? RepoState.Operation.none
-            : try? await RepoState.readOperation(runner: ops.runner, cwd: ops.cwd, env: ops.env)
-        else { return nil }
-        if operation != .none {
-            return .continuing(operation: String(describing: operation), completes: completesOperation)
-        }
-        do {
-            var names = refs
-            let head = try await Self.head(ops)
-            if let headRef = head.ref, headRef.hasPrefix("refs/heads/"), !names.contains(headRef) {
-                names.append(headRef)
-            }
-            let before = try await Self.capture(ops, names: names, upstreamOf: Set(refs), head: head)
-            var content: Content?
-            if let scope { content = try await Self.captureContent(ops, scope: scope) }
-            return .fresh(names: names, before: before, content: content)
-        } catch {
-            return nil
-        }
-    }
-
-    /// Records the operation once it ran (`succeeded` false when it threw). Never throws: the operation itself
-    /// already happened, and a journal that cannot be written only means it cannot be undone.
-    func finish(
-        _ start: Start, kind: Kind, title: String, mode: Mode, refs: [String], succeeded: Bool, ops: GitOperations
-    ) async {
-        // A fresh stage or unstage moved the index alone: only the index is read again (`after` keeps HEAD and refs).
-        if case .fresh(_, let before, _) = start, kind.changesIndexOnly {
-            guard succeeded,
-                  let index = try? await ops.exec(["write-tree"]).text.trimmingCharacters(in: .whitespacesAndNewlines)
-            else { return }
-            var after = before
-            after.index = index
-            guard !after.matches(before) else { return }
-            var state = (try? load()) ?? State()
-            append(Entry(
-                id: UUID(), kind: kind, title: title, date: Date(), mode: mode, before: before, after: after,
-                content: nil), to: &state)
-            try? save(state)
-            return
-        }
-        guard let operation = try? await RepoState.readOperation(runner: ops.runner, cwd: ops.cwd, env: ops.env) else {
-            return
-        }
-        var state = (try? load()) ?? State()
-        switch start {
-        case .fresh(let names, let before, let content):
-            if operation != .none {
-                // Stopped on conflicts or at an `edit`: keep the before-snapshot until it completes.
-                state.pending = Pending(
-                    kind: kind, title: title, mode: mode, before: before, operation: String(describing: operation))
-            } else if succeeded, let after = try? await Self.capture(ops, names: names, upstreamOf: Set(refs)) {
-                // An operation that changed nothing (a checkout of the current branch) is not worth an entry.
-                let discarded = content.map { $0.stash != nil || !$0.untracked.isEmpty } ?? false
-                guard !after.matches(before) || discarded else { return }
-                append(Entry(
-                    id: UUID(), kind: kind, title: title, date: Date(), mode: mode, before: before, after: after,
-                    content: content), to: &state)
-            } else {
-                return
-            }
-        case .continuing(let started, let completes):
-            guard operation == .none, let pending = state.pending else { return }
-            // Best effort: only a commit, continue or skip that ends an operation of the kind that stopped completes
-            // its entry. `Pending` records the kind only, so one aborted in a terminal and started again there as the
-            // same kind is not told apart. Anything else that ended it (a hard reset, a discard) threw the operation
-            // away: its before-snapshot no longer describes an undo.
-            guard completes, succeeded, pending.operation == started else {
-                state.pending = nil
-                try? save(state)
-                return
-            }
-            let names = pending.before.refs.map(\.name)
-            let upstreams = Set(pending.before.refs.filter { $0.upstream != nil }.map(\.name))
-            guard let after = try? await Self.capture(ops, names: names, upstreamOf: upstreams) else { return }
-            append(Entry(
-                id: UUID(), kind: pending.kind, title: pending.title, date: Date(), mode: pending.mode,
-                before: pending.before, after: after, content: nil), to: &state)
-        }
-        try? save(state)
-    }
-
-    private func append(_ entry: Entry, to state: inout State) {
-        state.undo.append(entry)
-        if state.undo.count > limit { state.undo.removeFirst(state.undo.count - limit) }
-        state.redo = []
-        state.pending = nil
-    }
-
-    // MARK: - Snapshots
-
-    static func headRef(_ ops: GitOperations) async throws -> String? {
-        let text = try await ops.exec(["symbolic-ref", "-q", "HEAD"], allowedExitCodes: [0, 1]).text
-        return trimmed(text)
-    }
-
-    /// HEAD's ref and commit from one `rev-parse` (detached: its ref line is `HEAD`). An unborn HEAD (git exits 128)
-    /// or any other output is read as `headRef` and `rev-parse --verify` read it.
-    static func head(_ ops: GitOperations) async throws -> Head {
-        let lines = (try? await ops.exec(["rev-parse", "HEAD", "--symbolic-full-name", "HEAD"]))?.text
-            .split(separator: "\n").map(String.init) ?? []
-        if lines.count == 2, GitOperations.isObjectID(lines[0]), lines[1] == "HEAD" || lines[1].hasPrefix("refs/") {
-            return Head(ref: lines[1] == "HEAD" ? nil : lines[1], commit: lines[0])
-        }
-        let commit = trimmed(
-            try await ops.exec(["rev-parse", "-q", "--verify", "HEAD"], allowedExitCodes: [0, 1]).text)
-        return Head(ref: try await headRef(ops), commit: commit)
-    }
-
-    /// HEAD, the branches `names` (in that order) and the index. `upstreamOf` lists the branches whose upstream is
-    /// recorded too. `head`: HEAD when the caller just read it, else read here.
-    /// Throws when the index has conflicts (`write-tree` refuses).
-    static func capture(
-        _ ops: GitOperations, names: [String], upstreamOf: Set<String>, head knownHead: Head? = nil
-    ) async throws -> Snapshot {
-        let head = if let knownHead { knownHead } else { try await Self.head(ops) }
-        var oids: [String: String] = [:]
-        if !names.isEmpty {
-            // Patterns match a ref or a folder of refs: keep exact names only.
-            let output = try await ops.exec(
-                ["for-each-ref", "--format=%(objectname) %(refname)", "--end-of-options"] + names).text
-            for line in output.split(separator: "\n") {
-                let parts = line.split(separator: " ", maxSplits: 1).map(String.init)
-                if parts.count == 2 { oids[parts[1]] = parts[0] }
-            }
-        }
-        var refs: [RefValue] = []
-        for name in names {
-            var upstream: Upstream?
-            if upstreamOf.contains(name), oids[name] != nil, let short = name.dropFirstPrefix("refs/heads/") {
-                let remote = try await config("branch.\(short).remote", ops)
-                let merge = try await config("branch.\(short).merge", ops)
-                // An upstream undo would refuse to write back (a URL as remote) is not recorded: the branch still
-                // comes back, without it.
-                if let remote, let merge, await isValidUpstream(Upstream(remote: remote, merge: merge), ops: ops) {
-                    upstream = Upstream(remote: remote, merge: merge)
-                }
-            }
-            refs.append(RefValue(name: name, oid: oids[name], upstream: upstream))
-        }
-        let index = try await ops.exec(["write-tree"]).text.trimmingCharacters(in: .whitespacesAndNewlines)
-        return Snapshot(head: head, refs: refs, index: index)
-    }
-
-    /// An upstream remote that can only be read as a remote's name: `.` (a local branch's upstream) or
-    /// `[A-Za-z0-9._-]+` without a leading `.` or `-` and without `..`, never a URL (a later fetch would use it) or an
-    /// option.
-    static func isPlainRemote(_ remote: String) -> Bool {
-        if remote == "." { return true }
-        let allowed = remote.unicodeScalars.allSatisfy {
-            $0.isASCII && (CharacterSet.alphanumerics.contains($0) || "._-".unicodeScalars.contains($0))
-        }
-        return allowed && !remote.isEmpty && !remote.hasPrefix(".") && !remote.hasPrefix("-") && !remote.contains("..")
-    }
-
-    /// An upstream undo may write back: a plain remote and a branch ref `git check-ref-format` accepts.
-    static func isValidUpstream(_ upstream: Upstream, ops: GitOperations) async -> Bool {
-        guard isPlainRemote(upstream.remote), upstream.merge.hasPrefix("refs/heads/") else { return false }
-        return await ops.checkRefFormat(upstream.merge)
-    }
-
-    private static func config(_ key: String, _ ops: GitOperations) async throws -> String? {
-        trimmed(try await ops.exec(["config", "--get", key], allowedExitCodes: [0, 1]).text)
-    }
-
-    /// Saves what a discard is about to throw away: tracked changes with `stash create` (which touches no ref),
-    /// untracked files as blobs, every path recorded relative to the worktree's top level. Fails on an unborn branch
-    /// (`stash create` needs a commit).
-    static func captureContent(_ cwdOps: GitOperations, scope: ContentScope) async throws -> Content {
-        let (ops, prefix) = try await topLevel(cwdOps)
-        // `.` is the folder of `cwd` itself; git normalizes any other path joined to the prefix.
-        func fromTop(_ path: String) -> String {
-            path == "." ? (prefix.isEmpty ? "." : String(prefix.dropLast())) : prefix + path
-        }
-        let paths = scope.wholeWorktree ? ["."] : scope.paths.map(fromTop)
-        let stash = paths.isEmpty ? nil : trimmed(try await ops.exec(["stash", "create"]).text)
-        var untracked: [UntrackedFile] = []
-        if let untrackedPaths = scope.untrackedPaths?.map(fromTop), !untrackedPaths.isEmpty {
-            let listed = try await ops.exec(
-                ["--literal-pathspecs", "ls-files", "-z", "--others", "--exclude-standard", "--"] + untrackedPaths)
-            // A nested repository shows as `dir/`; `clean -fd` keeps it, so the journal does too.
-            var files: [(path: String, kind: UntrackedFile.FileKind)] = []
-            for path in listed.text.split(separator: "\0").map(String.init) where !path.hasSuffix("/") {
-                var info = stat()
-                guard lstat(ops.cwd.appending(path: path, directoryHint: .notDirectory).path, &info) == 0 else { continue }
-                switch info.st_mode & S_IFMT {
-                case S_IFLNK: files.append((path, .symlink))
-                case S_IFREG: files.append((path, info.st_mode & 0o111 != 0 ? .executable : .regular))
-                default: continue
-                }
-            }
-            let blobs = try await hashes(of: files, ops: ops)
-            untracked = zip(files, blobs).map { UntrackedFile(path: $0.path, blob: $1, kind: $0.kind) }
-        }
-        return Content(
-            stash: stash, paths: paths, untracked: untracked, removesUntracked: scope.untrackedPaths != nil)
-    }
-
-    /// The same operations run from the worktree's top level, and the folder of `ops.cwd` inside it (`sub/`, or empty
-    /// at the top). Inside the lane: only `exec` is called on the result.
-    static func topLevel(_ ops: GitOperations) async throws -> (ops: GitOperations, prefix: String) {
-        let lines = try await ops.exec(["rev-parse", "--show-toplevel", "--show-prefix"]).text
-            .split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-        guard let top = lines.first, !top.isEmpty else {
-            throw GitError.other(exit: 0, stderrTail: "unexpected rev-parse output")
-        }
-        let root = GitOperations(
-            runner: ops.runner, cwd: URL(filePath: top, directoryHint: .isDirectory), env: ops.env,
-            networkEnv: ops.networkEnv, networkTimeout: ops.networkTimeout, journal: ops.journal)
-        return (root, lines.count > 1 ? lines[1] : "")
-    }
-
-    /// The blob ids of worktree files, which it stores. Regular files go to `hash-object --no-filters` (the
-    /// bytes on disk, exactly as restore writes them back) in batches, so thousands of untracked files do not mean
-    /// thousands of processes inside the write lane; a symlink is hashed as its target path, like git stores it.
-    private static func hashes(
-        of files: [(path: String, kind: UntrackedFile.FileKind)], ops: GitOperations
-    ) async throws -> [String] {
-        let flags = ["hash-object", "-w"]
-        var blobs: [String?] = Array(repeating: nil, count: files.count)
-        let regular = files.indices.filter { files[$0].kind != .symlink }
-        for start in stride(from: 0, to: regular.count, by: 200) {
-            let batch = Array(regular[start..<min(start + 200, regular.count)])
-            let output = try await ops.exec(flags + ["--no-filters", "--"] + batch.map { files[$0].path }).text
-            let ids = output.split(separator: "\n").map(String.init)
-            guard ids.count == batch.count else { throw GitError.other(exit: 0, stderrTail: "unexpected hash-object output") }
-            for (index, id) in zip(batch, ids) { blobs[index] = id }
-        }
-        for index in files.indices where files[index].kind == .symlink {
-            let url = ops.cwd.appending(path: files[index].path, directoryHint: .notDirectory)
-            let target = try FileManager.default.destinationOfSymbolicLink(atPath: url.path)
-            blobs[index] = trimmed(try await ops.exec(flags + ["--stdin"], stdin: Data(target.utf8)).text)
-        }
-        return blobs.map { $0 ?? "" }
-    }
-
-    static func trimmed(_ text: String) -> String? {
-        let value = text.trimmingCharacters(in: .newlines)
-        return value.isEmpty ? nil : value
-    }
-}
-
-extension String {
-    fileprivate func dropFirstPrefix(_ prefix: String) -> String? {
-        guard utf8.starts(with: prefix.utf8) else { return nil }
-        return String(decoding: utf8.dropFirst(prefix.utf8.count), as: UTF8.self)
     }
 }

@@ -72,8 +72,8 @@ public static class StashWorktreeReader
     public static Task<WorktreeList> WorktreesAsync(
         GitRunner runner, string cwd, IReadOnlyDictionary<string, string> env, CancellationToken ct = default) =>
         CoreReads.RunAsync(
-            "worktrees.read", git => new { git, refuse = Refuse(PathFlavor.Host) },
-            reply => UnpackWorktrees(reply, PathFlavor.Host), runner, cwd, env, ct);
+            "worktrees.read", git => new { git, refuse = RepoPath.Rules(PathFlavor.Host) }, UnpackWorktrees, runner, cwd,
+            env, ct);
 
     private static IReadOnlyList<Stash> UnpackStashes(CoreView reply)
     {
@@ -102,20 +102,10 @@ public static class StashWorktreeReader
     private readonly record struct PackedStash(
         long Time, PackedRange Hash, PackedRange Base, PackedRange Message, PackedRange OtherParents);
 
-    /// <summary>The worktrees of an output of <c>git worktree list --porcelain -z</c>. <paramref name="flavor"/>'s path rules
-    /// decide which paths are refused (<see cref="IsRefusedPath"/>).</summary>
-    internal static WorktreeList ParseWorktrees(ReadOnlySpan<byte> output, PathFlavor flavor) =>
-        NativeCore.Call(
-            CoreMessage.Request("worktrees.parse", new { refuse = Refuse(flavor) }).Json, output,
-            reply => UnpackWorktrees(reply, flavor));
-
-    /// <summary>The <c>REFUSE</c> of histq_core.h.</summary>
-    private static string Refuse(PathFlavor flavor) => flavor == PathFlavor.Windows ? "windows" : "posix";
-
     /// <summary>The core has refused paths as git printed them. Here each one is checked again, and as the native path
     /// that Histq would open. git lists the main worktree first; when that is refused, on either side, no other one is
     /// the main one.</summary>
-    private static WorktreeList UnpackWorktrees(CoreView reply, PathFlavor flavor)
+    private static WorktreeList UnpackWorktrees(CoreView reply)
     {
         const int headerSize = 8;
         const int worktreeSize = 44;
@@ -126,7 +116,7 @@ public static class StashWorktreeReader
         {
             var worktree = reply.Read<PackedWorktree>(headerSize + (i * worktreeSize));
             var path = reply.Text(worktree.Path);
-            if (IsRefusedPath(path, flavor))
+            if (IsRefusedPath(path, PathFlavor.Host))
             {
                 refused++;
                 continue;

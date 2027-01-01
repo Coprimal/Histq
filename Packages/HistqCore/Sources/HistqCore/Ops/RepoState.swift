@@ -35,31 +35,10 @@ public struct RepoState: Sendable, Equatable {
             let conflicted_paths: [String]
             let labels: Labels
         }
-        let state: State = try await reply(all: true, runner: runner, cwd: cwd, env: env).decode()
+        let state: State = try await GitOperations(runner: runner, cwd: cwd, env: env)
+            .runOp("repo_state.read", ["conflicts": true, "labels": true]).decode()
         return RepoState(
             operation: state.operation ?? Operation.none, conflictedPaths: state.conflicted_paths,
             labels: ConflictLabels(a: state.labels.a, b: state.labels.b))
     }
-
-    /// The operation in progress alone, as `read` finds it, in one git process (`read` takes three or more): for
-    /// callers that need neither its labels nor the conflicted paths.
-    public static func readOperation(runner: GitRunner, cwd: URL, env: [String: String]) async throws -> Operation {
-        struct State: Decodable { let operation: Operation? }
-        let state: State = try await reply(all: false, runner: runner, cwd: cwd, env: env).decode()
-        return state.operation ?? Operation.none
-    }
-
-    // MARK: - Helpers
-
-    /// `all`: with the conflicted paths and the labels, else the operation alone.
-    private static func reply(
-        all: Bool, runner: GitRunner, cwd: URL, env: [String: String]
-    ) async throws -> CoreMessage {
-        try await GitOperations(runner: runner, cwd: cwd, env: env)
-            .runOp("repo_state.read", ["conflicts": all, "labels": all])
-    }
-
-    /// The files and folders whose presence `readOperation` reads as an operation in progress (`rebase-apply/applying`,
-    /// a `git am`, lives inside `rebase-apply`): none of them present means none is in progress.
-    static let operationMarkers = ["MERGE_HEAD", "rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD", "REVERT_HEAD"]
 }

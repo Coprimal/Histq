@@ -10,18 +10,6 @@ public sealed class GitToolchainTests
 
     // Version.
 
-    // git --version output parses on every platform's format; anything else is null.
-    [Fact]
-    public void VersionParsesEveryPlatformFormat()
-    {
-        Assert.Equal(new GitVersion(2, 39, 5), GitVersion.Parse("git version 2.39.5 (Apple Git-154)\n"));
-        Assert.Equal(new GitVersion(2, 47, 0), GitVersion.Parse("git version 2.47.0.rc1"));
-        Assert.Equal(new GitVersion(2, 45, 0), GitVersion.Parse("git version 2.45.0.windows.1"));
-        Assert.Equal(new GitVersion(2, 50, 0), GitVersion.Parse("git version 2.50"));
-        Assert.Null(GitVersion.Parse("bash: git: command not found"));
-        Assert.Null(GitVersion.Parse("git version two"));
-    }
-
     // The minimum is 2.36: 2.35.x is older, 2.36.0 is enough.
     [Fact]
     public void MinimumVersionIs236()

@@ -35,6 +35,11 @@ All notable changes to Histq are listed here. `scripts/publish-release.sh` uses 
 - Updating a submodule whose folder was deleted brings it back.
 - Updating a submodule that is not checked out no longer writes over files that you put in its folder. It is refused until the folder is empty.
 - Removing a submodule with its changes, while `.gitmodules` has changes that are not staged, no longer empties the submodule before git refuses.
+- A discard is refused, with nothing changed, when it would delete more than it says: a file in the place of a submodule, a repository in the place of a file, a change that git was told to overlook (`assume-unchanged`), or untracked files in the place of a tracked file that undo could not bring back.
+- Undo of a discard also brings back untracked files that were in the place of a tracked file, and undo of a hard reset the untracked and ignored files that the reset replaced.
+- A discard that failed halfway can be undone.
+- Discarding all changes with the untracked files keeps files that only your changed `.gitignore` ignores. Before, they were deleted, and undo did not bring them back.
+- Security: a discard is refused when the repository lists a file whose name leads out of its folder.
 
 ## [0.9.1] - 2026-12-29
 

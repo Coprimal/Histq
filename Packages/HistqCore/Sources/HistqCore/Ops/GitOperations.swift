@@ -1,22 +1,15 @@
 // Every user-initiated write of a repository: checkout, commit, stage, fetch,
 // pull, push, branches, remotes, worktrees, merge/rebase/cherry-pick/revert/reset, stashes, tags, continue/abort/skip,
-// clone and init. Each public operation (but `optimizeRepository`, which git locks itself) takes the runner's `mutate`
-// lane exactly once (compound operations run their steps inside that one lane; never call another public operation or
-// `PatchBuilder.apply` from inside it: a nested `mutate` deadlocks). The Rust core runs those that go through `change`
-// and `runOp`, with checks and an undo record of its own by the same rules.
-//
-// Safety: a user string never becomes an option. Paths go after `--` with `--literal-pathspecs` (no
-// pathspec magic), revisions after `--end-of-options`, messages through stdin or `--message=`, new
-// branch/tag/remote names are checked (no leading `-`, `git check-ref-format`; remote names
-// `[A-Za-z0-9._-]+`), push refspecs are full refs (`refs/heads/x`, so a name can never mean `+force`), and
-// a stash is named by its commit hash. Git never waits for an editor: a pull passes `--no-edit`.
+// clone and init. The Rust core (core/histq-core/src/ops) runs the gits and has the checks; this sends the requests and
+// makes the values. Each public operation (but `optimizeRepository`, which git locks itself) takes the runner's
+// `mutate` lane exactly once (never call another public operation or `PatchBuilder.apply` from inside it: a nested
+// `mutate` deadlocks).
 //
 // Token: with a `credential`, the core asks the gate right before each git that goes to a remote, and gives it the
 // tokens of the hosts it reaches, or none (`onRemote`).
 //
-// Undo: with a `journal`, the operations the journal can take back (commit, amend, checkout, reset, merge, rebase,
-// cherry-pick, revert, am, local branch create/delete/rename, discard) are snapshotted before and after inside their
-// own lane, so no other write can slip in between; `undo()` and `redo()` move between those snapshots.
+// Undo: with a `journal`, the core records the operations it can take back, inside their own lane, so no other write
+// can slip in between; `undo()` and `redo()` move between what it recorded.
 import Foundation
 
 public enum GitOperationError: Error, Equatable, Sendable {
@@ -73,8 +66,7 @@ public enum GitOperationError: Error, Equatable, Sendable {
 
 extension CoreFailure {
     /// The app's error for one of an op on a repository, whose kinds and fields histq_core.h has at OPERATIONS and
-    /// UNDO; nil for any other kind, which is a `GitError`. Those of the ops that Swift still runs itself are here
-    /// already.
+    /// UNDO; nil for any other kind, which is a `GitError`.
     var operationError: (any Error)? {
         let reply = try? JSONSerialization.jsonObject(with: json) as? [String: Any]
         let fields = reply?["fields"] as? [String: Any] ?? [:]
@@ -470,61 +462,26 @@ public struct GitOperations: Sendable {
     /// The core wants the key with a null, which a struct would leave out.
     private static let allPaths: [String: [String]?] = ["paths": nil as [String]?]
 
-    /// Discards the unstaged changes of tracked `paths` (the working tree takes the index version). A gitlink (a moved
-    /// submodule) goes back to its recorded commit by a submodule update in the same lane, after the files' journaled
-    /// restore and not journaled (the journal skips gitlinks), whatever its configured update mode; one that is not
-    /// checked out is left alone. Throws `SubmoduleUpdateFailure` when a submodule failed to update or, not
-    /// initialized, stays away from its recorded commit.
+    /// Discards the unstaged changes of tracked `paths` (the working tree takes the index version). A moved submodule
+    /// among them then goes back to its recorded commit, whatever its configured update mode; one that is not checked
+    /// out is left alone. Undo brings back the files, not the submodules. Throws `SubmoduleUpdateFailure` when a
+    /// submodule did not go back: the files are discarded by then, and the other submodules are back. This and the two
+    /// below are refused (`GitOperationError.unsupported`), with nothing changed, when undo could not bring back what
+    /// they would delete beside what they were asked for.
     public func discard(_ paths: [String]) async throws {
-        try requirePaths(paths)
-        let links = try await gitlinks(among: paths)
-        let files = paths.filter { !links.all.contains($0) }
-        guard !files.isEmpty else {
-            guard !links.checkedOut.isEmpty else { return }
-            try await lane { ops in try await ops.updateGitlinks(links.checkedOut) }
-            return
-        }
-        let content = UndoJournal.ContentScope(paths: files, untrackedPaths: nil)
-        // In `after`: it runs once the files' entry is recorded, so a failed submodule update keeps that entry.
-        try await journaled(
-            .discard, "Discard changes", mode: .discard, content: content,
-            after: { ops, error in
-                if error == nil, !links.checkedOut.isEmpty { try await ops.updateGitlinks(links.checkedOut) }
-            }
-        ) { ops in
-            try await ops.exec(["--literal-pathspecs", "restore", "--worktree", "--"] + files)
-        }
+        try await change("ops.discard", onRemote(["paths": paths]))
     }
 
     /// Deletes the untracked files or folders `paths`.
     public func removeUntracked(_ paths: [String]) async throws {
-        try requirePaths(paths)
-        let content = UndoJournal.ContentScope(paths: [], untrackedPaths: paths)
-        try await journaled(.discard, "Delete untracked files", mode: .discard, content: content) { ops in
-            try await ops.exec(["--literal-pathspecs", "clean", "-f", "-d", "-q", "--"] + paths)
-        }
+        try await change("ops.remove_untracked", ["paths": paths])
     }
 
-    /// "Discard all unstaged": `restore .` (staged changes and untracked files stay). A moved submodule stays on its
-    /// commit (unless the user's config sets `submodule.recurse`).
-    public func discardAllUnstaged() async throws {
-        let content = UndoJournal.ContentScope(paths: ["."], untrackedPaths: nil)
-        try await journaled(.discard, "Discard all unstaged changes", mode: .discard, content: content) { ops in
-            try await ops.exec(["restore", "--worktree", "--", "."])
-        }
-    }
-
-    /// "Discard all": `reset --hard` (index and tracked files back to HEAD), plus `clean -fd` when
-    /// `includingUntracked`. The caller confirms first. A moved submodule stays on its commit (unless the user's config
-    /// sets `submodule.recurse`).
+    /// Puts the index and the tracked files of the whole worktree back to HEAD, and with `includingUntracked` deletes
+    /// the untracked files in the folder of `cwd`. The caller confirms first. A moved submodule stays on its commit
+    /// (unless the user's config sets `submodule.recurse`).
     public func discardAll(includingUntracked: Bool) async throws {
-        // `reset --hard` covers the whole worktree, `clean` (no pathspec) only the folder of `cwd`.
-        let content = UndoJournal.ContentScope(
-            paths: ["."], untrackedPaths: includingUntracked ? ["."] : nil, wholeWorktree: true)
-        try await journaled(.discard, "Discard all changes", mode: .discard, content: content) { ops in
-            try await ops.exec(["reset", "-q", "--hard"])
-            if includingUntracked { try await ops.exec(["clean", "-f", "-d", "-q"]) }
-        }
+        try await change("ops.discard_all", ["untracked": includingUntracked, "unstaged_only": false])
     }
 
     // MARK: - Fetch, pull, push
@@ -1109,23 +1066,6 @@ public struct GitOperations: Sendable {
         try await change("ops.stash_restore_file", Fields(hash: hash, path: path, untracked: untracked))
     }
 
-    /// The commit `refs/stash` points to; nil without stashes. Inside `lane`.
-    func stashTop() async throws -> String? {
-        let result = try await exec(["rev-parse", "-q", "--verify", "refs/stash"], allowedExitCodes: [0, 1])
-        return result.exitCode == 0 ? result.text.trimmingCharacters(in: .newlines) : nil
-    }
-
-    private static let autostashFiles = ["MERGE_AUTOSTASH", "rebase-merge/autostash", "rebase-apply/autostash"]
-
-    /// Whether a stopped merge or rebase holds an auto-stash (`MERGE_AUTOSTASH`, `rebase-merge/autostash`,
-    /// `rebase-apply/autostash`), which git puts back on continue or abort.
-    func autostashPending() async -> Bool {
-        let names = Self.autostashFiles
-        guard let paths = try? await exec(["rev-parse", "--path-format=absolute"] + names.flatMap { ["--git-path", $0] })
-        else { return false }
-        return paths.text.split(separator: "\n").contains { FileManager.default.fileExists(atPath: String($0)) }
-    }
-
     // MARK: - Tags
 
     /// A lightweight tag, or an annotated one when `message` is given.
@@ -1268,88 +1208,6 @@ public struct GitOperations: Sendable {
 
     // MARK: - Helpers
 
-    func checkRefFormat(_ ref: String) async -> Bool {
-        let result = try? await runner.run(["check-ref-format", ref], cwd: cwd, env: env, allowedExitCodes: [0, 1])
-        return result?.exitCode == 0
-    }
-
-    private func requirePaths(_ paths: [String]) throws {
-        if paths.isEmpty { throw GitOperationError.noPaths }
-    }
-
-    /// The gitlinks (mode 160000, stage 0 in the index: a conflicted one stays with the files) among `paths`, by exact
-    /// path, and those of them whose submodule is checked out (has its own `.git`). A read: runs before the lane.
-    private func gitlinks(among paths: [String]) async throws -> (all: Set<String>, checkedOut: [String]) {
-        let output = try await runner.run(
-            ["--literal-pathspecs", "ls-files", "-s", "-z", "--"] + paths, cwd: cwd, env: env)
-        var all = Set<String>()
-        // `<mode> <sha> <stage>\t<path>` per entry.
-        for record in output.stdout.split(separator: 0) {
-            guard let tab = record.firstIndex(of: UInt8(ascii: "\t")) else { continue }
-            let fields = String(decoding: record[..<tab], as: UTF8.self).split(separator: " ")
-            guard fields.count == 3, fields[0] == "160000", fields[2] == "0" else { continue }
-            let path = String(decoding: record[record.index(after: tab)...], as: UTF8.self)
-            if paths.contains(path) { all.insert(path) }
-        }
-        let checkedOut = all.sorted().filter {
-            SubmoduleReader.isCheckout(cwd.appending(path: $0, directoryHint: .isDirectory), inside: cwd)
-        }
-        return (all, checkedOut)
-    }
-
-    /// Puts the submodules at `gitlinks` back on their recorded commits (this level only, never initialized here).
-    /// Only calls `exec`: it runs inside the caller's lane.
-    private func updateGitlinks(_ gitlinks: [String]) async throws {
-        let report = try await updateLevel(gitlinks, initialize: false, recursive: false, prefix: "", restoring: true)
-        guard report.failures.isEmpty else { throw report }
-    }
-
-    /// Runs an undoable operation in the lane between the journal's before- and after-snapshots (when there is a
-    /// journal). `refs` are the branches or tags it creates, deletes or renames (the journal adds HEAD's branch itself).
-    /// A stopped pull's auto-stash that git keeps in `refs/stash` during the operation throws `GitError.autostashKept`.
-    /// `after` runs in the lane once the entry is recorded (with the body's error when it threw, which is then
-    /// rethrown), also without a journal.
-    func journaled(
-        _ kind: UndoJournal.Kind, _ title: String, mode: UndoJournal.Mode, refs: [String] = [],
-        content: UndoJournal.ContentScope? = nil,
-        after: (@Sendable (GitOperations, (any Error)?) async throws -> Void)? = nil,
-        _ body: @escaping @Sendable (GitOperations) async throws -> Void
-    ) async throws {
-        try await lane { ops in
-            // A stopped pull's auto-stash comes back on a commit, continue or skip, and a reset, checkout or stash push
-            // that drops a merge's state saves it: git keeps it in `refs/stash` and exits 0. The same `rev-parse` looks
-            // for the files of `RepoState.readOperation`: when none exists no operation is in progress, and `begin` need
-            // not read it.
-            let stashes = Self.autostashFiles.count
-            let files = Self.autostashFiles
-                + RepoState.operationMarkers
-            let found = (try? await ops.exec(
-                ["rev-parse", "--path-format=absolute"] + files.flatMap { ["--git-path", $0] }))?.text
-                .split(separator: "\n").map { FileManager.default.fileExists(atPath: String($0)) }
-            let read = found?.count == files.count
-            let held = read ? found?.prefix(stashes).contains(true) == true : await ops.autostashPending()
-            let noOperation = read && found?.dropFirst(stashes).contains(true) == false
-            let top = held ? try await ops.stashTop() : nil
-            let start = await ops.journal?.begin(
-                ops, refs: refs, content: content, completesOperation: false, noOperation: noOperation)
-            do {
-                try await body(ops)
-            } catch {
-                if let start {
-                    await ops.journal?.finish(
-                        start, kind: kind, title: title, mode: mode, refs: refs, succeeded: false, ops: ops)
-                }
-                try await after?(ops, error)
-                throw error
-            }
-            if let start {
-                await ops.journal?.finish(start, kind: kind, title: title, mode: mode, refs: refs, succeeded: true, ops: ops)
-            }
-            try await after?(ops, nil)
-            if held, let now = try await ops.stashTop(), now != top { throw GitError.autostashKept(now) }
-        }
-    }
-
     /// An object id cut to 7 digits for a title; names stay as they are.
     static func shortRevision(_ revision: String) -> String {
         isObjectID(revision) && revision.count > 7 ? String(revision.prefix(7)) : revision
@@ -1380,16 +1238,10 @@ public struct GitOperations: Sendable {
         }
     }
 
-    /// Runs `body` in the runner's write lane. `body` must only call `exec`, never another public operation.
+    /// Runs `body` in the runner's write lane. `body` must not call another public operation.
     func lane<T: Sendable>(_ body: @escaping @Sendable (GitOperations) async throws -> T) async throws -> T {
         let ops = self
         return try await runner.mutate { try await body(ops) }
-    }
-
-    /// Runs one command without taking the lane: only call it from inside `lane`.
-    @discardableResult
-    func exec(_ args: [String], stdin: Data? = nil, allowedExitCodes: Set<Int32> = [0]) async throws -> GitResult {
-        try await runner.run(args, cwd: cwd, env: env, stdin: stdin, allowedExitCodes: allowedExitCodes)
     }
 
     // MARK: - Token

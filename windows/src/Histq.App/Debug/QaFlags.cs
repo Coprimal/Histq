@@ -2517,7 +2517,7 @@ namespace Histq.App
     /// than <see cref="PatchFile.MaxBytes"/> refused unread, and one that cannot be read fails the run.
     /// The submodule steps are core steps too (no session call exists for them until the submodule panel; on the tab's
     /// own operations with its profile and account tokens, so an update's fetch inside a submodule gets a token only
-    /// through the gate (<c>NetworkTarget.Submodule</c>) and ssh uses the tab's profile key; <c>-HistqSshKey</c> is not
+    /// through the gate (the core asks it) and ssh uses the tab's profile key; <c>-HistqSshKey</c> is not
     /// used by them; nothing journaled; Core takes the write lane, checks the URLs and paths and refuses a submodule
     /// folder below, at or holding a link; a refusal (<see cref="SubmoduleOperationError"/>,
     /// <see cref="GitOperationError"/>), a git failure or a <see cref="SubmoduleUpdateFailure"/> is "false" with
