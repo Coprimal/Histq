@@ -142,7 +142,7 @@ extension CoreFailure {
     }
 
     /// The whole error that a field of another one holds.
-    private static func nested(_ value: Any?) -> any Error {
+    static func nested(_ value: Any?) -> any Error {
         let object = value as? [String: Any] ?? [:]
         // As `CoreFailure.error`.
         if object["kind"] as? String == "cancelled" { return CancellationError() }
@@ -1135,9 +1135,16 @@ public struct GitOperations: Sendable {
 
     /// Creates an empty repository at `destination` (created if missing; its parent must exist).
     public static func initRepository(at destination: URL, runner: GitRunner, env: [String: String]) async throws {
-        let parent = destination.deletingLastPathComponent()
-        _ = try await runner.mutate {
-            try await runner.run(["init", "-q", "--", destination.path], cwd: parent, env: env)
+        // Git alone decides: the user picked the folder in the system's panel.
+        let fields: [String: String?] = ["folder": destination.path, "protected": nil]
+        try await runner.mutate {
+            do {
+                // Not as a write, as in `clone`.
+                _ = try await runner.runOp(
+                    "init.run", fields, cwd: destination.deletingLastPathComponent(), env: env)
+            } catch {
+                throw GitError.from(error)
+            }
         }
     }
 

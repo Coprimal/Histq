@@ -1,6 +1,5 @@
 // The app's error for each one of an op on a repository, whose kinds and fields histq_core.h has at OPERATIONS and
-// UNDO. Those of the demo, which C# still runs itself, are here already. The Swift side is GitOperations.swift
-// (CoreFailure.operationError).
+// UNDO. The Swift side is GitOperations.swift (CoreFailure.operationError).
 using System.Text;
 using System.Text.Json;
 
@@ -71,6 +70,7 @@ internal static class OperationErrors
             "pull_request_changed" => new PullRequestDiffError(PullRequestDiffErrorKind.Changed),
             "no_common_history" => new PullRequestDiffError(PullRequestDiffErrorKind.NoCommonHistory),
             "invalid_todo" => InvalidTodo(reason, value),
+            "init_refused" => InitRefused(reason, path),
             "demo_refused" => DemoRefused(reason, path),
             _ => PatchFile.InputErrorOf(error),
         };
@@ -160,6 +160,22 @@ internal static class OperationErrors
         _ => null,
     };
 
+    /// <summary>The Welcome page shows what comes after the path and <c> cannot become a repository: </c>.</summary>
+    private static IOException? InitRefused(string reason, string path)
+    {
+        var why = reason switch
+        {
+            "network_or_device_path" => "network and device paths are not supported",
+            "not_a_full_path" => "it is not a full path",
+            "root" => "it is the root of a drive",
+            "home" => "it is your user folder",
+            "protected_folder" => "it is a protected system folder",
+            "no_parent" => "its parent folder must exist",
+            _ => null,
+        };
+        return why is null ? null : new IOException($"{path} cannot become a repository: {why}.");
+    }
+
     private static DemoRepository.RemoveError? DemoRefused(string reason, string path) => reason switch
     {
         "not_a_demo" => new(DemoRepository.RemoveErrorKind.NotADemo, path),
@@ -170,7 +186,7 @@ internal static class OperationErrors
     };
 
     /// <summary>The whole error that a field of another one holds.</summary>
-    private static Exception Nested(JsonElement? error) =>
+    internal static Exception Nested(JsonElement? error) =>
         From(new CoreException(KindOf(error), error?.GetRawText() ?? ""));
 
     private static string KindOf(JsonElement? error) =>

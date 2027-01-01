@@ -286,7 +286,7 @@ public static partial class GitInvocation
     /// <summary>
     /// Where a URL is resolved with no repository's config: the system drive's root on Windows (the Mac's <c>/</c>).
     /// </summary>
-    private static string RootFolder =>
+    internal static string RootFolder =>
         OperatingSystem.IsWindows()
             ? System.IO.Path.GetPathRoot(System.Environment.SystemDirectory) ?? "/"
             : "/";

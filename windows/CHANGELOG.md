@@ -9,6 +9,7 @@ All notable changes to Histq for Windows are listed here. Windows ships in the s
 - Undo and redo of a discard also work when a file had become a folder, or a folder a file, and when a file was removed from the index but kept.
 - Redo refuses when the branch it goes to has moved since, instead of going to another commit.
 - An undo history file larger than 8 MB is read again instead of being lost.
+- An undo history that Histq cannot read is kept as a copy beside the new one. Before, the next operation replaced it.
 - Stash & Rebase and Stash & Checkout are refused while a merge, rebase, cherry-pick, revert or patch is stopped. Before, they could lose the state of a resolved merge or abort the stopped rebase.
 - When a checkout with stashed changes stops halfway, for example because a large file cannot be downloaded, the changes stay in the stash, and the error names it. They were mixed into the half-done checkout.
 - Staging or unstaging a very large number of files at once no longer fails because the list is too long.
@@ -20,6 +21,7 @@ All notable changes to Histq for Windows are listed here. Windows ships in the s
 - Removing a worktree is refused when another worktree, or the repository itself, is inside its folder. Before, git could delete that one with all its files.
 - Ignoring a file no longer overwrites a change that another program makes to the ignore file at the same moment: it shows an error, and you can try again.
 - Resolving a conflict or ignoring a file is refused on a network drive where Windows cannot tell where the file really is, as saving in the file editor already is.
+- Saving the resolution of a conflict can no longer lose the file when Windows stops halfway while replacing it.
 - Fetching or pulling a remote group that contains itself is refused, and the error names the group. Before, git started more and more processes and never ended.
 - Security: strategy options in a repository's config could make a merge or a pull write files outside of the repository, through a link in it. A merge, a fast-forward and a pull are now refused while `branch.<name>.mergeOptions` names another strategy, a strategy option or an auto-stash, and a pull of more than one branch while `pull.octopus` names another strategy. Remove that setting, for example with `git config --unset-all branch.main.mergeOptions`, and try again. `--no-ff`, `--log` and `--signoff` still work.
 - Security: with git's `rebase.backend` set to `apply`, a rebase or a pull with rebase could write outside of the repository through a linked folder in it. This is now refused.

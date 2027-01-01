@@ -453,7 +453,7 @@ final class OnboardingModel {
             return .failed(lines.last { $0.hasPrefix("fatal:") || $0.hasPrefix("error:") } ?? lines.last
                 ?? "git failed.")
         } catch {
-            return .failed(error.localizedDescription)
+            return .failed(RepoSession.message(for: error))
         }
     }
 

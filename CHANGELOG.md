@@ -9,6 +9,8 @@ All notable changes to Histq are listed here. `scripts/publish-release.sh` uses 
 - Undo of a discard no longer overwrites a file that changed since, such as one that was removed from the index and edited: it refuses, or leaves the file alone.
 - Undo and redo of a discard also work when a file had become a folder, or a folder a file, and when a file was removed from the index but kept.
 - Redo refuses when the branch it goes to has moved since, instead of going to another commit.
+- An undo or redo that Histq refuses changes nothing. It is also refused when a folder on the way was replaced by a link since.
+- An undo history that Histq cannot read is kept as a copy beside the new one. Before, the next operation replaced it.
 - A tab opened on a folder inside a repository now also knows of the conflicts outside that folder.
 - Stash & Rebase and Stash & Checkout are refused while a merge, rebase, cherry-pick, revert or patch is stopped. Before, they could lose the state of a resolved merge or abort the stopped rebase.
 - When a checkout with stashed changes stops halfway, for example because a large file cannot be downloaded, the changes stay in the stash, and the error names it. They were mixed into the half-done checkout.
