@@ -1,11 +1,10 @@
-// Windows: whether Apply suggestion may be offered on a host's suggested change (GitLab's, PrSuggestionMenu.Apply), so
+// Whether Apply suggestion may be offered on a host's suggested change (GitLab's, PrSuggestionMenu.Apply), so
 // that what a box shows is exactly what the host commits. A box pairs the comment body's suggestion blocks with the
 // host's suggestions by index and shows the host's from_content as its old lines and the block's lines as its new ones
 // (the Files tab's PrFilesTab.Suggestions, and the Conversation's MarkdownHtml.Html with suggestionsFrom, escaped in a
 // pre-wrap box). The host commits its own to_content, never the block, so a crafted comment could show one change and
 // commit another; this fails closed instead: no Apply, and the suggestion is applied on the host's page.
-// No Mac counterpart: the Mac at 76522de pairs them by index with no such check (PRFilesTab, PRSuggestionButtons); this
-// is Windows-only hardening, the rules the Files tab's box had since 957866e.
+// The Mac has the same rules in SuggestionGate.swift since 2027-01-01.
 using System.Globalization;
 using System.Text;
 

@@ -3,9 +3,8 @@
 // side, to_content that is not the block, a line that does not show in full or holds an invisible character), and the
 // apply paths that use it: PrCommentSuggestion.For, and the page's batch and apply, which refuse a failing suggestion
 // before any request.
-// No Mac test spec: the Mac at 76522de pairs the body's blocks with the host's by index with no such check; these rows
-// are Windows-only. The page rows are served by PROpenHosts.GitLab's canned answers, with the GitLab QA stub's seeded
-// note (816, suggestion 77) and a crafted one beside it.
+// The gate's own rows are also in SuggestionGateTests.swift. The page rows are served by PROpenHosts.GitLab's canned
+// answers, with the GitLab QA stub's seeded note (816, suggestion 77) and a crafted one beside it.
 namespace Histq.Core.Tests;
 
 public sealed class SuggestionGateTests

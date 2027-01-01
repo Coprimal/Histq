@@ -281,13 +281,22 @@ enum PRCommentSuggestion: Equatable, Sendable {
     case apply(id: Int)
     case open(url: String)
 
-    /// What `options` offer on `comment`: Apply suggestion on its first appliable, unapplied suggestion, or Apply on
-    /// <host> on a comment whose raw body holds a suggestion block and that has a page; nil otherwise.
+    /// What `options` offer on `comment`: Apply suggestion on its first appliable, unapplied suggestion that shows as
+    /// the host will commit it (`SuggestionGate`), Apply on <host> when it has some but none does; or Apply on <host> on
+    /// a comment whose raw body holds a suggestion block and that has a page; nil otherwise.
     nonisolated init?(_ comment: HostedReviewComment, options: PRGeneralOptions) {
         switch options.suggestions {
         case .apply?:
-            guard let suggestion = comment.suggestions.first(where: { $0.appliable && !$0.applied }) else { return nil }
-            self = .apply(id: suggestion.id)
+            let open = comment.suggestions.indices.filter {
+                comment.suggestions[$0].appliable && !comment.suggestions[$0].applied
+            }
+            if let index = open.first(where: { SuggestionGate.mayApply(comment, at: $0) }) {
+                self = .apply(id: comment.suggestions[index].id)
+            } else if !open.isEmpty, let url = comment.htmlURL, url.lowercased().hasPrefix("https://") {
+                self = .open(url: url)
+            } else {
+                return nil
+            }
         case .open?:
             guard let url = comment.htmlURL, let body = comment.body, !MarkdownHTML.suggestions(in: body).isEmpty
             else { return nil }

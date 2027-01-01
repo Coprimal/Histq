@@ -1476,6 +1476,10 @@ final class PullRequestDetailModel {
             actionError = "No account is connected for this tab."
             return
         }
+        if let refusal = suggestionRefusal(action, on: number, kind: api.client.kind) {
+            actionError = "\(action.failureTitle): \(refusal)"
+            return
+        }
         busy[number] = action
         if self.number == number { actionError = nil }
         // The viewer's pending review as shown, before an optimistic change: the write goes into it (or acts on it).
@@ -2538,6 +2542,28 @@ extension PullRequestDetailModel: PRGeneralThreadModel {
     func applySuggestion(_ target: PRCommentTarget, on number: Int, github: HostingStore) {
         guard case .apply(let id)? = target.suggestion else { return }
         perform(.applySuggestion(commentID: target.id, id: id), on: number, github: github)
+    }
+
+    /// Why `action` (Apply suggestion, Apply suggestions) on pull request `number` is refused before any request: one of
+    /// its suggestions does not show on the page as the host will commit it, for example because its comment changed
+    /// since it was batched; those leave the batch. Nil for any other action, or when every one does.
+    private func suggestionRefusal(_ action: PullRequestAction, on number: Int, kind: HostingKind) -> String? {
+        let pairs: [(id: Int, commentID: Int)]
+        switch action {
+        case .applySuggestion(let commentID, let id): pairs = [(id, commentID)]
+        case .applySuggestions(let ids, let commentIDs): pairs = zip(ids, commentIDs).map { ($0, $1) }
+        default: return nil
+        }
+        let comments = self.number == number ? state.value?.threads.value?.all.flatMap(\.comments) ?? [] : []
+        let failing = pairs.filter { pair in
+            guard let comment = comments.first(where: { $0.id == pair.commentID }),
+                  let index = comment.suggestions.firstIndex(where: { $0.id == pair.id }) else { return true }
+            let suggestion = comment.suggestions[index]
+            return !suggestion.appliable || suggestion.applied || !SuggestionGate.mayApply(comment, at: index)
+        }
+        guard !failing.isEmpty else { return nil }
+        for pair in failing { suggestionBatch[pair.id] = nil }
+        return "a suggestion does not show here as \(kind.name) would commit it. Apply it on \(kind.name) instead."
     }
 
     /// "Add suggestion to batch" / "Remove from batch" on `target`'s suggestion (no network).
@@ -6689,8 +6715,9 @@ private struct PRFilesTab: View {
     }
 
     /// The host-like boxes' extras on `comment`'s suggested changes: Apply suggestion with the host's id where the
-    /// page applies them (`PRSuggestionMenu.apply`, GitLab's) and it is appliable and not applied yet, Applied once it
-    /// is, and on a pending comment of a host without an apply API (`PRSuggestionMenu.open`, GitHub's) its note.
+    /// page applies them (`PRSuggestionMenu.apply`, GitLab's), it is appliable and not applied yet, and the box shows
+    /// what the host commits (`SuggestionGate`), Applied once it is, and on a pending comment of a host without an
+    /// apply API (`PRSuggestionMenu.open`, GitHub's) its note.
     private static func boxed(_ suggestions: [DiffInlineThread.Suggestion], of comment: HostedReviewComment,
                               options: PRGeneralOptions) -> [DiffInlineThread.Suggestion] {
         suggestions.enumerated().map { index, suggestion in
@@ -6698,7 +6725,10 @@ private struct PRFilesTab: View {
             if options.suggestions == .apply, index < comment.suggestions.count {
                 let host = comment.suggestions[index]
                 suggestion.applied = host.applied
-                if host.appliable, !host.applied { suggestion.applyID = host.id }
+                if host.appliable, !host.applied,
+                   SuggestionGate.mayApply(comment, at: index, old: suggestion.old, new: suggestion.new) {
+                    suggestion.applyID = host.id
+                }
             }
             suggestion.pendingNote = options.suggestions == .open && comment.isPending
             return suggestion
@@ -6862,10 +6892,8 @@ private struct PRFilesTab: View {
         return blocks.enumerated().map { index, block in
             // The first replaced line's number, for a host-like box's line numbers (`.default` draws none).
             if index < comment.suggestions.count, let from = comment.suggestions[index].fromContent {
-                var lines = from.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-                if lines.last == "" { lines.removeLast() }
                 return DiffInlineThread.Suggestion(
-                    old: lines, new: block.lines,
+                    old: SuggestionGate.hostLines(from), new: block.lines,
                     firstLine: comment.suggestions[index].fromLine ?? comment.line.map { $0 - block.above })
             }
             guard comment.side != "LEFT", let line = comment.line else {
