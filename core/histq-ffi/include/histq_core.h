@@ -15,6 +15,19 @@
  *   {"diff.read": ...} and three more read diffs, {"patch.apply": ...} applies some lines of one, and
  *   {"patch_file.commits": ...} and four more write, list and preview patch files, see DIFFS AND PATCHES
  *   {"merge.source": ...}           final: the versions of a file in conflict, see MERGES
+ *   {"repo_state.read": ...}        final: what the repository is in the middle of, see OPERATIONS
+ *   {"ops.stage": ...} and twelve more stage, commit, check out and change branches and tags, see OPERATIONS
+ *   {"ops.discard": ...} and two more throw changes away, see OPERATIONS
+ *   {"ops.stash_push": ...} and seven more stash, apply patches and rebase interactively, see OPERATIONS
+ *   {"ops.resolve": ...} and three more write files and optimize, {"worktree.add": ...} and two more change
+ *                                   worktrees, see OPERATIONS
+ *   {"fetch.all": ...} and seven more fetch, {"pull.run": ...} and one more pull, {"remote_tags.read": ...} and one
+ *                                   more list the tags of a remote, and {"push.branch": ...} and four more push, see
+ *                                   OPERATIONS
+ *   {"submodule.update": ...} and six more change submodules, see OPERATIONS
+ *   {"clone.run": ...}      items: as those of "git.stream", see OPERATIONS
+ *   {"init.run": ...}               makes a repository, and {"demo.create": ...} that of the tour, see OPERATIONS
+ *   {"undo.load": ...}              final: the history, and {"undo.step": ...} undoes or redoes, see UNDO
  *   {"search.add_log": ...}         also for hc_call, see THE COMMIT SEARCH
  *   {"paths.first_link_in": ...}    final: {"link":null}, see PATH GUARDS
  *   {"lane.wait": {"ticket": 9}}    final: {}, see THE WRITE LANE
@@ -42,9 +55,9 @@
  *          "env" is also what keeps a downloaded repository from running its own programs. For a read, send the whole
  *          read environment ("git_env.build": core.fsmonitor=false, core.hooksPath=/dev/null, no external diff,
  *          no filter or diff driver, no transport): "git.run" and "git.stream" add nothing to it.
- *          For the ops of THE LOG, THE READERS, DIFFS AND PATCHES, MERGES and THE GIT ENVIRONMENT the args come before
- *          the verb, for -c options, "stdin" is refused like the options of "git.run" and "git.stream", and the rest
- *          counts for each git that the op runs.
+ *          For the ops of THE LOG, THE READERS, DIFFS AND PATCHES, MERGES, OPERATIONS, UNDO and THE GIT ENVIRONMENT the
+ *          args come before the verb, for -c options, "stdin" is refused like the options of "git.run" and
+ *          "git.stream", and the rest counts for each git that the op runs.
  *          Without "stdin" git reads an empty one.
  *
  *   LINES = { u32 length | u8 source: 0 stdout, 1 stderr | u8 1 when cut, else 0 | u16 0 | the line }[...], as many as
@@ -71,8 +84,9 @@
  *   shortcuts, tab icons and co-authors at MODEL CALLS, those on workspace files at WORKSPACE FILES, those that build
  *   an "env" at THE GIT ENVIRONMENT, those on the log and its graph at THE LOG and THE GRAPH, those on other output of
  *   git at THE READERS, those on diffs at DIFFS AND PATCHES, the one on merges at MERGES, those that find commits at
- *   THE COMMIT SEARCH, those on the paths of a worktree at PATH GUARDS, and those on a file in the editor at EDITABLE
- *   FILES.
+ *   THE COMMIT SEARCH, those on the paths of a worktree at PATH GUARDS, those on a file in the editor at EDITABLE
+ *   FILES, those on files in conflict, ignore patterns, and the paths and URLs of worktrees and submodules at
+ *   OPERATIONS, and the one on the undo history at UNDO.
  *
  * An unknown key is an error, so a misspelled option cannot go unnoticed.
  *
@@ -80,8 +94,8 @@
  * "host_failed" {cause}, "refused_place" {file, place} (see THE GUARD),
  * "git_failed" {class, exit_code, signal, stderr_tail}, "stdout_too_large" {limit, exit_code},
  * "invalid_message" {line, column} or {field}, "too_large", "no_handle", "no_host", "panic" {at}, those of
- * WORKSPACE FILES, THE GIT ENVIRONMENT, THE LOG, DIFFS AND PATCHES, MERGES, PATH GUARDS, EDITABLE FILES, HOST KEYS, NEW
- * SSH KEYS and FINDING GIT, and any kind the host itself answers with.
+ * WORKSPACE FILES, THE GIT ENVIRONMENT, THE LOG, DIFFS AND PATCHES, MERGES, PATH GUARDS, EDITABLE FILES, OPERATIONS,
+ * HOST KEYS, NEW SSH KEYS and FINDING GIT, and any kind the host itself answers with.
  * The answer to "process_started" is different: "no_host" or the host's own kind is then the cause of a "host_failed".
  *
  *   CLASS = "host_key" | "index_lock" | "non_fast_forward" | "conflict" | "auth" | "other"
@@ -93,7 +107,7 @@
  *
  * The core itself never puts an argument, an environment value or stdin into an error; a wrong path or option is named
  * by its field. Only "git.find" names the path of a git that does not run, "refused_place" a file of a repository with
- * a path that it holds, and "path_inside_link" the path that it is about.
+ * a path that it holds, and "path_inside_link" and the errors of OPERATIONS the path that they are about.
  *
  * THREADS. Every function may be called from any thread, also from inside a callback. The core holds no lock while a
  * callback runs. A callback must not throw, unwind or longjmp into the core. Never unload the library.
@@ -357,7 +371,8 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  * command may carry an account's token.
  *
  * SECRETS. A request holds tokens. No reply, error or panic does: a reply names the variables that need one, and the
- * host puts it there. A host never logs such a request.
+ * host puts it there. The ops of OPERATIONS that go to a remote do all of this themselves. A host never logs such a
+ * request.
  *
  * For hc_call. None looks at the disk or runs anything:
  *
@@ -1039,7 +1054,8 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *       when the file cannot be read for certain, as a config with a mistake. Both come from the repository, for one
  *       line of a message: without the user part of a URL and control characters, and cut when they are very long.
  *       "file" is the name of a variable when "env" leads git to another repository (GIT_DIR, GIT_WORK_TREE,
- *       GIT_COMMON_DIR, GIT_OBJECT_DIRECTORY, GIT_ALTERNATE_OBJECT_DIRECTORIES).
+ *       GIT_COMMON_DIR, GIT_OBJECT_DIRECTORY, GIT_ALTERNATE_OBJECT_DIRECTORIES). A GIT_WORK_TREE of "." passes when
+ *       "cwd" itself is a git folder.
  *       It is "arguments" for a remote in "args", and then "place" is null.
  * Not checked: a path in the middle of a command, "-C" and "--git-dir" in "args", and the user's own config.
  *
@@ -1273,8 +1289,8 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *       and access rights. Everything is checked before that and again right before the end. On Windows both files must
  *       be where "path" says, and it is an error when Windows cannot tell. After an error the new file is deleted, but
  *       for "unreadable" 1176 and 1177 of Windows, which stopped halfway: then the old one is gone or has a name that
- *       nobody knows, and the new one, .NAME.NUMBER.tmp, stays. Before that the new one is moved to "path"; when that
- *       works it is no error, but the file then has the access rights of its folder.
+ *       nobody knows, and the new one, .NAME.NUMBER.tmp with a long NAME cut, stays. Before that the new one is moved
+ *       to "path"; when that works it is no error, but the file then has the access rights of its folder.
  *       In the short time between the last check and the end a folder can still be swapped, and a change by somebody
  *       else is lost.
  *
@@ -1336,6 +1352,626 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  * ticket that waits leaves the lane, one that has its turn ends it, and the next one gets its turn. A ticket that is
  * never released blocks the lane for good. Release it when the write has ended (after its final event), once and on
  * every path. A lane can be released while it has tickets: they keep their order.
+ */
+
+/*
+ * OPERATIONS: what the app does to a repository. Each is one request for hc_start that runs several gits.
+ *
+ *   REPO = "git": GIT,                      "cwd" is the worktree or a folder in it
+ *          "journal": "/data/undo/a.json",  the file of its undo history, absolute; null when nothing is recorded
+ *          "limits": LIMITS,
+ *          "rules": {"path": "posix" | "macos" | "windows",     as in THE GIT ENVIRONMENT
+ *                    "links": "inside" | "refuse",      "refuse": git writes nothing below a link; "inside": git is
+ *                                                       trusted to stay in the worktree
+ *                    "directory_renames": true,         whether a merge may move a file along with its folder
+ *                    "autostash_config": true,          whether merge.autoStash and rebase.autoStash count in a merge, a
+ *                                                       rebase and a pull
+ *                    "listed_remotes": false,           whether a remote must be one that git lists, or may be written
+ *                                                       as git takes it; an op that says so asks for one always
+ *                    "protocol_from_user": true}        whether git may use the protocols that it allows only a user
+ *          These four stand beside the keys of the op itself. Every key must be there, also one that is null.
+ *   LIMITS = {"file": 8388608, "entry": 2097152, "content_paths": 20000, "entries": 50}
+ *          What a save of the history keeps: the bytes of the file and of a new entry, the paths of a discard or a
+ *          stash, and the entries. The first three are null without a limit, and mean nothing to a read, which takes
+ *          up to 256 MB. "entries" also counts for a read: it gives the last ones to undo and the last ones to redo.
+ *
+ * THE LANE. An op that writes needs the turn in THE WRITE LANE: enter before hc_start, and release after the final
+ * event. One that only reads needs none.
+ *
+ * TIME. "timeout_ms" is for each git that only reads; one that writes gets 600 s when it says less. Those that go to a
+ * remote have the limit of NETWORK instead.
+ *
+ * AFTER A CANCEL the op still puts back what it had moved and records what it did. The gits for that are not stopped:
+ * each has 30 s when it reads and 600 s when it writes, whatever "timeout_ms" says. So the final event can come late,
+ * and be the reply of an op that was done already, or an error of its own instead of "cancelled". Believe it.
+ *
+ *   {"repo_state.read": {REPO, "conflicts": true, "labels": true}}
+ *       final: {"operation":"merge","conflicted_paths":["src/a.c"],"labels":{"a":"main","b":"topic"}}
+ *       "operation" is what git is in the middle of: "merge", "rebase", "cherryPick", "revert", "am" or null. The paths
+ *       are from the top of the worktree, each once; a stash can leave some without an operation. "labels" is what the
+ *       two sides of a conflict are called, names of branches and subjects of commits of the repository. Both take gits
+ *       of their own: when not asked for, the paths are [] and the labels null. Only reads.
+ *
+ *   {"ops.is_ancestor": {REPO, "ancestor": "main", "descendant": "topic"}}
+ *       final: {"is_ancestor":true}, also when both are the same commit. Any revisions; one that git does not know is a
+ *       "git_failed". Only reads.
+ *
+ * The ops from here on write, and record what they do in the journal. Each ends with {}. A name, a path or a revision
+ * is never taken for an option or a pattern. PATHS = ["src/a.c"], from "cwd" on: files, or folders for all in them.
+ * SIGNING = "default" (as commit.gpgSign says) | "sign" | "no_sign". A message is the byte section, UTF-8, as it is.
+ *
+ *   {"ops.stage": {REPO, "paths": PATHS}}      also what is deleted; "paths" null: all in the worktree
+ *   {"ops.unstage": {REPO, "paths": PATHS}}    the same
+ *   {"ops.commit": {REPO, "signing": SIGNING}}                          bytes: the message
+ *   {"ops.amend": {REPO, "has_message": true, "signing": SIGNING}}      bytes: the message; false: the old one stays
+ *   {"ops.edit_message": {REPO, "commit": "<hash>", "signing": SIGNING}}    bytes: the message
+ *       Only of the commit that HEAD is on, else git refuses. Runs no hook, and leaves the index as it is.
+ *   {"ops.checkout": {REPO, "target": TARGET, "autostash": "none" | "carry" | "stash"}}
+ *       TARGET = {"branch": "main"} | {"tracking": {"branch": "origin/topic", "name": "topic"}} | {"commit": "v1"}
+ *       "tracking" makes the local branch "name"; "commit" is any revision, and HEAD is on no branch then.
+ *       "autostash": "carry" lets the changed files go along, and git refuses when they do not fit. "none" is the same
+ *       for a caller who knows that nothing has changed. "stash" stashes them first, also untracked ones, and puts them
+ *       back after it; see "autostash_kept". "unsupported" with "stash" while another operation has stopped, even when
+ *       nothing has changed: the stash would end a merge.
+ *   {"ops.checkout_files": {REPO, "paths": PATHS, "revision": "v1"}}
+ *       Writes them as the revision has them, to the index too, over what has changed. Not recorded. "unsupported" for
+ *       "-" and "@{-1}".
+ *   {"ops.create_branch": {REPO, "name": "topic", "from": "v1", "checkout": true}}
+ *   {"ops.rename_branch": {REPO, "name": "topic", "new_name": "other"}}
+ *   {"ops.delete_branch": {REPO, "name": "topic", "force": false}}      false: git refuses one that is not merged
+ *   {"ops.create_tag": {REPO, "name": "v1", "at": "main", "has_message": true}}    bytes: the message; false: none
+ *       Git leaves out the lines of it that begin with a "#".
+ *   {"ops.delete_tag": {REPO, "name": "v1"}}
+ *
+ * What moves the current branch. A conflict is a "git_failed" of the class "conflict": then the operation has stopped,
+ * and "ops.sequencer" goes on with it or takes it back. A "revision", a "commit" and "onto" are any revision.
+ * HEAD_NAME = "refs/heads/main" | "HEAD" (on no branch) | null (asks nothing). When HEAD is on another one by now the
+ * op fails with "head_moved", and nothing has changed.
+ * MAINLINE = 1 | null: the number of the parent that a merge is compared with, from 1 on. Git refuses a merge without.
+ *
+ *   {"ops.merge": {REPO, "revision": "topic", "mode": "fast_forward" | "fast_forward_only" | "no_fast_forward" | null,
+ *                  "expected_head": HEAD_NAME}}        "mode" null: as the config says
+ *       With "refuse" this, "ops.fast_forward" and a merge of "pull.run" are "unsupported" when "mergeOptions" of the
+ *       branch in the config, or "pull.octopus" for a pull of more than one branch, could lead git to other files than
+ *       the core has looked at: a strategy but "ort", "recursive" and "resolve", an option of a strategy, an
+ *       auto-stash, and all that the core does not know, such as a short form or a quote. "--no-ff", "--log",
+ *       "--signoff" and the like stay.
+ *   {"ops.fast_forward": {REPO, "branch": "main", "source": "refs/remotes/origin/main"}}
+ *       Moves the local branch, also one that is not checked out, unless commits would be lost. "source" is the full
+ *       name of a ref, else "invalid_name" with "branch". Not recorded.
+ *   {"ops.rebase": {REPO, "onto": "main", "autostash": true}}
+ *       "autostash": the changes of tracked files are stashed first and put back at the end. All of it goes through, or
+ *       it is taken back and "rebase_would_conflict" says why; see "autostash_kept" too. "unsupported" with true while
+ *       another operation has stopped. When there is nothing to stash, and with false, a conflict stops the rebase.
+ *       With "rebase.backend" = "apply" in the config git would write through a link that it does not have itself, so
+ *       "path_inside_link" refuses it for such a commit also with "links": "inside".
+ *   {"ops.cherry_pick": {REPO, "commits": ["<hash>"], "mainline": MAINLINE}}      in this order; "unsupported" for []
+ *   {"ops.revert": {REPO, "commit": "<hash>", "mainline": MAINLINE}}
+ *   {"ops.reset": {REPO, "revision": "v1", "mode": "soft" | "mixed" | "hard", "expected_head": HEAD_NAME}}
+ *       "soft" keeps the index and the files, "mixed" the files; "hard" throws away what has changed in tracked files,
+ *       and an undo brings it back. It also deletes untracked and ignored files in the place of what "revision" has.
+ *       An undo brings those back too, but not when they are too many for the "limits" or in a repository, nor a file
+ *       in the place of a submodule or those in the place of a link.
+ *   {"ops.sequencer": {REPO, "operation": OPERATION, "step": "continue" | "abort" | "skip"}}
+ *       OPERATION as "repo_state.read" tells it; "no_operation" for null. "skip" goes on without the commit or patch
+ *       that it stopped on, "unsupported" for a merge. What is completed is recorded as the one operation that had
+ *       stopped. An abort is not recorded, and forgets what was kept of it. With "refuse" these are "unsupported" too:
+ *       an op that has stopped in a way that cannot be read, or that goes on with a merge strategy other than "ort",
+ *       "recursive" and "resolve", or with the merge option "subtree". An "am", and a rebase of "git rebase --apply",
+ *       is checked with "inside" too: "path_inside_link", and "unsupported" for one that cannot be read.
+ *
+ * What throws changes away. When there is an entry, an undo brings all of it back. The apps ask first, since not every
+ * discard has one, see below.
+ *
+ *   {"ops.discard": {REPO, NETWORK, "paths": PATHS}}
+ *       Puts the files back to what is staged; an untracked one stays. Then it puts the submodules in "paths" that are
+ *       checked out back on the commit that is staged, as "submodule.update" does with "restoring", and not those in
+ *       them. Only that can go to a remote. A submodule is one only by its own path, not by that of a folder around it.
+ *       "submodules_failed" is about those alone, also one whose ".git" is no repository: the files are discarded and
+ *       recorded by then, and all other submodules are back. After a cancel, or when the files failed, no submodule has
+ *       moved.
+ *   {"ops.discard_all": {REPO, "untracked": true, "unstaged_only": false}}
+ *       All changes, staged or not, in the whole worktree. "unstaged_only": what is staged stays, and only the folder
+ *       "cwd" counts. "untracked": also the untracked files, but not the ignored ones, in the folder "cwd". A file that
+ *       only a change of a ".gitignore" ignores stays.
+ *   {"ops.remove_untracked": {REPO, "paths": PATHS}}
+ *       Deletes them, and folders with all untracked files in them. A tracked, an ignored or a missing file and a
+ *       repository stay, without an error.
+ *
+ *   Git deletes what is in the way of a file that it writes, such as a folder with ignored files. That is recorded too.
+ *   When any of them fails or is cancelled halfway, the entry is there all the same, and an undo brings back what is
+ *   gone by then. That undo is refused as long as a file is half there, as when git was killed, and when a file and a
+ *   folder had changed places; it works once a hard reset is done. Nothing is recorded when nothing has changed.
+ *
+ *   Without an entry, and with no word of it in the reply, these run: any discard while a merge, a rebase, a
+ *   cherry-pick, a revert or an "am" has stopped; one of tracked files when git cannot save them, as with a conflict, a
+ *   file of "add --intent-to-add", a folder that is a link now, or before the first commit; more than "content_paths"
+ *   files, or an entry over "entry", see LIMITS; all of a discard that has an untracked file with a name that Windows
+ *   cannot have, there; and any without a "journal", or with one that cannot be read.
+ *
+ *   Refused with "unsupported" before anything has changed, with a "journal" or without: a file where a submodule was;
+ *   a repository, or a folder with one, where a file was; the changes of a file that git was told to overlook
+ *   ("update-index --assume-unchanged"); a ".git" that is no repository in an untracked folder that goes as a whole;
+ *   and what is in the way of a file when it gets no entry. With "untracked" also a folder in the place of a staged
+ *   file, when it has a ".git" in it, when a ".gitignore" has changed too, or when a new submodule is staged that has
+ *   files in its folder. "unsafe_path" for a path with "..", an empty name or a .git in it, and for one of the index
+ *   that leads out of the worktree. With "refuse" "path_inside_link" for one below a link, for a ".." and an empty name
+ *   in "paths" too, and for the first file of the index in a folder that is a link now when untracked files go there. A
+ *   cancel before the first change ends the op too, also while it is being recorded.
+ *
+ * Stashes. All worktrees share them, so each is named by its commit, whatever its number is by now:
+ * "stash_not_found" when no stash has this commit any more.
+ *
+ *   {"ops.stash_push": {REPO, "message": "Later" | null, "paths": PATHS | null}}
+ *       With untracked files, but not with ignored ones; "paths" null: all in the worktree. Git keeps the whole index
+ *       in the stash either way. Also ends with {} when there was nothing to stash. "autostash_kept" when it failed
+ *       after it had stashed something, and when it ended a merge for which git held other changes, which "hash" names then.
+ *       "unsupported" on Windows for more paths than a command line there holds.
+ *   {"ops.stash_apply": {REPO, "hash": "<hash>", "pop": false}}
+ *       final: {"applied":true,"undoable":true}. "applied" false: it left conflicts, and also a pop keeps the stash.
+ *       "undoable": it was recorded; not when something else has changed too. "pop" drops the stash once it is applied.
+ *       What was staged comes back as a plain change. An error when git refused: the stash is still there. When an
+ *       untracked file of it was in the way, git has written the other ones already, and nothing is recorded.
+ *   {"ops.stash_drop": {REPO, "hash": "<hash>"}}
+ *   {"ops.stash_restore_file": {REPO, "hash": "<hash>", "path": "src/a.c", "untracked": false}}
+ *       Writes this file as the stash has it over the one in the worktree, or removes it when the stash has none. The
+ *       index stays. "untracked": the stash has it among the untracked files. Not recorded.
+ *
+ * Patches, which may come from anywhere. The patch is the byte section, up to 20 MB: "patch_too_large", "not_text" and
+ * "no_diff" as in DIFFS AND PATCHES. One that names a file below a link is refused with "path_inside_link", also with
+ * "links": "inside": git would write through the link.
+ *
+ *   {"ops.apply_patch": {REPO}}    bytes: a diff, or mails
+ *       final: {"outcome":"applied" | "merged" | "conflicts"}. "applied": nothing is staged. When the patch does not
+ *       fit git merges it: "merged" is staged, "conflicts" too but for the files in conflict. Not recorded.
+ *   {"ops.apply_mail": {REPO, "count": 2}}    bytes: mails, as "patch_file.commits" writes them; "count": for the title
+ *       Makes a commit of each. A conflict stops it as it stops a cherry-pick, with the operation "am". When a patch
+ *       does not fit and leaves no conflict all of it is taken back, and the error of git says why. After a cancel it
+ *       can have stopped too.
+ *
+ * Interactive rebases. Read the rows, let the user arrange them, and run them.
+ *
+ *   {"rebase.todo": {REPO, "commits": {"from": "<hash>"}
+ *                                   | {"onto": {"commit": "<hash>", "name": "main"}}
+ *                                   | {"squash": ["<hash>", "<hash>"]}}}
+ *       final: {"base":"<hash>" | null,"title":"Squash 2 commits","rows":[{"commit":"<hash>","subject":"Fix",
+ *               "message":"Fix\n\nWhy\n","action":"pick","new_message":null}]}
+ *       "from": this commit and all after it. "onto": what HEAD has and "commit" lacks, also by its change; "name" is
+ *       for the title. "squash": from the oldest of these on, in any order; they become one, with all their messages.
+ *       The oldest row comes first. "base" null: from the first commit of all on. Only reads.
+ *   {"ops.rebase_todo": {REPO, "base": "<hash>" | null, "title": "Squash 2 commits", "folder": "/tmp/a",
+ *                        "rows": [{"commit": "<hash>", "action": ACTION, "new_message": "Fix\n" | null}]}}
+ *       final: {"outcome":"done"}, or "autostash_pending": it stopped, on a conflict, a cancel or a timeout too, and git
+ *       holds the user's changes until it goes on or is taken back. Without changes to hold a conflict is an error, and "done" can also
+ *       be a stop at an "edit".
+ *       ACTION = "pick" | "reword" | "edit" | "squash" | "fixup" | "drop". The rows are those of "rebase.todo", in any
+ *       order, and none may be missing. "new_message" is for the commit that the row ends up in, and the last one of
+ *       those that become one commit counts; null: as git does it.
+ *       "folder" is an absolute path of an empty folder that only the user can write to, and no link. The core puts the
+ *       messages there, and git reads them when it comes to them: keep it until no rebase is in progress.
+ *
+ * The remotes in the config. None of these asks a remote, and none is recorded. "invalid_name" with "remote_url" for a
+ * URL that is empty, begins with a "-" or has a control or format character: its "value" has no user and password.
+ *
+ *   {"remote.add": {REPO, "name": "origin", "url": "https://example.com/a.git"}}
+ *   {"remote.remove": {REPO, "name": "origin"}}      its remote-tracking branches go too
+ *   {"remote.rename": {REPO, "name": "origin", "new_name": "upstream"}}
+ *   {"remote.set_url": {REPO, "name": "origin", "url": "https://example.com/a.git"}}
+ *   {"ops.set_upstream": {REPO, "branch": "main", "upstream": "origin/main"}}
+ *
+ * What goes to a remote. None of these is recorded.
+ *
+ *   NETWORK = "network": {"env": {...},                  the environment of a write, for a git without a token: no
+ *                                                        variable of it may carry one
+ *                         "base": {...},                 as in "git_env.build", which the core uses itself
+ *                         "profile": PROFILE,            or null
+ *                         "credentials": [CREDENTIAL],   all accounts of the profile, or []
+ *                         "platform": PLATFORM,          PROFILE, CREDENTIAL and PLATFORM as in THE GIT ENVIRONMENT
+ *                         "timeout_ms": 600000,          for all gits of the op that go to a remote together, with
+ *                                                        what the gate takes; for submodules see there. 0 is no
+ *                                                        time at all.
+ *                         "hooks_folder": "/tmp/HistqHooks-1"}      for a push, see there; null in other ops
+ *          Every key must be there. The remote is one that git lists; without "listed_remotes" in the rules only for a
+ *          fetch but "fetch.refspec", and for a list of tags. The core asks the gate of "git_env.network_token" right
+ *          before each git that goes to a remote, and gives this one git the tokens of the hosts that it reaches. Every
+ *          other git, and all when the gate says no, gets none. No trace that "base" asks for (GIT_TRACE*,
+ *          GIT_CURL_VERBOSE), or the config of the user (trace2.*), is written with a token, and "stderr_tail" has
+ *          "***" for each. "ask_pass_missing": with a token, and in what nobody clicked, when PLATFORM has no
+ *          "ask_pass". No git goes to the remote then.
+ *
+ *   {"fetch.all": {REPO, NETWORK, "prune": true}}
+ *       Fetches the remotes of "fetch.remotes", one after the other. One that fails does not stop the others:
+ *       "remotes_failed", or the error itself when the repository has only this one. After a cancel, or an
+ *       "ask_pass_missing", the remotes before stay fetched.
+ *   {"fetch.remote": {REPO, NETWORK, "remote": "origin", "prune": true}}
+ *       For both: "remote_group_loop" when the config has a group of remotes with such a name (remotes.<name>) that
+ *       leads back to itself. Then nothing was fetched.
+ *   {"fetch.tag": {REPO, NETWORK, "remote": "origin", "tag": "v1"}}
+ *       Fetches this tag and nothing else. "git_failed" with "non_fast_forward" when another one has the name here.
+ *   {"fetch.background": {REPO, NETWORK, "prune": true}}
+ *       final: {"tags":TAGS}, and TAGS = {"origin":{"v1":"<hash>"}}. As "fetch.all", for a fetch that nobody clicked:
+ *       only over ssh, https and git, without hooks, and with no helper but the user's own. Then the tags that each
+ *       remote has, by name, with the commit of an annotated one. A remote is missing there when it did not say in
+ *       time, or when a push to it goes elsewhere.
+ *       A remote with the name of a group is left out. Every failure is a "remotes_failed", also that of the only
+ *       remote, and the error in it is always one of a git. "repo_sets_network_config" as in
+ *       "git_env.credential_helpers": nothing was fetched.
+ *   {"fetch.refspec": {REPO, NETWORK, "remote": "origin", "refspec": "pull/12/head:pr/12"}}
+ *       Fetches one ref, whose name can leave out "refs/", into a local branch. A branch that is there only moves
+ *       forward: else "git_failed" with "non_fast_forward". "invalid_name" with "refspec" when it is not of this form,
+ *       has a "+" or a pattern, and with "branch" when only the branch is no good name.
+ *   {"fetch.prune_branch": {REPO, NETWORK, "remote": "origin", "branch": "topic"}}
+ *       final: {"pruned":true}. Deletes the remote-tracking branch when the remote has no branch "topic" any more, as
+ *       after a merge there. false: the remote has it, or nothing of it was here. No other branch is looked at.
+ *   {"fetch.pull_request": {REPO, NETWORK, "remote": "origin", "source_branch": "topic", "target_branch": "main",
+ *                           "source_commit": "<hash>", "target_commit": "<hash>"}}
+ *       final: no JSON fields, and the bytes are the diff of git, from where the two parted to the source: names begin
+ *       with "a/" and "b/", and a submodule is its two commits. It fetches the two branches, but no ref and not
+ *       FETCH_HEAD changes. Whole hashes, else "invalid_name" with "object_id". "pull_request_changed" when one of the
+ *       commits did not come, "no_common_history" when nothing is before both.
+ *       For this and "fetch.prune_branch" nobody chose the remote in this moment: without "protocol_from_user" in the
+ *       rules git takes none that is a folder.
+ *   {"fetch.remotes": {REPO}}
+ *       final: {"remotes":["origin"]}, all but those with "skipFetchAll" in the config. Without NETWORK: only reads.
+ *   {"remote_tags.read": {REPO, NETWORK, "remote": "origin"}}
+ *       final: {"tags":{"v1":"<hash>"}}, or null when a push to this remote goes elsewhere: then nobody asked it.
+ *       Changes nothing here, so it needs no turn in the lane.
+ *   {"remote_tags.background": {REPO, NETWORK}}
+ *       final: {"tags":TAGS}, what "fetch.background" gives, without a fetch. A remote that fails is only missing.
+ *       Needs no turn either.
+ *
+ * Pulls. None is recorded: no undo takes back what was fetched. A "pending" of the history stays as it was.
+ *   MODE = "fast_forward" (with a merge when it must) | "fast_forward_only" | "rebase", whatever the config says
+ *
+ *   {"pull.run": {REPO, NETWORK, "mode": MODE, "autostash": true, "plain_pull": false}}
+ *       final: {"outcome":"done"}, or {"outcome":"autostash_pending"}: a conflict, a cancel or a timeout has stopped
+ *       the merge or the rebase, and git holds the changes of the user until it goes on or is taken back. That is no
+ *       error, but the repository is in the middle of an operation.
+ *       Into the current branch, what the config says that it follows. A fetch, which alone can have a token, and then
+ *       a merge or a rebase of what came, in the environment of GIT. "plain_pull": one "git pull" where git needs no
+ *       token, "links" is "inside", and the rebase does not work with patches ("rebase.backend" = "apply").
+ *       "autostash" as in "ops.rebase", but a conflict stops the op. With false only the config can ask for one, and
+ *       only with "autostash_config" in the rules. After any error the fetch can have been done: the remote-tracking
+ *       branches have moved, and "path_inside_link", "unsupported" and "invalid_name" say that nothing else has. A
+ *       "git_failed" with "conflict" has stopped as in "ops.merge" and "ops.rebase". "autostash_kept": the pull is
+ *       done, or it has failed or was cancelled: read the state again. "git_failed" with "other" and git's own words
+ *       when HEAD is on no branch, the branch follows nothing, or what it follows is gone. "remote_group_loop"
+ *       as above, for the one "git pull" only with "fetch.all" in the config. "submodule.recurse" counts only there.
+ *   {"pull.branch": {REPO, NETWORK, "branch": "topic", "remote": "origin", "remote_branch": "topic", "mode": MODE,
+ *                    "git_version": [2,54,0]}}
+ *       Into a local branch that no worktree has checked out, else "git_failed" with "other", before the fetch. No file
+ *       and no index changes. The branch moves last, and only when it is where it was. A merge or a rebase is made in
+ *       memory: "pull_would_conflict" when it does not fit, and "pull_needs_checkout" for what git does only in a
+ *       worktree. "git_failed" with "non_fast_forward" for "fast_forward_only" when both have commits. After an error
+ *       the branch is where it was, and the remote-tracking branch can have moved. After a "cancelled" of the last git
+ *       the branch can have moved too. "git_version": what "git.find" gives; null, or left out: git is asked when it
+ *       counts.
+ *
+ *   A push needs a "hooks_folder" as soon as there is a credential, else it is an "invalid_message". With a token the
+ *   hook of "git_env.pre_push" goes there. On Unix it is an absolute path where nothing is: the core makes the folder
+ *   and removes it before the final event. On Windows the host makes it, empty, no link, and with what is made in it
+ *   for the user alone, a new one for each op, and removes it after the final event. "disk" when this is not so, and
+ *   then git did not start.
+ *   A push that git ended well is done, also when a cancel or the end of the time came before the op ended: the final
+ *   event says so. After an error, above all a "cancelled" or a "timeout", the remote can have it all the same: fetch
+ *   to see.
+ *
+ *   {"push.branch": {REPO, NETWORK, "remote": "origin", "branch": "main", "remote_branch": "topic" | null,
+ *                    "set_upstream": true, "lease": "<hash>" | null}}
+ *       "remote_branch" null: the same name. With "lease" the branch there is replaced, whatever it is, but only while
+ *       it is on this commit: a whole hash, else "invalid_name" with "object_id". "git_failed" with "non_fast_forward"
+ *       when the remote has other commits.
+ *   {"push.mirror": {REPO, NETWORK, "remote": "origin"}}
+ *       Makes every ref there what it is here, and deletes those that are not here. Only when the user said so.
+ *   {"push.tag": {REPO, NETWORK, "remote": "origin", "tag": "v1"}}
+ *   {"push.delete": {REPO, NETWORK, "remote": "origin", "kind": "branch" | "tag", "name": "topic"}}
+ *       Also ends with {} when the remote has none by now.
+ *   {"push.rename_branch": {REPO, NETWORK, "remote": "origin", "name": "topic", "new_name": "other"}}
+ *       Two pushes: "other" there becomes what the last fetch found on "topic", then "topic" there is deleted. After an
+ *       error, also a "cancelled", both can be there. "invalid_name" when the names are the same.
+ *
+ * A clone has no repository yet, so this one has neither REPO nor NETWORK.
+ *
+ *   {"clone.run": {"git": GIT, "url": "https://example.com/a.git", "folder": "/work/a", "refuse_existing": true,
+ *                  "timeout_ms": 3600000}}
+ *       items: as those of "git.stream", which are what git says of its progress. All come before the final event.
+ *       final: {}
+ *       GIT has the finished environment of a clone from "git_env.build", with a token when the gate gave one. Its
+ *       "cwd" must exist, such as the folder where the new one goes. "folder" is absolute. "timeout_ms": 1 h when left
+ *       out, none when null, and 0 is no time at all; that of GIT means nothing. "invalid_name" with "remote_url" as in
+ *       "remote.add". "refuse_existing" true: "folder_exists" when anything is at "folder", also an empty folder or a
+ *       link, and git did not start. The core makes the folder, and after any failure, also a cancel, it removes it,
+ *       but only when it is surely still that one. false: git decides, and takes an empty folder; the core removes
+ *       nothing.
+ *       "clone_left" says what is still there, when nothing was at "folder" before. Without it nothing is left. What is
+ *       in a folder that was there before is not told.
+ *
+ * Two more without REPO. The "timeout_ms" of GIT counts only as said here. Its args go to each git: send none.
+ *
+ *   {"init.run": {"git": GIT, "folder": "/work/a", "protected": PROTECTED}}
+ *       PROTECTED = {"home": "C:\\Users\\me" | null, "roots": ["C:\\Windows"], "exact": ["C:\\ProgramData"]} | null
+ *       final: {}. Makes a repository in "folder", which is made when only that one is missing. Files in it stay, and
+ *       one that is a repository already stays as it is. GIT has the environment of a write, its "cwd" means nothing,
+ *       and its "timeout_ms" counts: leave it out for no limit. Take the turn in the lane that the folder will have.
+ *       "init_refused" before git runs, and nothing was made: the folder is "home", one of "exact", one of "roots" or
+ *       below it, a root, no full path, on a server or a device, or without the folder that should hold it. It is
+ *       looked at as given, in its full form, and with its links followed; where a link leads to a server or nowhere,
+ *       git decides. A path that is itself one of a server or a device is refused before anything there is touched. A
+ *       path in PROTECTED that is not a full one on a drive means nothing. With null nothing is refused.
+ *       After a cancel or a timeout a part of .git can be there.
+ *   {"demo.create": {"git": GIT, "parent": "/data/demos", "dates": ["1700000000 +0100", ...]}}
+ *       final: {"folder":"/data/demos/demo-0a1b2c3d","repo":"/data/demos/demo-0a1b2c3d/histq-demo"}
+ *       Makes the repository of the tour in a new folder in "parent", which is absolute and made when it is missing:
+ *       branches, a merge, a tag, a stash, a linked worktree beside it, and changes. "dates" are those of its 18 steps
+ *       in their order, each "<unix seconds> <+hhmm>", with seconds from 100000000 on. GIT has any environment: the
+ *       core takes all variables of git out, and git sees no config, hook or home of the user. Its "cwd" and
+ *       "timeout_ms" mean nothing: each git has 30 s. Needs no turn in the lane.
+ *       After any failure, also a cancel, the new folder is gone again; when the system does not let it go,
+ *       "demo.sweep" takes the rest. "parent" stays. A cancel that comes too late gives the reply: then the demo is
+ *       there, and the host removes it. Give "parent" with its links resolved: below a link a demo is made, but
+ *       "demo.remove" and "demo.sweep" refuse it.
+ *
+ *   {"ops.check_name": {REPO, "kind": "branch" | "tag" | "remote", "name": "topic"}}
+ *       final: {"valid":true}, whether a new one may have this name. Runs no git, needs no turn, and records nothing.
+ *
+ * Files. Only "ops.resolve" is recorded.
+ *
+ *   {"ops.resolve": {REPO, "path": "src/a.c", "delete": false}}      bytes: the file, as it is
+ *       Resolves a file in conflict: writes it, or with "delete" deletes it, and stages that. Without bytes the file is
+ *       empty; "delete" with bytes is an "invalid_message". Folders that are missing are made. Recorded only while an
+ *       operation has stopped and both sides have the file: git cannot bring other conflicts back.
+ *       A cancel counts until the file is written, and then the rest is done too. When git cannot stage it, for one
+ *       because of an index.lock, that is the error, and the file is written and still in conflict.
+ *   {"ops.merge_tool": {REPO, "path": "src/a.c", "tool": "vimdiff" | null}}
+ *       Runs git mergetool, which stages the file when the tool says that it is resolved, and may leave PATH.orig.
+ *       null or "": the tool that git picks. It has no time limit. A tool gets the "env" of GIT and no more, so on
+ *       Windows add there what programs need, such as ProgramFiles.
+ *   {"ops.ignore": {REPO, "pattern": "/a.c", "file": "gitignore" | "info_exclude"}}
+ *       Adds the line to the .gitignore at the top of the worktree, or to info/exclude in git's folder, which all
+ *       worktrees share. What is in there stays as it is, also when somebody else changes it meanwhile: that is an
+ *       error. "unsupported" for a pattern that is empty or has a line break of any kind.
+ *   {"ops.optimize": {REPO}}      writes git's commit graph. Needs no turn, and has no time limit.
+ *
+ * "ops.resolve", "ops.ignore" and "ops.write_conflict" below write as "editable.write" does, but any bytes, and a new
+ * file gets the mode of any new file. Nothing here goes through a link, whatever "links" says. A link in the place of
+ * the file is an "unsafe_path", but for a conflict with "links" "inside": there the link itself goes. A folder in its
+ * place is an error and stays.
+ *
+ * Worktrees. None of these is recorded.
+ *
+ *   {"worktree.add": {REPO, "path": "/work/a", "source": {"branch": "main"} | {"commit": "<hash>"},
+ *                     "new_branch": "topic" | null}}
+ *       "path" is absolute, its folder is there, and it is not. "branch" is the short name of a local one, "commit" 4
+ *       to 64 digits. With "new_branch" the worktree is on that one, which starts there; else on "branch", or on none.
+ *       "links" "refuse": also no link on the way to "path".
+ *       After an error the new branch can stay. After a cancel or a timeout also a part of the folder can, and when a
+ *       hook of the user fails, the whole worktree is there.
+ *   {"worktree.remove": {REPO, "path": "/work/a", "force": false}}
+ *       "path" as "worktrees.read" gives it; on Windows each separator may be "/" or "\\". Git deletes the folder with
+ *       all that is ignored in there. "force" also deletes changes and untracked files: only when the user said so. Git
+ *       still refuses one that is locked. Never removed are the main worktree, the one that "cwd" is in, one that is a
+ *       link, and one with another worktree of the repository in it; with "links" "refuse" also one with a link of a
+ *       folder in it. The main worktree counts where "worktrees.read" has it: with a git folder elsewhere (git init
+ *       --separate-git-dir, a submodule, a .git that is a link) that is the git folder, so a main checkout in the
+ *       folder to remove is only seen when "cwd" is in it.
+ *       When git refuses, as for changes or a lock, nothing has changed. After a cancel or a timeout a part of the
+ *       files can be gone; git still lists the worktree, unless it was done with them. When a file cannot be deleted,
+ *       such as one that another program has open on Windows, the error is also that of a git, but git has forgotten
+ *       the worktree, and the rest of the folder stays for the user to delete. So read the worktrees again after
+ *       every error.
+ *   {"worktree.prune": {REPO}}    git forgets the worktrees whose folder is gone
+ *       For both: "path_inside_link" when "worktrees" in git's folder or an entry of it is a link of a folder; with "links"
+ *       "refuse" also one further below. Through one git would delete a worktree of another repository, or what that one
+ *       knows of it.
+ *
+ * Submodules. None of these is recorded. "cwd" is the top of the worktree, and each path is that of a submodule from
+ * there, with "/" on Windows too. What .gitmodules says comes with the repository: a name, path or URL of it that git
+ * could misuse is refused before git sees it.
+ *
+ *   {"submodule.update": {REPO, NETWORK, "paths": ["libs/a"], "initialize": true, "recursive": true,
+ *                         "restoring": false}}
+ *       final: {"skipped":[{"path":"libs/a","mode":"rebase"}]}
+ *       Checks out the commits that the index has, and first clones or fetches what is missing. "paths" []: all; one
+ *       in conflict is left out. "initialize": puts those that are not in the config there; false: leaves them alone.
+ *       "recursive": also the submodules in them. "skipped" are those with another update mode than a checkout:
+ *       "rebase", "merge", "none" or "!" and a command. They stay as they are. "restoring" is for a discard: the mode
+ *       does not count, and one that is not in the config and on another commit is a failure.
+ *       A failure does not stop the others: "submodules_failed" says all of them at the end. With "links" "refuse" a
+ *       link does stop it: "path_inside_link". After that and after a cancel the ones before stay updated.
+ *       A checkout loses no change: git refuses. Where there is none yet git would force it, so a folder with anything in
+ *       it but a .DS_Store is a failure then. A commit that is only in a submodule and on no branch there stays only in
+ *       its reflog.
+ *       One that is on another commit after git ended with 0 is a failure, as with "submodule.<name>.active" "false".
+ *       So is one whose git folder the config places: "submodule.<name>.gitdir" or "extensions.submodulePathConfig".
+ *       One that is not checked out is a failure too when the git folder of its name is that of another checkout of the
+ *       index: names can change between branches.
+ *   {"submodule.auto_update": {REPO, NETWORK, "before": {"libs/a": "<hash>"}}}
+ *       final: {"updated":["libs/a"],"skipped":[SKIPPED],"failed":[{"path":"libs/b","message":"..."}]}
+ *       SKIPPED = {"path":"libs/c","reason":REASON}
+ *       REASON = "not_recorded_before" | "update_mode", with one more field "mode" as above | "moved" (it was not on
+ *                the commit in "before") | "on_branch", with "branch" | "dirty" (changes or untracked files)
+ *       For after an op that moved the commits in the index. "before" has the ones from before, as
+ *       "submodules.recorded" reads them. Updates each submodule that is now another one and that nobody has touched,
+ *       and those in it. One that is not in the config or not checked out is not named, nor is one whose .git is a
+ *       folder without a repository; another one that git cannot open is in "failed". Only a cancel, or a request that
+ *       is wrong, is an error: another one that stops it is in "failed", with the path "" when it is about "cwd" itself.
+ *   {"submodule.add": {REPO, NETWORK, "url": "https://example.com/a.git", "path": "libs/a", "branch": "main" | null,
+ *                      "recursive": true}}
+ *       Clones it, and stages it and .gitmodules. "branch": the one to follow; null: that of the remote. The submodule
+ *       is on no branch, as after an update. With "recursive" those in it are cloned too. The clone gets no token of
+ *       "credentials", because the same git runs the filters of this repository: only the helpers of the user can sign
+ *       in. When a git after it fails the submodule stays added. "unsupported" when the config places its git folder, as
+ *       above.
+ *   {"submodule.sync": {REPO, "paths": []}}
+ *       Copies the URLs of .gitmodules to the config and to the remotes of the submodules, and in those in them. []: all.
+ *       Does nothing without a .gitmodules in the worktree. It goes level by level, and looks at the folders and the URLs
+ *       of one before git changes it: the first error stops it, and the levels above are done by then.
+ *   {"submodule.set_url": {REPO, "path": "libs/a", "url": "../a.git"}}
+ *   {"submodule.set_branch": {REPO, "path": "libs/a", "branch": "main" | null}}      null: that of the remote
+ *       Both change .gitmodules and do not stage it; the first one also does what a sync does for it, but not for those
+ *       in it.
+ *   {"submodule.remove": {REPO, "path": "libs/a", "force": false}}
+ *       Removes it from the worktree, the index and .gitmodules, stages that, and deletes its folder in "modules" of
+ *       git's folder, with all commits that are only there. "force" also deletes changes and untracked files: only when
+ *       the user said so. Without it git refuses those. What git refuses, as also changes of .gitmodules that are not
+ *       staged, it refuses before the submodule has changed; only "core.worktree" can be corrected by then, see below.
+ *       When it fails later, as when another git holds the index, the submodule can be left not checked out. After a
+ *       cancel it is the same; once it is gone from the index a cancel stops nothing. After "disk" and
+ *       "path_inside_link" the folder in "modules", or a part of it, can be there still.
+ *       That folder stays, and it is no error, when somebody else can use it: the .git of the submodule does not lead
+ *       there; that of another path of the index or of .gitmodules, of the folder in its "core.worktree" or of any other
+ *       folder in the worktree does, such as one that git left behind when the submodule moved, or it leads nowhere
+ *       and has "modules/<name>" in it, on Windows also any other that leads nowhere or to a server; the disk takes the
+ *       name of another submodule for it; it has a linked worktree that is still there or locked. Not looked at: folders
+ *       in another repository or submodule, and those outside of the worktree.
+ *       "invalid_submodule" with "name" when that folder could be the one of another submodule, or have it in it, also
+ *       when the disk finds it by another name than the one it has. "unsupported" when the config places the git folder.
+ *
+ *   A path must be that of a submodule in the index, also one in conflict: "not_a_submodule" for a folder with some in
+ *   it, or for what only .gitmodules has. "submodule.update" has a failure for it, also for one in conflict. A name with
+ *   two paths in .gitmodules is that of no submodule, but the URL and the branch can be set at the path that git takes.
+ *   A submodule that is checked out must have a repository of its own, or "not_own_repository" comes before git changes
+ *   anything there: git takes the one around it for it. With "initialize" an update has put it in the config by then.
+ *   Only "submodule.set_branch" and "submodule.remove" do not ask, because git changes nothing in that one for them. A
+ *   .git that is a folder without a repository does not stop a sync.
+ *   A submodule can have another path on another branch, and its git folder names only one of them ("core.worktree"). For
+ *   the one at the other path all of these but "submodule.set_branch" correct that first, as an update of git does, when
+ *   its .git leads to its own git folder and that of no other path of the index does. The gate takes it only after that.
+ *
+ *   For all of them: "path_inside_link" for a submodule behind a link, or with one in it, as "links" says, but for
+ *   "submodule.set_branch", which does not go there. Also when .gitmodules is a link: only "submodule.update",
+ *   "submodule.auto_update" and "submodule.sync" take that for none. The time of NETWORK is for each submodule. No
+ *   clone and no fetch here may use a protocol that git allows only to a user, whatever "protocol_from_user" says: so
+ *   none from a folder, unless the config of the user allows that.
+ *
+ * For hc_call, without git:
+ *
+ *   {"ops.write_conflict": {"cwd": "/repo", "path": "src/a.c", "rules": the "rules" of REPO}}      bytes: the file
+ *       reply: {}. As "ops.resolve", but the file stays in conflict. Writes to the disk, so keep it away from the main
+ *       thread. Take the turn in the lane for it.
+ *   {"ops.ignore_pattern": {"file": "src/a.c"} | {"folder": "build"} | {"extension": "log"}}
+ *       reply: {"pattern":"/src/a.c"}, for "ops.ignore": ignores this path from the top of the worktree, the folder
+ *       without a "/" at its end, or all files with this extension, and nothing else
+ *   {"ops.check_path": {"kind": "worktree", "path": "/work/a", "rules": RULES}}      RULES as in THE GIT ENVIRONMENT
+ *       reply: {"valid":true}, whether a new worktree may have this path by its text: absolute, no root, no separator
+ *       at its end, no empty name, "." or "..", and no control or format character; on Windows with a drive, and only
+ *       names that Windows keeps as they are. Looks at no disk.
+ *       With the "kind" "submodule" whether a submodule may be at this path, such as "libs/a", from the top of the
+ *       worktree: with no "-" in front, no ".git" in it, and no "\\" on Windows.
+ *   {"ops.check_url": {"kind": "submodule" | "remote", "url": "../a.git", "rules": RULES}}
+ *       reply: {"valid":true}. For "submodule": "https://", "ssh://", "[user@]host:path", "./" or "../", and nothing
+ *       that git or ssh would run or take for an option. For "remote" as in "remote.add"; the rules mean nothing then.
+ *   {"demo.remove": {"folder": "/data/demos/demo-0a1b2c3d", "parent": "/data/demos", "homes": ["/Users/me"]}}
+ *       reply: {}. Removes the demo with all that is in it, for good. A link in it goes, and what it leads to stays.
+ *       "parent" is where the host keeps its demos, and "homes" are the folders of the user, at least one. All are
+ *       absolute. "demo_refused" when anything speaks against it, and nothing was removed. After a "disk" a part can be
+ *       gone, and the same request, or "demo.sweep", takes the rest. But an empty folder can stay for good, when only
+ *       that one could not be deleted.
+ *       This and "demo.sweep" wait for the disk and try again for a while when a file is in use, so keep them away from
+ *       the main thread.
+ *   {"demo.sweep": {"parent": "/data/demos", "homes": ["/Users/me"]}}
+ *       reply: {"left":[{"path":"/data/demos/demo-1","error":{"kind":"disk","fields":{...}}}]}
+ *       Removes every demo in "parent", also those that are in use: for a start of the app, before it makes one. "left"
+ *       are the folders and files with the name of a demo that stay, each with a whole error of the table below. No
+ *       "parent" is no error. "demo_refused" with the path of "parent" when it is behind a link.
+ *
+ * The errors of all ops with a REPO, beside those of a git and "listing_malformed":
+ *   "invalid_name" {what, value}    "what" is "branch", "tag", "remote", "object_id", "remote_url", "refspec",
+ *                                "mainline" or "worktree_path", which is also one where something is, or without a
+ *                                folder for it
+ *   "no_paths"                   an empty list, which git would take for everything
+ *   "unsupported" {value}        what the op does not do
+ *   "rebase_would_conflict" {paths, local_changes}    the branch and the changes are as they were. "local_changes":
+ *                                they did not fit, else a commit did not. The paths can be [], as when a staged change did
+ *                                not fit
+ *   "head_moved" {expected}      nothing has changed
+ *   "stash_not_found" {hash}     no stash has this commit any more
+ *   "invalid_todo" {reason, value}    the rows cannot be read, or not be run, and nothing has changed. "value" is what
+ *                                the reason is about, null when it says all: "invalid_object_id", "not_a_commit",
+ *                                "not_ancestor_of_head", "merge_commit" (git would flatten it),
+ *                                "non_contiguous_selection" (null), "selection_too_small" (null),
+ *                                "nothing_to_fold_into", "empty_message", "commits_changed" (null; the rows are not the
+ *                                commits of now), "unsafe_path", "nothing_to_replay" (the name)
+ *   "no_operation"               there is nothing to go on with
+ *   "not_a_worktree" {path}      git lists none at this path
+ *   "main_worktree" {path}       it cannot be removed
+ *   "current_worktree" {path}    "cwd" is in it
+ *   "worktree_inside" {path}     this worktree, which can be the main one, is in the folder of the one to remove, and
+ *                                git would delete it too
+ *   "git_dir_on_share" {path}    git's folder is on a server, but the worktree is not
+ *   "path_inside_link" {path}    git could leave the worktree through this path
+ *   "unreadable_path" {path}     not UTF-8, as git quotes it
+ *   "unsafe_path" {path}         leads out of the worktree or into a .git, or is below a link
+ *   "autostash_kept" {hash}      the user's changes could not be put back, and are in the stash of this commit; null
+ *                                when git did not say which: unless they are in the worktree, it is the newest one
+ *   "undo_failed" {reason, path}    see UNDO
+ *   "disk" {path, error}         the core could not write or delete this file, and why
+ *   "token_withheld" {reason, error}    git could not sign in, and this is why it had no token. "error" is a whole
+ *                                error of this table, that of git. Each "reason" has one more field:
+ *                                "repo_network_config" and "submodule_recursion" {keys}, "remote_group" {name}, all as
+ *                                "git_env.network_token" says them, and "no_account" {host}: no CREDENTIAL is for
+ *                                this host
+ *   "remotes_failed" {failures, tags}    [{"remote":"origin","error":{"kind":"timeout","fields":{}}}], each with a
+ *                                whole error of this table. All others were fetched. "tags" is TAGS, {} but for
+ *                                "fetch.background"
+ *   "pull_would_conflict" {branch, paths}    the branch is as it was. The paths are from the top of the worktree, and
+ *                                [] for a rebase, as git does not say them
+ *   "pull_needs_checkout" {branch, reason}    the same, and "reason" says in English what git cannot do
+ *   "pull_request_changed", "no_common_history"    see "fetch.pull_request"
+ *   "folder_exists" {path}       see "clone.run"
+ *   "clone_left" {path, reason, error}    a clone failed, and what it made is still at "path". "error" is a whole error
+ *                                of this table: why it failed. "reason" says why it is there: "by_git" (nobody asked
+ *                                to remove it), "not_a_folder", "holds_link" with one more field {link}, "replaced"
+ *                                (it can be another folder by now), "not_a_clone" (it has files, but no .git), "disk" with
+ *                                one more field {text}: the system did not let it go, and a part can be gone
+ *   "init_refused" {reason, path}    see "init.run". "path" is the "folder" as given, and "reason" is
+ *                                "network_or_device_path", "not_a_full_path", "root", "home", "protected_folder" or
+ *                                "no_parent"
+ *   "demo_refused" {reason, path}    see "demo.remove". "path" as given, and "reason" is "not_a_demo" (no real folder,
+ *                                or without the file .histq-demo that tells one), "wrong_parent" (not directly in
+ *                                "parent"), "protected_folder" (a root, a home, or a folder that holds one) or
+ *                                "link_on_path" (a folder on the way is a link or cannot be read)
+ *   "submodules_failed" {failures, skipped}    [{"path":"libs/a","message":"..."}]: each with what git said, or a
+ *                                sentence in English, for the user. "skipped" as in the reply of "submodule.update". All
+ *                                others were updated
+ *   "invalid_submodule" {what, value}    "what" is "url" (the value is without a password), "path", "name" (its folder
+ *                                in "modules" would be outside of it, behind a link, or in the one of another submodule),
+ *                                "not_a_submodule" (.gitmodules has none at this path, or more than one, or
+ *                                another path for the same name) or
+ *                                "not_own_repository" (in its folder is no repository, or the one around it)
+ *   "remote_group_loop" {name}   a fetch of this group of remotes would never end
+ *   "ask_pass_missing"           see NETWORK
+ * A journal or a "folder" that is not absolute is an "invalid_message" with the field "journal" or "folder", but for
+ * that of "init.run" with "protected". So are a "hooks_folder", a "root_folder" and a "parent". Of a demo also "homes"
+ * without a folder or with one that is not absolute, and "dates" with one in another form.
+ */
+
+/*
+ * UNDO. The history of a repository is a file that the core writes. HISTORY is its content, JSON in the byte section,
+ * as the apps have always written it: {"version":1,"undo":[...],"redo":[...]}, the next one of each list last, and
+ * "pending" and "resolves" when there are any. A missing file, or none, is an empty history.
+ *
+ *   {"undo.read": {"journal": "/data/undo/a.json", "limits": LIMITS}}    for hc_call
+ *       bytes of the reply: HISTORY, as the file has it but for older entries (LIMITS). Starts no git.
+ *   {"undo.load": {REPO, "skip_stale": true}}    for hc_start, only reads
+ *       bytes of the final: HISTORY. With "skip_stale" without what "undo.step" would skip: the last entries that
+ *       staged or unstaged something when the index is another one by now, and resolved files of another operation. So
+ *       the last ones left are what comes next. Else as "undo.read".
+ *   {"undo.step": {REPO, "direction": "undo" | "redo"}}    for hc_start, in the lane
+ *       final: {"id":"6F9619FF-8B86-D011-B42D-00C04FC964FF","kind":"commit","title":"Commit \"Fix\"",
+ *               "date":"2026-12-29T10:11:12Z"}, the entry that was undone or redone; "kind" as in HISTORY
+ *       While git is in the middle of something, only the files resolved in it are undone and redone. When it fails the
+ *       entry stays where it was, and the same step again finishes what stopped halfway.
+ *
+ *   The "reason" of an "undo_failed"; "path" is null but for two:
+ *       "nothing_to_undo", "nothing_to_redo"
+ *       "repository_changed"       something else has changed what the step would change
+ *       "operation_in_progress"    end or abort that first
+ *       "objects_missing"          git has deleted what the step needs
+ *       "unsafe_path" {path}       the step would write below a link, or outside of the worktree
+ *       "unreadable_journal"       no history of version 1, too big, or with something that no app writes
+ *       "symlink_not_allowed" {path}    Windows does not let this user make the link
+ *       "conflict_gone"            git does not know the conflict of a resolved file any more
  */
 
 /*
@@ -1467,8 +2103,9 @@ uint64_t hc_start(const hc_message *request, hc_event_callback HC_NULLABLE callb
                   void *HC_NULLABLE context);
 
 /* Asks an op to end, and does not wait until it has. The final event still comes, once git is gone: "cancelled", or the
- * result when the op had just finished. Any number of calls is fine, also for a finished or unknown op. It returns at
- * once, so it may be called on the UI thread: the processes are ended on another thread. */
+ * result when the op had just finished. An op that changes the repository can first run more gits, to record what it did
+ * and to put changes back; no cancel stops those. Any number of calls is fine, also for a finished or unknown op. It
+ * returns at once, so it may be called on the UI thread: the processes are ended on another thread. */
 void hc_cancel(uint64_t op);
 
 /* Asks the host for something on behalf of an op. Runs on a thread of that op, which waits for the answer; so it never
@@ -1484,11 +2121,12 @@ void hc_cancel(uint64_t op);
  * An op can ask several at the same time, each on a thread of its own: a log read both, and "refs.read" up to three
  * "process_started", one for each git.
  *
- * Answer every request with hc_host_reply, from this callback or later from any thread. When the op is cancelled it no
- * longer waits. Its final event then says that the host can drop what it still does for the op. Nothing else ends the
- * wait: "timeout_ms" cannot fire during "process_started", though the time counts, so a late answer can end in
- * "timeout"; and when a git fails during "log_layout" or the "process_started" of another one, the op's error comes only
- * after the answer. */
+ * Answer every request with hc_host_reply, from this callback or later from any thread, also one that comes after
+ * hc_cancel: it can be for a git that no cancel stops, and then the op waits for the answer. For any other request a
+ * cancelled op no longer waits. Its final event then says that the host can drop what it still does for the op. Nothing
+ * else ends the wait: "timeout_ms" cannot fire during "process_started", though the time counts, so a late answer can
+ * end in "timeout"; and when a git fails during "log_layout" or the "process_started" of another one, the op's error
+ * comes only after the answer. */
 typedef void (*hc_host_callback)(void *HC_NULLABLE context, uint64_t request, uint64_t op,
                                  void *HC_NULLABLE op_context, const hc_message *message);
 

@@ -1,6 +1,7 @@
 //! The ops and calls around processes: git, the write lane, the keys of ssh hosts, the search for git, the login shell.
 //! The header has their messages.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 use std::sync::mpsc::channel;
@@ -9,7 +10,9 @@ use std::thread;
 use std::time::Duration;
 
 use histq_core::git_env::guard::Guard;
+use histq_core::git_env::listings::Gits;
 use histq_core::hostkey::{self, HostKeyError};
+use histq_core::ops::WRITE_TIMEOUT;
 use histq_core::process::{
     FailureClass, GitCommand, GitError, GitOutput, Lane, Line, LineSplitter, NoTurn, Source,
     StopMode, Ticket,
@@ -22,9 +25,10 @@ use crate::{Error, Message, Op, Span, from_handle, lock, new_handle};
 
 // MARK: - Git
 
+/// The `GIT` of the header, also for the ops of another crate.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Git {
+pub struct Git {
     program: String,
     pub args: Vec<String>,
     pub cwd: String,
@@ -194,18 +198,30 @@ impl Git {
         request: &Message,
         run: impl FnOnce(&mut dyn FnMut() -> GitCommand) -> Result<T, Error>,
     ) -> Result<T, Error> {
+        self.run_with_uncancelled(op, request, |gits, _| run(gits.new))
+    }
+
+    /// The same for an op that must still record what it did, or put changes back, after a cancel: `run` also gets gits
+    /// that `hc_cancel` neither stops nor keeps from starting. Only a timeout ends those, so each has one: that of the
+    /// request, else the longest that the core gives them itself. `run` can set another.
+    pub fn run_with_uncancelled<T>(
+        self,
+        op: &Op,
+        request: &Message,
+        run: impl FnOnce(&mut Gits, &mut Gits) -> Result<T, Error>,
+    ) -> Result<T, Error> {
         let options = new_command(self.program, self.cwd, self.env, &self.stop_mode)?;
-        let mut stdin = match self.stdin {
+        let stdin = Cell::new(match self.stdin {
             Some(span) => Some(request.span(span)?.to_vec()),
             None => None,
-        };
+        });
         // Never without the check that was asked for.
         let guard = match self.guard {
             Some(guard) => Some(from_handle::<Guard>(guard).ok_or_else(no_handle)?),
             None => None,
         };
         let (sender, finished) = channel();
-        let mut new_git = || {
+        let new_git = |host: &crate::Host| {
             let mut command = GitCommand::new(&options.program, &options.cwd, options.stop_mode);
             command.env.clone_from(&options.env);
             command.args = self.args.iter().map(Into::into).collect();
@@ -217,7 +233,7 @@ impl Git {
             command.max_stdout_bytes = self.max_stdout_bytes;
             command.guard.clone_from(&guard);
             if self.report_start {
-                let host = op.host().clone();
+                let host = host.clone();
                 command.on_started = Some(Box::new(move |pid| {
                     match host.ask(&HostRequest::ProcessStarted { pid }, &[]) {
                         Ok(_) => Ok(()),
@@ -233,7 +249,21 @@ impl Git {
             }
             command
         };
-        let result = run(&mut new_git);
+        let uncancelled = op.host().uncancelled();
+        let result = run(
+            &mut Gits {
+                new: &mut || new_git(op.host()),
+                cancel: op.cancel(),
+            },
+            &mut Gits {
+                new: &mut || {
+                    let mut git = new_git(&uncancelled);
+                    git.timeout.get_or_insert(WRITE_TIMEOUT);
+                    git
+                },
+                cancel: &uncancelled.cancel,
+            },
+        );
         // Not from the hook: another thread may still be sending the lines of a stream then.
         for report in finished.try_iter() {
             let item = Item::Finished {
@@ -265,7 +295,7 @@ impl Git {
         // The length of a longer line would not fit its header.
         let max_line_bytes = self.max_line_bytes.unwrap_or(u32::MAX) as usize;
         let lines = LineSplitter::new(delimiter, max_line_bytes);
-        let output = self.run_with(op, request, |new_git| stream(op, new_git(), lines))?;
+        let output = self.run_with(op, request, |new_git| Ok(stream(op, new_git(), lines)?))?;
         let done = GitDone {
             exit_code: output.exit_code,
             stdout: None,
@@ -380,7 +410,11 @@ impl Drop for EndBatches<'_> {
 }
 
 /// Runs `command` and sends its lines as items. All of them are sent when it returns; after a cancel no more are.
-fn stream(op: &Op, command: GitCommand, mut lines: LineSplitter) -> Result<GitOutput, Error> {
+pub(crate) fn stream(
+    op: &Op,
+    command: GitCommand,
+    mut lines: LineSplitter,
+) -> Result<GitOutput, GitError> {
     let batches = Batches::default();
     let send = || {
         while let Some(batch) = batches.next() {
@@ -410,7 +444,7 @@ fn stream(op: &Op, command: GitCommand, mut lines: LineSplitter) -> Result<GitOu
         // Also when git failed: its last line may have no end.
         lines.finish(|line| push(&mut batch, line));
         batches.add(&mut batch);
-        Ok(result?)
+        result
     })
 }
 

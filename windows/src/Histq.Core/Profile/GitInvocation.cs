@@ -225,7 +225,7 @@ public static partial class GitInvocation
         Build(profile, @base, Sent(access ?? Access.Write), credentials ?? []);
 
     /// <summary><see cref="Environment"/> for an <c>ACCESS</c> of histq_core.h.</summary>
-    private static Dictionary<string, string> Build(
+    internal static Dictionary<string, string> Build(
         Profile? profile, IReadOnlyDictionary<string, string> @base, object access,
         IReadOnlyList<GitCredential> credentials)
     {
@@ -335,11 +335,8 @@ public static partial class GitInvocation
         return new(reply.Env, StringComparer.OrdinalIgnoreCase);
     }
 
-    /// <summary><paramref name="path"/> as git's sh takes it: <c>C:/...</c> on Windows, unchanged elsewhere.</summary>
-    internal static string ShellPath(string path) => OperatingSystem.IsWindows() ? path.Replace('\\', '/') : path;
-
     /// <summary>POSIX single quoting: <c>'</c> becomes <c>'\''</c>. For the tests alone: the core quotes what git's sh
-    /// gets here, and <see cref="RebaseTodo.ShellQuoted"/> a todo's lines.</summary>
+    /// gets.</summary>
     internal static string ShellQuoted(string text) =>
         "'" + text.Replace("'", @"'\''", StringComparison.Ordinal) + "'";
 
@@ -381,7 +378,6 @@ public static partial class GitInvocation
     {
         Access.WriteAccess => "write",
         Access.ReadAccess read => new { Read = new { read.FilterDrivers, read.DiffDrivers } },
-        Access.NetworkAccess { Kind: NetworkKind.Push push } => new { Network = new { Push = new { push.HooksPath } } },
         Access.NetworkAccess => new { Network = "fetch" },
         Access.BackgroundFetchAccess fetch => new
         {
@@ -452,27 +448,6 @@ public static partial class GitInvocation
         {
             return null;
         }
-    }
-
-    /// <summary>The NUL-separated fields of <paramref name="data"/>, empty ones dropped.</summary>
-    internal static List<ReadOnlyMemory<byte>> SplitOnNul(byte[] data)
-    {
-        var fields = new List<ReadOnlyMemory<byte>>();
-        var start = 0;
-        for (var i = 0; i <= data.Length; i++)
-        {
-            if (i == data.Length || data[i] == 0)
-            {
-                if (i > start)
-                {
-                    fields.Add(data.AsMemory(start, i - start));
-                }
-
-                start = i + 1;
-            }
-        }
-
-        return fields;
     }
 
     /// <summary>This process's environment, keyed as GitRunner keys it.</summary>

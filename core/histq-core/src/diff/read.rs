@@ -172,6 +172,13 @@ pub fn read_file(
 
 // MARK: - Arguments
 
+/// Of a diff between two commits as a host shows it: a submodule is one line with its commits, whatever the config says,
+/// and a `.gitmodules` that git cannot read stops nothing.
+pub(crate) fn between_commits(base: &String, head: &String) -> Vec<String> {
+    let options = vec!["--submodule=short".into(), NO_DIRTY_SUBMODULES.into()];
+    arguments(&["diff"], options, &[base, head], &[])
+}
+
 fn unstaged(mut options: Vec<String>, paths: &[String]) -> Vec<String> {
     options.push(NO_DIRTY_SUBMODULES.into());
     arguments(&["diff"], options, &[], paths)

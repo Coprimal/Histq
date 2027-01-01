@@ -611,7 +611,7 @@ pub(crate) struct ListPaths {
 impl ListPaths {
     pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
         let paths = run(self.git, op, request, |git, cancel| {
-            patch_file::paths(git, &request.bytes, cancel)
+            patch_file::paths(git, &request.bytes, &[], cancel)
         })?;
         Ok(bytes_only(paths))
     }

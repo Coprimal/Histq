@@ -67,7 +67,8 @@ internal sealed record RepoOperation(string Title)
     public bool ToStaged { get; init; }
 
     /// <summary>A stopped pull's changes that git kept in a stash meanwhile are a warning, and the operation counts as
-    /// done (a commit that concluded the pull is made).</summary>
+    /// done (a commit that concluded the pull is made, or a stash that ended it is saved). Also a
+    /// stash that git saved without taking all its changes out of the worktree.</summary>
     public bool AutostashIsDone { get; init; }
 
     /// <summary>Once it went through, a success toast titled <see cref="RepoOperation.Title"/>, with no detail (the
@@ -712,15 +713,18 @@ internal sealed partial class RepoTabSession
             Dictionary<string, string> env = await ReadEnvironmentAsync(ops.Cwd, ct).ConfigureAwait(false);
             bool inProgress = await RepoState.ReadOperationAsync(ops.Runner, ops.Cwd, env, ct).ConfigureAwait(false)
                 != RepoState.Operation.None;
+            // This read runs by itself, so not with the write environment of ops.
+            var reader = new GitOperations(ops.Runner, ops.Cwd, env);
             UndoJournal.State state;
             try
             {
                 // In the write lane: Windows cannot replace the journal file (a write's save) while this read holds
                 // it open, and a write's titles are read only once it is done.
-                state = await ops.Runner.MutateAsync(_ => journal.LoadAsync(ops), ct).ConfigureAwait(false);
+                state = await ops.Runner.MutateAsync(_ => journal.LoadAsync(reader), ct).ConfigureAwait(false);
             }
-            catch (Exception error) when (error is not OperationCanceledException)
+            catch (UndoError error)
             {
+                // Not for a git that failed or was cancelled: that says nothing about the journal.
                 Debug.WriteLine($"RepoTabSession: the undo journal is not read: {error.Message}");
                 return new UndoStatus { OperationInProgress = inProgress, Unavailable = UndoErrorKind.UnreadableJournal };
             }
@@ -765,6 +769,7 @@ internal sealed partial class RepoTabSession
                 new RepoOperation("Stash")
                 {
                     Busy = [new WriteKey(WriteAction.Stash)], ShowsSuccess = true, ChangesStashes = true, NeedsProfile = true,
+                    AutostashIsDone = true,
                 },
                 (ops, ct) => ops.StashPushAsync(null, null, ct));
 
@@ -778,6 +783,7 @@ internal sealed partial class RepoTabSession
                 new RepoOperation("Stash " + name)
                 {
                     Busy = [new WriteKey(WriteAction.Stash)], ShowsSuccess = true, ChangesStashes = true, NeedsProfile = true,
+                    AutostashIsDone = true,
                 },
                 (ops, ct) => ops.StashPushAsync(null, [path], ct));
 

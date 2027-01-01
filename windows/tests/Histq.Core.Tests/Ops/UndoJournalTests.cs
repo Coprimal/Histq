@@ -1,8 +1,10 @@
 // Key feature and security tests for the undo journal core, each on a private copy of the dirty `graph` fixture
 // (staged, unstaged, renamed, binary and untracked changes, an untracked file named `-rf`): undo of a commit and of a
 // discard puts the whole state back (HEAD, branch, index, files), a discard made from a subfolder too; redo replays a
-// commit and a discard (refusing once a file it would delete was edited); undo and redo of a stage; a stage between two commits is undone in turn, and one the index moved on from (a
-// staged line, a terminal `git add`) is skipped, by redo and in the history Undo shows too. A message edit of HEAD
+// commit and a discard (refusing once a file it would delete was edited); undo and redo of a stage and an unstage; the
+// journals of 0.9.1 that the Rust core wrote again hold the same entries; a stage between two commits is undone in turn,
+// and one the index moved on from (a staged line, a terminal `git add`) is skipped, by redo and in the history Undo
+// shows too. A message edit of HEAD
 // keeps its tree, parents, author and the uncommitted changes and is undone (the M3 exit criterion); one of a stale
 // hash throws, and one with commit.gpgSign on signs (a signer that cannot run makes it throw). Security: a tampered
 // journal whose untracked file would land in a `.git` folder, on a drive, a share, a device name, an alternate data
@@ -113,11 +115,14 @@ public sealed class UndoJournalTests
             File.WriteAllText(Journal.File, json.ToJsonString());
         }
 
+        public Task<Dictionary<string, string>> ReadEnvAsync() =>
+            GitInvocation.ReadEnvironmentAsync(null, Copy.Base, Copy.Runner, Folder, ct: Token);
+
         /// <summary>Stages the first changed line of <paramref name="path"/> as line staging does (PatchBuilder, not
         /// journaled).</summary>
         public async Task StageFirstLineAsync(string path)
         {
-            var readEnv = await GitInvocation.ReadEnvironmentAsync(null, Copy.Base, Copy.Runner, Folder, ct: Token);
+            var readEnv = await ReadEnvAsync();
             var file = Assert.Single(await DiffReader.UnstagedAsync(Copy.Runner, Folder, readEnv, [path], ct: Token));
             var patch = PatchBuilder.Patch(file, file.ChangedLineIDs.Take(1), PatchBuilder.Action.Stage);
             await PatchBuilder.ApplyAsync(patch, PatchBuilder.Action.Stage, Copy.Runner, Folder, Ops.Env, Token);
@@ -170,9 +175,11 @@ public sealed class UndoJournalTests
 
         await fx.Ops.CommitAsync("Commit to undo", ct: Token);
         Assert.Equal("Commit to undo", await fx.GitAsync("log", "-1", "--format=%s"));
-        Assert.Equal(UndoJournal.Kind.Commit, fx.Journal.Load().NextUndo?.Kind);
+        var recorded = fx.Journal.Load().NextUndo;
+        Assert.Equal(UndoJournal.Kind.Commit, recorded?.Kind);
 
         var undone = await fx.Ops.UndoAsync(Token);
+        Assert.Equal((recorded?.Id, recorded?.Title, recorded?.Date), (undone.Id, undone.Title, undone.Date));
         Assert.Equal(UndoJournal.Kind.Commit, undone.Kind);
         Assert.Equal(before, await fx.StateAsync());
         Assert.Equal(undone.Id, fx.Journal.Load().NextRedo?.Id);
@@ -546,6 +553,40 @@ public sealed class UndoJournalTests
         Assert.Equal(staged, await fx.GitAsync("write-tree"));
     }
 
+    // Undo of an unstage stages the same content again (a new file, and a file that is also edited since); redo unstages
+    // it again. The files never change.
+    [Fact]
+    public async Task UndoRedoUnstage()
+    {
+        using var fx = await Repo.CreateAsync();
+        var before = await fx.StateAsync();
+        await fx.Ops.UnstageAsync(["staged.txt", "src/app.swift"], Token);
+        var unstaged = await fx.StateAsync();
+        Assert.Contains("?? staged.txt", unstaged[2], StringComparison.Ordinal);
+        Assert.Contains(" M src/app.swift", unstaged[2], StringComparison.Ordinal);
+
+        Assert.Equal(UndoJournal.Kind.Unstage, (await fx.Ops.UndoAsync(Token)).Kind);
+        Assert.Equal(before, await fx.StateAsync());
+        Assert.Equal(UndoJournal.Kind.Unstage, (await fx.Ops.RedoAsync(Token)).Kind);
+        Assert.Equal(unstaged, await fx.StateAsync());
+    }
+
+    // A journal of 0.9.1, of either app, once the Rust core wrote it again.
+    [Theory]
+    [InlineData("swift")]
+    [InlineData("cs")]
+    public void JournalWrittenByTheCore(string app)
+    {
+        var states = new[] { $"{app}-0.9.1.json", $"{app}-0.9.1.rust.json" }.Select(name =>
+        {
+            var state = new UndoJournal(Path.Combine(AppContext.BaseDirectory, "UndoFixtures", name)).Load();
+            Assert.Equal((36, 3), (state.Undo.Count, state.Redo.Count));
+            return Encoding.UTF8.GetString(
+                SwiftJson.Serialize(state, SwiftJsonFormatting.None, SwiftJson.Iso8601Options));
+        }).ToArray();
+        Assert.Equal(states[0], states[1]);
+    }
+
     // A stage the index moved on from (a staged line, a terminal git add) is skipped: undo takes the commit under it
     // (Swift 375).
     [Theory]
@@ -607,6 +648,9 @@ public sealed class UndoJournalTests
         await fx.StageFirstLineAsync("README.md");
         var file = File.ReadAllBytes(fx.Journal.File);
         Assert.Equal("Commit \"First commit\"", (await fx.Journal.LoadAsync(fx.Ops)).NextUndo?.Title);
+        // As the app reads it: with the read environment, and without a journal in the operations.
+        var reader = new GitOperations(fx.Copy.Runner, fx.Folder, await fx.ReadEnvAsync());
+        Assert.Equal("Commit \"First commit\"", (await fx.Journal.LoadAsync(reader)).NextUndo?.Title);
         Assert.Equal(UndoJournal.Kind.Stage, fx.Journal.Load().NextUndo?.Kind);
         Assert.Equal(file, File.ReadAllBytes(fx.Journal.File));
     }
@@ -1191,7 +1235,7 @@ public sealed class UndoJournalTests
     }
 
     // A stash push that ends a stopped merge records nothing; with an auto-stash a pull's stopped merge holds, git's
-    // entry stays on top of the pushed one (Swift 596).
+    // entry stays on top of the pushed one, and the error names it (Swift 596).
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -1226,8 +1270,9 @@ public sealed class UndoJournalTests
         await fx.GitAsync("add", "--", "src/feature.swift");
         await File.WriteAllTextAsync(readme, "second edit\n", Token);
 
-        await fx.Ops.StashPushAsync(ct: Token);
+        var error = await Record.ExceptionAsync(() => fx.Ops.StashPushAsync(ct: Token));
         var stashes = await fx.StashesAsync();
+        Assert.Equal(autostash ? GitError.AutostashKept(stashes[0]) : null, error);
         Assert.Equal(older, stashes.Skip(autostash ? 2 : 1));
         if (autostash)
         {
@@ -1353,10 +1398,7 @@ public sealed class UndoJournalTests
         using var fx = await Repo.CreateAsync();
         var (series, _) = await MailSeriesAsync(fx, conflicting: true);
         await Assert.ThrowsAsync<GitError>(() => fx.Ops.ApplyMailboxAsync(series, 2, Token));
-        var start = await fx.Journal.BeginResolveAsync("am-a.txt", fx.Ops);
-        Assert.NotNull(start);
-        await ResolveAsync(fx, "am-a.txt");
-        await fx.Journal.FinishResolveAsync(start, "Resolve am-a.txt", fx.Ops);
+        await fx.Ops.ResolveAsync("am-a.txt", "resolved\n"u8.ToArray(), Token);
         Assert.NotNull((await fx.Journal.LoadAsync(fx.Ops)).NextResolveUndo);
         var head = await fx.GitAsync("rev-parse", "HEAD");
 
@@ -1508,6 +1550,10 @@ public sealed class UndoJournalTests
         Assert.Equal("M  long.txt", await fx.GitAsync("status", "--porcelain", "--", "long.txt"));
         Assert.Equal("resolved\n"u8.ToArray(), fx.Bytes("long.txt"));
         Assert.True(File.Exists(await fx.GitAsync("rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD")));
+
+        // No bytes are an empty file; only null deletes it.
+        await fx.Ops.ResolveAsync("add.txt", [], Token);
+        Assert.Empty(fx.Bytes("add.txt"));
     }
 
     // Undo of a resolved file refuses and changes nothing once the file was edited (Swift 879).
@@ -1599,61 +1645,32 @@ public sealed class UndoJournalTests
 }
 
 /// <summary>
-/// The journal's size caps (regression, review r2), on hand-made entries. They serialize megabytes, so they run in the
-/// collection of the file-watching tests, never beside them: the load would delay the watcher's events past their
-/// settle time.
+/// A file past the journal's size cap, of hand-made entries. It serializes megabytes, so it runs in the collection of
+/// the file-watching tests, never beside them: the load would delay the watcher's events past their settle time.
 /// </summary>
 [Collection(RepoWatcherTests.Collection)]
 public sealed class UndoJournalSizeTests
 {
-    // A save that would pass MaxFileSize drops the oldest entries but never the one just added, and the file reads
-    // back (regression, review r2).
+    // The cap holds for a save alone: a file that grew past it, as one of the Mac can, is still read.
     [Fact]
-    public void SaveKeepsTheFileUnderItsCap()
+    public void AFileOverItsCapIsStillRead()
     {
         var folder = Fixtures.MakeTempDirectory();
         try
         {
             var journal = new UndoJournal(Path.Combine(folder, "undo.json"));
             var state = new UndoJournal.State();
-            // About 1.7 MB each (under MaxEntrySize), 10 MB together.
             state.UndoEntries.AddRange(Enumerable.Range(0, 6).Select(_ => BigEntry(20_000)));
-            var oldest = state.UndoEntries[0].Id;
-            var added = state.UndoEntries[^1];
-            Assert.True(
-                SwiftJson.Serialize(state, SwiftJsonFormatting.None, SwiftJson.Iso8601Options).Length > UndoJournal.MaxFileSize);
+            File.WriteAllBytes(
+                journal.File, SwiftJson.Serialize(state, SwiftJsonFormatting.None, SwiftJson.Iso8601Options));
+            Assert.True(new FileInfo(journal.File).Length > UndoJournal.MaxFileSize);
 
-            journal.Save(state, added);
-            Assert.True(new FileInfo(journal.File).Length <= UndoJournal.MaxFileSize);
-            var loaded = journal.Load();
-            Assert.Equal(added.Id, loaded.NextUndo?.Id);
-            Assert.InRange(loaded.Undo.Count, 1, 5);
-            Assert.DoesNotContain(loaded.Undo, entry => entry.Id == oldest);
+            Assert.Equal(state.Undo.Select(entry => entry.Id), journal.Load().Undo.Select(entry => entry.Id));
         }
         finally
         {
             Fixtures.RemoveTempDirectory(folder);
         }
-    }
-
-    // An entry larger than MaxEntrySize is not appended and the history stays as it was, redo list and pending
-    // operation included (regression, review r2).
-    [Fact]
-    public void AppendRefusesAnOversizeEntry()
-    {
-        var journal = new UndoJournal(Path.Combine(Path.GetTempPath(), $"HistqUnused-{Guid.NewGuid():N}.json"));
-        var state = new UndoJournal.State();
-        var kept = BigEntry(1);
-        var redo = BigEntry(1);
-        state.UndoEntries.Add(kept);
-        state.RedoEntries.Add(redo);
-        state.Pending = new UndoJournal.Pending(UndoJournal.Kind.Commit, "Commit", UndoJournal.Mode.Index, kept.Before, "merge");
-
-        Assert.False(journal.Append(BigEntry(30_000), state));
-        Assert.Equal([kept.Id], state.Undo.Select(entry => entry.Id));
-        Assert.Equal([redo.Id], state.Redo.Select(entry => entry.Id));
-        Assert.NotNull(state.Pending);
-        Assert.True(journal.Append(BigEntry(1), state));
     }
 
     /// <summary>A discard entry recording <paramref name="files"/> untracked files (about 85 bytes each in the file).</summary>

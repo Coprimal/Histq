@@ -11,8 +11,9 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use super::guard::OWN_WORK_TREE;
 use super::listings::{
-    Gits, ListingError, NO_MATCH, entry, line, network_config, records, remote_groups,
+    Gits, ListingError, NO_MATCH, Submodules, entry, line, network_config, records, remote_groups,
     remote_names, remote_urls,
 };
 use super::{Access, Credential, Platform, Variables, build, usable_credentials};
@@ -299,12 +300,17 @@ fn submodule(gits: &mut Gits, path: &str, platform: &Platform) -> Result<Option<
         return Ok(None);
     }
 
+    let configured = Submodules::read(gits)?;
+    if configured.places(name) {
+        // Git can take a repository there that is not looked at below.
+        return Err(Doubt);
+    }
     let mut urls = Vec::new();
-    let key = format!("submodule.{name}.url");
-    let configured = gits.run_allowing(&["config", "-z", "--get-all", &key], &NO_MATCH)?;
-    for url in records(&configured)? {
-        let url = String::from_utf8_lossy(url);
-        urls.extend(rewritten(gits, &url, platform)?);
+    for (other, url) in &configured.urls {
+        if other == name.as_bytes() {
+            let url = String::from_utf8_lossy(url);
+            urls.extend(rewritten(gits, &url, platform)?);
+        }
     }
     if urls.is_empty() {
         return Ok(None);
@@ -313,7 +319,8 @@ fn submodule(gits: &mut Gits, path: &str, platform: &Platform) -> Result<Option<
     // Its own repository, when there is one: in the worktree, or in the git folder, where an update takes it from. When
     // that is broken, git finds the one around it.
     let checked_out = format!("{top}/{path}");
-    let (folder, asks_for) = if exists(&format!("{checked_out}/.git"))? {
+    let is_checked_out = exists(&format!("{checked_out}/.git"))?;
+    let (folder, asks_for) = if is_checked_out {
         (checked_out, "--show-toplevel")
     } else {
         let git_path = format!("modules/{name}");
@@ -333,6 +340,18 @@ fn submodule(gits: &mut Gits, path: &str, platform: &Platform) -> Result<Option<
     if !Path::new(&folder).is_absolute() {
         return Err(Doubt);
     }
+    let mut new = || {
+        let mut git = (gits.new)();
+        if !is_checked_out {
+            let (name, value) = OWN_WORK_TREE;
+            git.env.push((name.into(), value.into()));
+        }
+        git
+    };
+    let mut gits = Gits {
+        new: &mut new,
+        cancel: gits.cancel,
+    };
     gits.inside(&folder, |gits| {
         if line(&gits.run(&["rev-parse", asks_for])?)? != folder {
             return Err(Doubt);

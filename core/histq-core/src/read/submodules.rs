@@ -27,13 +27,13 @@ use crate::read::status::{parse_status, read_status};
 /// More are left out, also those in submodules.
 const MAX_SUBMODULES: usize = 10_000;
 /// The levels of submodules in submodules. Links can make a tree of checkouts that has no end in practice.
-const MAX_DEPTH: usize = 16;
+pub(crate) const MAX_DEPTH: usize = 16;
 /// Of one git.
 const MAX_OUTPUT: usize = 64 << 20;
 /// Of a `git status`, which writes about 100 bytes for each changed or untracked file: some millions of them.
 const MAX_STATUS: usize = 512 << 20;
 
-const CEILING: &str = "GIT_CEILING_DIRECTORIES";
+pub(crate) const CEILING: &str = "GIT_CEILING_DIRECTORIES";
 
 /// What happens to links between a worktree and the checkout of a submodule.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -202,6 +202,13 @@ impl Reader<'_> {
         let log = [&log, hashes, &["--"]].concat();
         let log = self.git(folder, &env, &log).run(self.cancel)?.stdout;
         Ok(commits(&log))
+    }
+
+    /// The state of the checkout at `folder`, which `is_checkout` let through, and how many entries its status has.
+    /// `None` without a commit, and when git takes another folder for its work tree.
+    pub(crate) fn state(&mut self, folder: &str) -> Result<Option<(State, usize)>, ListingError> {
+        let checkout = self.checkout(folder)?;
+        Ok(checkout.map(|checkout| (checkout.state, checkout.changes)))
     }
 
     // MARK: - Gits
@@ -378,8 +385,8 @@ impl Reader<'_> {
         }))
     }
 
-    /// The entries of `.gitmodules` that have a path; `None` without any. The first value of a variable counts, as for
-    /// git, and so does the first entry of a path.
+    /// The entries of `.gitmodules` that have a path; `None` without any. The first value of a variable counts, and so
+    /// does the first entry of a path. Git takes the last value in this file, and the first one only in that of a commit.
     fn modules(
         &mut self,
         folder: &str,
@@ -610,7 +617,7 @@ fn has_own_git(folder: &str, links: Links, rules: PathRules) -> bool {
 }
 
 /// The folder above the checkout, in which git looks for no repository. On Windows it has `/` for `\`.
-fn ceiling(folder: &str, links: Links, rules: PathRules) -> Option<String> {
+pub(crate) fn ceiling(folder: &str, links: Links, rules: PathRules) -> Option<String> {
     // What a link leads to can lie in another checkout.
     let folder = match links {
         Links::Inside => real_path(folder)?,

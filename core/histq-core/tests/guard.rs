@@ -466,6 +466,19 @@ fn what_people_have_in_a_repository_passes() {
     let refused = guard.check(Path::new(&folder.at("repo")), &own, &elsewhere, &cancel);
     let (file, place) = ("GIT_DIR".into(), None);
     assert_eq!(refused, Err(GitError::RefusedPlace { file, place }));
+    // Only git's own folder may be the worktree, for a git that runs in there: then git opens nothing else.
+    for (opened, tree, is_open) in [
+        ("repo/.git", ".", true),
+        ("repo/.git", "..", false),
+        ("repo", ".", false),
+        ("repo/src", ".", false),
+        ("plain", ".", false),
+    ] {
+        let mut here = folder.env.clone();
+        here.push(("GIT_WORK_TREE".into(), tree.into()));
+        let checked = guard.check(Path::new(&folder.at(opened)), &own, &here, &cancel);
+        assert_eq!(checked.is_ok(), is_open, "{opened} {tree}: {checked:?}");
+    }
     cancel.cancel();
     let cancelled = guard.check(Path::new(&plain), &own, &folder.env, &cancel);
     assert_eq!(cancelled, Err(GitError::Cancelled));
@@ -1239,6 +1252,17 @@ fn only_what_opens_a_nested_repository_is_refused_for_one() {
         assert!(folder.may_run(&guard, args, &PINNED));
     }
     assert!(folder.may_run(&guard, "show --submodule=short HEAD", &[]));
+
+    // What runs with every refresh turns the program of `core.fsmonitor` off without a `-c`, which would make the git
+    // unknown.
+    let off = [("GIT_CONFIG_PARAMETERS", "'core.fsmonitor'='false'")];
+    for args in [
+        "diff-index --cached --quiet --ignore-submodules=none a --",
+        "ls-files -u -z --full-name -- :/",
+    ] {
+        assert!(folder.may_run(&guard, args, &off));
+        assert!(!folder.may_run(&guard, &format!("-c core.fsmonitor=false {args}"), &[]));
+    }
 }
 
 const NETWORK: [(&str, &str); 1] = [("GIT_ALLOW_PROTOCOL", "ssh:https:git")];

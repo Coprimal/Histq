@@ -513,7 +513,7 @@ fn a_listing_looks_at_no_path() {
         git
     };
     for (is_reversed, path) in [(false, "../outside/new"), (true, "../outside/old")] {
-        let listed = listing(gits, patch, is_reversed, never).unwrap();
+        let listed = listing(gits, patch, &[], is_reversed, never).unwrap();
         assert_eq!(listed.stderr_tail, "", "{is_reversed}");
         assert_eq!(listed.stdout, format!("1\t1\t{path}\0").as_bytes());
 
@@ -525,7 +525,7 @@ fn a_listing_looks_at_no_path() {
         let looked = git.run(never).unwrap().stderr_tail;
         assert!(looked.contains("outside/.gitattributes"), "{looked}");
     }
-    let listed = paths(gits, patch, never).unwrap();
+    let listed = paths(gits, patch, &[], never).unwrap();
     assert_eq!(listed, b"../outside/new\0../outside/old\0");
 }
 

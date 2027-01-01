@@ -108,14 +108,20 @@ fn is_ref(name: &str, prefixes: &[&str]) -> bool {
         return false;
     }
     let rest = &name[prefix.len()..];
-    let is_forbidden = |byte: u8| byte < 0x20 || byte == 0x7f || b" ~^:?*[\\".contains(&byte);
     !rest.starts_with('-')
-        && !rest.ends_with('.')
-        && !rest.bytes().any(is_forbidden)
-        && !rest.contains("..")
-        && !rest.contains("@{")
         && (*prefix != "refs/remotes/" || rest.contains('/'))
-        && rest
+        && is_ref_name(name)
+}
+
+/// Whether git takes `name` for the full name of a ref: the rules of `git check-ref-format`.
+pub fn is_ref_name(name: &str) -> bool {
+    let is_forbidden = |byte: u8| byte < 0x20 || byte == 0x7f || b" ~^:?*[\\".contains(&byte);
+    name.contains('/')
+        && !name.ends_with('.')
+        && !name.bytes().any(is_forbidden)
+        && !name.contains("..")
+        && !name.contains("@{")
+        && name
             .split('/')
             .all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"))
 }

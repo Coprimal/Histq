@@ -27,7 +27,8 @@ public enum GitError: Error, Equatable, Sendable {
     case other(exit: Int32, stderrTail: String)
     /// The executable could not be started.
     case launchFailed(String)
-    /// An auto-stash could not be put back cleanly: the changes are kept in the stash whose commit is the hash.
+    /// An auto-stash could not be put back cleanly: the changes are kept in the stash whose commit is the hash. Empty
+    /// when git did not say which: unless the changes are in the working tree, it is the newest one.
     case autostashKept(String)
 
     public var exitCode: Int32? {
@@ -46,6 +47,7 @@ public enum GitError: Error, Equatable, Sendable {
             tail
         case .timeout: ""
         case .launchFailed(let message): message
+        case .autostashKept(""): "Your changes may be in the newest stash."
         case .autostashKept(let hash): "Changes kept in stash \(hash.prefix(7))."
         }
     }
@@ -72,6 +74,7 @@ public enum GitError: Error, Equatable, Sendable {
                 let stderr_tail: String?
                 let message: String?
                 let field: String?
+                let hash: String?
             }
             let fields: Fields
         }
@@ -79,18 +82,24 @@ public enum GitError: Error, Equatable, Sendable {
         switch failure.kind {
         case "timeout":
             self = .timeout
+        case "autostash_kept":
+            self = .autostashKept(fields?.hash ?? "")
         case "git_failed":
             self.init(
                 class: fields?.class ?? "other", exit: fields?.exit_code ?? -1, stderrTail: fields?.stderr_tail ?? "")
+        case "listing_malformed":
+            self = .other(exit: 0, stderrTail: "git wrote something unexpected.")
         default:
             let reason = fields?.message ?? fields?.field.map { "\($0) is not valid" } ?? failure.kind
             self = .launchFailed("The program could not be run: \(reason).")
         }
     }
 
-    /// Errors of the core as a `GitError`, any other as it is.
+    /// An error of the core as one of the app's: that of an op on a repository (`CoreFailure.operationError`) or a
+    /// `GitError`. Any other error as it is.
     static func from(_ error: any Error) -> any Error {
-        (error as? CoreFailure).map { GitError($0) } ?? error
+        guard let failure = error as? CoreFailure else { return error }
+        return failure.operationError ?? GitError(failure)
     }
 }
 
@@ -176,12 +185,7 @@ public actor GitRunner {
         // Strings and numbers always encode.
         let message = RustCore.must { try CoreMessage("git.stream", request, bytes: stdin ?? Data()) }
         return RustCore.stream(message, of: Line.self, mapError: GitError.from) { item, lines in
-            // Every line has a header, so only the report has no bytes.
-            if !item.bytes.isEmpty {
-                Self.forEachLine(in: item) { lines.yield($0) }
-            } else {
-                try Self.report(item, to: observer)
-            }
+            try Self.read(item, observer: observer) { lines.yield($0) }
         }
     }
 
@@ -231,8 +235,20 @@ public actor GitRunner {
     }
 
     /// Any timeout fits after the cut: it is 30,000 years.
-    private static func milliseconds(_ timeout: Duration) -> UInt64 {
+    static func milliseconds(_ timeout: Duration) -> UInt64 {
         UInt64(min(max(timeout / .milliseconds(1), 0), 1e15).rounded(.up))
+    }
+
+    /// Reads an item of an op with lines: `LINES` or the `FINISHED` of histq_core.h.
+    static func read(
+        _ item: CoreView, observer: (@Sendable (String, Double, String, Int32, Int32?) -> Void)?, onLine: (Line) -> Void
+    ) throws {
+        // Every line has a header, so only the report has no bytes.
+        if item.bytes.isEmpty {
+            try report(item, to: observer)
+        } else {
+            forEachLine(in: item, onLine)
+        }
     }
 
     /// Decodes `LINES` of histq_core.h right from the core's memory: a log has a million of them.

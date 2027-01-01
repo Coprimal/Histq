@@ -76,7 +76,7 @@ struct BackgroundFetchTests {
 
         try await sandbox.git(["remote", "add", "origin", "https://\(GitInvocationTests.tokenHost)/o/r.git"], in: repo)
         let decision = await GitInvocation.networkToken(
-            for: .fetch(remotes: ["origin"]), credentials: GitInvocationTests.credentials, base: base,
+            for: .push(remote: "origin"), credentials: GitInvocationTests.credentials, base: base,
             runner: sandbox.runner, cwd: repo)
         #expect(decision == .repoNetworkConfig(keys: ["hook.evil.command", "hook.evil.event", "hook.evil.enabled"]))
     }
@@ -207,11 +207,11 @@ struct BackgroundFetchTests {
             if control {
                 env = GitInvocation.environment(profile: GitInvocationTests.profile, base: base)
             } else {
-                let helpers = try await GitInvocation.credentialHelpers(
-                    runner: sandbox.runner, cwd: repo,
-                    env: GitInvocation.environment(profile: nil, base: base, access: .read(filterDrivers: [])))
-                #expect(helpers == [.init(key: "credential.helper", value: "!'\(goodHelper.path)'")])
                 env = try await Self.environment(base: base, sandbox: sandbox, repo: repo)
+                let helpers = GitInvocationTests.configEntries(env).filter {
+                    $0.hasPrefix("credential.") && $0.contains("helper=")
+                }
+                #expect(helpers == ["credential.helper=", "credential.helper=!'\(goodHelper.path)'"])
             }
             _ = try await sandbox.runner.run(
                 approve, cwd: repo, env: env, stdin: input, timeout: .seconds(30), allowedExitCodes: Set(0...255))
@@ -362,13 +362,11 @@ struct BackgroundFetchTests {
         }
     }
 
-    /// The environment `GitOperations.backgroundFetchAll` gives a remote that gets no token in `repo`: the user's own
-    /// credential helpers listed under a read environment, then `.backgroundFetch` with the test profile.
+    /// The environment an auto-fetch gives a remote that gets no token in `repo`, which gets the remote `probe`.
     static func environment(base: [String: String], sandbox: Sandbox, repo: URL) async throws -> [String: String] {
-        let helpers = try await GitInvocation.credentialHelpers(
-            runner: sandbox.runner, cwd: repo,
-            env: GitInvocation.environment(profile: nil, base: base, access: .read(filterDrivers: [])))
-        return GitInvocation.environment(
-            profile: GitInvocationTests.profile, base: base, access: .backgroundFetch(credentialHelpers: helpers))
+        try await sandbox.git(["remote", "add", "probe", "ssh://fake.invalid/none"], in: repo)
+        let environments = try await sandbox.autoFetchEnvironments(
+            profile: GitInvocationTests.profile, base: base, repo: repo)
+        return try #require(environments["probe"])
     }
 }

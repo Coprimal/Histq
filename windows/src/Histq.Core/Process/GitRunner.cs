@@ -84,7 +84,8 @@ public sealed class GitError : Exception, IEquatable<GitError>
         _ => _detail,
     };
 
-    /// <summary>The stash commit hash of <see cref="GitErrorKind.AutostashKept"/>, else null.</summary>
+    /// <summary>The stash commit hash of <see cref="GitErrorKind.AutostashKept"/> (empty when git did not say which:
+    /// unless the changes are in the working tree, it is the newest one), else null.</summary>
     public string? StashHash => Kind == GitErrorKind.AutostashKept ? _detail : null;
 
     public static GitError Auth(int exit, string stderrTail) => WithExit(GitErrorKind.Auth, exit, stderrTail);
@@ -109,7 +110,9 @@ public sealed class GitError : Exception, IEquatable<GitError>
     }
 
     public static GitError AutostashKept(string hash) =>
-        new(GitErrorKind.AutostashKept, null, hash, $"Changes kept in stash {hash[..Math.Min(7, hash.Length)]}.");
+        new(GitErrorKind.AutostashKept, null, hash, hash.Length == 0
+            ? "Your changes may be in the newest stash."
+            : $"Changes kept in stash {hash[..Math.Min(7, hash.Length)]}.");
 
     /// <param name="file">The file that names <paramref name="place"/>, the name of a variable, or <c>arguments</c> for a
     /// remote of the command.</param>
@@ -155,7 +158,8 @@ public sealed class GitError : Exception, IEquatable<GitError>
         _ => GitErrorKind.Other,
     };
 
-    /// <summary>The error for one of an op that runs a process. Its text never holds an argument or an environment value:
+    /// <summary>The error for one of an op that runs a process; one of an op on a repository goes through
+    /// <see cref="OperationErrors.From"/>. Its text never holds an argument or an environment value:
     /// the core puts none into an error.</summary>
     internal static GitError From(CoreException error)
     {
@@ -180,6 +184,10 @@ public sealed class GitError : Exception, IEquatable<GitError>
                 return Other(fields?.ExitCode ?? -1, $"git wrote more than {fields?.Limit} bytes.");
             case "refused_place":
                 return RefusedPlace(fields?.File ?? "a file", fields?.Place);
+            case "autostash_kept":
+                return AutostashKept(fields?.Hash ?? "");
+            case "listing_malformed":
+                return Other(0, "git wrote something unexpected.");
             default:
                 var reason = fields?.Message ?? (fields?.Field is { } field ? $"{field} is not valid" : error.Kind);
                 return LaunchFailed($"The program could not be run: {reason}.");
@@ -190,7 +198,7 @@ public sealed class GitError : Exception, IEquatable<GitError>
 
     private sealed record ErrorFields(
         string? Class, int? ExitCode, string? StderrTail, long? Limit, string? Message, string? Field, string? File,
-        string? Place);
+        string? Place, string? Hash);
 
     public bool Equals(GitError? other) =>
         other is not null && Kind == other.Kind && ExitCode == other.ExitCode
@@ -243,9 +251,6 @@ public sealed class GitRunner
     /// Windows it lets everything through.</summary>
     private readonly PathFlavor _rules;
 
-    /// <summary>The git's version for the guard; null counts as an old one, which makes some commands slower.</summary>
-    private readonly GitVersion? _version;
-
     private readonly Lock _guardLock = new();
 
     /// <summary>The guard, made with the first command or <see cref="Watch"/>. Under <see cref="_guardLock"/>.</summary>
@@ -257,9 +262,12 @@ public sealed class GitRunner
 
     private string? _realRoot;
 
-    /// <summary>What <see cref="Changed"/> told since the last command; null when anything may have changed. Under
+    /// <summary>What <see cref="Changed"/> told and the guard does not know yet; null when anything may have changed. Under
     /// <see cref="_guardLock"/>.</summary>
     private HashSet<string>? _changed = new(StringComparer.Ordinal);
+
+    /// <summary>Whether <see cref="TellChangesSoonAsync"/> will tell it. Under <see cref="_guardLock"/>.</summary>
+    private bool _tellsSoon;
 
     /// <summary>For the git that <see cref="GitExecutable"/> found, whose version makes the guard's checks quicker. For
     /// another git make another runner.</summary>
@@ -268,7 +276,7 @@ public sealed class GitRunner
     public GitRunner(GitExecutable git, Action<Process>? onStarted = null, PathFlavor? rules = null)
         : this(git.ExecutablePath, onStarted)
     {
-        _version = git.Version;
+        Version = git.Version;
         _rules = rules ?? PathFlavor.Host;
     }
 
@@ -287,9 +295,9 @@ public sealed class GitRunner
 
     public string Executable { get; }
 
-    /// <summary>For tests: called with the arguments and the environment of each command before git starts, but not for
-    /// a <see cref="LogRequest"/>, whose arguments the core makes.</summary>
-    internal Action<IReadOnlyList<string>, IReadOnlyDictionary<string, string>>? OnCommand { get; init; }
+    /// <summary>The git's version; null = not known. For the guard that counts as an old one, which makes some commands
+    /// slower.</summary>
+    internal GitVersion? Version { get; }
 
     /// <summary>
     /// Runs <c>git &lt;args&gt;</c> in <paramref name="cwd"/> to completion. Throws <see cref="GitError"/> unless it
@@ -362,7 +370,7 @@ public sealed class GitRunner
             {
                 // Every line has a header, so only the report has no bytes.
                 if (!item.Bytes.IsEmpty)
-                    ReadLines(item.Bytes, writer);
+                    ReadLines(item.Bytes, writer.TryWrite);
                 else if (observer is not null)
                     Report(item, observer);
             },
@@ -384,8 +392,8 @@ public sealed class GitRunner
     /// <paramref name="ct"/>, which cancels only a write still waiting in the lane. A write that finds another git's
     /// <c>index.lock</c> fails with <see cref="GitErrorKind.IndexLock"/>, which is reported to the user; Histq never
     /// deletes <c>index.lock</c> (its owner may still be writing). The one exception: a network command inside the lane
-    /// (a fetch, <see cref="GitOperations.NetworkExecAsync"/>, or a background fetch) carries the network timeout and
-    /// is stopped after it, since a dead host would otherwise hold the lane forever.
+    /// (such as a fetch, a pull or a push) carries the network timeout and is stopped after it, since a dead host would
+    /// otherwise hold the lane forever.
     /// </remarks>
     public async Task<T> MutateAsync<T>(Func<CancellationToken, Task<T>> body, CancellationToken ct = default)
     {
@@ -464,11 +472,18 @@ public sealed class GitRunner
     }
 
     /// <summary>The watcher saw a change at <paramref name="path"/>, relative to the watched worktree with <c>/</c>; null
-    /// when anything may have changed. The guard is told right before the next command.</summary>
+    /// when anything may have changed. The guard is told soon, and at the latest right before the next command.</summary>
     internal void Changed(string? path)
     {
         lock (_guardLock)
         {
+            // One request can run many gits, and each must be checked with what changed since the one before.
+            if (!_tellsSoon)
+            {
+                _tellsSoon = true;
+                _ = TellChangesSoonAsync();
+            }
+
             // JSON cannot hold half a character.
             if (path is null || !RepoPath.IsText(path) || _changed?.Count >= RepoWatcher.MaxPaths)
             {
@@ -479,19 +494,37 @@ public sealed class GitRunner
         }
     }
 
+    /// <summary>Collects for a moment, since changes come in bursts, and never holds up the watcher.</summary>
+    private async Task TellChangesSoonAsync()
+    {
+        await Task.Delay(20).ConfigureAwait(false);
+        lock (_guardLock)
+        {
+            _tellsSoon = false;
+            TellChanges();
+        }
+    }
+
+    /// <summary>Under <see cref="_guardLock"/>.</summary>
+    private void TellChanges()
+    {
+        if (_changed is { Count: 0 })
+        {
+            return;
+        }
+
+        Tell(_guard, "guard.changed", "paths", _changed);
+        Tell(_realGuard, "guard.changed", "paths", _changed);
+        _changed = new(StringComparer.Ordinal);
+    }
+
     /// <summary>The number of the guard for a command in <paramref name="cwd"/>, once the guard knows what changed. This
     /// runner keeps it.</summary>
     private ulong Guard(string cwd)
     {
         lock (_guardLock)
         {
-            if (_changed is not { Count: 0 })
-            {
-                Tell(_guard, "guard.changed", "paths", _changed);
-                Tell(_realGuard, "guard.changed", "paths", _changed);
-                _changed = new(StringComparer.Ordinal);
-            }
-
+            TellChanges();
             var isReal = _realRoot is { } root
                 && PathFlavor.Host.Relative(root, cwd)?.Split('/')[0] is { } way && way != "..";
             return (isReal ? _realGuard! : _guard ??= NewGuard()).Id;
@@ -516,7 +549,7 @@ public sealed class GitRunner
             new
             {
                 rules = RepoPath.Rules(_rules),
-                git = _version is { } version ? new[] { version.Major, version.Minor, version.Patch } : null,
+                git = Version is { } version ? new[] { version.Major, version.Minor, version.Patch } : null,
             }),
         reply => new CoreHandle(reply.Decode<MadeGuard>().Guard));
 
@@ -530,7 +563,6 @@ public sealed class GitRunner
     private CoreMessage Request(string name, byte[]? stdin, GitRequest git)
     {
         RequireLaunchable(git.Program, git.Env);
-        OnCommand?.Invoke(git.Args, git.Env);
         return CoreMessage.Request(name, git with { Guard = Guard(git.Cwd) }, stdin);
     }
 
@@ -571,7 +603,8 @@ public sealed class GitRunner
     /// <summary>All of <paramref name="stdin"/>: it is the request's byte section.</summary>
     private static int[]? Span(byte[]? stdin) => stdin is null ? null : [0, stdin.Length];
 
-    private static long? Milliseconds(TimeSpan? timeout) =>
+    /// <summary>A time limit as the core takes it; null = none.</summary>
+    internal static long? Milliseconds(TimeSpan? timeout) =>
         timeout is { } limit && limit != Timeout.InfiniteTimeSpan
             ? (long)Math.Ceiling(Math.Max(limit.TotalMilliseconds, 0))
             : null;
@@ -595,8 +628,8 @@ public sealed class GitRunner
     private sealed record Done(int ExitCode, string StderrTail);
 
     /// <summary>Decodes <c>LINES</c> of histq_core.h right from the core's memory: a log has a million of them. Stops once
-    /// nobody reads them.</summary>
-    private static void ReadLines(ReadOnlySpan<byte> bytes, ChannelWriter<Line> lines)
+    /// <paramref name="take"/> wants no more.</summary>
+    internal static void ReadLines(ReadOnlySpan<byte> bytes, Func<Line, bool> take)
     {
         const int header = 8;
         while (!bytes.IsEmpty)
@@ -605,7 +638,7 @@ public sealed class GitRunner
             var line = new Line(
                 bytes[4] == 0 ? LineSource.Stdout : LineSource.Stderr, Encoding.UTF8.GetString(bytes[header..end]),
                 Truncated: bytes[5] != 0);
-            if (!lines.TryWrite(line))
+            if (!take(line))
             {
                 return;
             }

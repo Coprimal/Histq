@@ -3,7 +3,7 @@
 use histq_core::base::hosts::{HostingKind, is_usable_token, validated_host};
 use histq_core::base::ids::{InvalidObjectId, is_object_id, object_id};
 use histq_core::base::paths::{PathRules, is_safe_path};
-use histq_core::base::redact::{cut_text, url_credentials};
+use histq_core::base::redact::{cut_text, one_line, url_credentials};
 
 #[test]
 fn an_object_id_has_4_to_64_hex_digits() {
@@ -178,6 +178,26 @@ fn a_url_loses_its_user_part() {
         ("a://b://u@h", "a://h"),
         (":///x://u@h", ":///x://h"),
         ("://u:p@h", "://h"),
+        ("//u:p@h/x and //token@h/x", "//h/x and //h/x"),
+        ("'//u:p/a@ss@h/x'", "'//h/x'"),
+        ("//h/a@b //h/x a//b:c@d", "//h/a@b //h/x a//b:c@d"),
+        // The number can be a port, so this one stays.
+        ("//u:a@b/c@h/x //u:1/a@h", "//h/x //u:1/a@h"),
+        ("//token@h/path@v2 //h:8080/a@b", "//h/path@v2 //h:8080/a@b"),
+        (
+            "url=//u:pw@h remote.origin.url=//u:p=/w@h/x url=u:p@h:x",
+            "url=//h remote.origin.url=//h/x h:x",
+        ),
+        (r"C:\a@b:c C:/a@b:c", r"C:\a@b:c C:/a@b:c"),
+        (
+            "fatal: 'u:p@h.x:o/r.git' and u:p@ss/w@[::1]:r",
+            "fatal: 'h.x:o/r.git' and [::1]:r",
+        ),
+        // A commit, a file in one, and what ssh says.
+        (
+            "HEAD:a@2x.png HEAD:a@b: x u@h: no 1:2 git@h:a@2x:b",
+            "HEAD:a@2x.png HEAD:a@b: x u@h: no 1:2 git@h:a@2x:b",
+        ),
         ("://@", "://"),
         // White space as .NET's `\s`: all of Unicode's.
         ("a://b\u{a0}c@d", "a://b\u{a0}c@d"),
@@ -191,6 +211,15 @@ fn a_url_loses_its_user_part() {
         assert_eq!(url_credentials(text), shown, "{text:?}");
         assert_eq!(url_credentials(shown), shown, "again: {text:?}");
     }
+}
+
+#[test]
+fn one_line_has_nothing_that_moves_the_text_around_it() {
+    let harmful = "a\nb\u{61C}c\u{200E}d\u{200F}e\u{202E}f\u{2066}g";
+    assert_eq!(
+        one_line(harmful),
+        "a\u{FFFD}b\u{FFFD}c\u{FFFD}d\u{FFFD}e\u{FFFD}f\u{FFFD}g"
+    );
 }
 
 #[test]

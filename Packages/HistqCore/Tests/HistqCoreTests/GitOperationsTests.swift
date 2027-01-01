@@ -2,9 +2,11 @@
 // fixture copy with the hermetic environment: a conflicting merge gives a merging state and abort restores
 // HEAD; a merge is reverted with `-m 1`; option-looking names and paths never become options; a
 // force-with-lease push is refused once the origin moved (and accepted with the right sha); the rebase
-// fixture's labels are swapped (A = upstream, B = the replayed commit); remotes round-trip.
+// fixture's labels are swapped (A = upstream, B = the replayed commit); remotes round-trip; one file
+// of a stash comes back.
 import Foundation
 import HistqCore
+import Synchronization
 import Testing
 
 struct GitOperationsTests {
@@ -25,9 +27,12 @@ struct GitOperationsTests {
         @discardableResult
         func git(_ args: [String]) async throws -> String { try await copy.git(args, in: repo) }
 
-        func state() async throws -> RepoState {
-            let env = try await GitInvocation.readEnvironment(profile: nil, base: copy.base, runner: copy.runner, cwd: repo)
-            return try await RepoState.read(runner: copy.runner, cwd: repo, env: env)
+        /// `folder`: of the repo, as when only that was opened.
+        func state(in folder: String = "") async throws -> RepoState {
+            let cwd = repo.appending(path: folder, directoryHint: .isDirectory)
+            let env = try await GitInvocation.readEnvironment(
+                profile: nil, base: copy.base, runner: copy.runner, cwd: cwd)
+            return try await RepoState.read(runner: copy.runner, cwd: cwd, env: env)
         }
 
         func lines(_ args: [String]) async throws -> [String] {
@@ -53,6 +58,9 @@ struct GitOperationsTests {
         #expect(merging.operation == .merge)
         #expect(merging.conflictedPaths.contains("long.txt"))
         #expect(Set(merging.conflictedPaths) == ["add.txt", "gone.txt", "long.txt"])
+        // A folder of the repository knows of the conflicts outside of it.
+        try FileManager.default.createDirectory(at: fx.repo.appending(path: "sub"), withIntermediateDirectories: false)
+        #expect(try await fx.state(in: "sub") == merging)
         #expect(merging.labels == ConflictLabels(a: "main", b: "feature"))
 
         try await fx.ops.abortOperation(.merge)
@@ -82,6 +90,24 @@ struct GitOperationsTests {
         _ = try await fx.copy.runner.run(
             ["diff", "--quiet", "\(merge)^1", "HEAD", "--"] + merged, cwd: fx.repo, env: fx.copy.base)
         #expect(try await fx.git(["show", "HEAD:VERSION"]) == "1.0.1")
+    }
+
+    @Test("one file of a stash comes back, a tracked and an untracked one, and the index stays")
+    func stashRestoreFile() async throws {
+        let fx = try await Repo("graph")
+        defer { fx.copy.remove() }
+        let content = { (path: String) in try Data(contentsOf: fx.repo.appending(path: path)) }
+        let tracked = try content("README.md")
+        let untracked = try content("untracked.txt")
+        try await fx.ops.stashPush()
+        let stash = try await fx.git(["rev-parse", "refs/stash"])
+        #expect(try content("README.md") != tracked)
+
+        try await fx.ops.stashRestoreFile(stash, path: "README.md", untracked: false)
+        try await fx.ops.stashRestoreFile(stash, path: "untracked.txt", untracked: true)
+        #expect(try content("README.md") == tracked)
+        #expect(try content("untracked.txt") == untracked)
+        #expect(try await fx.lines(["status", "--porcelain"]) == [" M README.md", "?? untracked.txt"])
     }
 
     @Test("names and revisions that look like options are rejected or never parsed as options")
@@ -152,8 +178,26 @@ struct GitOperationsTests {
 
         try await fx.ops.push(branch: "main", to: "origin", forceWithLease: moved)
         #expect(try await fx.copy.git(["rev-parse", "refs/heads/main"], in: origin) == rewritten)
-        await #expect(throws: GitOperationError.invalidObjectID("main")) {
-            try await fx.ops.push(branch: "main", to: "origin", forceWithLease: "main")
+        // A short id could be of something else by now.
+        for lease in ["main", String(rewritten.prefix(7))] {
+            await #expect(throws: GitOperationError.invalidObjectID(lease)) {
+                try await fx.ops.push(branch: "main", to: "origin", forceWithLease: lease)
+            }
+        }
+    }
+
+    @Test("a push refuses what is no name of a branch or a tag before git runs")
+    func pushRefusesBadNames() async throws {
+        let fx = try await Repo("graph")
+        defer { fx.copy.remove() }
+        await #expect(throws: GitOperationError.invalidBranchName("a:b")) {
+            try await fx.ops.push(branch: "main", to: "origin", as: "a:b")
+        }
+        await #expect(throws: GitOperationError.invalidBranchName("-d")) {
+            try await fx.ops.deleteRemoteBranch("-d", on: "origin")
+        }
+        await #expect(throws: GitOperationError.invalidTagName("a b")) {
+            try await fx.ops.pushTag("a b", to: "origin")
         }
     }
 
@@ -396,5 +440,103 @@ struct GitOperationsTests {
         try fm.createSymbolicLink(atPath: info.path, withDestinationPath: elsewhere.path)
         await #expect(throws: UndoError.self) { try await fx.ops.ignore(pattern: "/x", in: .infoExclude) }
         #expect(try fm.contentsOfDirectory(atPath: elsewhere.path).isEmpty)
+    }
+
+    // MARK: - Clone
+
+    /// Clones from nowhere with the git `script` (`$5` is the folder of the clone), in a folder of its own.
+    private func clone(
+        _ script: String, parent: URL, progress: @escaping @Sendable (String) -> Void
+    ) async throws {
+        let git = parent.appending(path: "git")
+        try Fixtures.writeScript(script, to: git)
+        try await GitOperations.clone(
+            url: "https://h.invalid/a.git", into: parent.appending(path: "new"), runner: GitRunner(executable: git),
+            env: Fixtures.hermeticEnvironment(home: parent), progress: progress)
+    }
+
+    @Test("a clone hands on git's progress alone, all of it before it ends; a failed one says why, and git's rest stays")
+    func cloneProgress() async throws {
+        let parent = try Fixtures.makeTempDirectory()
+        defer { Fixtures.removeTempDirectory(parent) }
+        let script = """
+            mkdir "$5"
+            echo "not progress"
+            printf 'Cloning\\nReceiving 1%%\\rReceiving 2%%\\rfatal: no' >&2
+            """
+        let expected = ["Cloning", "Receiving 1%", "Receiving 2%", "fatal: no"]
+        for exit in [0, 128] {
+            let folder = parent.appending(path: "\(exit)", directoryHint: .isDirectory)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            let lines = Mutex<[String]>([])
+            let result: Result<Void, any Error>
+            do {
+                try await clone("\(script)\nexit \(exit)", parent: folder) { line in lines.withLock { $0.append(line) } }
+                result = .success(())
+            } catch {
+                result = .failure(error)
+            }
+            #expect(lines.withLock { $0 } == expected)
+            if exit == 0 {
+                try result.get()
+            } else {
+                #expect {
+                    try result.get()
+                } throws: { error in
+                    if case GitError.other(128, let tail) = error { tail.contains("fatal: no") } else { false }
+                }
+            }
+            #expect(FileManager.default.fileExists(atPath: folder.appending(path: "new").path))
+        }
+    }
+
+    @Test("a cancelled clone stops git and throws CancellationError, also when git leaves its folder")
+    func cancelClone() async throws {
+        let parent = try Fixtures.makeTempDirectory()
+        defer { Fixtures.removeTempDirectory(parent) }
+        let (started, start) = AsyncStream.makeStream(of: Void.self)
+        let task = Task {
+            try await clone("mkdir \"$5\"\necho started >&2\nexec sleep 60", parent: parent) { _ in start.finish() }
+        }
+        for await _ in started {}
+        let clock = ContinuousClock()
+        let cancelled = clock.now
+        task.cancel()
+        await #expect(throws: CancellationError.self) { try await task.value }
+        // Not only the wait for it: git would sleep on.
+        #expect(clock.now - cancelled < .seconds(30))
+    }
+
+    @Test("a clone goes into an empty folder; what is in another one stays, and without a parent no git starts")
+    func cloneDestination() async throws {
+        let fx = try await Repo("graph")
+        defer { fx.copy.remove() }
+        let clone = { (name: String) in
+            let folder = fx.copy.folder.appending(path: name)
+            try await GitOperations.clone(
+                url: fx.repo.path, into: folder, runner: fx.copy.runner, env: fx.copy.base) { _ in }
+        }
+        let empty = fx.copy.folder.appending(path: "empty")
+        try FileManager.default.createDirectory(at: empty, withIntermediateDirectories: false)
+        try await clone("empty")
+        #expect(FileManager.default.fileExists(atPath: empty.appending(path: ".git").path))
+
+        try FileManager.default.removeItem(at: empty.appending(path: ".git"))
+        let before = try FileManager.default.contentsOfDirectory(atPath: empty.path)
+        await #expect {
+            try await clone("empty")
+        } throws: { error in
+            if case GitError.other(128, let tail) = error { tail.contains("already exists") } else { false }
+        }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: empty.path) == before)
+        await #expect {
+            try await clone("missing/new")
+        } throws: { error in
+            if case GitError.launchFailed = error { true } else { false }
+        }
+        await #expect(throws: GitOperationError.invalidRemoteURL("--upload-pack=x")) {
+            try await GitOperations.clone(
+                url: "--upload-pack=x", into: empty, runner: fx.copy.runner, env: fx.copy.base) { _ in }
+        }
     }
 }

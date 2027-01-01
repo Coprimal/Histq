@@ -148,18 +148,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
     }
 
-    /// Removes every `demo-*` folder in `parent` that `DemoRepository.remove` accepts (marked, directly inside
-    /// `parent`); a missing `parent` is nothing to clean.
+    /// Removes every demo repository in `parent`; a missing `parent` is nothing to clean.
     private nonisolated static func removeLeftoverDemos(in parent: URL) {
-        let names = (try? FileManager.default.contentsOfDirectory(atPath: parent.path(percentEncoded: false))) ?? []
-        for name in names where name.hasPrefix("demo-") {
-            let base = parent.appending(path: name, directoryHint: .isDirectory)
-            do {
-                try DemoRepository.remove(base: base, parent: parent)
-            } catch {
-                Logger(subsystem: "com.math2it.histq", category: "onboarding")
-                    .error("Leftover demo not removed: \(String(describing: error), privacy: .public)")
-            }
+        let errors: [any Error]
+        do {
+            errors = try DemoRepository.sweep(in: parent)
+        } catch {
+            errors = [error]
+        }
+        for error in errors {
+            Logger(subsystem: "com.math2it.histq", category: "onboarding")
+                .error("Leftover demo not removed: \(String(describing: error), privacy: .public)")
         }
     }
 

@@ -15,7 +15,11 @@
 // HEAD keeps its tree, parents, author and the uncommitted changes and is undone; one of a stale hash throws, and one
 // with commit.gpgSign on signs (a failing gpg.program makes it throw). On the `conflict` fixture: undo of a resolved
 // file brings back its stages and markers and redo resolves it again, undo refuses once the resolved file was edited,
-// and resolves undone and redone during a merge Histq started keep the merge's own undo.
+// and resolves undone and redone during a merge Histq started keep the merge's own undo. Undo and redo of a cherry-pick
+// (a commit, a merge with its mainline, one that stopped on a conflict and was continued) keep a local edit. The
+// journals of 0.9.1 that the Rust core wrote again hold the same entries. The history is read with operations that have
+// no journal, as the app does. A cancelled checkout whose stash cannot go back names that stash. A file and a tag with
+// composed letters in their name reach git as they are.
 import Foundation
 import HistqCore
 import Testing
@@ -100,9 +104,11 @@ struct UndoJournalTests {
 
         try await fx.ops.commit(message: "Commit to undo")
         #expect(try await fx.git(["log", "-1", "--format=%s"]) == "Commit to undo")
-        #expect(try fx.journal.load().nextUndo?.kind == .commit)
+        let recorded = try #require(try fx.journal.load().nextUndo)
+        #expect(recorded.kind == .commit)
 
         let undone = try await fx.ops.undo()
+        #expect(undone.id == recorded.id && undone.title == recorded.title && undone.date == recorded.date)
         #expect(undone.kind == .commit)
         #expect(try await fx.state() == before)
         #expect(try fx.journal.load().nextRedo?.id == undone.id)
@@ -249,6 +255,177 @@ struct UndoJournalTests {
         #expect(try fx.journal.load().nextUndo != nil)
     }
 
+    @Test("a cancelled checkout whose stash cannot go back names the stash", .timeLimit(.minutes(5)))
+    func cancelledCheckoutNamesItsStash() async throws {
+        let fx = try await Repo()
+        defer { fx.copy.remove() }
+        let git = fx.copy.folder.appending(path: "git")
+        let reached = fx.copy.folder.appending(path: "reached")
+        // The checkout hangs before it has changed anything.
+        try Fixtures.writeScript(
+            """
+            case " $* " in *" checkout "*) touch '\(reached.path)'; exec sleep 60;; esac
+            exec '\(Fixtures.git.path)' "$@"
+            """, to: git)
+        let ops = GitOperations(
+            runner: GitRunner(executable: git), cwd: fx.repo, env: fx.ops.env, networkTimeout: .seconds(30),
+            journal: fx.journal)
+        let older = try await fx.stashes()
+        let untracked = String(decoding: try fx.bytes("untracked.txt"), as: UTF8.self)
+
+        let task = Task { try await ops.checkout(branch: "develop", autostash: true) }
+        while !FileManager.default.fileExists(atPath: reached.path) {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        // In the way of the one in the stash.
+        try Data("new\n".utf8).write(to: fx.repo.appending(path: "untracked.txt"))
+        task.cancel()
+        let result = await task.result
+
+        let stash = try await fx.git(["rev-parse", "refs/stash"])
+        #expect(throws: GitError.autostashKept(stash)) { try result.get() }
+        #expect(try await fx.stashes() == [stash] + older)
+        #expect(try await fx.git(["show", "\(stash)^3:untracked.txt"]) + "\n" == untracked)
+        #expect(try fx.bytes("untracked.txt") == Data("new\n".utf8))
+        #expect(try await fx.git(["symbolic-ref", "HEAD"]) == "refs/heads/main")
+    }
+
+    // The core has the tests of what these do. Here only: each argument is where the core reads it.
+    @Test("commits, branches and checkouts get what they were asked for")
+    func argumentsOfTheOperations() async throws {
+        let fx = try await Repo()
+        defer { fx.copy.remove() }
+        func hash(_ revision: String) async throws -> String { try await fx.git(["rev-parse", "--verify", revision]) }
+        func head() async throws -> String { try await fx.git(["rev-parse", "--symbolic-full-name", "HEAD"]) }
+        func subject() async throws -> String { try await fx.git(["log", "-1", "--format=%s"]) }
+
+        try await fx.ops.stageAll()
+        #expect(try await fx.git(["ls-files", "--others", "--modified", "--exclude-standard"]) == "")
+        try await fx.ops.commit(message: "All", signing: .noSign)
+        try await fx.ops.amend(message: nil)
+        #expect(try await subject() == "All")
+        try await fx.ops.amend(message: "Again", signing: .noSign)
+        #expect(try await subject() == "Again")
+        let main = try await hash("HEAD")
+
+        try await fx.ops.createBranch("made", from: "HEAD~1")
+        #expect(try await hash("made") == hash("main~1"))
+        #expect(try await head() == "refs/heads/main")
+        try await fx.ops.renameBranch("made", to: "renamed")
+        #expect(try await fx.git(["for-each-ref", "--format=%(refname)", "refs/heads/made", "refs/heads/renamed"])
+            == "refs/heads/renamed")
+        try await fx.ops.createBranch("here", from: "main~1", checkout: true)
+        #expect(try await head() == "refs/heads/here")
+
+        try await fx.git(["remote", "add", "other", fx.repo.path])
+        try await fx.git(["fetch", "-q", "other"])
+        try await fx.ops.checkoutTracking(remoteBranch: "other/main", as: "followed")
+        #expect(try await head() == "refs/heads/followed")
+        #expect(try await fx.git(["rev-parse", "--symbolic-full-name", "@{upstream}"]) == "refs/remotes/other/main")
+        try await fx.ops.checkout(commit: "main~1")
+        #expect(try await head() == "HEAD")
+        #expect(try await hash("HEAD") == hash("\(main)~1"))
+    }
+
+    @Test("resets, rebases, picks, steps and upstreams get what they were asked for")
+    func argumentsOfTheHistoryOperations() async throws {
+        let fx = try await Repo()
+        defer { fx.copy.remove() }
+        func hash(_ revision: String) async throws -> String { try await fx.git(["rev-parse", "--verify", revision]) }
+        func operation() async throws -> RepoState.Operation {
+            try await RepoState.read(runner: fx.copy.runner, cwd: fx.repo, env: fx.ops.env).operation
+        }
+        func commit(_ text: String, to path: String) async throws {
+            try Data(text.utf8).write(to: fx.repo.appending(path: path))
+            try await fx.git(["add", "--", path])
+            try await fx.git(["commit", "-q", "-m", "Change \(path)"])
+        }
+        try await fx.git(["reset", "-q", "--hard"])
+        try await fx.git(["clean", "-fdq"])
+
+        try await commit("topic\n", to: "both.txt")
+        let first = try await hash("HEAD")
+        try await fx.ops.reset(to: "HEAD~1", mode: .soft)
+        #expect(try await hash("HEAD") == hash("\(first)~1"))
+        #expect(try await fx.git(["status", "--porcelain"]) == "A  both.txt")
+        try await fx.ops.reset(to: "HEAD", mode: .mixed)
+        #expect(try await fx.git(["status", "--porcelain"]) == "?? both.txt")
+
+        try await fx.ops.createBranch("topic", from: "HEAD", checkout: true)
+        try await commit("topic\n", to: "both.txt")
+        try await commit("topic\n", to: "topic.txt")
+        try await fx.ops.setUpstream(of: "topic", to: "origin/main")
+        #expect(try await fx.git(["rev-parse", "--abbrev-ref", "topic@{upstream}"]) == "origin/main")
+        let topic = try await hash("HEAD")
+        try await fx.git(["switch", "-q", "main"])
+        try await commit("main\n", to: "both.txt")
+        try await fx.git(["switch", "-q", "topic"])
+
+        await #expect {
+            try await fx.ops.rebase(onto: "main")
+        } throws: { error in
+            if case GitError.conflict = error { true } else { false }
+        }
+        // Nothing is stashed while an operation has stopped: that could end it.
+        await #expect(throws: GitOperationError.unsupported(
+            "stashing your changes first while a rebase is in progress")) {
+            try await fx.ops.rebase(onto: "main", autostash: true)
+        }
+        #expect(try await operation() == .rebase)
+        try await fx.ops.skipOperation(.rebase)
+        #expect(try await operation() == .none)
+        #expect(try await hash("topic~1") == hash("main"))
+        #expect(try await fx.git(["show", "topic:topic.txt"]) == "topic")
+        #expect(try await fx.ops.undo().title == "Rebase onto main")
+        #expect(try await hash("topic") == topic)
+
+        try await fx.ops.revert("HEAD")
+        #expect(try await fx.git(["log", "-1", "--format=%P %s"]) == "\(topic) Revert \"Change topic.txt\"")
+
+        await #expect(throws: GitOperationError.invalidBranchName("-x")) {
+            try await fx.ops.setUpstream(of: "-x", to: "origin/main")
+        }
+        await #expect(throws: GitOperationError.invalidMainline(0)) { try await fx.ops.revert("HEAD", mainline: 0) }
+        await #expect(throws: GitOperationError.unsupported("cherry-pick without commits")) {
+            try await fx.ops.cherryPick([])
+        }
+        await #expect(throws: GitOperationError.noOperationInProgress) { try await fx.ops.continueOperation(.none) }
+        await #expect(throws: GitOperationError.unsupported("git merge --skip")) {
+            try await fx.ops.skipOperation(.merge)
+        }
+        await #expect {
+            try await fx.ops.addRemote("bad", url: "https://user:secret@example.com/a\u{7}.git")
+        } throws: { error in
+            guard case GitOperationError.invalidRemoteURL(let url) = error else { return false }
+            return url.contains("example.com") && !url.contains("secret")
+        }
+    }
+
+    @Test("a name with composed letters reaches git as it is, not decomposed")
+    func composedNames() async throws {
+        let fx = try await Repo()
+        defer { fx.copy.remove() }
+        let name = "b\u{ED}-m\u{1EAD}t"
+        // Else git composes some arguments again itself.
+        try await fx.git(["config", "core.precomposeUnicode", "false"])
+        // Not with Foundation, which decomposes the name of a new file.
+        let file = open(fx.repo.path + "/" + name, O_CREAT | O_WRONLY, 0o644)
+        #expect(file >= 0 && write(file, "old\n", 4) == 4 && close(file) == 0)
+
+        try await fx.ops.stage([name])
+        // Bytes, because Swift takes both forms for the same text.
+        let staged = try await fx.git(["diff", "--cached", "--name-only", "-z"]).utf8.split(separator: 0)
+        #expect(staged.contains { $0.elementsEqual(name.utf8) })
+
+        try await fx.ops.commit(message: "Add it")
+        try await fx.ops.createTag(name, at: "HEAD")
+        // The file system finds a loose tag under both forms.
+        try await fx.git(["pack-refs", "--all"])
+        try Data("new\n".utf8).write(to: fx.repo.appending(path: name))
+        try await fx.ops.checkoutFiles([name], from: name)
+        #expect(try fx.bytes(name) == Data("old\n".utf8))
+    }
+
     @Test("undo of a branch delete recreates the branch at its commit with its upstream")
     func undoBranchDelete() async throws {
         let fx = try await Repo()
@@ -337,6 +514,73 @@ struct UndoJournalTests {
         #expect(try fx.journal.load().nextRedo == nil)
     }
 
+    @Test("undo of a clean cherry-pick puts the state back, a local edit included; redo picks again (a commit, a merge with its mainline)",
+          arguments: [nil, 1])
+    func undoRedoCherryPick(mainline: Int?) async throws {
+        let fx = try await Repo()
+        defer { fx.copy.remove() }
+        // A branch from before both picked commits: `series` adds docs/step-5.md, develop's merge src/feature.swift.
+        try await fx.git(["reset", "-q", "--hard"])
+        try await fx.git(["switch", "-q", "-c", "pick", "v0.1"])
+        try Data("local edit\n".utf8).write(to: fx.repo.appending(path: "README.md"))
+        let commit = try await fx.git(["rev-parse", mainline == nil ? "series" : "develop~2"])
+        #expect(try await fx.git(["log", "-1", "--format=%P", commit]).split(separator: " ").count == (mainline == nil ? 1 : 2))
+        let before = try await fx.state()
+
+        try await fx.ops.cherryPick([commit], mainline: mainline)
+        #expect(try await fx.git(["log", "-1", "--format=%P"]) == before[0], "one new commit, no merge")
+        #expect(fx.exists(mainline == nil ? "docs/step-5.md" : "src/feature.swift"))
+        let picked = try await fx.state()
+
+        #expect(try await fx.ops.undo().kind == .cherryPick)
+        #expect(try await fx.state() == before)
+        #expect(try await fx.ops.redo().kind == .cherryPick)
+        #expect(try await fx.state() == picked)
+    }
+
+    @Test("a cherry-pick that stops on a conflict is one entry once continued: undo puts the state back, redo picks again")
+    func undoRedoContinuedCherryPick() async throws {
+        let fx = try await Repo()
+        defer { fx.copy.remove() }
+        // A local commit on feature conflicts with origin/feature's; README.md stays edited.
+        try await fx.git(["reset", "-q", "--hard"])
+        try await fx.git(["switch", "-q", "feature"])
+        try Data("local\n".utf8).write(to: fx.repo.appending(path: "src/feature.swift"))
+        try await fx.git(["commit", "-q", "-am", "Local feature change"])
+        try Data("local edit\n".utf8).write(to: fx.repo.appending(path: "README.md"))
+        let before = try await fx.state()
+
+        await #expect(throws: GitError.self) { try await fx.ops.cherryPick(["origin/feature"]) }
+        #expect(try fx.journal.load().nextUndo == nil)
+        try await fx.ops.resolve(path: "src/feature.swift", content: Data("resolved\n".utf8))
+        try await fx.ops.continueOperation(.cherryPick)
+        #expect(try await fx.git(["log", "-1", "--format=%P %s"]) == "\(before[0]) Polish feature (pushed)")
+        let picked = try await fx.state()
+
+        let undone = try await fx.ops.undo()
+        #expect(undone.kind == .cherryPick && undone.title == "Cherry-pick origin/feature")
+        #expect(try await fx.state() == before)
+        #expect(try await fx.ops.redo().kind == .cherryPick)
+        #expect(try await fx.state() == picked)
+        #expect(try fx.bytes("src/feature.swift") == Data("resolved\n".utf8))
+    }
+
+    @Test("a journal of 0.9.1, of either app, holds the same entries once the Rust core wrote it again",
+          arguments: ["swift", "cs"])
+    func journalWrittenByTheCore(app: String) throws {
+        let folder = Fixtures.script.deletingLastPathComponent().deletingLastPathComponent()
+            .appending(path: "core/histq-core/tests/fixtures/undo")
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = .sortedKeys
+        let states = try ["\(app)-0.9.1.json", "\(app)-0.9.1.rust.json"].map {
+            let state = try UndoJournal(file: folder.appending(path: $0)).load()
+            #expect(state.undo.count == 36 && state.redo.count == 3, "\($0)")
+            return String(decoding: try encoder.encode(state), as: UTF8.self)
+        }
+        #expect(states[0] == states[1])
+    }
+
     @Test("a stage between two commits is undone in turn: commit, stage, commit")
     func undoCommitsAcrossStaging() async throws {
         let fx = try await Repo()
@@ -419,6 +663,11 @@ struct UndoJournalTests {
         try await fx.stageFirstLine("README.md")
         let file = try Data(contentsOf: fx.journal.file)
         #expect(try await fx.journal.load(fx.ops).nextUndo?.title == "Commit \"First commit\"")
+        // As the app reads it: with the read environment, and without a journal in the operations.
+        let readEnv = try await GitInvocation.readEnvironment(
+            profile: nil, base: fx.copy.base, runner: fx.copy.runner, cwd: fx.repo)
+        let reader = GitOperations(runner: fx.copy.runner, cwd: fx.repo, env: readEnv)
+        #expect(try await fx.journal.load(reader).nextUndo?.title == "Commit \"First commit\"")
         #expect(try fx.journal.load().nextUndo?.kind == .stage, "reading drops nothing from the file")
         #expect(try Data(contentsOf: fx.journal.file) == file)
     }
@@ -620,8 +869,11 @@ struct UndoJournalTests {
         try await fx.git(["add", "--", "src/feature.swift"])
         try Data("second edit\n".utf8).write(to: fx.repo.appending(path: "README.md"))
 
-        try await fx.ops.stashPush()
+        // The user is told where the changes are that git held.
+        var kept: String?
+        do { try await fx.ops.stashPush() } catch GitError.autostashKept(let hash) { kept = hash }
         let stashes = try await fx.stashes()
+        #expect(kept == (autostash ? stashes[0] : nil))
         #expect(Array(stashes.dropFirst(autostash ? 2 : 1)) == older)
         if autostash { #expect(try await fx.git(["show", "\(stashes[0]):README.md"]).contains("local edit")) }
         #expect(try fx.journal.load().undo.allSatisfy { $0.kind != .stashSave })
@@ -676,7 +928,7 @@ struct UndoJournalTests {
         try write(lines)
         try await fx.git(["add", "--", "long.txt"])
         try await fx.git(["commit", "-qm", "Long file"])
-        // The stash edits line 1; then line 50 is staged (Tower 5.1's undo dropped such an edit) and README.md edited.
+        // The stash edits line 1; then line 50 is staged (an undo must not drop such an edit) and README.md edited.
         try write(["line one\n"] + lines.dropFirst())
         try await fx.git(["stash", "push", "-q", "-m", "first line"])
         let stashes = try await fx.stashes()
@@ -861,6 +1113,15 @@ struct UndoJournalTests {
         let fx = try await Repo(fixture: "conflict")
         defer { fx.copy.remove() }
         let resolved = Data("resolved\n".utf8)
+
+        // Written without a resolve: still in conflict, and nothing goes outside the repository.
+        let chunks = Data("<<<<<<< A\n".utf8)
+        try GitOperations.writeResolution(chunks, to: "long.txt", cwd: fx.repo)
+        #expect(try fx.bytes("long.txt") == chunks)
+        #expect(try await fx.git(["status", "--porcelain", "--", "long.txt"]) == "UU long.txt")
+        #expect(throws: UndoError.unsafePath("../x")) {
+            try GitOperations.writeResolution(chunks, to: "../x", cwd: fx.repo)
+        }
 
         try await fx.ops.resolve(path: "long.txt", content: resolved)
         #expect(try await fx.git(["status", "--porcelain", "--", "long.txt"]) == "M  long.txt")

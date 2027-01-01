@@ -23,7 +23,8 @@
 // force-with-lease push is refused once the origin moved (and accepted with the right sha), a lease that is not an
 // object id and a remote `git remote` does not list (an option-like name too) are refused before git runs. Pull (M6):
 // one without the auto-stash never lets git auto-stash from config, and its merge or rebase is refused when a file it
-// writes lies below a folder link. Remotes (M6): add, rename, set URL and remove round-trip; a bad new name or URL, and
+// writes lies below a folder link; strategy options of the config lead no merge or pull through a junction (Windows).
+// Remotes (M6): add, rename, set URL and remove round-trip; a bad new name or URL, and
 // a remove, rename or set URL of a remote `git remote` does not list, are refused before git runs. Checkout files (M6):
 // a changed file takes a commit's version in the index and the working tree, a stash's untracked file comes back from
 // `<hash>^3`, a leading-dash, glob or pathspec-magic path and an option-like revision stay literal, a previous-branch
@@ -201,8 +202,8 @@ public sealed class GitOperationsTests
     }
 
     // Security: a push, mirror or remote rename to a remote `git remote` does not list (an option, a URL or path, an
-    // unknown name) is refused before git runs; the origin's refs stay. (Not a Mac case: the Mac passes the remote as
-    // given.)
+    // unknown name), and a remote rename to the same name, are refused before git runs; the origin's refs stay. (Not a Mac
+    // case: the Mac passes the remote as given.)
     [Fact]
     public async Task PushRefusesUnlistedRemotes()
     {
@@ -223,6 +224,12 @@ public sealed class GitOperationsTests
                 await Assert.ThrowsAsync<GitOperationError>(() =>
                     fx.Ops.RenameRemoteBranchAsync("feature", "renamed", remote, Token)));
         }
+
+        // The second push of a rename would delete the branch there.
+        Assert.Equal(
+            new GitOperationError(GitOperationErrorKind.InvalidBranchName, "feature"),
+            await Assert.ThrowsAsync<GitOperationError>(() =>
+                fx.Ops.RenameRemoteBranchAsync("feature", "feature", "origin", Token)));
 
         Assert.Equal(
             refsBefore, await fx.Copy.GitAsync(["for-each-ref", "--format=%(refname) %(objectname)"], origin, ct: Token));
@@ -248,6 +255,9 @@ public sealed class GitOperationsTests
         Assert.Equal("../elsewhere.git", await fx.GitAsync("config", "remote.mirror.2.url"));
         await fx.Ops.RemoveRemoteAsync("mirror.2", Token);
         Assert.Equal(["origin"], await fx.LinesAsync("remote"));
+        await fx.GitAsync("branch", "--no-track", "follows", "main");
+        await fx.Ops.SetUpstreamAsync("follows", "origin/main", Token);
+        Assert.Equal("origin/main", await fx.GitAsync("rev-parse", "--abbrev-ref", "follows@{upstream}"));
 
         var configBefore = await fx.GitAsync("config", "--local", "--list");
         foreach (var name in new[] { "-x", "bad name", "a/b", "..", "x.lock" })
@@ -281,6 +291,19 @@ public sealed class GitOperationsTests
             Assert.Equal(
                 expected,
                 await Assert.ThrowsAsync<GitOperationError>(() => fx.Ops.SetRemoteUrlAsync(remote, url, Token)));
+        }
+
+        // Security: the error of a refused URL does not hold its password.
+        const string secret = "https://ada:hunter2@histq.invalid/a\n";
+        foreach (var write in new[]
+                 {
+                     () => fx.Ops.AddRemoteAsync("evil", secret, Token),
+                     () => fx.Ops.SetRemoteUrlAsync("origin", secret, Token),
+                 })
+        {
+            Assert.Equal(
+                new GitOperationError(GitOperationErrorKind.InvalidRemoteURL, "https://histq.invalid/a\n"),
+                await Assert.ThrowsAsync<GitOperationError>(write));
         }
 
         Assert.Equal(["origin"], await fx.LinesAsync("remote"));
@@ -538,6 +561,93 @@ public sealed class GitOperationsTests
         await fx.Ops.EditHeadMessageAsync(head, message, ct: Token);
         var body = (await fx.Copy.Runner.RunAsync(["log", "-1", "--format=%B"], fx.Folder, fx.Copy.Base, ct: Token)).Stdout;
         Assert.Equal(Encoding.UTF8.GetBytes(message + "\n"), body);
+    }
+
+    // A commit is signed as the config says, or as the caller does: a program that is not there stands in for GPG, so one
+    // that asks for a signature fails. An amend keeps the message or takes another one.
+    [Fact]
+    public async Task CommitsAreSignedAndAmendedAsTheCallerSays()
+    {
+        using var fx = await Repo.CreateAsync();
+        await fx.GitAsync("config", "gpg.program", fx.PathOf("missing-gpg"));
+        await fx.GitAsync("config", "user.signingKey", "x");
+        await Assert.ThrowsAsync<GitError>(
+            () => fx.Ops.CommitAsync("Signed", GitOperations.CommitSigning.Sign, Token));
+        await fx.Ops.CommitAsync("Not signed", ct: Token);
+
+        // The environment of the tests turns signing off, over the repository's config.
+        var env = new Dictionary<string, string>(fx.Ops.Env, GitRunner.EnvironmentKeyComparer);
+        var key = env.Single(pair => pair.Value == "commit.gpgSign").Key;
+        env[key.Replace("_KEY_", "_VALUE_", StringComparison.Ordinal)] = "true";
+        var signing = new GitOperations(fx.Copy.Runner, fx.Folder, env);
+        await Assert.ThrowsAsync<GitError>(() => signing.AmendAsync(null, ct: Token));
+        await signing.AmendAsync(null, GitOperations.CommitSigning.NoSign, Token);
+        Assert.Equal("Not signed", await fx.GitAsync("log", "-1", "--format=%s"));
+        await signing.AmendAsync("Amended", GitOperations.CommitSigning.NoSign, Token);
+        Assert.Equal("Amended", await fx.GitAsync("log", "-1", "--format=%s"));
+    }
+
+    // All changes are staged and unstaged, and a branch that is not merged is only deleted when the caller insists.
+    [Fact]
+    public async Task StageAllUnstageAllAndDeleteBranch()
+    {
+        using var fx = await Repo.CreateAsync();
+        await fx.Ops.StageAllAsync(Token);
+        Assert.Empty(await fx.GitAsync("diff", "--name-only"));
+        Assert.Empty(await fx.GitAsync("ls-files", "--others", "--exclude-standard"));
+        await fx.Ops.UnstageAllAsync(Token);
+        Assert.Empty(await fx.GitAsync("diff", "--cached", "--name-only"));
+
+        await BranchAddingAsync(fx, "unmerged", "new.txt");
+        await Assert.ThrowsAsync<GitError>(() => fx.Ops.DeleteBranchAsync("unmerged", ct: Token));
+        await fx.Ops.DeleteBranchAsync("unmerged", force: true, Token);
+        Assert.False(await fx.ResolvesAsync("refs/heads/unmerged"));
+    }
+
+    // The name checks of the dialogs: they start no git, and throw the name they refuse.
+    [Fact]
+    public async Task NamesAreCheckedWithoutGit()
+    {
+        using var fx = await Repo.CreateAsync();
+        var started = 0;
+        var ops = new GitOperations(
+            new GitRunner(fx.Copy.Runner.Executable, _ => started++), fx.Folder, fx.Ops.Env);
+        await ops.ValidateBranchNameAsync("feature/caf\u00E9");
+        await ops.ValidateTagNameAsync("v1.0");
+        await ops.ValidateRemoteNameAsync("mirror.2");
+        foreach (var name in new[] { "", "-x", "a..b", "a b", "x.lock", "a\nb" })
+        {
+            Assert.Equal(
+                new GitOperationError(GitOperationErrorKind.InvalidBranchName, name),
+                await Assert.ThrowsAsync<GitOperationError>(() => ops.ValidateBranchNameAsync(name)));
+            Assert.Equal(
+                new GitOperationError(GitOperationErrorKind.InvalidTagName, name),
+                await Assert.ThrowsAsync<GitOperationError>(() => ops.ValidateTagNameAsync(name)));
+            Assert.Equal(
+                new GitOperationError(GitOperationErrorKind.InvalidRemoteName, name),
+                await Assert.ThrowsAsync<GitOperationError>(() => ops.ValidateRemoteNameAsync(name)));
+        }
+
+        // Git takes this one, but Histq does not.
+        await Assert.ThrowsAsync<GitOperationError>(() => ops.ValidateRemoteNameAsync("a/b"));
+
+        await Assert.ThrowsAsync<GitOperationError>(() => ops.ValidateBranchNameAsync("HEAD"));
+        Assert.Equal(0, started);
+    }
+
+    // JSON would turn half a character into U+FFFD, and so a path into that of another file: refused.
+    [Fact]
+    public async Task APathWithHalfACharacterIsRefused()
+    {
+        using var fx = await Repo.CreateAsync();
+        const string path = "a\uD800";
+        await File.WriteAllTextAsync(fx.PathOf("a\uFFFD"), "other\n", Token);
+        var refused = new GitOperationError(GitOperationErrorKind.PathInsideLink, path);
+        Assert.Equal(refused, await Assert.ThrowsAsync<GitOperationError>(() => fx.Ops.StageAsync([path], Token)));
+        Assert.Equal(refused, await Assert.ThrowsAsync<GitOperationError>(() => fx.Ops.UnstageAsync([path], Token)));
+        Assert.Equal(
+            refused, await Assert.ThrowsAsync<GitOperationError>(() => fx.Ops.CheckoutFilesAsync([path], "HEAD", Token)));
+        Assert.Empty(await fx.GitAsync("diff", "--cached", "--name-only", "--", "a\uFFFD"));
     }
 
     // `stash push -u` is refused before git runs when an untracked junction lists a file outside the worktree (security:
@@ -808,17 +918,7 @@ public sealed class GitOperationsTests
     [Fact]
     public async Task MergeToolRefusesANameThatIsNotAPlainName()
     {
-        foreach (var name in new[] { "qa", "vimdiff", "qa-tool", "my.tool_2", "a.b_c", "1x" })
-        {
-            Assert.True(GitOperations.IsMergeToolName(name), name);
-        }
-
         string[] refused = ["-x", "a b", ".x", "_x", "x;y", "x/y", "x=y", "\u00e9", "x\n", " qa"];
-        foreach (var name in refused)
-        {
-            Assert.False(GitOperations.IsMergeToolName(name), name);
-        }
-
         using var fx = await Repo.CreateAsync("conflict");
         var stages = await fx.GitAsync("ls-files", "-s", "--", "add.txt");
         var noGit = new GitOperations(
@@ -827,6 +927,12 @@ public sealed class GitOperationsTests
         {
             var error = await Assert.ThrowsAsync<GitOperationError>(() => noGit.RunMergeToolAsync("add.txt", name, Token));
             Assert.Equal(GitOperationErrorKind.Unsupported, error.Kind);
+        }
+
+        // These get as far as the git that cannot start.
+        foreach (var name in new[] { "qa", "vimdiff", "qa-tool", "my.tool_2", "a.b_c", "1x" })
+        {
+            await Assert.ThrowsAsync<GitError>(() => noGit.RunMergeToolAsync("add.txt", name, Token));
         }
 
         Assert.Equal(stages, await fx.GitAsync("ls-files", "-s", "--", "add.txt"));
@@ -1040,6 +1146,16 @@ public sealed class GitOperationsTests
         Assert.Contains("refusing to merge unrelated histories", unrelated.StderrTail, StringComparison.Ordinal);
         Assert.Equal(local, await fx.GitAsync("rev-parse", "HEAD"));
 
+        // Nothing has stopped, and git cannot skip a merge.
+        Assert.Equal(
+            new GitOperationError(GitOperationErrorKind.NoOperationInProgress),
+            await Assert.ThrowsAsync<GitOperationError>(() =>
+                fx.Ops.ContinueOperationAsync(RepoState.Operation.None, Token)));
+        Assert.Equal(
+            new GitOperationError(GitOperationErrorKind.Unsupported, "git merge --skip"),
+            await Assert.ThrowsAsync<GitOperationError>(() =>
+                fx.Ops.SkipOperationAsync(RepoState.Operation.Merge, Token)));
+
         Assert.True(await fx.Ops.IsAncestorAsync(@base, "ahead", Token));
         Assert.False(await fx.Ops.IsAncestorAsync("ahead", "main", Token));
         await Assert.ThrowsAsync<GitError>(() => fx.Ops.IsAncestorAsync("no-such-rev", "main", Token));
@@ -1209,6 +1325,9 @@ public sealed class GitOperationsTests
             new GitOperationError(GitOperationErrorKind.HeadMoved, "refs/heads/main"),
             await Assert.ThrowsAsync<GitOperationError>(() =>
                 fx.Ops.ResetAsync("HEAD~1", GitOperations.ResetMode.Hard, "refs/heads/main", Token)));
+        Assert.Equal(
+            new GitOperationError(GitOperationErrorKind.HeadMoved, "HEAD"),
+            await Assert.ThrowsAsync<GitOperationError>(() => fx.Ops.MergeAsync("main", null, "HEAD", Token)));
         Assert.Equal(head, (await fx.GitAsync("rev-parse", "HEAD")).Trim());
 
         await fx.Ops.ResetAsync("HEAD~1", GitOperations.ResetMode.Soft, "refs/heads/other", Token);
@@ -1497,6 +1616,97 @@ public sealed class GitOperationsTests
         Assert.Equal(stash, await fx.GitAsync("rev-parse", "refs/stash"));
         Assert.Equal("dirty\n", await File.ReadAllTextAsync(fx.PathOf("src/feature.swift"), Token));
         Assert.Equal(RepoState.Operation.None, (await fx.StateAsync()).Operation);
+    }
+
+    // `pull.twohead=subtree` would move what comes in into the folder that has the files now. A merge goes on without it,
+    // a rebase cannot, and is refused.
+    [Theory]
+    [InlineData(GitOperations.PullMode.FastForward)]
+    [InlineData(GitOperations.PullMode.Rebase)]
+    public async Task PullFollowsNoOtherStrategyOfTheConfig(GitOperations.PullMode mode)
+    {
+        using var fx = await Repo.CreateAsync();
+        await fx.CleanAsync();
+        await BranchAddingAsync(fx, "incoming", "incoming.txt");
+        await fx.GitAsync("push", "-q", "origin", "incoming:main");
+        var files = await fx.LinesAsync("ls-tree", "--name-only", "HEAD");
+        Directory.CreateDirectory(fx.PathOf("moved"));
+        await fx.GitAsync(["mv", .. files, "moved"]);
+        await fx.GitAsync("commit", "-q", "-m", "Move all files");
+        await fx.GitAsync("config", "pull.twohead", "subtree");
+        var head = await fx.GitAsync("rev-parse", "HEAD");
+
+        if (mode == GitOperations.PullMode.Rebase)
+        {
+            Assert.Equal(
+                new GitOperationError(
+                    GitOperationErrorKind.Unsupported, "a merge strategy other than ort, recursive or resolve"),
+                await Assert.ThrowsAsync<GitOperationError>(() => fx.Ops.PullAsync(mode, ct: Token)));
+            Assert.Equal(head, await fx.GitAsync("rev-parse", "HEAD"));
+            return;
+        }
+
+        await fx.Ops.PullAsync(mode, ct: Token);
+        Assert.Equal(head, await fx.GitAsync("rev-parse", "HEAD^1"));
+        Assert.True(File.Exists(fx.PathOf("incoming.txt")));
+        Assert.False(File.Exists(fx.PathOf("moved/incoming.txt")));
+    }
+
+    // `branch.main.mergeOptions=-Xsubtree=j` puts d/new at j/d/new, which no listing names. Git for Windows would write
+    // it through the junction j/d, and status does not show that one. Without the option it stays at d/new.
+    [Fact]
+    public async Task MergeOptionsOfTheConfigWriteNothingThroughAJunction()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), "Only Git for Windows writes through a folder link.");
+        using var fx = await Repo.CreateAsync();
+        await fx.CleanAsync();
+        await BranchAddingAsync(fx, "other", "d/new");
+        await fx.GitAsync("push", "-q", "origin", "other:main");
+        var files = await fx.LinesAsync("ls-tree", "--name-only", "HEAD");
+        Directory.CreateDirectory(fx.PathOf("j"));
+        await fx.GitAsync(["mv", .. files, "j"]);
+        await fx.GitAsync("commit", "-q", "-m", "Move all files");
+        var outside = Path.GetDirectoryName(await LinkOutsideAsync(fx, Path.Combine("j", "d"), "keep.txt"))!;
+        Directory.CreateDirectory(fx.PathOf(".git/info"));
+        await File.AppendAllTextAsync(fx.PathOf(".git/info/exclude"), "\n/j/d\n", Token);
+        Assert.Empty(await fx.GitAsync("status", "--porcelain"));
+        await fx.GitAsync("config", "branch.main.mergeOptions", "-Xsubtree=j");
+        var head = await fx.GitAsync("rev-parse", "HEAD");
+        var kept = Fixtures.Snapshot(outside);
+
+        async Task AssertUntouchedAsync()
+        {
+            Assert.Equal(kept, Fixtures.Snapshot(outside));
+            Assert.Equal(RepoPath.EntryKind.Link, RepoPath.Lstat(fx.PathOf("j/d")));
+            Assert.Equal(RepoState.Operation.None, (await fx.StateAsync()).Operation);
+        }
+
+        Func<Task>[] writes =
+        [
+            () => fx.Ops.MergeAsync("other", ct: Token),
+            () => fx.Ops.MergeAsync("other", GitOperations.MergeMode.FastForward, Token),
+            () => fx.Ops.MergeAsync("other", GitOperations.MergeMode.FastForwardOnly, Token),
+            () => fx.Ops.MergeAsync("other", GitOperations.MergeMode.NoFastForward, Token),
+            () => fx.Ops.PullAsync(GitOperations.PullMode.FastForward, ct: Token),
+            () => fx.Ops.PullAsync(GitOperations.PullMode.FastForwardOnly, ct: Token),
+        ];
+        foreach (var write in writes)
+        {
+            var error = await Assert.ThrowsAsync<GitOperationError>(write);
+            Assert.Equal(GitOperationErrorKind.Unsupported, error.Kind);
+            Assert.Equal(head, await fx.GitAsync("rev-parse", "HEAD"));
+            await AssertUntouchedAsync();
+        }
+
+        await fx.GitAsync("config", "--unset", "branch.main.mergeOptions");
+        await fx.Ops.PullAsync(GitOperations.PullMode.FastForward, ct: Token);
+        Assert.Equal(head, await fx.GitAsync("rev-parse", "HEAD^1"));
+        Assert.Equal("TRACKED\n", await File.ReadAllTextAsync(fx.PathOf("d/new"), Token));
+        await AssertUntouchedAsync();
+        await fx.GitAsync("reset", "-q", "--hard", head);
+        await fx.Ops.MergeAsync("other", ct: Token);
+        Assert.Equal("TRACKED\n", await File.ReadAllTextAsync(fx.PathOf("d/new"), Token));
+        await AssertUntouchedAsync();
     }
 
     // A pull (merge or rebase) of an upstream that adds j/x: the fetch runs, then the merge or rebase is refused.
@@ -1850,8 +2060,8 @@ public sealed class GitOperationsTests
 
     // Stash apply (security, strict decode): a stash whose tree adds x\206 (a name that is not UTF-8, made with mktree)
     // is refused (UnreadablePath) before git runs, naming the path as git quotes it: the apply guard lists the stash's
-    // files strictly (UndoJournal.StashTouchedAsync), as Git for Windows writes such a name under another name than a
-    // lossy decode gives. HEAD, the status and the stash stay.
+    // files strictly, as Git for Windows writes such a name under another name than a lossy decode gives. HEAD, the
+    // status and the stash stay.
     [Fact]
     public async Task StashApplyRefusesAStashPathThatIsNotUTF8()
     {
@@ -1876,7 +2086,7 @@ public sealed class GitOperationsTests
     }
 
     // Optimize Repository (GitOperations.swift 1159-1167 at d4ecc67): it runs outside the write lane, so it finishes while
-    // another write holds the lane, and writes the split commit-graph chain with its fixed arguments.
+    // another write holds the lane, and writes the split commit-graph chain with changed-path Bloom filters.
     [Fact]
     public async Task OptimizeRepositoryRunsOutsideTheWriteLane()
     {
@@ -1899,12 +2109,13 @@ public sealed class GitOperationsTests
             await lane;
         }
 
-        var chain = Path.Combine(
+        var graphs = Path.Combine(
             (await fx.GitAsync("rev-parse", "--path-format=absolute", "--git-common-dir")).Trim(),
-            "objects", "info", "commit-graphs", "commit-graph-chain");
-        Assert.True(File.Exists(chain));
-        Assert.Equal(["commit-graph", "write", "--reachable", "--split", "--changed-paths"],
-            GitOperations.OptimizeRepositoryArguments);
+            "objects", "info", "commit-graphs");
+        Assert.True(File.Exists(Path.Combine(graphs, "commit-graph-chain")));
+        // The chunk with the filters.
+        Assert.NotEqual(
+            -1, File.ReadAllBytes(Assert.Single(Directory.GetFiles(graphs, "*.graph"))).AsSpan().IndexOf("BDAT"u8));
     }
 
     /// <summary>Runs <paramref name="operation"/>, which must be refused with
@@ -1995,7 +2206,7 @@ public sealed class GitOperationsTests
             Directory.Delete(fx.PathOf(name), recursive: true);
         }
 
-        var outside = Path.Combine(fx.Copy.Folder, $"outside-{name}");
+        var outside = Path.Combine(fx.Copy.Folder, $"outside-{Path.GetFileName(name)}");
         Directory.CreateDirectory(outside);
         var full = Path.Combine(outside, file);
         await File.WriteAllTextAsync(full, "OUTSIDE\n", Token);

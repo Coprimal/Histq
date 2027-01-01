@@ -257,7 +257,7 @@ struct PatchBuilderTests {
     func stageTiming() async throws {
         let fx = try await Repo()
         defer { fx.copy.remove() }
-        // A journal file, so the operations journal what they can (without one, `journaled` skips it).
+        // A journal file, so the operations are recorded, as in the app.
         let journal = UndoJournal(file: fx.copy.folder.appending(path: "state/undo/graph.json"))
         let ops = GitOperations(runner: fx.copy.runner, cwd: fx.repo, env: fx.writeEnv, journal: journal)
 

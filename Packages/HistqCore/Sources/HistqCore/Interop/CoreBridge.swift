@@ -57,6 +57,19 @@ public enum RustCore {
         try await value(of: request, onItem: onItem) { $0 }
     }
 
+    /// `run` for an op that writes: what it did counts more than a cancel that comes meanwhile. So the caller gets the
+    /// reply of an op that was done already, and the op's own error, such as where the user's changes are now. Only an
+    /// op that the cancel stopped, or that never started, throws `CancellationError`.
+    static func write(
+        _ request: CoreMessage, onItem: @escaping @Sendable (CoreView) throws -> Void = { _ in }
+    ) async throws -> CoreMessage {
+        try Task.checkCancellation()
+        let (result, failure) = await end(of: CoreOp(onItem: onItem), request)
+        // An item that cannot be read cancels the op too.
+        if let failure, case .failure(is CancellationError) = result { throw failure }
+        return try result.get()
+    }
+
     /// `run` for an op that brings a handle: `read` makes the value that owns it, also when the task was cancelled or an
     /// item failed meanwhile. That value then goes, and the handle with it. `logLayout` answers "log_layout".
     static func value<R>(
@@ -64,19 +77,25 @@ public enum RustCore {
         logLayout: CoreOp.LogLayout? = nil, read: (CoreMessage) throws -> R
     ) async throws -> R {
         try Task.checkCancellation()
-        let op = CoreOp(onItem: onItem, logLayout: logLayout)
-        let (result, failure) = await withTaskCancellationHandler {
+        let (result, failure) = await end(of: CoreOp(onItem: onItem, logLayout: logLayout), request)
+        let value = Result { try read(result.get()) }
+        // The op may have finished or failed just before the cancel; the caller asked for the cancel all the same.
+        try Task.checkCancellation()
+        if let failure { throw failure }
+        return try value.get()
+    }
+
+    /// Starts `op`, which a cancel of the task cancels, and waits for its final event.
+    private static func end(
+        of op: CoreOp, _ request: CoreMessage
+    ) async -> (result: Result<CoreMessage, any Error>, failure: (any Error)?) {
+        await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 op.start(request) { continuation.resume(returning: ($0, $1)) }
             }
         } onCancel: {
             op.cancel()
         }
-        let value = Result { try read(result.get()) }
-        // The op may have finished or failed just before the cancel; the caller asked for the cancel all the same.
-        try Task.checkCancellation()
-        if let failure { throw failure }
-        return try value.get()
     }
 
     /// Reads `count` graph rows of a log from `first` on. `read` gets the `hc_log_window`. It takes a second call when it

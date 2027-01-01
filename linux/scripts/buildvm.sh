@@ -191,7 +191,7 @@ build_env() {
   export CARGO_BUILD_JOBS
 }
 
-# All tests with the oldest git, then those whose answers depend on its version with the new one, also when the first
+# All tests with the oldest git, which cannot do all that they look at, then with the new one, also when the first
 # failed.
 test_core() {
   local cargo_args=(--workspace --locked --no-fail-fast --target-dir "$ROOT/target/core") status=0
@@ -199,7 +199,7 @@ test_core() {
   cd "$ROOT/src"
   HISTQ_TEST_GIT="$ROOT/git/bin/git" cargo test "${cargo_args[@]}" || status=$?
   echo "again with git $NEW_GIT_VERSION"
-  HISTQ_TEST_GIT="$ROOT/git-new/bin/git" cargo test "${cargo_args[@]}" --test git_env_cache --test git_env || status=$?
+  HISTQ_TEST_GIT="$ROOT/git-new/bin/git" cargo test "${cargo_args[@]}" || status=$?
   return "$status"
 }
 

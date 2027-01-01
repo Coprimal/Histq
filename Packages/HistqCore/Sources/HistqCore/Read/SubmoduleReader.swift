@@ -192,14 +192,6 @@ public enum SubmoduleReader {
         }
     }
 
-    /// `base` with the folder's parent as git's ceiling: a `.git` that is no repository (an empty folder) makes
-    /// git fail instead of walking up and reading the parent repository as the submodule.
-    static func ownRepository(_ base: [String: String], _ folder: URL) -> [String: String] {
-        var env = base
-        env["GIT_CEILING_DIRECTORIES"] = folder.deletingLastPathComponent().path
-        return env
-    }
-
     // MARK: - Private
 
     /// A symlink between the worktree and a checkout is followed when it stays inside.

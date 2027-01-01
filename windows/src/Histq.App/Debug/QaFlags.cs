@@ -2517,7 +2517,7 @@ namespace Histq.App
     /// than <see cref="PatchFile.MaxBytes"/> refused unread, and one that cannot be read fails the run.
     /// The submodule steps are core steps too (no session call exists for them until the submodule panel; on the tab's
     /// own operations with its profile and account tokens, so an update's fetch inside a submodule gets a token only
-    /// through the gate (<c>NetworkTarget.Submodule</c>) and ssh uses the tab's profile key; <c>-HistqSshKey</c> is not
+    /// through the gate (the core asks it) and ssh uses the tab's profile key; <c>-HistqSshKey</c> is not
     /// used by them; nothing journaled; Core takes the write lane, checks the URLs and paths and refuses a submodule
     /// folder below, at or holding a link; a refusal (<see cref="SubmoduleOperationError"/>,
     /// <see cref="GitOperationError"/>), a git failure or a <see cref="SubmoduleUpdateFailure"/> is "false" with
@@ -2541,8 +2541,8 @@ namespace Histq.App
     /// after it on the first-parent line, oldest first; <c>order=</c>, the optional second word, lists the rows'
     /// 0-based positions (oldest first) in their new order; then one action per row in that order: <c>pick</c>,
     /// <c>reword=&lt;subject&gt;</c> (the new message, <c>_</c> for spaces, no comma), <c>squash</c>, <c>fixup</c>,
-    /// <c>drop</c>, <c>edit</c>; a group with squash rows takes <see cref="RebaseTodo.DefaultSquashMessage"/>, as there
-    /// is no message input; <c>outcome</c> Done or AutostashPending, the latter "false" as a pull's; a conflict without
+    /// <c>drop</c>, <c>edit</c>; a group with squash rows takes its messages, a blank line between them, as there is no
+    /// message input; <c>outcome</c> Done or AutostashPending, the latter "false" as a pull's; a conflict without
     /// a pending auto-stash is "false" with <c>message</c>; the rebase folder, <see cref="StatePaths.RebaseFolder"/> of
     /// the state folder, is recreated empty only when no operation is in progress), e.g. <c>rebase-i HEAD~2
     /// pick,squash,reword=qa_reword</c>, <c>rebase-i HEAD~1 order=1,0 pick,pick</c>; <c>merge-tool &lt;path&gt;
@@ -6849,8 +6849,8 @@ namespace Histq.App
         /// todo edited as the step says (<see cref="OpRebaseArgs"/>): the rows are the commit and every commit after it
         /// on the first-parent line, oldest first (<see cref="RebaseTodo.FromCommitAsync"/>), put in the order given,
         /// then the i-th action set on the i-th row; a reword's subject is its new message, and a group with squash
-        /// rows gets <see cref="RebaseTodo.DefaultSquashMessage"/> of its kept row's message and the squash rows'
-        /// (fixups left out), as Squash N Commits does. A count that does not fit the rows fails the run. The rebase
+        /// rows gets its kept row's message and the squash rows' (fixups left out), a blank line between them, as
+        /// Squash N Commits does. A count that does not fit the rows fails the run. The rebase
         /// folder is recreated empty only when no operation is in progress (else
         /// <see cref="GitOperations.InteractiveRebaseAsync"/> refuses it and a stopped rebase still needs its message
         /// files), as the Mac's RepoSession does (6514-6523).
@@ -6895,7 +6895,9 @@ namespace Histq.App
                 else if (action == RebaseTodo.Action.Squash && kept >= 0)
                 {
                     folded.Add(rows[i].Message);
-                    rows[kept] = rows[kept] with { NewMessage = RebaseTodo.DefaultSquashMessage(folded) };
+                    string message = string.Join(
+                        "\n\n", folded.Select(text => text.Trim()).Where(text => text.Length > 0));
+                    rows[kept] = rows[kept] with { NewMessage = message };
                 }
             }
 
@@ -10015,8 +10017,8 @@ namespace Histq.App
     /// <c>-HistqSshKey</c> (a fully qualified path of an existing private key, never read here) replaces that profile by
     /// a QA one whose ssh key is that file and which has no accounts, so an ssh clone runs without a prompt (host keys
     /// from the user's real known_hosts). <c>-HistqStateDir</c> is not required (nothing in the state folder changes);
-    /// give it to read a QA state's profiles and preferences. The clone is given <see cref="CloneLimit"/>; a clone that
-    /// fails or is stopped leaves the folder as git left it (delete it before the next run). clone.json: <c>name</c>,
+    /// give it to read a QA state's profiles and preferences. The clone is given <see cref="CloneLimit"/>; one that
+    /// fails or is stopped leaves no folder, or one to delete before the next run. clone.json: <c>name</c>,
     /// <c>url</c> (URL credentials removed, sanitized), <c>dest</c> (sanitized), <c>profile</c> (<c>sshKey</c>,
     /// <c>default</c> or <c>none</c>), <c>credentialCount</c> (tokens handed to the gate, never their values),
     /// <c>cloned</c>, <c>elapsedMs</c> (the clone call alone), <c>progressLines</c> (non-blank stderr lines handed to the
@@ -10122,8 +10124,10 @@ namespace Histq.App
             {
                 await ProbeAsync(paths, result).ConfigureAwait(false);
             }
-            catch (Exception error)
+            catch (Exception failure)
             {
+                // What ended the clone, also when its folder is still there.
+                Exception error = (failure as CloneLeftError)?.Error ?? failure;
                 result.FailedStep = _step;
                 result.ErrorType = error.GetType().Name;
                 result.ErrorKind = error switch

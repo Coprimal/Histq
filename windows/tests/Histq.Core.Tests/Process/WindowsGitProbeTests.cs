@@ -289,7 +289,7 @@ public sealed class WindowsGitProbeTests
         }
     }
 
-    // (c) A token-carrying push (Network(Push), the pre-push wrapper of PrePushHooksFolderAsync) to a local bare repo runs
+    // (c) A token-carrying push (the core's pre-push wrapper in a HooksFolder) to a local bare repo runs
     // the repo's own pre-push hook, whose whole environment holds neither canary token (the GitHub-style one in
     // HISTQ_GIT_TOKEN_n, the Azure DevOps one in a GIT_CONFIG_VALUE_n header), no HISTQ_GIT_* variable, and the write
     // environment's GIT_CONFIG_COUNT. Only GIT_ALLOW_PROTOCOL=file is added by the test.
@@ -337,14 +337,16 @@ public sealed class WindowsGitProbeTests
         await copy.GitAsync(
             ["remote", "add", "hosted-azure", $"https://{AzureDevOpsClient.Host}/histq-qa/probe/_git/probe"], repo,
             ct: Token);
-        var decision = await ops.TokenDecisionAsync(new GitInvocation.NetworkTarget.Push("origin"));
+        var decision = await GitInvocation.NetworkTokenAsync(
+            new GitInvocation.NetworkTarget.Push("origin"), credentials, copy.Base, copy.Runner, repo, Token);
         Output($"gate decision for the push to origin: {decision.GetType().Name}");
         Assert.True(
             decision is GitInvocation.TokenDecision.OtherUrl,
             $"the push to origin got {decision.GetType().Name}, not OtherUrl");
         foreach (var (remote, canary, label) in new[] { ("hosted", github, "GitHub-style"), ("hosted-azure", azure, "Azure DevOps") })
         {
-            var control = await ops.TokenDecisionAsync(new GitInvocation.NetworkTarget.Push(remote));
+            var control = await GitInvocation.NetworkTokenAsync(
+                new GitInvocation.NetworkTarget.Push(remote), credentials, copy.Base, copy.Runner, repo, Token);
             Assert.True(
                 control is GitInvocation.TokenDecision.Attach attach
                 && attach.Credentials.Any(credential => credential.Token == canary),
@@ -405,11 +407,22 @@ public sealed class WindowsGitProbeTests
             new(HostingKind.AzureDevOps, AzureDevOpsClient.Host, "histq-qa", azure),
         ];
         var writeEnv = GitInvocation.Environment(null, @base, GitInvocation.Access.Write);
-        var hooks = await GitInvocation.PrePushHooksFolderAsync(copy.Runner, repo, writeEnv, credentials, Token);
+        var hooks = GitInvocation.HooksFolder();
         try
         {
-            var env = GitInvocation.Environment(
-                null, @base, GitInvocation.Access.Network(new GitInvocation.NetworkKind.Push(hooks)), credentials);
+            // What the core does with the folder in a push that gets the tokens.
+            var wrapper = await GitInvocation.RunAsync<HookScript>(
+                "git_env.pre_push",
+                new()
+                {
+                    ["credentials"] = credentials.Length,
+                    ["platform"] = GitInvocation.Platform(GitInvocation.IgnoresEnvironmentCase),
+                    ["folder"] = null,
+                },
+                copy.Runner, repo, writeEnv, Token);
+            await File.WriteAllTextAsync(Path.Combine(hooks, "pre-push"), wrapper.Script, Token);
+            var env = GitInvocation.Build(
+                null, @base, new { Network = new { Push = new { HooksPath = hooks } } }, credentials);
             // Not vacuous: the push's environment does carry both canaries.
             Assert.True(env.GetValueOrDefault("HISTQ_GIT_TOKEN_0") == github, "the GitHub-style token is not in the push env");
             Assert.True(
@@ -437,10 +450,32 @@ public sealed class WindowsGitProbeTests
         }
         finally
         {
-            Fixtures.RemoveTempDirectory(hooks);
+            GitInvocation.RemoveHooksFolder(hooks);
         }
 
+        Assert.False(Directory.Exists(hooks), "the wrapper's hooks folder is still there");
         return hooks;
+    }
+
+    private sealed record HookScript(string Script);
+
+    // The core sets no access list on the hook it writes: the folder's must reach it, and nothing of %TEMP%'s.
+    [Fact]
+    public async Task HookInTheHooksFolderIsTheUsersAlone()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        var hooks = GitInvocation.HooksFolder();
+        try
+        {
+            Assert.Empty(Directory.GetFileSystemEntries(hooks));
+            var hook = Path.Combine(hooks, "pre-push");
+            await File.WriteAllTextAsync(hook, "#!/bin/sh\n", Token);
+            OwnerOnly.AssertInheritedFile(hook);
+        }
+        finally
+        {
+            GitInvocation.RemoveHooksFolder(hooks);
+        }
     }
 
     /// <summary>A hook's env dump holds neither canary and no <c>HISTQ_GIT_*</c> variable; returns its lines.</summary>
@@ -713,8 +748,8 @@ public sealed class WindowsGitTempProbeCollection;
 
 /// <summary>
 /// G2 (M6 push gate): probe (c) of <see cref="WindowsGitProbeTests"/> where the pre-push wrapper's paths hold spaces. The
-/// wrapper's hooks folder is made under <see cref="Path.GetTempPath"/> (<c>TEMP</c>/<c>TMP</c>, read by
-/// PrePushHooksFolderAsync), so this class runs alone and puts both back in <c>finally</c>.
+/// wrapper's hooks folder is made under <see cref="Path.GetTempPath"/> (<c>TEMP</c>/<c>TMP</c>, read by HooksFolder),
+/// so this class runs alone and puts both back in <c>finally</c>.
 /// </summary>
 [Trait("Category", "WindowsGit")]
 [Collection(Collection)]
@@ -727,7 +762,7 @@ public sealed class WindowsGitTempProbeTests
     // With TEMP and TMP pointed at a folder with a space (the wrapper's hooks folder lands there), the repo at a path
     // with a space and a repo-set core.hooksPath folder (with a space) holding the pre-push hook, a token-carrying push
     // runs that hook (not the decoy in .git/hooks) without either canary, any HISTQ_GIT_* or a GIT_CONFIG_COUNT other
-    // than the write environment's.
+    // than the write environment's. A push of an account leaves no hooks folder there, also when git fails.
     [Fact]
     public async Task WrapperHandlesSpacesAndHooksPath()
     {
@@ -766,6 +801,24 @@ public sealed class WindowsGitTempProbeTests
                 hooks.StartsWith(temp, StringComparison.OrdinalIgnoreCase) && hooks.Contains(' ', StringComparison.Ordinal),
                 $"the wrapper's hooks folder is not in the temp folder with a space: {hooks}");
             Assert.False(File.Exists(decoy), "the .git/hooks pre-push ran instead of core.hooksPath's");
+
+            var ops = new GitOperations(
+                copy.Runner, repo, null, @base,
+                credentials: [new(HostingKind.GitHub, "github.com", "histq-qa", "histq-canary")]);
+            await ops.PushAsync("main", "origin", remoteBranch: "probe", ct: Token);
+            await Assert.ThrowsAsync<GitError>(() => ops.PushAsync("missing", "origin", ct: Token));
+
+            // Here the gate gives the token, so the core writes its hook into the folder that the host made. Git starts
+            // only after that, and finds no such host.
+            const string Host = "git.histq.invalid";
+            await copy.GitAsync(["remote", "add", "hosted", $"https://{Host}/probe.git"], repo, ct: Token);
+            GitCredential[] hosted = [new(HostingKind.GitLab, Host, "histq-qa", "histq-canary")];
+            ops = new GitOperations(copy.Runner, repo, null, @base, credentials: hosted);
+            Assert.IsType<GitInvocation.TokenDecision.Attach>(await GitInvocation.NetworkTokenAsync(
+                new GitInvocation.NetworkTarget.Push("hosted"), hosted, @base, copy.Runner, repo, Token));
+            var unknown = await Assert.ThrowsAsync<GitError>(() => ops.PushAsync("main", "hosted", ct: Token));
+            Assert.Contains(Host, unknown.StderrTail, StringComparison.Ordinal);
+            Assert.Empty(Directory.GetFileSystemEntries(Path.Combine(temp, "Histq")));
         }
         finally
         {

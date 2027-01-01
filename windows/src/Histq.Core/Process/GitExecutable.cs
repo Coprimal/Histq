@@ -17,19 +17,6 @@ namespace Histq.Core;
 /// <summary>A git version such as <c>2.39.5</c>.</summary>
 public readonly record struct GitVersion(int Major, int Minor, int Patch = 0) : IComparable<GitVersion>
 {
-    /// <summary>
-    /// Parses <c>git --version</c> output: <c>git version 2.39.5 (Apple Git-154)</c>, <c>git version 2.47.0.rc1</c>,
-    /// <c>git version 2.45.0.windows.1</c>. Null when it is not one.
-    /// </summary>
-    public static GitVersion? Parse(string output)
-    {
-        var version = NativeCore.Call(
-            CoreMessage.Request("git.version", new { output }), reply => reply.Decode<ParseReply>()).Version;
-        return version is null ? null : FromCore(version);
-    }
-
-    private sealed record ParseReply(int[]? Version);
-
     /// <summary>Major, minor and patch, as the core sends a version.</summary>
     internal static GitVersion FromCore(int[] numbers) => new(numbers[0], numbers[1], numbers[2]);
 

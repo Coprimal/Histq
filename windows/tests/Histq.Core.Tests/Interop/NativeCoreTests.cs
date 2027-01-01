@@ -1,6 +1,7 @@
-// The bridge to the Rust core: a result, an error and a cancel come out as .NET's own, a stream delivers its items, and
-// an op the consumer gave up is stopped and freed. The counterpart of HistqCore's CoreBridgeTests.swift. Fake gits are
-// bash scripts (`bash -c`), so the same tests run on the Mac and on Windows.
+// The bridge to the Rust core: a result, an error and a cancel come out as .NET's own, what a write did counts more
+// than a cancel, a stream delivers its items, and an op the consumer gave up is stopped and freed. The counterpart of
+// HistqCore's CoreBridgeTests.swift. Fake gits are bash scripts (`bash -c`), so the same tests run on the Mac and on
+// Windows.
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -184,6 +185,99 @@ public sealed class NativeCoreTests
 
             Assert.True(ended, "the op did not end by itself");
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run);
+        }
+        finally
+        {
+            Fixtures.RemoveTempDirectory(folder);
+        }
+    }
+
+    // A cancel right after a write ended hands on its reply or its own error.
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public async Task WhatAWriteDidWinsOverACancel(int exitCode)
+    {
+        var folder = Fixtures.MakeTempDirectory();
+        try
+        {
+            var request = await ScriptAsync(
+                "git.run", $"until [ -e go ]; do sleep 0.01; done; exit {exitCode}", folder);
+            using var cancel = new CancellationTokenSource();
+
+            var write = NativeCore.WriteAsync(request, cancel.Token);
+            // As in CancelWinsOverAFailure: the token is cancelled, but the op ends by itself.
+            var ended = false;
+            using var first = cancel.Token.Register(() =>
+            {
+                File.WriteAllText(Path.Combine(folder, "go"), "");
+                ended = ((IAsyncResult)write).AsyncWaitHandle.WaitOne(Limit);
+            });
+            cancel.Cancel();
+
+            Assert.True(ended, "the op did not end by itself");
+            if (exitCode == 0)
+            {
+                Assert.Equal(0, (await write).Decode<Reply>().ExitCode);
+            }
+            else
+            {
+                Assert.Equal("git_failed", (await Assert.ThrowsAsync<CoreException>(() => write)).Kind);
+            }
+        }
+        finally
+        {
+            Fixtures.RemoveTempDirectory(folder);
+        }
+    }
+
+    // A write that a cancel stopped, or that never started, is a cancelled one.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AWriteCanBeCancelled(bool started)
+    {
+        var folder = Fixtures.MakeTempDirectory();
+        try
+        {
+            var request = await ScriptAsync("git.run", "touch ran && exec sleep 60", folder);
+            var ran = Path.Combine(folder, "ran");
+            using var cancel = new CancellationTokenSource();
+            if (!started)
+            {
+                cancel.Cancel();
+            }
+
+            var write = NativeCore.WriteAsync(request, cancel.Token);
+            if (started)
+            {
+                Assert.True(await Poll(() => File.Exists(ran)), "the script did not start");
+                cancel.Cancel();
+            }
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => write.WaitAsync(Limit, Token));
+            Assert.Equal(started, File.Exists(ran));
+        }
+        finally
+        {
+            Fixtures.RemoveTempDirectory(folder);
+        }
+    }
+
+    // What a handler here throws ends a write too, and comes out as it is.
+    [Fact]
+    public async Task AWriteHandsOnWhatItsHandlerThrew()
+    {
+        var folder = Fixtures.MakeTempDirectory();
+        try
+        {
+            var git = new Git(
+                await Fixtures.BashAsync(), ["-c", "exec sleep 60"], folder, Fixtures.HermeticEnvironment(folder),
+                ReportStart: true);
+            var write = NativeCore.WriteAsync(
+                CoreMessage.Request("git.run", git), Token,
+                onHostRequest: _ => throw new FormatException("the handler's own"));
+            await Assert.ThrowsAsync<FormatException>(() => write.WaitAsync(Limit, Token));
         }
         finally
         {

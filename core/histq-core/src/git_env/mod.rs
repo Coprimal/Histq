@@ -53,7 +53,7 @@ use crate::state::profile::{Profile, Signing, SshKey, read_kind};
 pub type Variables = BTreeMap<String, String>;
 
 /// What differs between the systems. The host always says it, so that every system's rules run on every system.
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Platform {
     /// A `core.hooksPath` where no hook can be: `/dev/null` or `NUL`.
@@ -131,11 +131,8 @@ pub struct Credential<'a> {
     #[serde(deserialize_with = "read_kind")]
     pub kind: HostingKind,
     /// With its port, if it has one.
-    #[serde(borrow)]
     pub host: Cow<'a, str>,
-    #[serde(borrow)]
     pub username: Cow<'a, str>,
-    #[serde(borrow)]
     pub token: Cow<'a, str>,
 }
 
@@ -145,6 +142,17 @@ impl Credential<'_> {
     fn usable_host(&self) -> Option<String> {
         let is_named = self.kind == HostingKind::AzureDevOps || is_safe_username(&self.username);
         validated_host(&self.host).filter(|_| is_named && is_usable_token(&self.token))
+    }
+
+    /// What the variable of a `Secret` holds.
+    pub(crate) fn secret(&self, form: SecretForm) -> String {
+        match (form, self.kind) {
+            (SecretForm::Token, _) => self.token.clone().into_owned(),
+            (SecretForm::Username, HostingKind::GitHub) => "x-access-token".into(),
+            (SecretForm::Username, HostingKind::BitbucketCloud) => "x-token-auth".into(),
+            (SecretForm::Username, _) => self.username.clone().into_owned(),
+            (SecretForm::Bearer, _) => format!("Authorization: Bearer {}", self.token),
+        }
     }
 }
 
@@ -168,7 +176,7 @@ pub fn usable_credentials(credentials: &[Credential]) -> Vec<(usize, String)> {
     usable
 }
 
-/// A variable that the host fills.
+/// A variable that is still to fill: by the host, or by the operation that runs the git.
 #[derive(Serialize)]
 pub struct Secret {
     pub name: String,
@@ -637,7 +645,7 @@ fn ssh_command(key: &SshKey, options: &str, platform: &Platform) -> String {
 }
 
 /// `path` as one word for a POSIX shell, which on Windows wants `/` in it.
-fn quoted_path(path: &str, rules: PathRules) -> String {
+pub(crate) fn quoted_path(path: &str, rules: PathRules) -> String {
     match rules {
         PathRules::Windows => shell_quoted(&path.replace('\\', "/")),
         PathRules::Posix | PathRules::MacOs => shell_quoted(path),

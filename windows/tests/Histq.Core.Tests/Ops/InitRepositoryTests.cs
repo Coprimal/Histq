@@ -1,8 +1,8 @@
 // Key feature and security tests for InitRepositoryAsync: it makes a repository in an empty folder, in a folder that
 // already holds files (left untouched and untracked) and in a missing folder whose parent exists; it refuses a missing
-// parent and a UNC path before git runs, creating nothing. The drive root, device path and user profile refusals are
-// checked on the pure string rule (both flavors, a stand-in profile), so no test ever hands a real root or the real
-// profile to git; the refusal tests use a runner whose git does not exist, so a broken guard fails without running git.
+// parent, a UNC path and the protected Windows folders before git runs, creating nothing. The rule itself is tested in the
+// core (init.rs and tests/init.rs of histq-core), also for links. The refusal tests use a runner whose git does not exist,
+// so a broken guard fails without running git.
 // Ported from GitOperations.swift at dc864cb (initRepository 1748; the Mac has no test for it).
 namespace Histq.Core.Tests;
 
@@ -108,7 +108,7 @@ public sealed class InitRepositoryTests
     {
         if (!OperatingSystem.IsWindows() && path.StartsWith('/'))
         {
-            // `//x` is a plain absolute path on POSIX; the rule itself is checked in the theory below.
+            // `//x` is a plain absolute path on POSIX; the rule itself is checked in the core.
             return;
         }
 
@@ -120,75 +120,12 @@ public sealed class InitRepositoryTests
             StringComparison.Ordinal);
     }
 
-    [Theory]
-    [InlineData(@"\\histq-test.invalid\share\repo", "NetworkOrDevicePath")]
-    [InlineData("//histq-test.invalid/share/repo", "NetworkOrDevicePath")]
-    [InlineData(@"\\?\C:\repo", "NetworkOrDevicePath")]
-    [InlineData(@"\\.\C:\repo", "NetworkOrDevicePath")]
-    [InlineData(@"\??\C:\repo", "NetworkOrDevicePath")]
-    [InlineData(@"C:\", "DriveRoot")]
-    [InlineData("C:/", "DriveRoot")]
-    [InlineData(@"d:\", "DriveRoot")]
-    [InlineData(@"C:\Projects\..", "DriveRoot")]
-    [InlineData(@"C:\Users\me", "UserProfile")]
-    [InlineData(@"c:\users\ME\", "UserProfile")]
-    [InlineData(@"C:\Users\me\Projects\..", "UserProfile")]
-    [InlineData("C:", "NotFullPath")]
-    [InlineData("C:repo", "NotFullPath")]
-    [InlineData(@"\repo", "NotFullPath")]
-    [InlineData("repo", "NotFullPath")]
-    [InlineData("", "NotFullPath")]
-    [InlineData(@"C:\Users\me\Projects\app", "None")]
-    [InlineData(@"C:\Users", "None")]
-    [InlineData(@"D:\repo", "None")]
-    public void InitDestinationRuleOnWindows(string path, string expected)
-    {
-        Assert.Equal(expected, GitOperations.InitDestinationRefusal(path, @"C:\Users\me", PathFlavor.Windows).ToString());
-    }
-
-    [Theory]
-    [InlineData("/", "DriveRoot")]
-    [InlineData("/home/..", "DriveRoot")]
-    [InlineData("/home/me", "UserProfile")]
-    [InlineData("/home/me/", "UserProfile")]
-    [InlineData("repo", "NotFullPath")]
-    [InlineData("/home/me/projects/app", "None")]
-    [InlineData("/home/ME", "None")]
-    public void InitDestinationRuleOnPosix(string path, string expected)
-    {
-        Assert.Equal(expected, GitOperations.InitDestinationRefusal(path, "/home/me", PathFlavor.Posix).ToString());
-    }
-
-    private static readonly (IReadOnlyList<string> Roots, IReadOnlyList<string> Exact) Protected =
-        ([@"C:\Windows", @"C:\Program Files", @"C:\Program Files (x86)"],
-            [@"C:\ProgramData", @"C:\Users\me\AppData\Roaming", @"C:\Users\me\AppData\Local"]);
-
-    [Theory]
-    [InlineData(@"C:\Windows", "ProtectedFolder")]
-    [InlineData(@"c:\windows\System32", "ProtectedFolder")]
-    [InlineData(@"C:\Windows\..\Windows\Temp", "ProtectedFolder")]
-    [InlineData(@"C:\Program Files", "ProtectedFolder")]
-    [InlineData(@"C:\Program Files (x86)\Tool", "ProtectedFolder")]
-    [InlineData(@"C:\ProgramData", "ProtectedFolder")]
-    [InlineData(@"C:\Users\me\AppData\Roaming", "ProtectedFolder")]
-    [InlineData(@"C:\Users\me\AppData\Local\", "ProtectedFolder")]
-    [InlineData(@"C:\Users\me", "UserProfile")]
-    [InlineData(@"C:\ProgramData\app", "None")]
-    [InlineData(@"C:\Users\me\AppData\Local\app", "None")]
-    [InlineData(@"C:\Windows2", "None")]
-    [InlineData(@"C:\Users\me\Projects\app", "None")]
-    public void InitDestinationRuleRefusesProtectedWindowsFolders(string path, string expected)
-    {
-        Assert.Equal(
-            expected, GitOperations.InitDestinationRefusal(path, @"C:\Users\me", PathFlavor.Windows, Protected).ToString());
-    }
-
     [Fact]
     public async Task InitRepositoryRefusesTheWindowsAndProfileFoldersBeforeGitRuns()
     {
         if (!OperatingSystem.IsWindows())
         {
-            return; // The environment's folders are read on Windows only; the rule is checked above on any host.
+            return; // The environment's folders are read on Windows only; the rule is checked in the core.
         }
 
         var windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
@@ -219,65 +156,6 @@ public sealed class InitRepositoryTests
                     Environment.GetFolderPath(folder), NoGit(), new Dictionary<string, string>(), Token));
             Assert.Contains("protected system folder", error.Message, StringComparison.Ordinal);
         }
-    }
-
-    // Security: a folder named through a link (a symlink here, a junction in the Windows run) that leads to a protected
-    // folder is refused like that folder, also when the folder to make is not there yet; an ordinary subfolder is not.
-    [Fact]
-    public void InitDestinationIsRefusedThroughALinkToAProtectedFolder()
-    {
-        var temp = Fixtures.MakeTempDirectory("HistqInit");
-        try
-        {
-            var system = Path.Combine(temp, "system");
-            Directory.CreateDirectory(Path.Combine(system, "inner"));
-            var plain = Path.Combine(temp, "plain");
-            Directory.CreateDirectory(Path.Combine(plain, "inner"));
-            var link = Path.Combine(temp, "x");
-            Fixtures.MakeFolderLink(link, system);
-            // Core tests run without Histq.Platform's reader (the app sets it at launch): on Windows read the junction's
-            // target here, for this test's links only.
-            var previous = WorkspaceDisk.WindowsReparseReader;
-            if (OperatingSystem.IsWindows())
-            {
-                WorkspaceDisk.WindowsReparseReader = path =>
-                    path.StartsWith(temp, StringComparison.OrdinalIgnoreCase) && new FileInfo(path).LinkTarget is { } target
-                        ? ReparseDataTests.Junction(target.StartsWith(@"\??\", StringComparison.Ordinal) ? target : @"\??\" + target)
-                        : null;
-            }
-
-            try
-            {
-                AssertRefusedThroughLink(temp, system, plain, link);
-            }
-            finally
-            {
-                WorkspaceDisk.WindowsReparseReader = previous;
-            }
-        }
-        finally
-        {
-            Fixtures.RemoveTempDirectory(temp);
-        }
-    }
-
-    private static void AssertRefusedThroughLink(string temp, string system, string plain, string link)
-    {
-        var guarded = ((IReadOnlyList<string>)[WorkspaceDisk.Host.RealPath(system)!], (IReadOnlyList<string>)[]);
-
-        foreach (var path in new[] { link, Path.Combine(link, "inner"), Path.Combine(link, "not-made-yet") })
-        {
-            Assert.Equal(
-                GitOperations.InitRefusal.ProtectedFolder,
-                GitOperations.ResolvedDestinationRefusal(path, null, PathFlavor.Host, guarded));
-        }
-
-        Assert.Equal(
-            GitOperations.InitRefusal.None,
-            GitOperations.ResolvedDestinationRefusal(Path.Combine(plain, "inner"), null, PathFlavor.Host, guarded));
-        Assert.Equal(
-            GitOperations.InitRefusal.None,
-            GitOperations.ResolvedDestinationRefusal(Path.Combine(plain, "new"), null, PathFlavor.Host, guarded));
     }
 
     /// <summary>A runner and a hermetic environment (HOME in <paramref name="temp"/>).</summary>

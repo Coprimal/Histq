@@ -176,14 +176,18 @@ public static class PatchFile
     private sealed record InvalidFields(int Index);
 
     /// <summary>The core's error as one of this file; null for one of git.</summary>
-    private static Exception? ErrorOf(CoreException error) => error.Kind switch
-    {
-        "patch_too_large" => new InputError(InputErrorKind.TooLarge),
-        "not_text" => new InputError(InputErrorKind.NotText),
-        "no_diff" => new InputError(InputErrorKind.NoDiff),
-        "nothing_to_export" => new InputError(InputErrorKind.NothingToExport),
+    private static Exception? ErrorOf(CoreException error) => error.Kind == "listing_malformed"
         // The merge drivers of the config, which a preview turns off.
-        "listing_malformed" => new GitInvocation.ReadSafetyError(GitInvocation.ReadSafetyErrorKind.ConfigListingMalformed),
+        ? new GitInvocation.ReadSafetyError(GitInvocation.ReadSafetyErrorKind.ConfigListingMalformed)
+        : InputErrorOf(error);
+
+    /// <summary>The refusal of a patch, also of one to apply; null for another error.</summary>
+    internal static InputError? InputErrorOf(CoreException error) => error.Kind switch
+    {
+        "patch_too_large" => new(InputErrorKind.TooLarge),
+        "not_text" => new(InputErrorKind.NotText),
+        "no_diff" => new(InputErrorKind.NoDiff),
+        "nothing_to_export" => new(InputErrorKind.NothingToExport),
         _ => null,
     };
 
@@ -213,30 +217,6 @@ public static class PatchFile
 
     private sealed record PreviewReply(
         IReadOnlyList<PatchPreview.File> Files, JsonElement Verdict, bool IsMailbox, int MailCount);
-
-    // Link guards.
-
-    /// <summary>Every path <paramref name="patch"/> names, read as <c>git apply</c> reads it from the top level: each
-    /// file's new path and then the old ones (a rename's or copy's source, a deleted file), raw, an empty one too, which
-    /// the link guards refuse. Git looks at none of them. Decoded strictly: a path that is not UTF-8 (a quoted
-    /// <c>"x\206/y"</c> in the patch) throws <see cref="GitOperationErrorKind.UnreadablePath"/>
-    /// (<see cref="RepoPath.DecodeListed"/>).</summary>
-    internal static async Task<List<string>> PathsAsync(
-        byte[] patch, GitRunner runner, string cwd, IReadOnlyDictionary<string, string> env)
-    {
-        var listing = await CoreReads.RunAsync(
-            "patch_file.paths", static git => new { git }, static reply => reply.Bytes.ToArray(), runner, cwd, env,
-            CancellationToken.None, bytes: patch).ConfigureAwait(false);
-        var paths = new List<string>();
-        for (var rest = listing.AsMemory(); rest.Length > 0;)
-        {
-            var end = rest.Span.IndexOf((byte)0);
-            paths.Add(RepoPath.DecodeListed(rest.Span[..end]));
-            rest = rest[(end + 1)..];
-        }
-
-        return paths;
-    }
 }
 
 /// <summary>What a patch would do: the files it touches and whether it applies to the working tree.</summary>

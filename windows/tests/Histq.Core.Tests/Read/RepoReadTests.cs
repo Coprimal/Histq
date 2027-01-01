@@ -219,34 +219,26 @@ public sealed class RepoReadTests
         Assert.True(linked.Branch == "refs/heads/wt" && linked.Head == wtTip && !linked.IsDetached);
     }
 
-    // Security: a worktree whose path is a share, a device or a relative path (a tampered .git/worktrees entry) is left
-    // out of the list and counted, never made a native path (a relative one would resolve against the process folder);
-    // the main worktree stays the first entry even when it is the one refused.
+    // Security: a worktree whose path is a share, a device or a relative path (a tampered .git/worktrees entry) is never
+    // opened (a relative one would resolve against the process folder).
     [Fact]
-    public void WorktreeListRefusesNetworkDeviceAndRelativePaths()
+    public void AWorktreeOnAShareADeviceOrARelativePathIsRefused()
     {
-        static byte[] Output(params string[] paths) => Encoding.UTF8.GetBytes(string.Concat(
-            paths.Select(path => $"worktree {path}\0HEAD {new string('a', 40)}\0branch refs/heads/b\0\0")));
-
-        var windows = StashWorktreeReader.ParseWorktrees(Output(
-            "C:/main", @"\\server\share\wt", "//server/share/wt", @"\\?\C:\wt", @"\\.\pipe\wt", @"\??\C:\wt",
-            "relative/wt", "/rooted/wt", "C:drive-relative", "D:/ok"), PathFlavor.Windows);
-        Assert.Equal(8, windows.Refused);
-        Assert.Equal(
-            [StashWorktreeReader.NativePath("C:/main"), StashWorktreeReader.NativePath("D:/ok")],
-            windows.Select(worktree => worktree.Path));
-        Assert.True(windows[0].IsMain && !windows[1].IsMain);
-
-        var refusedMain = StashWorktreeReader.ParseWorktrees(Output(@"\\server\share\main", "D:/ok"), PathFlavor.Windows);
-        Assert.Equal(1, refusedMain.Refused);
-        Assert.False(Assert.Single(refusedMain).IsMain);
+        string[] refused =
+        [
+            @"\\server\share\wt", "//server/share/wt", @"\\?\C:\wt", @"\\.\pipe\wt", @"\??\C:\wt", "relative/wt",
+            "/rooted/wt", "C:drive-relative",
+        ];
+        Assert.All(refused, path => Assert.True(StashWorktreeReader.IsRefusedPath(path, PathFlavor.Windows), path));
+        Assert.All(
+            new[] { "C:/main", "D:/ok" },
+            path => Assert.False(StashWorktreeReader.IsRefusedPath(path, PathFlavor.Windows), path));
 
         // POSIX paths only off Windows: there NativePath would give `/repo/main` a drive.
         if (!OperatingSystem.IsWindows())
         {
-            var posix = StashWorktreeReader.ParseWorktrees(Output("/repo/main", "relative/wt", "/repo/wt"), PathFlavor.Posix);
-            Assert.Equal(1, posix.Refused);
-            Assert.Equal(["/repo/main", "/repo/wt"], posix.Select(worktree => worktree.Path));
+            Assert.True(StashWorktreeReader.IsRefusedPath("relative/wt", PathFlavor.Posix));
+            Assert.False(StashWorktreeReader.IsRefusedPath("/repo/main", PathFlavor.Posix));
         }
     }
 

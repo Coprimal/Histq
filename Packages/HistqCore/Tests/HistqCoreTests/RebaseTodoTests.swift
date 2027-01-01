@@ -3,8 +3,8 @@
 // top of the v1.0 merge): reorder + fixup + reword give the expected subjects; a squash runs from a folder whose path
 // holds a space and a single quote (shell quoting of the sequence editor and the exec lines); a squash with staged and
 // unstaged changes keeps both through it, its undo and redo; with local changes, a rebase that stops at an edit or on
-// a conflict holds them until continue or abort, and ones that do not go back cleanly stay in a stash; merge and non-contiguous selections are refused; a root commit
-// rebases with `--root`.
+// a conflict holds them until continue or abort, and ones that do not go back cleanly stay in a stash; merge and
+// non-contiguous selections are refused; a rebase from a root commit goes through.
 import Foundation
 import HistqCore
 import Testing
@@ -229,19 +229,23 @@ struct RebaseTodoTests {
         }
     }
 
-    @Test("from a root commit the rebase arguments use --root and never name the commit's parent")
-    func rootCommitArguments() async throws {
+    @Test("a rebase from a root commit, which has no parent, goes through")
+    func rootCommit() async throws {
         let fx = try await Repo()
         defer { fx.copy.remove() }
         try await fx.git(["switch", "-q", "--orphan", "solo"])
-        try await fx.git(["commit", "-q", "--allow-empty", "-m", "Solo root"])
+        try "solo\n".write(to: fx.repo.appending(path: "solo.txt"), atomically: true, encoding: .utf8)
+        try await fx.git(["add", "solo.txt"])
+        try await fx.git(["commit", "-q", "-m", "Solo root"])
         try await fx.git(["commit", "-q", "--allow-empty", "-m", "Solo second"])
         let root = try await fx.git(["rev-parse", "HEAD~1"])
 
-        let todo = try await RebaseTodo.fromCommit(root, runner: fx.copy.runner, cwd: fx.repo, env: try await fx.readEnv())
+        var todo = try await RebaseTodo.fromCommit(root, runner: fx.copy.runner, cwd: fx.repo, env: try await fx.readEnv())
         #expect(todo.base == .root)
         #expect(todo.items.map(\.subject) == ["Solo root", "Solo second"])
-        #expect(todo.arguments == ["-c", "core.editor=true", "rebase", "-i", "--autostash", "--root"])
-        #expect(!todo.arguments.contains { $0.contains("^") || $0.contains(root) })
+        todo.items[0].action = .reword
+        todo.items[0].newMessage = "New root"
+        try await fx.ops.interactiveRebase(todo, files: try fx.folder("rebase"))
+        #expect(try await fx.git(["log", "--reverse", "--format=%s"]) == "New root\nSolo second")
     }
 }

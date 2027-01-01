@@ -164,8 +164,8 @@ internal sealed partial class RepoTabSession
             Hint = error => hasChanges
                 ? "The worktree has uncommitted changes or untracked files."
                 : error is GitOperationError { Kind: GitOperationErrorKind.PathInsideLink }
-                    ? "Histq never removes a worktree that holds a link to another folder (a symbolic link or junction, "
-                        + "such as a node_modules folder): git would delete what it points to. Delete the link first."
+                    ? "Histq never removes a worktree through a link to another folder (a symbolic link or junction, such "
+                        + "as a node_modules folder): git would delete what it points to. Delete the link first."
                     : null,
         };
         bool done = await RunAsync(operation, async (ops, ct) =>

@@ -64,9 +64,6 @@ public struct Worktree: Sendable, Hashable {
 }
 
 public enum StashWorktreeReader {
-    /// For the output that `parseWorktrees` takes.
-    public static let worktreeArguments = ["worktree", "list", "--porcelain", "-z"]
-
     /// The stashes, newest first. `env` must be the read environment built by
     /// `GitInvocation.readEnvironment` for this `cwd`. Throws `GitError`.
     public static func stashes(runner: GitRunner, cwd: URL, env: [String: String]) async throws -> [Stash] {
@@ -86,11 +83,6 @@ public enum StashWorktreeReader {
     /// `GitInvocation.readEnvironment` for this `cwd`. Throws `GitError`.
     public static func worktrees(runner: GitRunner, cwd: URL, env: [String: String]) async throws -> [Worktree] {
         try await runner.runReader("worktrees.read", refuseNone, cwd: cwd, env: env, worktrees)
-    }
-
-    /// The worktrees in the output of a git that already ran with `worktreeArguments`.
-    static func parseWorktrees(_ output: Data) -> [Worktree] {
-        RustCore.must { try RustCore.call(CoreMessage("worktrees.parse", refuseNone, bytes: output), worktrees) }
     }
 
     /// Every path that git lists is taken.

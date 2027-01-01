@@ -61,11 +61,13 @@ fn a_panic_becomes_an_error() {
 mod unix {
     use super::*;
     use std::path::PathBuf;
+    use std::sync::Mutex;
     use std::sync::mpsc::channel;
     use std::time::{Duration, Instant};
     use std::{env, fs, process, ptr, thread};
 
-    use histq_ffi::{hc_cancel, hc_host_reply, hc_release};
+    use histq_core::process::GitError;
+    use histq_ffi::{Git, hc_cancel, hc_host_reply, hc_release};
 
     use crate::host::{
         CANCELLED, Event, OnRequest, Window, assert_one_final_event, call_core, cancel_everywhere,
@@ -334,6 +336,85 @@ mod unix {
         probe.wait(|events| events.first().map(|_| ()));
         hc_cancel(op);
         assert_eq!(probe.end(), (2, CANCELLED.into()));
+    }
+
+    /// A git that changes something, one more that must not start after a cancel, and one that records.
+    fn change_and_record(op: &Op, request: Message) -> Result<Message, Error> {
+        let git: Git = request.parse()?;
+        let recorded = git.run_with_uncancelled(op, &request, |gits, uncancelled| {
+            for verb in ["change", "late"] {
+                assert_eq!(gits.run(&[verb]), Err(GitError::Cancelled.into()));
+            }
+            let recorded = uncancelled.run(&["record"])?;
+            // Nothing else could end them, and this request sets no limit.
+            assert!((gits.new)().timeout.is_none() && (uncancelled.new)().timeout.is_some());
+            Ok(recorded)
+        })?;
+        Ok(Message::new(&json!({}), recorded))
+    }
+
+    #[test]
+    fn a_cancelled_op_can_still_record() {
+        set_host();
+        // The verb is the shell's own name.
+        let mut git = fake_git("cat; [ $0 = record ] || exec sleep 60; sleep 0.2; echo $0");
+        git["stdin"] = json!([0, 5]);
+        git["report_start"] = true.into();
+        git["report_finish"] = true.into();
+        let git = git.to_string();
+        let failed = r#"{"kind":"host_failed","fields":{"cause":"job_object"}}"#;
+        // The host lets the second git run, or refuses it.
+        for (status, end, exit_code) in [(0, (1, "{}"), 0), (1, (2, failed), 137)] {
+            let asked = Mutex::new(Vec::new());
+            let (sender, requests) = channel();
+            let answer = move |request, op, _: &str| {
+                let mut asked = asked.lock().unwrap();
+                asked.push(request);
+                sender.send(request).unwrap();
+                cancel_everywhere(op);
+                if asked.len() > 1 {
+                    // The first one is no longer open.
+                    reply(asked[0], 1, "{}");
+                    reply(request, status, r#"{"kind":"job_object","fields":{}}"#);
+                    // Git runs now.
+                    cancel_everywhere(op);
+                }
+            };
+            let probe = Probe {
+                on_request: Some(Box::new(answer)),
+                ..Probe::default()
+            };
+            let probe = probe.leak();
+            let request = view(&git, b"INPUT");
+            // SAFETY: a valid message, and a context that is never freed.
+            let op = unsafe {
+                start(
+                    &raw const request,
+                    ON_EVENT,
+                    probe.context(),
+                    change_and_record,
+                )
+            };
+            assert_eq!(probe.end(), (end.0, end.1.into()));
+            assert_eq!(requests.try_iter().count(), 2);
+            let events = probe.events.lock().unwrap();
+            let finished = |event: &Event| {
+                let mut item: Value = serde_json::from_str(&event.json).unwrap();
+                let item = item["finished"].take();
+                (item["verb"].clone(), item["exit_code"].clone())
+            };
+            let reports: Vec<_> = events[..events.len() - 1].iter().map(finished).collect();
+            let expected = [("change", 137), ("record", exit_code)];
+            assert_eq!(
+                reports,
+                expected.map(|(verb, code)| (verb.into(), code.into()))
+            );
+            // The stdin was for the first git only.
+            let output: &[u8] = if status == 0 { b"record\n" } else { b"" };
+            assert_eq!(events.last().unwrap().bytes, output);
+            drop(events);
+            assert_one_final_event(&[(op, probe)]);
+        }
     }
 
     /// The exact bytes of `histq_core.h`, which Swift and C# write and read by hand.

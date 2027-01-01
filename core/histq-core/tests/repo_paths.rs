@@ -9,7 +9,7 @@ use std::{env, fs};
 use histq_core::base::paths::PathRules;
 use histq_core::git_env::signature::{Entry, EntryKind, reparse_target};
 use histq_core::process::CancelToken;
-use histq_core::repo_paths::{LinkGuard, checked_folders, first_link_in, kind};
+use histq_core::repo_paths::{LinkGuard, checked_folders, first_link_in, kind, remove_tree};
 
 /// A folder of this test in the build folder.
 struct TempFolder(PathBuf);
@@ -327,4 +327,86 @@ fn the_first_link_of_a_folder_is_found_anywhere_below() {
     // An answer after a cancel would say that there is none.
     cancel.cancel();
     assert!(first_link_in(&folder.at("tree"), false, &cancel).is_err());
+}
+
+/// Nothing behind a link goes with the folder, and git's objects are read-only.
+#[test]
+fn a_tree_is_removed_without_what_its_links_lead_to() {
+    let folder = TempFolder::new("histq-paths-remove");
+    for (what, make, _) in FOLDER_LINKS {
+        folder.folder("outside/kept");
+        folder.file("outside/kept/file");
+        let set_readonly = |name: &str, is_readonly| {
+            let file = folder.at(name);
+            let mut permissions = fs::metadata(&file).unwrap().permissions();
+            permissions.set_readonly(is_readonly);
+            fs::set_permissions(&file, permissions).unwrap();
+        };
+        set_readonly("outside/kept/file", true);
+        let is_kept = || {
+            let file = fs::metadata(folder.at("outside/kept/file")).unwrap();
+            file.permissions().readonly()
+        };
+        folder.folder("tree/deep/er");
+        for name in ["tree/marker", "tree/file", "tree/deep/er/object"] {
+            folder.file(name);
+            set_readonly(name, true);
+        }
+        make(&folder.at("outside"), &folder.at("tree/link"));
+        make(&folder.at("outside"), &folder.at("tree/deep/link"));
+        file_link(
+            &folder.at("outside/kept/file"),
+            &folder.at("tree/deep/file"),
+        );
+        let last = (what == "symlink").then_some("marker");
+        remove_tree(folder.at("tree").as_ref(), last).unwrap();
+        assert_eq!(kind(&folder.at("tree")), EntryKind::Missing, "{what}");
+        assert!(is_kept(), "{what}");
+        // Gone already.
+        remove_tree(folder.at("tree").as_ref(), last).unwrap();
+
+        make(&folder.at("outside"), &folder.at("tree"));
+        for last in [None, Some("marker")] {
+            remove_tree(folder.at("tree").as_ref(), last).unwrap_err();
+        }
+        assert!(is_kept(), "{what}");
+        remove_link(&folder.at("tree"));
+        // Windows writes over no such file, and another kind of link comes next.
+        set_readonly("outside/kept/file", false);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn the_last_file_of_a_tree_stays_when_something_else_does() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let folder = TempFolder::new("histq-paths-last");
+    for name in 'a'..='z' {
+        folder.folder(&format!("tree/{name}"));
+        folder.file(&format!("tree/{name}/file"));
+    }
+    // As the system could spell it.
+    let (marker, spelled) = if cfg!(target_os = "macos") {
+        ("mark\u{E9}", "marke\u{301}")
+    } else {
+        ("marker", "marker")
+    };
+    folder.file(&format!("tree/{spelled}"));
+    // One that the system lists after the marker, if any.
+    let listed = fs::read_dir(folder.at("tree")).unwrap();
+    let listed: Vec<_> = listed.map(|entry| entry.unwrap().path()).collect();
+    let place = listed.iter().position(|path| path.ends_with(spelled));
+    let locked = &listed[(place.unwrap() + 1) % listed.len()];
+    let lock = |mode| fs::set_permissions(locked, fs::Permissions::from_mode(mode)).unwrap();
+    lock(0o500);
+    let result = remove_tree(folder.at("tree").as_ref(), Some(marker));
+    lock(0o700);
+    result.unwrap_err();
+    assert_eq!(
+        kind(&folder.at(&format!("tree/{spelled}"))),
+        EntryKind::File
+    );
+    remove_tree(folder.at("tree").as_ref(), Some(marker)).unwrap();
+    assert_eq!(kind(&folder.at("tree")), EntryKind::Missing);
 }

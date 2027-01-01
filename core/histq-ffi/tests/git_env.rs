@@ -801,6 +801,21 @@ fn a_submodule_counts_with_its_own_repository() {
     git(left, &["init", "-q", "--bare"]);
     git(left, &["remote", "add", "origin", ELSEWHERE]);
     assert_eq!(at("libs/lib"), other_url);
+    // It names the folder of the checkout on another branch, which is gone.
+    git(left, &["remote", "set-url", "origin", REMOTE]);
+    git(left, &["config", "core.bare", "false"]);
+    git(left, &["config", "core.worktree", "../../../gone/lib"]);
+    assert_eq!(at("libs/lib"), good);
+    // Git can take another git folder then. The second key counts only with this version.
+    git(repo, &["config", "core.repositoryformatversion", "1"]);
+    let config = &repo.join(".git/config");
+    let text = fs::read(config).unwrap();
+    for key in ["submodule.lib.gitdir", "extensions.submodulePathConfig"] {
+        git(repo, &["config", key, "true"]);
+        assert_eq!(at("libs/lib"), json!({"lookup_failed": {}}), "{key}");
+        // A git that does not know the second one opens no such repository, also not to unset it.
+        fs::write(config, &text).unwrap();
+    }
 
     let checked_out = &repo.join("libs/lib");
     new_repo(checked_out, &[("origin", REMOTE)]);

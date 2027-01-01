@@ -730,11 +730,9 @@ public sealed class GitInvocationTests
     {
         var @base = new Dictionary<string, string> { ["PATH"] = "/usr/bin:/bin", ["HOME"] = "/tmp" };
         var helpers = new[] { new GitInvocation.ConfigEntry("credential.helper", "manager") };
-        var hooks = Path.Combine(Path.GetTempPath(), "hooks");
         (string Name, GitInvocation.Access Access)[] accesses =
         [
             ("fetch", NetworkFetch),
-            ("push", GitInvocation.Access.Network(new GitInvocation.NetworkKind.Push(hooks))),
             ("background", GitInvocation.Access.BackgroundFetch(helpers)),
         ];
         foreach (var (name, access) in accesses)
@@ -759,7 +757,7 @@ public sealed class GitInvocationTests
             else
             {
                 Assert.Equal("https", env.GetValueOrDefault("GIT_ALLOW_PROTOCOL"));
-                Assert.Contains($"core.hooksPath={(name == "push" ? hooks : GitInvocation.NoHooksPath)}", entries);
+                Assert.Contains($"core.hooksPath={GitInvocation.NoHooksPath}", entries);
             }
         }
 
@@ -1420,7 +1418,6 @@ public sealed class AskPassOverrideTests
             GitInvocation.Access[] network =
             [
                 GitInvocation.Access.Network(new GitInvocation.NetworkKind.Fetch()),
-                GitInvocation.Access.Network(new GitInvocation.NetworkKind.Push(Path.GetTempPath())),
                 GitInvocation.Access.BackgroundFetch([]),
             ];
             foreach (var access in network)

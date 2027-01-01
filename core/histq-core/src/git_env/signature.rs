@@ -129,6 +129,17 @@ pub fn real_path(path: &str) -> Option<String> {
     return resolve(path).and_then(|(path, is_missing)| (!is_missing).then_some(path));
 }
 
+/// Whether both paths lead to the same file or link itself, as `a` and `A` do on many disks.
+pub(crate) fn is_same_file(one: &str, other: &str) -> bool {
+    let one = identity(one);
+    one.is_some() && one == identity(other)
+}
+
+/// The volume and the number there of what stands at `path` itself. A new one can get the number of one that is gone.
+pub(crate) fn identity(path: &str) -> Option<(u64, u64)> {
+    system::identity(path)
+}
+
 /// What stands at `path` itself, on any volume. `None` for a link, a device and what cannot be read.
 pub(crate) fn kind_at(path: &str) -> Option<Kind> {
     match system::entry_kind(path) {
@@ -513,6 +524,11 @@ mod system {
         Some(with_identity(signature, &found))
     }
 
+    pub fn identity(path: &str) -> Option<(u64, u64)> {
+        let found = fs::symlink_metadata(path).ok()?;
+        Some((found.dev(), found.ino()))
+    }
+
     pub fn null_device() -> Option<Signature> {
         let path = "/dev/null";
         let found = fs::symlink_metadata(path).ok()?;
@@ -728,6 +744,12 @@ mod system {
         })
         .ok()?;
         (found.ChangeTime != 0).then_some(found.ChangeTime)
+    }
+
+    /// Not every file system has ids.
+    pub fn identity(path: &str) -> Option<(u64, u64)> {
+        let found = file_or_folder(path.into())?;
+        (found.id != 0).then_some((found.volume, found.id))
     }
 
     pub fn null_device() -> Option<Signature> {

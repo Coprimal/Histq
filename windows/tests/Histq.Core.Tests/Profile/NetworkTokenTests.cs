@@ -709,104 +709,6 @@ public sealed class NetworkTokenTests
         Assert.True(await box.HasRefAsync("refs/remotes/origin/main", destination));
     }
 
-    // Submodule fetch.
-
-    /// <summary>
-    /// A parent repo whose origin is <paramref name="origin"/> and whose <c>.gitmodules</c> gives the submodule
-    /// <c>mod</c> (named apart from its path) at <c>lib</c> the URL <paramref name="url"/>, not checked out.
-    /// </summary>
-    private static async Task<string> MakeParentAsync(
-        TokenSandbox box, string name, string origin, string url, string libHead)
-    {
-        var repo = await box.Sandbox.MakeRepoAsync(name);
-        await box.Sandbox.GitAsync(["remote", "add", "origin", origin], repo);
-        await box.Sandbox.GitAsync(["config", "-f", ".gitmodules", "submodule.mod.path", "lib"], repo);
-        await box.Sandbox.GitAsync(["config", "-f", ".gitmodules", "submodule.mod.url", url], repo);
-        await box.Sandbox.GitAsync(["update-index", "--add", "--cacheinfo", $"160000,{libHead},lib"], repo);
-        await box.Sandbox.GitAsync(["add", ".gitmodules"], repo);
-        await box.Sandbox.GitAsync(["commit", "-q", "-m", "add lib"], repo);
-        return repo;
-    }
-
-    private static readonly GitInvocation.NetworkTarget LibSubmodule = new GitInvocation.NetworkTarget.Submodule("lib");
-
-    // A submodule fetch gets the token only for an https URL on the profile's host. (Steps 1 to 4 of the Mac case; its
-    // end to end step is SubmoduleGateEndToEnd.)
-    [Fact]
-    public async Task SubmoduleGate()
-    {
-        using var box = await TokenSandbox.CreateAsync();
-        var lib = await box.Sandbox.MakeRepoAsync("lib");
-        var libHead = await box.Sandbox.GitAsync(["rev-parse", "HEAD"], lib);
-        var libUrl = $"https://{Host}/octo/lib";
-
-        // 1. https on the profile's host; only the repo's config counts, so nothing before `submodule init`.
-        var https = await MakeParentAsync(box, "https", $"https://{Host}/octo/https", libUrl, libHead);
-        Assert.True(await box.DecisionAsync(LibSubmodule, https) == OtherUrl, "no URL in the config yet");
-        await box.Sandbox.GitAsync(["submodule", "init", "--", "lib"], https);
-        Assert.Equal(Attach(Credential), await box.DecisionAsync(LibSubmodule, https));
-        box.WriteGlobal("[submodule]\n\trecurse = true\n");
-        Assert.True(await box.DecisionAsync(LibSubmodule, https) == Attach(Credential), "the caller never recurses");
-        box.WriteGlobal("");
-        Assert.True(
-            await box.DecisionAsync(new GitInvocation.NetworkTarget.Submodule("other"), https) == OtherUrl,
-            "no submodule at that path");
-
-        // 2. ssh.
-        var ssh = await MakeParentAsync(box, "ssh", $"https://{Host}/octo/ssh", $"ssh://{Host}/octo/lib", libHead);
-        await box.Sandbox.GitAsync(["submodule", "init", "--", "lib"], ssh);
-        Assert.Equal(OtherUrl, await box.DecisionAsync(LibSubmodule, ssh));
-
-        // 3. Checked out: the submodule repo's own fetch URLs and network keys count too.
-        await box.Sandbox.GitAsync(["clone", "-q", lib, Path.Combine(https, "lib")], box.Sandbox.Root);
-        Assert.True(await box.DecisionAsync(LibSubmodule, https) == OtherUrl, "its origin is a local folder");
-        var checkedOut = Path.Combine(https, "lib");
-        await box.Sandbox.GitAsync(["remote", "set-url", "origin", libUrl], checkedOut);
-        Assert.Equal(Attach(Credential), await box.DecisionAsync(LibSubmodule, https));
-        await box.Sandbox.GitAsync(["config", "http.proxy", "http://127.0.0.1:1"], checkedOut);
-        Assert.Equal(RepoNetworkConfig("http.proxy"), await box.DecisionAsync(LibSubmodule, https));
-
-        // 4. A relative URL, resolved by `submodule init` against the parent's https remote.
-        var relative = await MakeParentAsync(box, "relative", $"https://{Host}/octo/relative", "../lib", libHead);
-        await box.Sandbox.GitAsync(["submodule", "init", "--", "lib"], relative);
-        Assert.Equal(libUrl, await box.Sandbox.GitAsync(["config", "submodule.mod.url"], relative));
-        Assert.Equal(Attach(Credential), await box.DecisionAsync(LibSubmodule, relative));
-    }
-
-    // A submodule update in the token's environment signs in with the token, and a git folder left in `.git/modules`
-    // after a deinit is reused by the next update, so its config counts. (Step 5 of the Mac case submoduleGate.)
-    [Fact]
-    public async Task SubmoduleGateEndToEnd()
-    {
-        Assert.SkipWhen(OperatingSystem.IsWindows(), TokenSandbox.FakeTransportSkip);
-        using var box = await TokenSandbox.CreateAsync();
-        var transportBase = await box.FakeTransportBaseAsync();
-        var lib = await box.Sandbox.MakeRepoAsync("lib");
-        var libHead = await box.Sandbox.GitAsync(["rev-parse", "HEAD"], lib);
-        var relativePath = Path.Combine(box.Sandbox.Root, "relative");
-        var relative = await MakeParentAsync(box, "relative", TokenSandbox.Url(relativePath), "../lib", libHead);
-        await box.Sandbox.GitAsync(["submodule", "init", "--", "lib"], relative);
-        Assert.Equal(TokenSandbox.Url(lib), await box.Sandbox.GitAsync(["config", "submodule.mod.url"], relative));
-
-        Assert.False(box.TransportRan);
-        var env = GitInvocation.Environment(TokenProfile, transportBase, NetworkFetch, [Credential]);
-        await box.Sandbox.Runner.RunAsync(
-            ["submodule", "update", "--init", "--", "lib"], relative, env, timeout: TimeSpan.FromSeconds(30), ct: Token);
-        Assert.True(box.TransportGotToken, "the submodule update did not sign in with the token");
-        Assert.Equal(libHead, await box.Sandbox.GitAsync(["rev-parse", "HEAD"], Path.Combine(relative, "lib")));
-        Assert.True(
-            await box.DecisionAsync(LibSubmodule, relative) == Attach(Credential), "checked out with an https origin");
-
-        await box.Sandbox.GitAsync(["submodule", "deinit", "-q", "-f", "--", "lib"], relative);
-        await box.Sandbox.GitAsync(["submodule", "init", "--", "lib"], relative);
-        await box.Sandbox.GitAsync(["config", "http.proxy", "http://127.0.0.1:1"], Path.Combine(relative, ".git", "modules", "mod"));
-        Assert.Equal(RepoNetworkConfig("http.proxy"), await box.DecisionAsync(LibSubmodule, relative));
-        await box.Sandbox.GitAsync(["submodule", "update", "--", "lib"], relative);
-        Assert.True(
-            await box.Sandbox.GitAsync(["config", "http.proxy"], Path.Combine(relative, "lib")) == "http://127.0.0.1:1",
-            "the update reused the left git folder");
-    }
-
     // Fetch, end to end: the fake https transport serves the URL's path as a local folder (TokenSandbox), so these
     // cases skip on Windows. The gate halves of the same Mac cases are above and run everywhere.
 
@@ -1623,6 +1525,16 @@ public sealed class NetworkTokenTests
         Assert.True(sameEnv, "the operations' network environment is not their write environment");
         var held = ops.Credential?.Credentials.SequenceEqual(GitInvocationTests.Credentials) == true;
         Assert.True(held, "the operations do not hold the profile's credentials for the gate");
+
+        // The request of an op that goes to a remote has the tokens in its credentials and nowhere else.
+        var request = ops.OnRemote(new() { ["remote"] = "origin" }, hooksFolder: "/tmp/hooks");
+        Assert.True(HoldsToken(request), "the request does not carry the credentials");
+        ((Dictionary<string, object?>)request["network"]!).Remove("credentials");
+        Assert.False(HoldsToken(request), "the request carries a token outside of its credentials");
+
+        static bool HoldsToken(Dictionary<string, object?> request) =>
+            Encoding.UTF8.GetString(CoreMessage.Request("push.mirror", request).Json)
+                .Contains(FakeToken, StringComparison.Ordinal);
 
         foreach (var (name, env) in new[] { ("operations write", ops.Env), ("operations network", ops.NetworkEnv) })
         {

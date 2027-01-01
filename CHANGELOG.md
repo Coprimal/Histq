@@ -7,6 +7,46 @@ All notable changes to Histq are listed here. `scripts/publish-release.sh` uses 
 ### Added
 - Copy Worktree Name in a worktree's right-click menu.
 
+### Fixed
+- Checking out a branch, a commit or the files of one, creating a branch and checking it out, resetting, and taking back a Stash & Rebase that conflicts now work with git older than 2.44, such as the one in older Command Line Tools of Xcode. Before, they failed with git's error. Removing a remote now also works with git older than 2.39.
+- Security: applying a patch could write outside the repository through a linked folder in it. This is now refused, also for Continue and Skip of a stopped patch, and for a rebase or a pull with rebase when git's `rebase.backend` is set to `apply`.
+- Undo of a discard no longer overwrites a file that changed since, such as one that was removed from the index and edited: it refuses, or leaves the file alone.
+- Undo and redo of a discard also work when a file had become a folder, or a folder a file, and when a file was removed from the index but kept.
+- Redo refuses when the branch it goes to has moved since, instead of going to another commit.
+- An undo or redo that Histq refuses changes nothing. It is also refused when a folder on the way was replaced by a link since.
+- An undo history that Histq cannot read is kept as a copy beside the new one. Before, the next operation replaced it.
+- A tab opened on a folder inside a repository now also knows of the conflicts outside that folder.
+- Stash & Rebase and Stash & Checkout are refused while a merge, rebase, cherry-pick, revert or patch is stopped. Before, they could lose the state of a resolved merge or abort the stopped rebase.
+- When a checkout with stashed changes stops halfway, for example because a large file cannot be downloaded, the changes stay in the stash, and the error names it. They were mixed into the half-done checkout.
+- Staging or unstaging a very large number of files at once no longer fails because the list is too long.
+- Commit messages and the author's name keep their letters when git's `i18n.commitEncoding` or `i18n.logOutputEncoding` is not UTF-8.
+- With git's `tag.gpgSign` on, creating a tag without a message shows git's error instead of opening an editor.
+- When a stash ends a stopped merge whose pull had set your changes aside, Histq now names the stash that holds them.
+- An interactive rebase is refused when the branch has changed since its list was read. Before, a new commit was dropped from the branch without a word.
+- Interactive rebase: a commit without changes now takes its new message.
+- Security: a repository from someone else could make Remove Worktree and Prune delete a worktree of another repository, or its records, through a link in its git folder. This is now refused.
+- Removing a worktree is refused when another worktree, or the repository itself, is inside its folder. Before, git could delete that one with all its files.
+- Removing a worktree whose folder was replaced by a link is refused. Before, git emptied the folder that the link leads to.
+- Ignoring a file no longer overwrites a change that another program makes to the ignore file at the same moment: it shows an error, and you can try again.
+- Fetching or pulling a remote group that contains itself is refused, and the error names the group. Before, git started more and more processes and never ended.
+- Staging, committing and other actions no longer wait while Histq lists the tags of a remote, for example after a fetch.
+- Pulling a branch that has the same name as a tag now signs in with the account of your profile. Before, the pull could fail to sign in.
+- The files of an Azure DevOps pull request also show when the repository's `.gitmodules` file is damaged.
+- Security: a submodule URL that git or ssh would take for an option or a command is refused, also when it comes with the repository.
+- Security: adding, removing or changing a submodule is refused when the repository's `.gitmodules` file is a link. Before, git changed the file that the link leads to.
+- Security: a submodule whose `.git` leads to the repository around it is no longer updated or synced, and its URL is not changed. Before, that could change the repository around it.
+- Removing a submodule keeps its git data when another folder still uses it, such as another submodule after a branch renamed them, a linked worktree, or the old folder of a submodule that moved. Before, commits that were only there could be lost.
+- Removing a submodule is refused when the names of two submodules lie inside each other or differ only in case, or when its git folder has a link in it.
+- A submodule that moves to another folder on another branch can be updated after each switch.
+- Updating a submodule whose folder was deleted brings it back.
+- Updating a submodule that is not checked out no longer writes over files that you put in its folder. It is refused until the folder is empty.
+- Removing a submodule with its changes, while `.gitmodules` has changes that are not staged, no longer empties the submodule before git refuses.
+- A discard is refused, with nothing changed, when it would delete more than it says: a file in the place of a submodule, a repository in the place of a file, a change that git was told to overlook (`assume-unchanged`), or untracked files in the place of a tracked file that undo could not bring back.
+- Undo of a discard also brings back untracked files that were in the place of a tracked file, and undo of a hard reset the untracked and ignored files that the reset replaced.
+- A discard that failed halfway can be undone.
+- Discarding all changes with the untracked files keeps files that only your changed `.gitignore` ignores. Before, they were deleted, and undo did not bring them back.
+- Security: a discard is refused when the repository lists a file whose name leads out of its folder.
+
 ## [0.9.1] - 2026-12-29
 
 ### Changed

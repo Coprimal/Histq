@@ -12,6 +12,7 @@ mod log;
 mod log_queries;
 mod merge;
 mod model;
+mod ops;
 mod paths;
 mod process;
 mod read;
@@ -31,9 +32,12 @@ use std::sync::{Arc, Mutex, MutexGuard, Once, OnceLock, PoisonError};
 use std::{ptr, slice, thread};
 
 use histq_core::log_store::LogStore;
+use histq_core::ops::submodules::Update;
 use histq_core::process::CancelToken;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+
+pub use process::Git;
 
 #[cfg(not(panic = "unwind"))]
 compile_error!("a panic must unwind, or it ends the app instead of becoming an error");
@@ -214,6 +218,14 @@ impl Error {
         self
     }
 
+    /// With the fields of a JSON object.
+    fn with_all(mut self, fields: Value) -> Self {
+        if let Value::Object(fields) = fields {
+            self.fields.extend(fields);
+        }
+        self
+    }
+
     pub fn cancelled() -> Self {
         Self::new("cancelled")
     }
@@ -310,6 +322,7 @@ static REQUESTS: Mutex<BTreeMap<u64, Request>> = Mutex::new(BTreeMap::new());
 
 struct Request {
     op: u64,
+    outlives_cancel: bool,
     answer: Sender<Result<Message, Error>>,
 }
 
@@ -319,9 +332,20 @@ pub struct Host {
     op: u64,
     context: Context,
     cancel: CancelToken,
+    /// `hc_cancel` leaves its open requests alone.
+    outlives_cancel: bool,
 }
 
 impl Host {
+    /// The same host for what an op still has to do after a cancel, with a token that nobody cancels.
+    fn uncancelled(&self) -> Self {
+        Self {
+            cancel: CancelToken::new(),
+            outlives_cancel: true,
+            ..self.clone()
+        }
+    }
+
     /// Sends the host a request and waits for its answer: its reply, the error it answered with, or `cancelled` once the
     /// op is.
     pub fn ask(&self, json: &impl Serialize, bytes: &[u8]) -> Result<Message, Error> {
@@ -331,7 +355,12 @@ impl Host {
         let (answer, answered) = channel();
         // Before the callback, which may already answer.
         let op = self.op;
-        lock(&REQUESTS).insert(request, Request { op, answer });
+        let open = Request {
+            op,
+            outlives_cancel: self.outlives_cancel,
+            answer,
+        };
+        lock(&REQUESTS).insert(request, open);
         // After the insert: a cancel from now on finds the request, an earlier one shows here.
         if self.cancel.is_cancelled() {
             lock(&REQUESTS).remove(&request);
@@ -401,6 +430,7 @@ pub unsafe fn start(
             op: id,
             context: Context(context),
             cancel: CancelToken::new(),
+            outlives_cancel: false,
         };
         lock(&OPS).insert(id, host.cancel.clone());
         let op = Op { host, callback };
@@ -565,6 +595,154 @@ enum StartRequest<'a> {
     ReadEnvDrivers(git_env::CachedDrivers),
     #[serde(rename = "ssh_key.generate")]
     SshKeyGenerate(git_env::GenerateKey),
+    #[serde(rename = "repo_state.read")]
+    RepoStateRead(ops::InRepo<ops::ReadState>),
+    #[serde(rename = "ops.stage")]
+    OpsStage(ops::InRepo<ops::ChangeIndex>),
+    #[serde(rename = "ops.unstage")]
+    OpsUnstage(ops::InRepo<ops::ChangeIndex>),
+    #[serde(rename = "ops.commit")]
+    OpsCommit(ops::InRepo<ops::Commit>),
+    #[serde(rename = "ops.amend")]
+    OpsAmend(ops::InRepo<ops::Amend>),
+    #[serde(rename = "ops.edit_message")]
+    OpsEditMessage(ops::InRepo<ops::EditMessage>),
+    #[serde(rename = "ops.checkout")]
+    OpsCheckout(ops::InRepo<ops::Checkout>),
+    #[serde(rename = "ops.checkout_files")]
+    OpsCheckoutFiles(ops::InRepo<ops::CheckoutFiles>),
+    #[serde(rename = "ops.create_branch")]
+    OpsCreateBranch(ops::InRepo<ops::CreateBranch>),
+    #[serde(rename = "ops.rename_branch")]
+    OpsRenameBranch(ops::InRepo<ops::RenameBranch>),
+    #[serde(rename = "ops.delete_branch")]
+    OpsDeleteBranch(ops::InRepo<ops::DeleteBranch>),
+    #[serde(rename = "ops.create_tag")]
+    OpsCreateTag(ops::InRepo<ops::CreateTag>),
+    #[serde(rename = "ops.delete_tag")]
+    OpsDeleteTag(ops::InRepo<ops::DeleteTag>),
+    #[serde(rename = "ops.check_name")]
+    OpsCheckName(ops::InRepo<ops::CheckName>),
+    #[serde(rename = "ops.is_ancestor")]
+    OpsIsAncestor(ops::InRepo<ops::CheckAncestor>),
+    #[serde(rename = "ops.merge")]
+    OpsMerge(ops::InRepo<ops::Merge>),
+    #[serde(rename = "ops.fast_forward")]
+    OpsFastForward(ops::InRepo<ops::FastForward>),
+    #[serde(rename = "ops.rebase")]
+    OpsRebase(ops::InRepo<ops::Rebase>),
+    #[serde(rename = "ops.cherry_pick")]
+    OpsCherryPick(ops::InRepo<ops::CherryPick>),
+    #[serde(rename = "ops.revert")]
+    OpsRevert(ops::InRepo<ops::Revert>),
+    #[serde(rename = "ops.reset")]
+    OpsReset(ops::InRepo<ops::Reset>),
+    #[serde(rename = "ops.discard")]
+    OpsDiscard(ops::InRepo<ops::OnRemote<ops::Discard>>),
+    #[serde(rename = "ops.discard_all")]
+    OpsDiscardAll(ops::InRepo<ops::DiscardAll>),
+    #[serde(rename = "ops.remove_untracked")]
+    OpsRemoveUntracked(ops::InRepo<ops::Discard>),
+    #[serde(rename = "ops.sequencer")]
+    OpsSequencer(ops::InRepo<ops::Sequencer>),
+    #[serde(rename = "ops.stash_push")]
+    OpsStashPush(ops::InRepo<ops::PushStash>),
+    #[serde(rename = "ops.stash_apply")]
+    OpsStashApply(ops::InRepo<ops::ApplyStash>),
+    #[serde(rename = "ops.stash_drop")]
+    OpsStashDrop(ops::InRepo<ops::DropStash>),
+    #[serde(rename = "ops.stash_restore_file")]
+    OpsStashRestoreFile(ops::InRepo<ops::RestoreStashed>),
+    #[serde(rename = "ops.apply_patch")]
+    OpsApplyPatch(ops::InRepo<ops::ApplyPatch>),
+    #[serde(rename = "ops.apply_mail")]
+    OpsApplyMail(ops::InRepo<ops::ApplyMail>),
+    #[serde(rename = "rebase.todo")]
+    RebaseTodo(ops::InRepo<ops::ReadTodo>),
+    #[serde(rename = "ops.rebase_todo")]
+    OpsRebaseTodo(ops::InRepo<ops::RebaseRows>),
+    #[serde(rename = "ops.set_upstream")]
+    OpsSetUpstream(ops::InRepo<ops::SetUpstream>),
+    #[serde(rename = "remote.add")]
+    RemoteAdd(ops::InRepo<ops::SetRemote>),
+    #[serde(rename = "remote.remove")]
+    RemoteRemove(ops::InRepo<ops::RemoveRemote>),
+    #[serde(rename = "remote.rename")]
+    RemoteRename(ops::InRepo<ops::RenameRemote>),
+    #[serde(rename = "remote.set_url")]
+    RemoteSetUrl(ops::InRepo<ops::SetRemote>),
+    #[serde(rename = "ops.resolve")]
+    OpsResolve(ops::InRepo<ops::Resolve>),
+    #[serde(rename = "ops.merge_tool")]
+    OpsMergeTool(ops::InRepo<ops::RunMergeTool>),
+    #[serde(rename = "ops.ignore")]
+    OpsIgnore(ops::InRepo<ops::Ignore>),
+    #[serde(rename = "ops.optimize")]
+    OpsOptimize(ops::InRepo<ops::Whole>),
+    #[serde(rename = "worktree.add")]
+    WorktreeAdd(ops::InRepo<ops::AddWorktree>),
+    #[serde(rename = "worktree.remove")]
+    WorktreeRemove(ops::InRepo<ops::RemoveWorktree>),
+    #[serde(rename = "worktree.prune")]
+    WorktreePrune(ops::InRepo<ops::Whole>),
+    #[serde(rename = "submodule.update")]
+    SubmoduleUpdate(ops::InRepo<ops::OnRemote<Update>>),
+    #[serde(rename = "submodule.auto_update")]
+    SubmoduleAutoUpdate(ops::InRepo<ops::OnRemote<ops::AutoUpdate>>),
+    #[serde(rename = "submodule.sync")]
+    SubmoduleSync(ops::InRepo<ops::SyncSubmodules>),
+    #[serde(rename = "submodule.add")]
+    SubmoduleAdd(ops::InRepo<ops::OnRemote<ops::AddSubmodule>>),
+    #[serde(rename = "submodule.remove")]
+    SubmoduleRemove(ops::InRepo<ops::RemoveSubmodule>),
+    #[serde(rename = "submodule.set_url")]
+    SubmoduleSetUrl(ops::InRepo<ops::SetSubmoduleUrl>),
+    #[serde(rename = "submodule.set_branch")]
+    SubmoduleSetBranch(ops::InRepo<ops::SetSubmoduleBranch>),
+    #[serde(rename = "fetch.all")]
+    FetchAll(ops::InRepo<ops::OnRemote<ops::FetchAll>>),
+    #[serde(rename = "fetch.remote")]
+    FetchRemote(ops::InRepo<ops::OnRemote<ops::FetchRemote>>),
+    #[serde(rename = "fetch.tag")]
+    FetchTag(ops::InRepo<ops::OnRemote<ops::TagOfRemote>>),
+    #[serde(rename = "fetch.background")]
+    FetchBackground(ops::InRepo<ops::OnRemote<ops::FetchAll>>),
+    #[serde(rename = "fetch.remotes")]
+    FetchRemotes(ops::InRepo<ops::Whole>),
+    #[serde(rename = "fetch.refspec")]
+    FetchRefspec(ops::InRepo<ops::OnRemote<ops::FetchRefspec>>),
+    #[serde(rename = "fetch.prune_branch")]
+    FetchPruneBranch(ops::InRepo<ops::OnRemote<ops::PruneBranch>>),
+    #[serde(rename = "fetch.pull_request")]
+    FetchPullRequest(ops::InRepo<ops::OnRemote<ops::FetchPullRequest>>),
+    #[serde(rename = "pull.run")]
+    PullRun(ops::InRepo<ops::OnRemote<ops::Pull>>),
+    #[serde(rename = "pull.branch")]
+    PullBranch(ops::InRepo<ops::OnRemote<ops::PullBranch>>),
+    #[serde(rename = "clone.run")]
+    CloneRun(ops::Clone),
+    #[serde(rename = "init.run")]
+    InitRun(ops::Init),
+    #[serde(rename = "demo.create")]
+    DemoCreate(ops::CreateDemo),
+    #[serde(rename = "remote_tags.read")]
+    RemoteTagsRead(ops::InRepo<ops::OnRemote<ops::WholeRemote>>),
+    #[serde(rename = "remote_tags.background")]
+    RemoteTagsBackground(ops::InRepo<ops::OnRemote<ops::Whole>>),
+    #[serde(rename = "push.branch")]
+    PushBranch(ops::InRepo<ops::OnRemote<ops::PushBranch>>),
+    #[serde(rename = "push.mirror")]
+    PushMirror(ops::InRepo<ops::OnRemote<ops::WholeRemote>>),
+    #[serde(rename = "push.tag")]
+    PushTag(ops::InRepo<ops::OnRemote<ops::TagOfRemote>>),
+    #[serde(rename = "push.delete")]
+    PushDelete(ops::InRepo<ops::OnRemote<ops::DeleteOnRemote>>),
+    #[serde(rename = "push.rename_branch")]
+    PushRenameBranch(ops::InRepo<ops::OnRemote<ops::RenameOnRemote>>),
+    #[serde(rename = "undo.load")]
+    UndoLoad(ops::InRepo<ops::LoadHistory>),
+    #[serde(rename = "undo.step")]
+    UndoStep(ops::InRepo<ops::Step>),
     #[serde(rename = "lane.wait")]
     LaneWait(process::WaitInLane),
     #[serde(rename = "hostkey.scan")]
@@ -628,6 +806,80 @@ pub fn run_op(op: &Op, request: Message) -> Result<Message, Error> {
         StartRequest::GitEnvPrePush(hook) => hook.run(op, &request),
         StartRequest::ReadEnvDrivers(list) => list.run(op, &request),
         StartRequest::SshKeyGenerate(key) => key.run(op),
+        StartRequest::RepoStateRead(read) => read.run(op, &request),
+        StartRequest::OpsStage(change) => change.stage(op, &request),
+        StartRequest::OpsUnstage(change) => change.unstage(op, &request),
+        StartRequest::OpsCommit(commit) => commit.run(op, &request),
+        StartRequest::OpsAmend(amend) => amend.run(op, &request),
+        StartRequest::OpsEditMessage(edit) => edit.run(op, &request),
+        StartRequest::OpsCheckout(checkout) => checkout.run(op, &request),
+        StartRequest::OpsCheckoutFiles(checkout) => checkout.run(op, &request),
+        StartRequest::OpsCreateBranch(create) => create.run(op, &request),
+        StartRequest::OpsRenameBranch(rename) => rename.run(op, &request),
+        StartRequest::OpsDeleteBranch(delete) => delete.run(op, &request),
+        StartRequest::OpsCreateTag(create) => create.run(op, &request),
+        StartRequest::OpsDeleteTag(delete) => delete.run(op, &request),
+        StartRequest::OpsCheckName(check) => check.run(op, &request),
+        StartRequest::OpsIsAncestor(check) => check.run(op, &request),
+        StartRequest::OpsMerge(change) => change.run(op, &request),
+        StartRequest::OpsFastForward(change) => change.run(op, &request),
+        StartRequest::OpsRebase(change) => change.run(op, &request),
+        StartRequest::OpsCherryPick(change) => change.run(op, &request),
+        StartRequest::OpsRevert(change) => change.run(op, &request),
+        StartRequest::OpsReset(change) => change.run(op, &request),
+        StartRequest::OpsDiscard(change) => change.run(op, &request),
+        StartRequest::OpsDiscardAll(change) => change.run(op, &request),
+        StartRequest::OpsRemoveUntracked(change) => change.remove_untracked(op, &request),
+        StartRequest::OpsSequencer(change) => change.run(op, &request),
+        StartRequest::OpsStashPush(push) => push.run(op, &request),
+        StartRequest::OpsStashApply(apply) => apply.run(op, &request),
+        StartRequest::OpsStashDrop(drop) => drop.run(op, &request),
+        StartRequest::OpsStashRestoreFile(restore) => restore.run(op, &request),
+        StartRequest::OpsApplyPatch(patch) => patch.run(op, &request),
+        StartRequest::OpsApplyMail(mail) => mail.run(op, &request),
+        StartRequest::RebaseTodo(read) => read.run(op, &request),
+        StartRequest::OpsRebaseTodo(rebase) => rebase.run(op, &request),
+        StartRequest::OpsSetUpstream(change) => change.run(op, &request),
+        StartRequest::RemoteAdd(change) => change.add(op, &request),
+        StartRequest::RemoteRemove(change) => change.run(op, &request),
+        StartRequest::RemoteRename(change) => change.run(op, &request),
+        StartRequest::RemoteSetUrl(change) => change.set_url(op, &request),
+        StartRequest::OpsResolve(resolve) => resolve.run(op, &request),
+        StartRequest::OpsMergeTool(tool) => tool.run(op, &request),
+        StartRequest::OpsIgnore(ignore) => ignore.run(op, &request),
+        StartRequest::OpsOptimize(optimize) => optimize.optimize(op, &request),
+        StartRequest::WorktreeAdd(add) => add.run(op, &request),
+        StartRequest::WorktreeRemove(remove) => remove.run(op, &request),
+        StartRequest::WorktreePrune(prune) => prune.prune_worktrees(op, &request),
+        StartRequest::SubmoduleUpdate(update) => update.run(op, &request),
+        StartRequest::SubmoduleAutoUpdate(update) => update.run(op, &request),
+        StartRequest::SubmoduleSync(sync) => sync.run(op, &request),
+        StartRequest::SubmoduleAdd(add) => add.run(op, &request),
+        StartRequest::SubmoduleRemove(remove) => remove.run(op, &request),
+        StartRequest::SubmoduleSetUrl(change) => change.run(op, &request),
+        StartRequest::SubmoduleSetBranch(change) => change.run(op, &request),
+        StartRequest::FetchAll(fetch) => fetch.fetch_all(op, &request),
+        StartRequest::FetchRemote(fetch) => fetch.run(op, &request),
+        StartRequest::FetchTag(fetch) => fetch.fetch_tag(op, &request),
+        StartRequest::FetchBackground(fetch) => fetch.background_fetch(op, &request),
+        StartRequest::FetchRemotes(read) => read.fetch_remotes(op, &request),
+        StartRequest::FetchRefspec(fetch) => fetch.run(op, &request),
+        StartRequest::FetchPruneBranch(prune) => prune.run(op, &request),
+        StartRequest::FetchPullRequest(fetch) => fetch.run(op, &request),
+        StartRequest::PullRun(pull) => pull.run(op, &request),
+        StartRequest::PullBranch(pull) => pull.run(op, &request),
+        StartRequest::CloneRun(clone) => clone.run(op, &request),
+        StartRequest::InitRun(init) => init.run(op, &request),
+        StartRequest::DemoCreate(demo) => demo.run(op, &request),
+        StartRequest::RemoteTagsRead(read) => read.read_tags(op, &request),
+        StartRequest::RemoteTagsBackground(read) => read.background_tags(op, &request),
+        StartRequest::PushBranch(push) => push.run(op, &request),
+        StartRequest::PushMirror(push) => push.push_mirror(op, &request),
+        StartRequest::PushTag(push) => push.push_tag(op, &request),
+        StartRequest::PushDelete(push) => push.run(op, &request),
+        StartRequest::PushRenameBranch(push) => push.run(op, &request),
+        StartRequest::UndoLoad(load) => load.run(op, &request),
+        StartRequest::UndoStep(step) => step.run(op, &request),
     }
 }
 
@@ -816,6 +1068,20 @@ enum CallRequest<'a> {
     WorkspaceBuild(state::Build),
     #[serde(rename = "workspace.rebase")]
     WorkspaceRebase(state::Rebase),
+    #[serde(rename = "ops.write_conflict", borrow)]
+    OpsWriteConflict(ops::WriteConflict<'a>),
+    #[serde(rename = "ops.ignore_pattern")]
+    OpsIgnorePattern(histq_core::ops::files::Ignored),
+    #[serde(rename = "ops.check_path", borrow)]
+    OpsCheckPath(ops::CheckPath<'a>),
+    #[serde(rename = "ops.check_url", borrow)]
+    OpsCheckUrl(ops::CheckUrl<'a>),
+    #[serde(rename = "demo.remove", borrow)]
+    DemoRemove(ops::RemoveDemo<'a>),
+    #[serde(rename = "demo.sweep", borrow)]
+    DemoSweep(ops::SweepDemos<'a>),
+    #[serde(rename = "undo.read")]
+    UndoRead(ops::ReadJournal),
     #[serde(rename = "read_env.cache")]
     ReadEnvCache {},
     #[serde(rename = "guard.new")]
@@ -940,6 +1206,13 @@ fn run_call_on(json: &[u8], bytes: &[u8]) -> Result<Message, Error> {
         CallRequest::WorkspaceResolve(request) => Ok(request.run()),
         CallRequest::WorkspaceBuild(request) => Ok(request.run()),
         CallRequest::WorkspaceRebase(request) => Ok(request.run()),
+        CallRequest::OpsWriteConflict(request) => request.run(bytes),
+        CallRequest::OpsIgnorePattern(ignored) => Ok(ops::ignore_pattern(&ignored)),
+        CallRequest::OpsCheckPath(request) => Ok(request.run()),
+        CallRequest::OpsCheckUrl(request) => Ok(request.run()),
+        CallRequest::DemoRemove(request) => request.run(),
+        CallRequest::DemoSweep(request) => request.run(),
+        CallRequest::UndoRead(request) => request.run(),
         CallRequest::ReadEnvCache {} => Ok(git_env::new_driver_cache()),
         CallRequest::GuardNew(request) => Ok(request.run()),
         CallRequest::GuardWatch(request) => request.run(),
@@ -1041,7 +1314,7 @@ pub extern "C" fn hc_cancel(op: u64) {
         if let Some(cancel) = cancel {
             // First, so that an op woken below sees that it is cancelled.
             cancel.cancel();
-            lock(&REQUESTS).retain(|_, request| request.op != op);
+            lock(&REQUESTS).retain(|_, request| request.op != op || request.outlives_cancel);
         }
     });
 }

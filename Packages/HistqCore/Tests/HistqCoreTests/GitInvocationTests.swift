@@ -875,18 +875,11 @@ struct GitInvocationTests {
         let (base, _, userHelper) = try Self.baseWithUserHelper(sandbox)
         let repo = try await sandbox.makeRepo("repo")
         try await sandbox.git(["remote", "add", "origin", "https://\(Self.tokenHost)/octo/repo.git"], in: repo)
-        // As `GitOperations.backgroundFetchAll` lists them and gives them to a remote the gate let through.
-        let helpers = try await GitInvocation.credentialHelpers(
-            runner: sandbox.runner, cwd: repo,
-            env: GitInvocation.environment(profile: nil, base: base, access: .read(filterDrivers: [])))
-        let access = GitInvocation.Access.backgroundFetch(credentialHelpers: helpers)
-        let decision = await GitInvocation.networkToken(
-            for: .fetch(remotes: ["origin"]), credentials: Self.credentials, base: base, runner: sandbox.runner,
-            cwd: repo)
-        #expect(decision == .attach(Self.credentials))
-
-        let env = GitInvocation.environment(
-            profile: Self.tokenProfile, base: base, access: access, credentials: Self.credentials)
+        // Each remote is gated on its own: origin keeps its token beside a remote on another host, which gets none.
+        try await sandbox.git(["remote", "add", "other", "https://other.histq.invalid/octo/repo.git"], in: repo)
+        let environments = try await sandbox.autoFetchEnvironments(
+            profile: Self.tokenProfile, base: base, repo: repo, credentials: Self.credentials)
+        let env = try #require(environments["origin"])
         let entries = Self.configEntries(env)
         let reset = try #require(entries.lastIndex(of: "credential.helper="))
         let replayed = try #require(entries.lastIndex(of: "credential.helper=\(userHelper)"))
@@ -904,22 +897,11 @@ struct GitInvocationTests {
         let gaveToken = filled.text.contains("password=\(Self.token)\n")
         #expect(gaveToken, "git credential fill did not give the token")
 
-        let withoutToken = GitInvocation.environment(profile: Self.tokenProfile, base: base, access: access)
+        let withoutToken = try #require(environments["other"])
         let withoutCarries = Self.hasCredentialVariable(withoutToken)
         #expect(!withoutCarries)
         #expect(!Self.configEntries(withoutToken).contains { $0.hasPrefix(Self.tokenHelperKey) })
         #expect(withoutToken["GIT_ALLOW_PROTOCOL"] == "ssh:https:git")
-
-        // Each remote is gated on its own: origin keeps its token beside a remote on another host, which gets none.
-        try await sandbox.git(["remote", "add", "other", "https://other.histq.invalid/octo/repo.git"], in: repo)
-        let originDecision = await GitInvocation.networkToken(
-            for: .fetch(remotes: ["origin"]), credentials: Self.credentials, base: base, runner: sandbox.runner,
-            cwd: repo)
-        let otherDecision = await GitInvocation.networkToken(
-            for: .fetch(remotes: ["other"]), credentials: Self.credentials, base: base, runner: sandbox.runner,
-            cwd: repo)
-        #expect(originDecision == .attach(Self.credentials))
-        #expect(otherDecision == .otherURL)
     }
 
     // MARK: - Harness
@@ -1020,6 +1002,34 @@ struct Sandbox: Sendable {
             return try String(contentsOf: log, encoding: .utf8).split(separator: "\n").count
         }
         return (GitRunner(executable: script), count)
+    }
+
+    /// The environment an auto-fetch (`GitOperations.backgroundFetchAll`) of `repo` gives the `git fetch` of each
+    /// remote, by the remote's name. Its git is a script that writes the environment down and fetches nothing.
+    func autoFetchEnvironments(
+        profile: Profile, base: [String: String], repo: URL, credentials: [GitCredential] = []
+    ) async throws -> [String: [String: String]] {
+        let folder = root.appending(path: "auto-fetch-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let script = root.appending(path: "bin/fetching-git")
+        try Fixtures.writeScript("""
+            for word; do
+              case "$word" in fetch) fetches=1 ;; --tags) exit 0 ;; esac
+            done
+            test -z "$fetches" && exec '\(Fixtures.git.path)' "$@"
+            env -0 > '\(folder.path)'/"$word"
+            """, to: script)
+        try await GitOperations.backgroundFetchAll(
+            prune: true, profile: profile, base: base, runner: GitRunner(executable: script), cwd: repo,
+            credentials: credentials)
+        var environments: [String: [String: String]] = [:]
+        for remote in try FileManager.default.contentsOfDirectory(atPath: folder.path) {
+            let variables = try String(contentsOf: folder.appending(path: remote), encoding: .utf8)
+                .split(separator: "\0").map { $0.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false) }
+            environments[remote] = Dictionary(
+                uniqueKeysWithValues: variables.map { (String($0[0]), String($0.last ?? "")) })
+        }
+        return environments
     }
 
     /// Runs a setup command with the hermetic environment; returns its trimmed stdout.

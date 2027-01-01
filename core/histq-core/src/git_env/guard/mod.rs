@@ -96,6 +96,11 @@ const ELSEWHERE: [&str; 5] = [
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
 ];
 
+/// For a git that runs in a git folder: that is its worktree then. Its config can name one that is gone, as that of a
+/// submodule that has another path on another branch, and no git starts there. Without a `GIT_DIR`: with that one git no
+/// longer looks who owns the folder.
+pub(crate) const OWN_WORK_TREE: (&str, &str) = ("GIT_WORK_TREE", ".");
+
 /// The first git that refuses the name of a submodule that leads into the git folder of another, wherever it opens one.
 const REFUSES_NAMES: GitVersion = GitVersion {
     major: 2,
@@ -188,7 +193,13 @@ impl Guard {
         if self.rules != RULES {
             return Ok(Vec::new());
         }
-        let is_set = |name: &&&str| env.iter().any(|(other, _)| is_variable(other, name));
+        let is_own_tree = |(name, value): &(OsString, OsString)| {
+            is_variable(name, OWN_WORK_TREE.0) && value == OWN_WORK_TREE.1
+        };
+        let is_set = |name: &&&str| {
+            let mut others = env.iter().filter(|variable| !is_own_tree(variable));
+            others.any(|(other, _)| is_variable(other, name))
+        };
         if let Some(name) = ELSEWHERE.iter().find(is_set) {
             return Err(refused(name, None));
         }
@@ -214,6 +225,11 @@ impl Guard {
         let recurses = matches!(nested.contact, Contact::Default | Contact::Any);
         check.recurses = recurses && command.needs_module;
         check.repository()?;
+        let is_found = check.git_folders.iter().any(|git| git == trimmed(folder));
+        if env.iter().any(is_own_tree) && !is_found {
+            // It would be another worktree than that of the repository which was found.
+            return Err(refused(OWN_WORK_TREE.0, None));
+        }
         check.arguments(&command.names, &command.modules)?;
         let settings = settings(&command, &check, recurses);
         // By now it is clear.
