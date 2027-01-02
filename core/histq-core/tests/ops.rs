@@ -12,7 +12,6 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use histq_core::base::paths::PathRules;
 use histq_core::diff::patch_file::PatchFileError;
-use histq_core::git_env::signature::real_path;
 use histq_core::ops::files::{
     IgnoreFile, Ignored, ignore, ignore_pattern, merge_tool, optimize, resolve, write_conflict,
 };
@@ -40,6 +39,8 @@ use histq_core::process::StopMode;
 use histq_core::process::{CancelToken, FailureClass, GitError};
 use histq_core::read::submodules::Links;
 
+#[cfg(windows)]
+use repository::short_path;
 use repository::{Everything, Fixture, has_failed, run_all};
 
 type Operation<'a> = &'a dyn Fn(&mut Repo) -> Result<(), OpsError>;
@@ -3811,7 +3812,9 @@ fn a_repository_is_optimized() {
 
 /// `name` beside the repository, as git writes the path.
 fn beside(fixture: &Fixture, name: &str) -> String {
-    let folder = real_path(fixture.folder.to_str().unwrap()).unwrap();
+    // On Windows git lists no short names, and the folder of the fixture can have some.
+    let folder = fs::canonicalize(&fixture.folder).unwrap();
+    let folder = folder.to_str().unwrap().trim_start_matches(r"\\?\");
     format!("{folder}{MAIN_SEPARATOR}{name}")
 }
 
@@ -4165,6 +4168,73 @@ fn only_another_linked_worktree_is_removed() {
         }
     }
     assert!(top.join("folder/file").exists());
+}
+
+/// Windows can know a folder by a second, short name ("RUNNER~1"). Git lists the long one. The guards see through a short
+/// name, but a worktree is only removed by the path that git lists.
+#[cfg(windows)]
+#[test]
+fn a_short_name_leads_around_no_guard_of_a_worktree() {
+    let mut fixture = Fixture::with_conflict("ops-worktree-short");
+    let main = beside(&fixture, "repo");
+    let Some(folder) = short_path(&fixture.folder) else {
+        return;
+    };
+    let short = folder.to_str().unwrap().to_owned();
+    fixture.folder = folder;
+    fixture.repo = fixture.folder.join("repo");
+    let [linked, third] = ["linked", "third"].map(|name| add_worktree(&fixture, name));
+    let listed: Vec<_> = worktree_list(&fixture)
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect();
+    assert_eq!(listed, [&*main, &*linked, &*third]);
+
+    let not_removed = |fixture: &Fixture, path: &str, expected: &OpsError| {
+        for links in [Links::Inside, Links::Refuse] {
+            for force in [false, true] {
+                let result = fixture.with(|repo| {
+                    repo.rules.links = links;
+                    worktrees::remove(repo, path, force)
+                });
+                assert_eq!(result.as_ref(), Err(expected));
+            }
+        }
+        assert!(fs::exists(format!("{main}/file")).unwrap());
+        assert!(fs::exists(format!("{linked}/file")).unwrap());
+    };
+    let in_short = format!(r"{short}\linked");
+    not_removed(
+        &fixture,
+        &in_short,
+        &OpsError::NotAWorktree(in_short.clone()),
+    );
+    not_removed(&fixture, &main, &OpsError::MainWorktree(main.clone()));
+    let top = std::mem::replace(&mut fixture.repo, in_short.into());
+    not_removed(
+        &fixture,
+        &linked,
+        &OpsError::CurrentWorktree(linked.clone()),
+    );
+
+    // Git lists what a file in its folder says, which anybody can write.
+    let file = top.join(".git/worktrees/linked/gitdir");
+    let old = fs::read(&file).unwrap();
+    let name = format!("{short}/repo").replace('\\', "/");
+    fs::write(&file, format!("{name}/.git\n")).unwrap();
+    fixture.repo = third.clone().into();
+    let list = fixture.run(&["worktree", "list", "--porcelain"]);
+    assert!(list.contains(&format!("worktree {name}\n")), "{list}");
+    let name = name.replace('/', r"\");
+    not_removed(&fixture, &name, &OpsError::MainWorktree(name.clone()));
+    fs::write(&file, old).unwrap();
+
+    fixture.repo = top;
+    for path in [linked, third] {
+        let result = fixture.with(|repo| worktrees::remove(repo, &path, false));
+        assert_eq!(result, Ok(()));
+        assert!(!fs::exists(path).unwrap());
+    }
 }
 
 /// Git deletes the folder with all that is ignored in it, also another worktree and even the repository itself.

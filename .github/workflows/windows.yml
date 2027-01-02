@@ -76,7 +76,7 @@ jobs:
 
       # The core's own tests, natively.
       - name: Rust tests
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
 
       # histq-askpass.exe for the network probes (WindowsGitProbeTests fail without it): GIT_ASKPASS of every network
       # environment in the tests points at this real exe through HISTQ_ASKPASS_EXE.
@@ -142,7 +142,7 @@ jobs:
 
       # The core's own tests, natively.
       - name: Rust tests
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
 
       # histq-askpass.exe for the network probes (WindowsGitProbeTests fail without it): GIT_ASKPASS of every network
       # environment in the tests points at this real exe through HISTQ_ASKPASS_EXE.

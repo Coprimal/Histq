@@ -116,7 +116,8 @@ pub fn look_at_program(path: &str) -> Option<Signature> {
     (program.kind == Kind::File).then_some(program)
 }
 
-/// `path` without links, as git shows the root of a worktree; `None` when nothing is there.
+/// `path` without links, as git shows the root of a worktree; `None` when nothing is there. On Windows a short name
+/// (`RUNNER~1`) stays, and git shows the long one.
 pub fn real_path(path: &str) -> Option<String> {
     // It has the letters' case of the disk, which the walk has not.
     #[cfg(unix)]
@@ -128,6 +129,20 @@ pub fn real_path(path: &str) -> Option<String> {
     #[cfg(windows)]
     return resolve(path).and_then(|(path, is_missing)| (!is_missing).then_some(path));
 }
+
+/// As `real_path`, by the names that the disk has for the folders, which are those that git shows: on Windows without
+/// short names and in the letters' case of the disk. `None` also when Windows does not tell. To compare two paths, not
+/// to open one.
+pub(crate) fn disk_path(path: &str) -> Option<String> {
+    let real = real_path(path)?;
+    #[cfg(unix)]
+    return Some(real);
+    #[cfg(windows)]
+    return system::disk_path(&real);
+}
+
+#[cfg(windows)]
+pub(crate) use system::final_path;
 
 /// Whether both paths lead to the same file or link itself, as `a` and `A` do on many disks.
 pub(crate) fn is_same_file(one: &str, other: &str) -> bool {
@@ -563,7 +578,7 @@ mod system {
         BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_DIRECTORY,
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FileBasicInfo, GetDriveTypeW,
-        GetFileInformationByHandle, GetFileInformationByHandleEx,
+        GetFileInformationByHandle, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
     };
     use windows_sys::Win32::System::IO::DeviceIoControl;
 
@@ -571,6 +586,8 @@ mod system {
 
     const FSCTL_GET_REPARSE_POINT: u32 = 0x0009_00A8;
     const MAX_REPARSE_DATA: usize = 16 * 1024;
+    /// No path of Windows is longer, with the zero at its end.
+    const MAX_PATH: usize = 32_768;
 
     /// As FILETIME: steps of 100 ns since 1601.
     pub fn time(time: SystemTime) -> Option<i64> {
@@ -750,6 +767,30 @@ mod system {
     pub fn identity(path: &str) -> Option<(u64, u64)> {
         let found = file_or_folder(path.into())?;
         (found.id != 0).then_some((found.volume, found.id))
+    }
+
+    /// Without links and short names.
+    pub fn final_path(file: &File) -> Option<Vec<u16>> {
+        let mut path = vec![0; MAX_PATH];
+        let handle = file.as_raw_handle();
+        // SAFETY: the handle is open, and `path` has room for the length given.
+        let length = unsafe {
+            GetFinalPathNameByHandleW(handle, path.as_mut_ptr(), MAX_PATH as u32, 0) as usize
+        };
+        if length == 0 || length >= MAX_PATH {
+            return None;
+        }
+        path.truncate(length);
+        Some(path)
+    }
+
+    /// Only one on a drive.
+    pub fn disk_path(path: &str) -> Option<String> {
+        let found = final_path(&open(path, FILE_READ_ATTRIBUTES).ok()?)?;
+        let found = String::from_utf16(&found).ok()?;
+        let path = found.strip_prefix(r"\\?\")?;
+        let is_on_drive = matches!(path.as_bytes(), [_, b':', b'\\', ..]);
+        is_on_drive.then(|| path.into())
     }
 
     pub fn null_device() -> Option<Signature> {
