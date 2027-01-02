@@ -7,6 +7,8 @@
 // The wait is an injected `sleep`, so tests never wait, and the time slept counts against the code's `expires_in` so a
 // flow cannot poll forever. `refresh(_:)` trades a refresh token for new tokens at the same token endpoint. A GitLab
 // request never follows a redirect off its origin or outside `<basePath>/oauth`.
+//
+// The flow itself is the Rust core's (histq-core/src/hosting/device.rs): here are its types, and the checks of `init`.
 import Foundation
 
 public struct DeviceFlow: Sendable {
@@ -98,9 +100,7 @@ public struct DeviceFlow: Sendable {
     public let basePath: [String]
     public let clientID: String
     public let scopes: [String]
-    private let webBase: URL
-    private let session: URLSession
-    private let sleep: @Sendable (Duration) async throws -> Void
+    private let hosting: CoreHosting
 
     /// `scopes` (nil for the kind's own): on GitHub `repo` for private repositories and HTTPS pushes, `read:org` for
     /// organization repositories, `workflow` because GitHub refuses a push that changes `.github/workflows` without
@@ -113,7 +113,7 @@ public struct DeviceFlow: Sendable {
     ) throws {
         let segments = kind == .gitlab ? GitLabClient.basePathSegments(basePath) : []
         guard let validHost = HostingHTTP.validatedHost(host), let segments,
-              let webBase = URL(string: "https://\(validHost)" + segments.map { "/" + $0 }.joined())
+              URL(string: "https://\(validHost)" + segments.map { "/" + $0 }.joined()) != nil
         else {
             throw HostingError.invalidHost(host)
         }
@@ -126,59 +126,47 @@ public struct DeviceFlow: Sendable {
         self.clientID = clientID
         self.scopes = scopes ?? (kind == .github ? ["repo", "read:org", "workflow"]
             : ["api", "read_user", "read_repository", "write_repository"])
-        self.webBase = webBase
-        self.session = session
-        self.sleep = sleep
+        hosting = CoreHosting(session: session, sleep: sleep)
     }
 
     /// Asks for a device code and a user code.
     public func start() async throws -> DeviceCode {
-        let path = kind == .github ? ["login", "device", "code"] : ["oauth", "authorize_device"]
-        let data = try await post(path, ["client_id": clientID, "scope": scopes.joined(separator: " ")])
-        if let failure = try? HostingHTTP.decode(data) as Answer, let code = failure.error {
-            throw DeviceFlowError.failed(code: code, description: failure.errorDescription)
+        struct Start: Encodable {
+            let flow: Flow
+            let scopes: [String]
         }
-        return try HostingHTTP.decode(data)
+        struct Reply: Decodable {
+            let device_code: CoreRequest.Span
+            let user_code: String
+            let verification_uri: String
+            let verification_uri_complete: String?
+            let expires_in: Int
+            let interval: Int
+        }
+        let request = try CoreMessage("hosting.device.start", Start(flow: flow, scopes: scopes))
+        let message = try await hosting.run(request, ownError: Self.error)
+        let reply: Reply = try message.decode()
+        return DeviceCode(
+            deviceCode: message.bytes.text(reply.device_code), userCode: reply.user_code,
+            verificationURI: reply.verification_uri, verificationURIComplete: reply.verification_uri_complete,
+            expiresIn: reply.expires_in, interval: reply.interval)
     }
 
-    /// Polls until the user approves and returns the tokens. Throws `DeviceFlowError.expired`, `.accessDenied` or
-    /// `.failed`, a `HostingError` for an HTTP failure or an unusable token, or `CancellationError`.
+    /// Polls until the user approves and returns the tokens. Waits the code's `interval` between polls, 1 to 60 s, and
+    /// for its `expiresIn`, at most 30 minutes. Throws `DeviceFlowError.expired`, `.accessDenied` or `.failed`, a
+    /// `HostingError` for an HTTP failure or an unusable token, or `CancellationError`.
     public func waitForToken(_ code: DeviceCode) async throws -> Token {
-        let path = kind == .github ? ["login", "oauth", "access_token"] : ["oauth", "token"]
-        var interval = max(code.interval, 1)
-        var waited = 0
-        while true {
-            guard waited < code.expiresIn else { throw DeviceFlowError.expired }
-            try await sleep(.seconds(interval))
-            waited += interval
-            try Task.checkCancellation()
-            let data = try await post(path, [
-                "client_id": clientID, "device_code": code.deviceCode,
-                "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
-            ], errorIsAnswer: kind == .gitlab)
-            let answer: Answer = try HostingHTTP.decode(data)
-            if let token = answer.accessToken {
-                guard HostingHTTP.isUsableToken(token), answer.refreshToken.map(HostingHTTP.isUsableToken) ?? true else {
-                    throw HostingError.invalidResponse("an unusable token")
-                }
-                return Token(accessToken: token, refreshToken: answer.refreshToken, expiresIn: answer.expiresIn)
-            }
-            switch answer.error {
-            case "authorization_pending":
-                continue
-            case "slow_down":
-                // Every later poll waits 5 s longer; GitHub may also say the new interval itself.
-                interval = max(interval + 5, answer.interval ?? 0)
-            case "expired_token":
-                throw DeviceFlowError.expired
-            case "access_denied":
-                throw DeviceFlowError.accessDenied
-            case let code?:
-                throw DeviceFlowError.failed(code: code, description: answer.errorDescription)
-            case nil:
-                throw HostingError.invalidResponse("neither a token nor an error")
-            }
+        struct Wait: Encodable {
+            let flow: Flow
+            let device_code: CoreRequest.Span
+            let expires_in: Int
+            let interval: Int
         }
+        let secret = Data(code.deviceCode.utf8)
+        return try await token(CoreMessage(
+            "hosting.device.wait",
+            Wait(flow: flow, device_code: [0, secret.count], expires_in: code.expiresIn, interval: code.interval),
+            bytes: secret))
     }
 
     /// A new access token for `refreshToken` (`grant_type=refresh_token`, RFC 6749 section 6) from the token endpoint.
@@ -186,67 +174,52 @@ public struct DeviceFlow: Sendable {
     /// `HostingError.http(status: 400, _)` for a 400 (`invalid_grant`) or an OAuth error in a 200 answer; any other
     /// failure is another `HostingError`.
     public func refresh(_ refreshToken: String) async throws -> Token {
-        let path = kind == .github ? ["login", "oauth", "access_token"] : ["oauth", "token"]
-        let data = try await post(path, [
-            "client_id": clientID, "grant_type": "refresh_token", "refresh_token": refreshToken,
-        ], oauthErrors: false)
-        let answer: Answer = try HostingHTTP.decode(data)
-        guard let token = answer.accessToken else {
-            guard let code = answer.error else { throw HostingError.invalidResponse("neither a token nor an error") }
-            throw HostingError.http(status: 400, message: code)
+        struct Refresh: Encodable {
+            let flow: Flow
+            let refresh_token: CoreRequest.Span
         }
-        guard HostingHTTP.isUsableToken(token), answer.refreshToken.map(HostingHTTP.isUsableToken) ?? true
-        else { throw HostingError.invalidResponse("an unusable token") }
-        return Token(accessToken: token, refreshToken: answer.refreshToken, expiresIn: answer.expiresIn)
+        let secret = Data(refreshToken.utf8)
+        return try await token(CoreMessage(
+            "hosting.device.refresh", Refresh(flow: flow, refresh_token: [0, secret.count]), bytes: secret))
     }
 
-    /// The token endpoint's answer: tokens, or an OAuth error code (with a new `interval` for `slow_down`).
-    private struct Answer: Decodable {
-        var accessToken: String?
-        var refreshToken: String?
-        var expiresIn: Int?
-        var error: String?
-        var errorDescription: String?
-        var interval: Int?
-
-        enum CodingKeys: String, CodingKey {
-            case accessToken = "access_token"
-            case refreshToken = "refresh_token"
-            case expiresIn = "expires_in"
-            case error
-            case errorDescription = "error_description"
-            case interval
-        }
+    /// The `FLOW` of histq_core.h.
+    private struct Flow: Encodable {
+        let kind: HostingKind
+        let host: String
+        let base_path: [String]
+        let client_id: String
     }
 
-    /// A form POST asking for JSON. An HTTP failure with an OAuth error code is returned as the answer when
-    /// `errorIsAnswer` (GitLab's polls), else it throws `DeviceFlowError.failed`; one without, any HTTP failure
-    /// without `oauthErrors` (a refresh), or a GitLab 404, becomes a `HostingError`. GitLab's requests refuse a redirect outside
-    /// `<basePath>/oauth`.
-    private func post(
-        _ segments: [String], _ form: [String: String], errorIsAnswer: Bool = false, oauthErrors: Bool = true
-    ) async throws -> Data {
-        var url = webBase
-        for segment in segments { url.append(path: segment) }
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-        request.setValue("Histq", forHTTPHeaderField: "User-Agent")
-        request.httpBody = Data(Self.formEncoded(form).utf8)
-        let prefix = kind == .gitlab ? webBase.appending(path: "oauth").path(percentEncoded: true) : nil
-        let (data, response) = try await HostingHTTP.load(request, session: session, allowedPathPrefix: prefix)
-        if !(200..<300).contains(response.statusCode) {
-            // A GitLab without the endpoint (no device grant) may still send an `error` in its 404 body.
-            guard oauthErrors, kind == .github || response.statusCode != 404 else {
-                throw HostingHTTP.error(for: response, data: data)
-            }
-            let answer = try? HostingHTTP.decode(data) as Answer
-            if errorIsAnswer, answer?.error != nil { return data }
-            if let code = answer?.error { throw DeviceFlowError.failed(code: code, description: answer?.errorDescription) }
-            throw HostingHTTP.error(for: response, data: data)
+    private var flow: Flow { Flow(kind: kind, host: host, base_path: basePath, client_id: clientID) }
+
+    /// The tokens that `request` brings. As a write: the host has replaced the refresh token once it answers, so a cancel
+    /// that comes then must not lose the new one.
+    private func token(_ request: CoreMessage) async throws -> Token {
+        struct Reply: Decodable {
+            let access_token: CoreRequest.Span
+            let refresh_token: CoreRequest.Span?
+            let expires_in: Int?
         }
-        return data
+        let message = try await hosting.write(request, ownError: Self.error)
+        let reply: Reply = try message.decode()
+        return Token(
+            accessToken: message.bytes.text(reply.access_token),
+            refreshToken: reply.refresh_token.map { message.bytes.text($0) }, expiresIn: reply.expires_in)
+    }
+
+    private static func error(_ failure: CoreFailure) -> DeviceFlowError? {
+        struct Fields: Decodable {
+            let reason: String
+            let code: String?
+            let description: String?
+        }
+        guard failure.kind == "device_flow_failed", let fields = failure.fields(Fields.self) else { return nil }
+        switch fields.reason {
+        case "expired": return .expired
+        case "access_denied": return .accessDenied
+        default: return .failed(code: fields.code ?? "", description: fields.description)
+        }
     }
 
     /// `application/x-www-form-urlencoded` with only unreserved characters left as they are.

@@ -156,6 +156,31 @@ public sealed class NativeCoreTests
         }
     }
 
+    // Any other request is refused when nobody here takes it: an empty answer would be taken for one. Also with a host for
+    // hosting ops, which has no answer to this request.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AHostRequestThatNobodyTakesIsRefused(bool hasHosting)
+    {
+        var folder = Fixtures.MakeTempDirectory();
+        try
+        {
+            using var client = new HttpClient();
+            var git = new Git(
+                await Fixtures.BashAsync(), ["-c", "exec sleep 60"], folder, Fixtures.HermeticEnvironment(folder));
+            var read = NativeCore.RunAsync(
+                CoreMessage.Request("log.read", new { git, query = new LogQuery() }), Token,
+                hosting: hasHosting ? new CoreHosting(client) : null);
+            var error = await Assert.ThrowsAsync<CoreException>(() => read.WaitAsync(Limit, Token));
+            Assert.Equal("no_host", error.Kind);
+        }
+        finally
+        {
+            Fixtures.RemoveTempDirectory(folder);
+        }
+    }
+
     // Git fails by itself while the token is already cancelled: the caller gets the cancel, not git's failure.
     [Theory]
     [InlineData(false)]

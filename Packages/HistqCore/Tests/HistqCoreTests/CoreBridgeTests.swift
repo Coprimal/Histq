@@ -463,6 +463,10 @@ struct CoreBridgeTests {
         let read = try CoreMessage("log.read", LogRequest(git: git, query: ["order": "date"]))
         let noClosure = await #expect(throws: CoreFailure.self) { try await RustCore.run(read) }
         #expect(noClosure?.kind == "no_host")
+        // Nor has the host of the hosting ops an answer to this one.
+        let hosting = CoreHosting(session: .shared)
+        let noAnswer = await #expect(throws: CoreFailure.self) { try await RustCore.run(read, hosting: hosting) }
+        #expect(noAnswer?.kind == "no_host")
 
         git.args = ["--version"]
         git.report_start = true

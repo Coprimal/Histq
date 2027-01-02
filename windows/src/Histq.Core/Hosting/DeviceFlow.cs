@@ -8,15 +8,13 @@
 // flow cannot poll forever. RefreshAsync trades a refresh token for new tokens at the same token endpoint. A GitLab
 // request never follows a redirect off its origin or outside `<basePath>/oauth`.
 //
-// Ported from DeviceFlow.swift at 76522de. Differences from the Swift struct:
-// - Every request goes through HostingHttp.LoadAsync with the injected HttpClient (default HostingHttp.Client), as the
-//   Mac passes HostingHTTP.session, so the request observer and the stub handlers see each one.
+// The flow itself is the Rust core's (histq-core/src/hosting/device.rs): here are its types, and the checks of the
+// constructor. Differences from the Mac's DeviceFlow.swift:
+// - Every request goes through the injected HttpClient (default HostingHttp.Client), as the Mac passes
+//   HostingHTTP.session, so the request observer and the stub handlers see each one.
 // - DeviceCode's `device_code` is `Code` (C# forbids a member named as its type), and its ToString leaves it out.
 // - DeviceFlowError's host texts (code, description) go through DisplayText.RedactSecrets, as HostingError's do.
 // - GitLabClient.basePathSegments is BasePathSegments here (GitLabClient.BasePathSegments calls it).
-// - The host's `interval` (also after `slow_down`) is kept within 1..MaxPollInterval seconds and its `expires_in` at
-//   most MaxExpiresIn seconds, so a host cannot make a flow sleep for days (Task.Delay throws past ~49 days) or poll
-//   forever; the Mac takes both as sent.
 using System.Diagnostics;
 using System.Globalization;
 using System.Net.Http.Headers;
@@ -105,8 +103,6 @@ public sealed class DeviceFlowError : Exception, IEquatable<DeviceFlowError>
 /// <summary>The OAuth device flow of GitHub (and GitHub Enterprise Server) and GitLab.</summary>
 public sealed class DeviceFlow
 {
-    private const string DeviceGrant = "urn:ietf:params:oauth:grant-type:device_code";
-
     /// <summary>The longest wait between polls, in seconds, whatever the host's <c>interval</c> or <c>slow_down</c>
     /// says.</summary>
     internal const int MaxPollInterval = 60;
@@ -115,9 +111,7 @@ public sealed class DeviceFlow
     /// 900 s).</summary>
     internal const int MaxExpiresIn = 1800;
 
-    private readonly string _webBase;
-    private readonly HttpClient _client;
-    private readonly Func<TimeSpan, CancellationToken, Task> _sleep;
+    private readonly CoreHosting _hosting;
 
     /// <summary>
     /// A flow on <paramref name="host"/> for the OAuth app <paramref name="clientId"/>. <paramref name="scopes"/>
@@ -152,9 +146,7 @@ public sealed class DeviceFlow
         Scopes = scopes ?? (kind == HostingKind.GitHub
             ? ["repo", "read:org", "workflow"]
             : ["api", "read_user", "read_repository", "write_repository"]);
-        _webBase = webBase;
-        _client = client ?? HostingHttp.Client;
-        _sleep = sleep ?? ((delay, token) => Task.Delay(delay, token));
+        _hosting = new CoreHosting(client ?? HostingHttp.Client, sleep);
     }
 
     public HostingKind Kind { get; }
@@ -210,13 +202,13 @@ public sealed class DeviceFlow
     /// <see cref="DeviceFlowErrorKind.Failed"/> for an OAuth error, else a <see cref="HostingError"/>.</summary>
     public async Task<DeviceCode> StartAsync(CancellationToken cancellationToken = default)
     {
-        string[] path = Kind == HostingKind.GitHub ? ["login", "device", "code"] : ["oauth", "authorize_device"];
-        var data = await PostAsync(
-            path, new Dictionary<string, string> { ["client_id"] = ClientId, ["scope"] = string.Join(" ", Scopes) },
-            cancellationToken).ConfigureAwait(false);
-        if (TryDecode(data) is { Error: { } code } failure)
-            throw DeviceFlowError.Failed(code, failure.ErrorDescription);
-        return HostingHttp.Decode<DeviceCode>(data);
+        var message = await _hosting.RunAsync(
+            CoreMessage.Request("hosting.device.start", new { flow = Flow, scopes = Scopes }), cancellationToken, OwnError)
+            .ConfigureAwait(false);
+        var reply = message.Decode<CodeReply>();
+        return new DeviceCode(
+            Text(message, reply.DeviceCode), reply.UserCode, reply.VerificationUri, reply.ExpiresIn, reply.Interval,
+            reply.VerificationUriComplete);
     }
 
     /// <summary>
@@ -230,45 +222,17 @@ public sealed class DeviceFlow
     public async Task<Token> WaitForTokenAsync(DeviceCode code, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(code);
-        string[] path = Kind == HostingKind.GitHub ? ["login", "oauth", "access_token"] : ["oauth", "token"];
-        long interval = Math.Clamp(code.Interval, 1, MaxPollInterval);
-        long expiresIn = Math.Min(code.ExpiresIn, MaxExpiresIn);
-        long waited = 0;
-        while (true)
-        {
-            if (waited >= expiresIn)
-                throw DeviceFlowError.Expired();
-            await _sleep(TimeSpan.FromSeconds(interval), cancellationToken).ConfigureAwait(false);
-            waited += interval;
-            cancellationToken.ThrowIfCancellationRequested();
-            var data = await PostAsync(
-                path,
-                new Dictionary<string, string>
+        var secret = Encoding.UTF8.GetBytes(code.Code);
+        return await TokenAsync(
+            CoreMessage.Request(
+                "hosting.device.wait",
+                new
                 {
-                    ["client_id"] = ClientId, ["device_code"] = code.Code, ["grant_type"] = DeviceGrant,
+                    flow = Flow, device_code = new[] { 0, secret.Length }, expires_in = code.ExpiresIn,
+                    interval = code.Interval,
                 },
-                cancellationToken, errorIsAnswer: Kind == HostingKind.GitLab).ConfigureAwait(false);
-            var answer = HostingHttp.Decode<Answer>(data);
-            if (answer.AccessToken is { } token)
-                return UsableToken(token, answer);
-            switch (answer.Error)
-            {
-                case "authorization_pending":
-                    continue;
-                case "slow_down":
-                    // Every later poll waits 5 s longer; GitHub may also say the new interval itself.
-                    interval = Math.Min(Math.Max(interval + 5, answer.Interval ?? 0), MaxPollInterval);
-                    break;
-                case "expired_token":
-                    throw DeviceFlowError.Expired();
-                case "access_denied":
-                    throw DeviceFlowError.AccessDenied();
-                case { } other:
-                    throw DeviceFlowError.Failed(other, answer.ErrorDescription);
-                case null:
-                    throw HostingError.InvalidResponse("neither a token nor an error");
-            }
-        }
+                secret),
+            cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -281,97 +245,52 @@ public sealed class DeviceFlow
     public async Task<Token> RefreshAsync(string refreshToken, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(refreshToken);
-        string[] path = Kind == HostingKind.GitHub ? ["login", "oauth", "access_token"] : ["oauth", "token"];
-        var data = await PostAsync(
-            path,
-            new Dictionary<string, string>
-            {
-                ["client_id"] = ClientId, ["grant_type"] = "refresh_token", ["refresh_token"] = refreshToken,
-            },
-            cancellationToken, oauthErrors: false).ConfigureAwait(false);
-        var answer = HostingHttp.Decode<Answer>(data);
-        if (answer.AccessToken is not { } token)
-        {
-            throw answer.Error is { } code
-                ? HostingError.Http(400, code)
-                : HostingError.InvalidResponse("neither a token nor an error");
-        }
-
-        return UsableToken(token, answer);
+        var secret = Encoding.UTF8.GetBytes(refreshToken);
+        return await TokenAsync(
+            CoreMessage.Request(
+                "hosting.device.refresh", new { flow = Flow, refresh_token = new[] { 0, secret.Length } }, secret),
+            cancellationToken).ConfigureAwait(false);
     }
 
-    /// <summary>The token endpoint's answer: tokens, or an OAuth error code (with a new <c>interval</c> for
-    /// <c>slow_down</c>).</summary>
-    private sealed record Answer(
-        [property: JsonPropertyName("access_token")] string? AccessToken = null,
-        [property: JsonPropertyName("refresh_token")] string? RefreshToken = null,
-        [property: JsonPropertyName("expires_in")] int? ExpiresIn = null,
-        [property: JsonPropertyName("error")] string? Error = null,
-        [property: JsonPropertyName("error_description")] string? ErrorDescription = null,
-        [property: JsonPropertyName("interval")] int? Interval = null)
+    /// <summary>The <c>FLOW</c> of histq_core.h.</summary>
+    private object Flow => new
     {
-        // Never print the tokens.
-        public override string ToString() => "DeviceFlow.Answer";
+        kind = Kind == HostingKind.GitHub ? "github" : "gitlab", host = Host, base_path = BasePath, client_id = ClientId,
+    };
+
+    /// <summary>The tokens that <paramref name="request"/> brings. As a write: the host has replaced the refresh token once
+    /// it answers, so a cancel that comes then must not lose the new one.</summary>
+    private async Task<Token> TokenAsync(CoreMessage request, CancellationToken cancellationToken)
+    {
+        var message = await _hosting.WriteAsync(request, cancellationToken, OwnError).ConfigureAwait(false);
+        var reply = message.Decode<TokenReply>();
+        return new Token(
+            Text(message, reply.AccessToken), reply.RefreshToken is { } refresh ? Text(message, refresh) : null,
+            reply.ExpiresIn);
     }
 
-    /// <summary><paramref name="token"/> and <paramref name="answer"/>'s other fields as a <see cref="Token"/>; throws
-    /// <see cref="HostingErrorKind.InvalidResponse"/> when a token could not go in a header.</summary>
-    private static Token UsableToken(string token, Answer answer)
+    private static DeviceFlowError? OwnError(CoreException error)
     {
-        if (!HostingHttp.IsUsableToken(token)
-            || (answer.RefreshToken is { } refresh && !HostingHttp.IsUsableToken(refresh)))
-        {
-            throw HostingError.InvalidResponse("an unusable token");
-        }
-
-        return new Token(token, answer.RefreshToken, answer.ExpiresIn);
-    }
-
-    /// <summary>Swift's <c>try? decode(Answer.self)</c>.</summary>
-    private static Answer? TryDecode(byte[] data)
-    {
-        try
-        {
-            return HostingHttp.Decode<Answer>(data);
-        }
-        catch (HostingError)
-        {
+        if (error.Kind != "device_flow_failed")
             return null;
-        }
+        var fields = error.Fields<FailedFields>();
+        return fields.Reason switch
+        {
+            "expired" => DeviceFlowError.Expired(),
+            "access_denied" => DeviceFlowError.AccessDenied(),
+            _ => DeviceFlowError.Failed(fields.Code ?? "", fields.Description),
+        };
     }
 
-    /// <summary>
-    /// A form POST asking for JSON. An HTTP failure with an OAuth error code is returned as the answer when
-    /// <paramref name="errorIsAnswer"/> (GitLab's polls), else it throws <see cref="DeviceFlowError"/>
-    /// <see cref="DeviceFlowErrorKind.Failed"/>; one without, any HTTP failure without <paramref name="oauthErrors"/>
-    /// (a refresh), or a GitLab 404, becomes a <see cref="HostingError"/>. GitLab's requests refuse a redirect outside
-    /// <c>&lt;basePath&gt;/oauth</c>.
-    /// </summary>
-    private async Task<byte[]> PostAsync(
-        string[] segments, Dictionary<string, string> form, CancellationToken cancellationToken,
-        bool errorIsAnswer = false, bool oauthErrors = true)
-    {
-        var url = new Uri(_webBase + string.Concat(segments.Select(segment => "/" + segment)), UriKind.Absolute);
-        using var request = new HttpRequestMessage(HttpMethod.Post, url);
-        request.Headers.TryAddWithoutValidation("Accept", "application/json");
-        request.Headers.TryAddWithoutValidation("User-Agent", "Histq");
-        request.Content = FormContent(form);
-        var prefix = Kind == HostingKind.GitLab ? new Uri(_webBase + "/oauth", UriKind.Absolute).AbsolutePath : null;
-        var response = await HostingHttp.LoadAsync(request, _client, prefix, cancellationToken: cancellationToken)
-            .ConfigureAwait(false);
-        if (response.StatusCode is >= 200 and < 300)
-            return response.Body;
+    private static string Text(CoreMessage message, int[] span) => message.View.Text(span[0], span[1]);
 
-        // A GitLab without the endpoint (no device grant) may still send an `error` in its 404 body.
-        if (!oauthErrors || (Kind != HostingKind.GitHub && response.StatusCode == 404))
-            throw HostingHttp.Error(response);
-        var answer = TryDecode(response.Body);
-        if (errorIsAnswer && answer?.Error is not null)
-            return response.Body;
-        if (answer?.Error is { } code)
-            throw DeviceFlowError.Failed(code, answer.ErrorDescription);
-        throw HostingHttp.Error(response);
-    }
+    private sealed record CodeReply(
+        int[] DeviceCode, string UserCode, string VerificationUri, int ExpiresIn, int Interval,
+        string? VerificationUriComplete = null);
+
+    private sealed record TokenReply(int[] AccessToken, int[]? RefreshToken = null, int? ExpiresIn = null);
+
+    private sealed record FailedFields(string Reason, string? Code = null, string? Description = null);
 
     /// <summary><paramref name="form"/> as an <c>application/x-www-form-urlencoded</c> body
     /// (<see cref="FormEncoded"/>), the content type without a charset.</summary>
