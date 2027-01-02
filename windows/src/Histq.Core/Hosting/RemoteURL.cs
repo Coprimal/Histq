@@ -161,7 +161,7 @@ public sealed record RemoteUrl
     /// Foundation's <c>removingPercentEncoding</c>: every <c>%XX</c> becomes its byte and the bytes must be UTF-8; null
     /// for a <c>%</c> without two hex digits, bytes that are not UTF-8 or a lone surrogate.
     /// </summary>
-    private static string? PercentDecoded(string text)
+    internal static string? PercentDecoded(string text)
     {
         if (!text.Contains('%', StringComparison.Ordinal))
         {

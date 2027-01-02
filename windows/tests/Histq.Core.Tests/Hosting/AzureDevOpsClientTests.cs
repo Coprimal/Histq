@@ -235,6 +235,17 @@ public sealed class AzureDevOpsClientTests
         }
     }
 
+    // The token's organization prefix: none for an organization that hides a dot segment or cannot be decoded.
+    [Theory]
+    [InlineData("fabrikam", "/fabrikam")]
+    [InlineData("..%2Fx", null)]
+    [InlineData("..%2Fx%FF", null)]
+    [InlineData("..%2F%CC%81x", null)]
+    [InlineData("fab%FF", null)]
+    [InlineData("%C0%AE%C0%AE", null)]
+    public void OrganizationPrefix(string organization, string? prefix) =>
+        Assert.Equal(prefix, AzureDevOpsClient.AllowedPrefix(new Uri($"https://dev.azure.com/{organization}/_apis/projects")));
+
     // A profile request's redirect out of /_apis on its own origin is not followed.
     [Fact]
     public async Task ProfileRedirectStaysUnderApis()

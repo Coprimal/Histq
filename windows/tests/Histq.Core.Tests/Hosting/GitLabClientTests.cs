@@ -538,6 +538,48 @@ public sealed partial class GitLabClientTests
         }
     }
 
+    // A redirect or next-page link whose path cannot be decoded is refused: a server that decodes bytes sees its dot
+    // segments. So is one that hides its `..` behind a slash with a combining mark, which ordinal comparison splits.
+    [Theory]
+    [InlineData("https://git.example.invalid/gitlab/api/v4/..%2F..%2Fuser%FF")]
+    [InlineData("https://git.example.invalid/gitlab/api/v4/%2E%2E%2Fx%C3")]
+    [InlineData("https://git.example.invalid/gitlab/api/v4/%C0%AE%C0%AE/user")]
+    [InlineData("https://git.example.invalid/gitlab/api/v4/..%2F%CC%81x")]
+    public async Task UndecodablePathIsRefused(string target)
+    {
+        using var stub = new StubHandler(request => request.Path switch
+        {
+            "/gitlab/api/v4/user" => StubReply.Redirect(target),
+            "/gitlab/api/v4/projects/group%2Fproj/labels" => StubReply.Json(
+                "[]", headers: new Dictionary<string, string> { ["Link"] = $"<{target}>; rel=\"next\"" }),
+            _ => StubReply.Json(User(9, "moved")),
+        });
+        var client = new GitLabClient(Fixed, "git.example.invalid", "gitlab", stub.Client);
+
+        await Assert.ThrowsAsync<HostingError>(() => client.CurrentUserAsync(Ct));
+        var error = await Assert.ThrowsAsync<HostingError>(
+            () => client.LabelsAsync(new HostedRepository("git.example.invalid", ["group", "proj"]), Ct));
+
+        Assert.Equal(HostingError.InvalidResponse("a next-page link to another host"), error);
+        // Nothing reaches the target.
+        Assert.Equal(2, stub.Requests.Count);
+    }
+
+    // IsPath decodes strictly: bytes that are not UTF-8 are refused, an encoded project path is not. A `%` without two
+    // hex digits never reaches it: Uri sends it as `%25`, which decodes.
+    [Theory]
+    [InlineData("group%2Fproj", true)]
+    [InlineData("caf%C3%A9", true)]
+    [InlineData("100%25", true)]
+    [InlineData("..%2F..%2Fuser%FF", false)]
+    [InlineData("%C0%AE%C0%AE", false)]
+    [InlineData("..%2F%CC%81x", false)]
+    [InlineData("x%", true)]
+    [InlineData("x%2", true)]
+    [InlineData("x%zz", true)]
+    public void PathSegmentsAreDecodedStrictly(string segment, bool isUnder) =>
+        Assert.Equal(isUnder, HostingHttp.IsPath(new Uri("https://git.example.invalid/api/v4/" + segment), "/api/v4"));
+
     // GitLab error bodies give readable messages: error, error_description, an object or array message.
     [Fact]
     public async Task GitLabErrorBodies()

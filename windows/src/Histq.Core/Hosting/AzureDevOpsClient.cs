@@ -730,7 +730,7 @@ public sealed partial class AzureDevOpsClient : IHostingProvider
     /// The percent-encoded path a request to <paramref name="url"/> and its redirects must stay under: its first
     /// segment (the organization) on <c>https://dev.azure.com</c>, <c>/_apis</c> on
     /// <c>https://app.vssps.visualstudio.com</c>; null for any other URL (another origin, not https, an empty,
-    /// <c>.</c> or <c>..</c> organization).
+    /// <c>.</c> or <c>..</c> organization, or one that cannot be decoded).
     /// </summary>
     internal static string? AllowedPrefix(Uri url)
     {
@@ -739,8 +739,8 @@ public sealed partial class AzureDevOpsClient : IHostingProvider
         {
             if (url.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() is not { } first)
                 return null;
-            var decoded = PercentDecoded(first) ?? first;
-            if (decoded is "" or "." or ".." || decoded.Contains('/', StringComparison.Ordinal))
+            var decoded = PercentDecoded(first);
+            if (decoded is null or "" or "." or ".." || decoded.Contains('/', StringComparison.Ordinal))
                 return null;
             var prefix = "/" + first;
             return HostingHttp.IsPath(url, prefix) ? prefix : null;

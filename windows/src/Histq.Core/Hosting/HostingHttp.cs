@@ -665,7 +665,8 @@ public static partial class HostingHttp
     /// Whether <paramref name="url"/>'s path (as sent, percent-encoded) is <paramref name="prefix"/> (percent-encoded)
     /// plus whole segments, none of them, nor any <c>/</c>-separated part of one percent-decoded, <c>.</c> or
     /// <c>..</c>, so <c>/api/v4evil</c>, <c>/api/v4/../x</c> or <c>/api/v4/..%2Fx</c> is not under <c>/api/v4</c> (an
-    /// encoded project path such as <c>group%2Fproj</c> is).
+    /// encoded project path such as <c>group%2Fproj</c> is). Nor is one with a segment that cannot be decoded: a server
+    /// that decodes its bytes may see a dot segment there.
     /// </summary>
     internal static bool IsPath(Uri url, string prefix)
     {
@@ -674,6 +675,7 @@ public static partial class HostingHttp
         if (path.Length < bases.Length || !path.AsSpan(0, bases.Length).SequenceEqual(bases))
             return false;
         return !path.Skip(bases.Length).Any(segment =>
-            Uri.UnescapeDataString(segment).Split('/').Any(part => part is "." or ".."));
+            RemoteUrl.PercentDecoded(segment) is not { } decoded
+            || decoded.Split('/').Any(part => part is "." or ".."));
     }
 }
