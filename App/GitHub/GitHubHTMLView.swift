@@ -1,13 +1,14 @@
 // GitHub's sanitized HTML (`body_html`) in a WKWebView, locked down like a read-only page: no JavaScript from the page
-// (`allowsContentJavaScript` false), no network (`NetworkBlock`), a non-persistent data store (no cookies, no cache on
-// disk), no base URL (the page is `about:blank`, so nothing resolves to a file:// URL), and a Content-Security-Policy
-// that allows no remote load at all: images, styles, fonts, frames and media stay blocked (a GitHub image shows as its
-// alt text). WKWebView loads through its own network stack, outside the stub `URLSession`, so allowing GitHub's image
-// CDN would let a stub run reach the network; showing images is a follow-up. A click on an http(s) link opens the
-// default browser; every other navigation (other schemes, forms, refreshes, frames, fragment jumps) is cancelled.
-// Colors come from `Palette`.
+// (`allowsContentJavaScript` false), every network load blocked once `NetworkBlock`'s list compiled (the policy below
+// alone otherwise), a non-persistent data store (no cookies, no cache on disk), no base URL (the page is `about:blank`,
+// so nothing resolves to a file:// URL), and a Content-Security-Policy that allows no remote load at all: images,
+// styles, fonts, frames and media stay blocked (a GitHub image shows as its alt text). WKWebView loads through its own
+// network stack, outside the stub `URLSession`, so allowing GitHub's image CDN would let a stub run reach the network;
+// showing images is a follow-up. A click on an http(s) link opens the default browser; every other navigation (other
+// schemes, forms, refreshes, frames, fragment jumps) is cancelled. Colors come from `Palette`.
 import AppKit
 import HistqCore
+import os
 import SwiftUI
 import WebKit
 
@@ -126,18 +127,53 @@ private struct GitHubHTMLPage: NSViewRepresentable {
     /// Blocks every network load of the pages: the policy in the page does not cover `<link rel="preconnect">` and
     /// `dns-prefetch`, which connect to a server, or look its name up, as soon as the page shows. One content
     /// controller for every page, so the list reaches a view made before it was compiled (a few milliseconds, once per
-    /// launch). A list that does not compile leaves the page's own policy.
+    /// launch). It holds no page back for long: when the list does not compile, or not within 2 seconds, pages load
+    /// with their own policy alone, and the log says so (a list that comes later still covers the next loads).
     @MainActor private enum NetworkBlock {
         static let controller = WKUserContentController()
-        private(set) static var isReady = false
-        static let ready = Task { @MainActor in
+        private static let logger = Logger(subsystem: "com.math2it.histq", category: "hosting")
+        private static var isReady = false
+        private static var waiting: [@MainActor () -> Void] = []
+
+        /// Compiles the list, once.
+        static let start: Void = {
+            Task { @MainActor in
+                await compile()
+                finish()
+            }
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(2))
+                guard !isReady else { return }
+                logger.error("the network block of hosted pages is not ready after 2 s: pages load without it")
+                finish()
+            }
+        }()
+
+        /// Runs `load` at once, or when the list's compile ends if it still runs.
+        static func whenReady(_ load: @escaping @MainActor () -> Void) {
+            if isReady { load() } else { waiting.append(load) }
+        }
+
+        private static func compile() async {
             let rules = ["^https?:", "^wss?:"].map {
                 #"{"trigger": {"url-filter": "\#($0)"}, "action": {"type": "block"}}"#
             }
-            let list = try? await WKContentRuleListStore.default()?.compileContentRuleList(
-                forIdentifier: "no-network", encodedContentRuleList: "[" + rules.joined(separator: ", ") + "]")
-            if let list { controller.add(list) }
+            do {
+                let list = try await WKContentRuleListStore.default()?.compileContentRuleList(
+                    forIdentifier: "no-network", encodedContentRuleList: "[" + rules.joined(separator: ", ") + "]")
+                if let list { return controller.add(list) }
+                logger.error("the network block of hosted pages is off: no rule list")
+            } catch {
+                let reason = error.localizedDescription
+                logger.error("the network block of hosted pages is off: \(reason, privacy: .public)")
+            }
+        }
+
+        private static func finish() {
             isReady = true
+            let loads = waiting
+            waiting = []
+            for load in loads { load() }
         }
     }
 
@@ -181,7 +217,7 @@ private struct GitHubHTMLPage: NSViewRepresentable {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = Self.dataStore
         configuration.userContentController = NetworkBlock.controller
-        _ = NetworkBlock.ready
+        _ = NetworkBlock.start
         configuration.defaultWebpagePreferences.allowsContentJavaScript = false
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
         configuration.preferences.isElementFullscreenEnabled = false
@@ -213,6 +249,7 @@ private struct GitHubHTMLPage: NSViewRepresentable {
             return
         }
         context.coordinator.loadedHTML = html
+        context.coordinator.wantedPage += 1
         if view.parkedHTML == html {
             // A parked page taken back: loaded already, so it is measured and shown as after its load.
             view.parkedHTML = nil
@@ -220,18 +257,12 @@ private struct GitHubHTMLPage: NSViewRepresentable {
             return
         }
         context.coordinator.isLoaded = false
-        guard !NetworkBlock.isReady else { return Self.load(html, in: view, context.coordinator) }
-        Task { [coordinator = context.coordinator] in
-            await NetworkBlock.ready.value
+        NetworkBlock.whenReady { [coordinator = context.coordinator, wanted = context.coordinator.wantedPage] in
             // Another page, or none, is wanted by now.
-            guard coordinator.loadedHTML == html, view.navigationDelegate === coordinator else { return }
-            Self.load(html, in: view, coordinator)
+            guard coordinator.wantedPage == wanted, view.navigationDelegate === coordinator else { return }
+            coordinator.expectedLoads += 1
+            view.loadHTMLString(HostedHTML.document(body: html), baseURL: nil)
         }
-    }
-
-    private static func load(_ html: String, in view: MeasuredWebView, _ coordinator: Coordinator) {
-        coordinator.expectedLoads += 1
-        view.loadHTMLString(HostedHTML.document(body: html), baseURL: nil)
     }
 
     static func dismantleNSView(_ view: MeasuredWebView, coordinator: Coordinator) {
@@ -276,6 +307,8 @@ private struct GitHubHTMLPage: NSViewRepresentable {
     @MainActor
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         var loadedHTML: String?
+        /// Counts the pages asked for, so one that waited for `NetworkBlock` loads only when it is still the newest.
+        var wantedPage = 0
         /// The main-frame loads of `about:blank` the page may make: one per `loadHTMLString`, each used up by its
         /// policy decision. A count, not a flag: a new page can come before the last one's decision (a page swapped
         /// in, or a reload, while the web content process still starts), and WebKit still asks for each superseded
