@@ -179,16 +179,16 @@ impl<'a> CodeFlow<'a> {
         if state.expose().is_empty() || value("state").as_deref() != Some(state.expose()) {
             return Err(invalid);
         }
-        match value("error").as_deref() {
-            Some("access_denied") => return Err(CodeFlowError::AccessDenied),
-            Some(code) => {
-                let shown = |text: &str| HostText::new(text, slice::from_ref(state));
-                return Err(CodeFlowError::Failed {
-                    code: shown(code),
-                    description: value("error_description").as_deref().map(shown),
-                });
+        if !values("error").is_empty() {
+            let code = value("error");
+            if code.as_deref() == Some("access_denied") {
+                return Err(CodeFlowError::AccessDenied);
             }
-            None => {}
+            let shown = |text: &str| HostText::new(text, slice::from_ref(state));
+            return Err(CodeFlowError::Failed {
+                code: shown(code.as_deref().unwrap_or("an unreadable error")),
+                description: value("error_description").as_deref().map(shown),
+            });
         }
         let code = value("code").filter(|code| hosts::is_usable_token(code));
         code.map(Secret::new).ok_or(invalid)

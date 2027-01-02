@@ -29,7 +29,7 @@ pub enum Plus {
 }
 
 /// `text` as one segment of a path: a `/` in it is encoded.
-fn segment(text: &str) -> String {
+pub(super) fn segment(text: &str) -> String {
     encoded(text, b"-._~!$&'()*+,;=:@")
 }
 
@@ -90,8 +90,8 @@ pub(super) fn form_encoded<'a>(pairs: impl Iterator<Item = (&'a str, &'a str)>) 
 
 /// A URL of a code host: `https`, a plain host name, and no path that means another one. The host app reads it a second
 /// time with its own parser, so whatever two parsers could read in two ways is refused: a backslash, a user part, a space,
-/// control and non-ASCII characters, a path that does not decode to UTF-8, and the segments `.` and `..`, also encoded. A
-/// fragment is dropped, as it is never sent.
+/// control and non-ASCII characters, and a path with a segment that is not clear (`is_clear`). What is encoded stays as it
+/// came. A fragment is dropped, as it is never sent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApiUrl {
     /// The host in lowercase, and a `/` behind it.
@@ -118,7 +118,6 @@ impl ApiUrl {
             path: origin.len(),
             text: format!("{origin}{slash}{rest}"),
         };
-        let is_clear = |segment| !has_dot_part(segment) && is_decodable(segment);
         url.path().split('/').all(is_clear).then_some(url)
     }
 
@@ -165,7 +164,7 @@ impl ApiUrl {
         }
         let url = Self::parse(&text).ok_or_else(|| {
             // The rest of `parse` cannot fail on what is encoded.
-            let bad = segments.iter().find(|part| has_dot_part(&segment(part)));
+            let bad = segments.iter().find(|part| !is_clear(&segment(part)));
             let text = format!("not a path segment: {}", bad.copied().unwrap_or(""));
             HostingError::ValidationFailed(HostText::new(&text, &[]))
         })?;
@@ -213,16 +212,21 @@ impl ApiUrl {
     }
 }
 
-/// Whether a part of the segment is `.` or `..` once it is decoded: a server may split it at an encoded `/`.
-pub(super) fn has_dot_part(segment: &str) -> bool {
-    decoded(segment)
-        .split(|byte| matches!(byte, b'/' | b'\\'))
-        .any(|part| part == b"." || part == b"..")
+/// Whether every server reads the segment as one name that leads nowhere else: no part of it is `.` or `..`, it has no
+/// backslash and no NUL, and it decodes to UTF-8, which parsers otherwise repair each in its own way. Other control
+/// characters are fine: Bitbucket Cloud has a `%0D` between two commits.
+fn is_clear(segment: &str) -> bool {
+    !has_dot_part(segment)
+        && has_whole_escapes(segment)
+        && String::from_utf8(decoded(segment)).is_ok_and(|text| !text.contains(['\\', '\0']))
 }
 
-/// Whether the segment decodes to UTF-8. Parsers repair one that does not each in its own way.
-fn is_decodable(segment: &str) -> bool {
-    has_whole_escapes(segment) && str::from_utf8(&decoded(segment)).is_ok()
+/// Whether a part of the segment is `.` or `..` once it is decoded: a server may split it at an encoded `/`, or end the name
+/// at a `;` or a control character.
+pub(super) fn has_dot_part(segment: &str) -> bool {
+    String::from_utf8_lossy(&decoded(segment))
+        .split(|c: char| matches!(c, '/' | '\\' | ';') || c.is_control())
+        .any(|part| part == "." || part == "..")
 }
 
 /// Whether each `%` has its two hex digits.

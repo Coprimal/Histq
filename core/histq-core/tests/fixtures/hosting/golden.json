@@ -1,0 +1,1425 @@
+{
+ "decoders": {
+  "github_date": [
+   ["\"2026-01-02T03:04:05Z\"", "1767323045000000"],
+   ["\"2026-01-02T03:04:05+02:00\"", "1767315845000000"],
+   ["\"2026-01-02T03:04:05+0200\"", "1767315845000000"],
+   ["\"2026-01-02T03:04:05+02\"", "1767315845000000", "refused"],
+   ["\"2026-01-02T03:04:05-00:00\"", "1767323045000000"],
+   ["\"2026-01-02T03:04:05-03:30\"", "1767335645000000"],
+   ["\"2026-01-02T03:04:05.1Z\"", "1767323045100000"],
+   ["\"2026-01-02T03:04:05.123Z\"", "1767323045123000"],
+   ["\"2026-01-02T03:04:05.123+02:00\"", "1767315845123000"],
+   ["\"2026-01-02T03:04:05.123456Z\"", "1767323045123456"],
+   ["\"2026-01-02T03:04:05.1234567Z\"", "1767323045123457"],
+   ["\"2026-01-02T03:04:05.123456789Z\"", "1767323045123457"],
+   ["\"2026-01-02T03:04:05.999Z\"", "1767323045999000"],
+   ["\"2026-01-02T03:04:05.999999Z\"", "1767323045999999"],
+   ["\"2026-01-02T03:04:05.9999999Z\"", "1767323046000000"],
+   ["\"2026-01-02T03:04:05.99999999Z\"", "1767323046000000"],
+   ["\"2026-01-02T03:04:05.000Z\"", "1767323045000000"],
+   ["\"2026-01-02T03:04:05.0000000001Z\"", "refused", "1767323045000000"],
+   ["\"2026-01-02T03:04:05,5Z\"", "refused"],
+   ["\"2026-01-02T03:04:05.Z\"", "refused"],
+   ["\"2026-01-02t03:04:05Z\"", "refused"],
+   ["\"2026-01-02T03:04:05z\"", "1767323045000000", "refused"],
+   ["\"2026-01-02 03:04:05Z\"", "refused"],
+   ["\"2026-01-02T03:04:05\"", "refused"],
+   ["\"2026-01-02T03:04Z\"", "refused"],
+   ["\"2026-01-02\"", "refused"],
+   ["\"20260102T030405Z\"", "refused"],
+   ["\"2026-W01-5T03:04:05Z\"", "refused"],
+   ["\"2026-002T03:04:05Z\"", "refused"],
+   ["\"2025-02-29T00:00:00Z\"", "1740787200000000", "refused"],
+   ["\"2026-02-30T00:00:00Z\"", "1772409600000000", "refused"],
+   ["\"2026-04-31T00:00:00Z\"", "1777593600000000", "refused"],
+   ["\"2026-02-32T00:00:00Z\"", "refused"],
+   ["\"2026-13-01T00:00:00Z\"", "refused"],
+   ["\"2026-00-01T00:00:00Z\"", "refused"],
+   ["\"2026-01-00T00:00:00Z\"", "refused"],
+   ["\"2026-01-02T24:00:00Z\"", "1767398400000000", "refused"],
+   ["\"2026-01-02T25:00:00Z\"", "1767402000000000", "refused"],
+   ["\"2026-01-02T23:60:00Z\"", "1767398400000000", "refused"],
+   ["\"2026-01-02T23:59:60Z\"", "1767398400000000", "refused"],
+   ["\"2026-01-02T23:59:61Z\"", "1767398401000000", "refused"],
+   ["\"2026-01-02T23:59:99Z\"", "1767398439000000", "refused"],
+   ["\"2026-01-02T03:04:05+14:00\"", "1767272645000000"],
+   ["\"2026-01-02T03:04:05+14:30\"", "1767270845000000", "refused"],
+   ["\"2026-01-02T03:04:05+15:00\"", "1767269045000000", "refused"],
+   ["\"2026-01-02T03:04:05+23:59\"", "refused"],
+   ["\"2026-01-02T03:04:05+24:00\"", "refused"],
+   ["\"2026-01-02T03:04:05+02:60\"", "1767312245000000", "refused"],
+   ["\"2026-01-02T03:04:05 +02:00\"", "refused"],
+   ["\"2026-01-02T03:04:05GMT\"", "1767323045000000", "refused"],
+   ["\"2026-01-02T03:04:05UTC\"", "1767323045000000", "refused"],
+   ["\"2026-01-02T03:04:05+02:00:00\"", "1767315845000000", "refused"],
+   ["\"0000-01-01T00:00:00Z\"", "-62167392000000000", "refused"],
+   ["\"0001-01-01T00:00:00Z\"", "-62135769600000000", "-62135596800000000"],
+   ["\"0001-01-01T00:00:00+01:00\"", "-62135773200000000", "refused"],
+   ["\"1500-03-01T00:00:00Z\"", "-14825808000000000", "-14826672000000000"],
+   ["\"1582-10-10T00:00:00Z\"", "-12218860800000000", "-12219724800000000"],
+   ["\"1969-12-31T23:59:59.5Z\"", "-500000"],
+   ["\"1970-01-01T00:00:00Z\"", "0"],
+   ["\"2100-02-28T00:00:00Z\"", "4107456000000000"],
+   ["\"9999-12-31T23:59:59Z\"", "253402300799000000"],
+   ["\"9999-12-31T23:59:59-01:00\"", "253402304399000000", "refused"],
+   ["\"2024-03-01T00:30:00+01:00\"", "1709249400000000"],
+   ["\"2026-03-01T00:30:00+01:00\"", "1772321400000000"],
+   ["\"2026-12-31T23:30:00-01:00\"", "1798763400000000"],
+   ["\"2100-02-28T23:30:00-01:00\"", "4107544200000000"],
+   ["\"0001-01-01T00:00:00-01:00\"", "-62135766000000000", "-62135593200000000"],
+   ["\"9999-12-31T23:59:59+01:00\"", "253402297199000000"],
+   ["\"12026-01-02T03:04:05Z\"", "317336843045000000", "refused"],
+   ["\"026-01-02T03:04:05Z\"", "-61346753755000000", "refused"],
+   ["\"-2026-01-02T03:04:05Z\"", "refused"],
+   ["\"+2026-01-02T03:04:05Z\"", "refused"],
+   ["\" 2026-01-02T03:04:05Z\"", "refused"],
+   ["\"2026-01-02T03:04:05Z \"", "1767323045000000", "refused"],
+   ["\"2026-01-02T03:04:05Z\\n\"", "1767323045000000", "refused"],
+   ["\"2026-01-02T03:04:05Zx\"", "1767323045000000", "refused"],
+   ["\"2026-1-2T3:4:5Z\"", "1767323045000000", "refused"],
+   ["\"\\u0662\\u0660\\u0662\\u0666-01-02T03:04:05Z\"", "refused"],
+   ["\"2026-01-02T03:04:05.\\u0665Z\"", "refused"],
+   ["\"\"", "refused"],
+   ["\"Z\"", "refused"],
+   ["null", "none"]
+  ],
+  "gitlab_date": [
+   ["\"2026-01-02T03:04:05Z\"", "1767323045000000"],
+   ["\"2026-01-02T03:04:05+02:00\"", "1767315845000000"],
+   ["\"2026-01-02T03:04:05+0200\"", "1767315845000000"],
+   ["\"2026-01-02T03:04:05+02\"", "1767315845000000", "none"],
+   ["\"2026-01-02T03:04:05-00:00\"", "1767323045000000"],
+   ["\"2026-01-02T03:04:05-03:30\"", "1767335645000000"],
+   ["\"2026-01-02T03:04:05.1Z\"", "1767323045100000"],
+   ["\"2026-01-02T03:04:05.123Z\"", "1767323045123000"],
+   ["\"2026-01-02T03:04:05.123+02:00\"", "1767315845123000"],
+   ["\"2026-01-02T03:04:05.123456Z\"", "1767323045123456"],
+   ["\"2026-01-02T03:04:05.1234567Z\"", "1767323045123457"],
+   ["\"2026-01-02T03:04:05.123456789Z\"", "1767323045123457"],
+   ["\"2026-01-02T03:04:05.999Z\"", "1767323045999000"],
+   ["\"2026-01-02T03:04:05.999999Z\"", "1767323045999999"],
+   ["\"2026-01-02T03:04:05.9999999Z\"", "1767323046000000"],
+   ["\"2026-01-02T03:04:05.99999999Z\"", "1767323046000000"],
+   ["\"2026-01-02T03:04:05.000Z\"", "1767323045000000"],
+   ["\"2026-01-02T03:04:05.0000000001Z\"", "none", "1767323045000000"],
+   ["\"2026-01-02T03:04:05,5Z\"", "none"],
+   ["\"2026-01-02T03:04:05.Z\"", "none"],
+   ["\"2026-01-02t03:04:05Z\"", "none"],
+   ["\"2026-01-02T03:04:05z\"", "1767323045000000", "none"],
+   ["\"2026-01-02 03:04:05Z\"", "none"],
+   ["\"2026-01-02T03:04:05\"", "none"],
+   ["\"2026-01-02T03:04Z\"", "none"],
+   ["\"2026-01-02\"", "none"],
+   ["\"20260102T030405Z\"", "none"],
+   ["\"2026-W01-5T03:04:05Z\"", "none"],
+   ["\"2026-002T03:04:05Z\"", "none"],
+   ["\"2025-02-29T00:00:00Z\"", "1740787200000000", "none"],
+   ["\"2026-02-30T00:00:00Z\"", "1772409600000000", "none"],
+   ["\"2026-04-31T00:00:00Z\"", "1777593600000000", "none"],
+   ["\"2026-02-32T00:00:00Z\"", "none"],
+   ["\"2026-13-01T00:00:00Z\"", "none"],
+   ["\"2026-00-01T00:00:00Z\"", "none"],
+   ["\"2026-01-00T00:00:00Z\"", "none"],
+   ["\"2026-01-02T24:00:00Z\"", "1767398400000000", "none"],
+   ["\"2026-01-02T25:00:00Z\"", "1767402000000000", "none"],
+   ["\"2026-01-02T23:60:00Z\"", "1767398400000000", "none"],
+   ["\"2026-01-02T23:59:60Z\"", "1767398400000000", "none"],
+   ["\"2026-01-02T23:59:61Z\"", "1767398401000000", "none"],
+   ["\"2026-01-02T23:59:99Z\"", "1767398439000000", "none"],
+   ["\"2026-01-02T03:04:05+14:00\"", "1767272645000000"],
+   ["\"2026-01-02T03:04:05+14:30\"", "1767270845000000", "none"],
+   ["\"2026-01-02T03:04:05+15:00\"", "1767269045000000", "none"],
+   ["\"2026-01-02T03:04:05+23:59\"", "none"],
+   ["\"2026-01-02T03:04:05+24:00\"", "none"],
+   ["\"2026-01-02T03:04:05+02:60\"", "1767312245000000", "none"],
+   ["\"2026-01-02T03:04:05 +02:00\"", "none"],
+   ["\"2026-01-02T03:04:05GMT\"", "1767323045000000", "none"],
+   ["\"2026-01-02T03:04:05UTC\"", "1767323045000000", "none"],
+   ["\"2026-01-02T03:04:05+02:00:00\"", "1767315845000000", "none"],
+   ["\"0000-01-01T00:00:00Z\"", "-62167392000000000", "none"],
+   ["\"0001-01-01T00:00:00Z\"", "-62135769600000000", "-62135596800000000"],
+   ["\"0001-01-01T00:00:00+01:00\"", "-62135773200000000", "none"],
+   ["\"1500-03-01T00:00:00Z\"", "-14825808000000000", "-14826672000000000"],
+   ["\"1582-10-10T00:00:00Z\"", "-12218860800000000", "-12219724800000000"],
+   ["\"1969-12-31T23:59:59.5Z\"", "-500000"],
+   ["\"1970-01-01T00:00:00Z\"", "0"],
+   ["\"2100-02-28T00:00:00Z\"", "4107456000000000"],
+   ["\"9999-12-31T23:59:59Z\"", "253402300799000000"],
+   ["\"9999-12-31T23:59:59-01:00\"", "253402304399000000", "none"],
+   ["\"2024-03-01T00:30:00+01:00\"", "1709249400000000"],
+   ["\"2026-03-01T00:30:00+01:00\"", "1772321400000000"],
+   ["\"2026-12-31T23:30:00-01:00\"", "1798763400000000"],
+   ["\"2100-02-28T23:30:00-01:00\"", "4107544200000000"],
+   ["\"0001-01-01T00:00:00-01:00\"", "-62135766000000000", "-62135593200000000"],
+   ["\"9999-12-31T23:59:59+01:00\"", "253402297199000000"],
+   ["\"12026-01-02T03:04:05Z\"", "317336843045000000", "none"],
+   ["\"026-01-02T03:04:05Z\"", "-61346753755000000", "none"],
+   ["\"-2026-01-02T03:04:05Z\"", "none"],
+   ["\"+2026-01-02T03:04:05Z\"", "none"],
+   ["\" 2026-01-02T03:04:05Z\"", "none"],
+   ["\"2026-01-02T03:04:05Z \"", "1767323045000000", "none"],
+   ["\"2026-01-02T03:04:05Z\\n\"", "1767323045000000", "none"],
+   ["\"2026-01-02T03:04:05Zx\"", "1767323045000000", "none"],
+   ["\"2026-1-2T3:4:5Z\"", "1767323045000000", "none"],
+   ["\"\\u0662\\u0660\\u0662\\u0666-01-02T03:04:05Z\"", "none"],
+   ["\"2026-01-02T03:04:05.\\u0665Z\"", "none"],
+   ["\"\"", "none"],
+   ["\"Z\"", "none"],
+   ["null", "none"]
+  ],
+  "id": [
+   ["1", "1"],
+   ["-1", "-1"],
+   ["0", "0"],
+   ["-0", "0"],
+   ["1.0", "1", "refused"],
+   ["-1.0", "-1", "refused"],
+   ["1.50e1", "15", "refused"],
+   ["1e2", "100", "refused"],
+   ["1E2", "100", "refused"],
+   ["1e0", "1", "refused"],
+   ["100e-2", "1", "refused"],
+   ["1.5", "refused"],
+   ["1e-1", "refused"],
+   ["2147483647", "2147483647"],
+   ["2147483648", "2147483648"],
+   ["2147483648.0", "2147483648", "refused"],
+   ["-2147483649", "-2147483649"],
+   ["9007199254740993", "9007199254740993"],
+   ["9007199254740993.0", "9007199254740993", "refused"],
+   ["9223372036854775807", "9223372036854775807"],
+   ["9223372036854775807.0", "refused"],
+   ["9223372036854775808", "refused"],
+   ["-9223372036854775808", "-9223372036854775808"],
+   ["1e18", "1000000000000000000", "refused"],
+   ["1e19", "refused"],
+   ["1e400", "refused"],
+   ["100000000000000000000", "refused"],
+   ["01", "refused"],
+   ["+1", "refused"],
+   [".5", "refused"],
+   ["1.", "refused"],
+   ["0x1", "refused"],
+   ["NaN", "refused"],
+   ["\"1\"", "refused"],
+   ["true", "refused"],
+   ["null", "refused"],
+   ["[1]", "refused"],
+   ["{}", "refused"]
+  ],
+  "count": [
+   ["1", "1"],
+   ["-1", "-1"],
+   ["0", "0"],
+   ["-0", "0"],
+   ["1.0", "1", "refused"],
+   ["-1.0", "-1", "refused"],
+   ["1.50e1", "15", "refused"],
+   ["1e2", "100", "refused"],
+   ["1E2", "100", "refused"],
+   ["1e0", "1", "refused"],
+   ["100e-2", "1", "refused"],
+   ["1.5", "refused"],
+   ["1e-1", "refused"],
+   ["2147483647", "2147483647"],
+   ["2147483648", "2147483648", "refused"],
+   ["2147483648.0", "2147483648", "refused"],
+   ["-2147483649", "-2147483649", "refused"],
+   ["9007199254740993", "9007199254740993", "refused"],
+   ["9007199254740993.0", "9007199254740993", "refused"],
+   ["9223372036854775807", "9223372036854775807", "refused"],
+   ["9223372036854775807.0", "refused"],
+   ["9223372036854775808", "refused"],
+   ["-9223372036854775808", "-9223372036854775808", "refused"],
+   ["1e18", "1000000000000000000", "refused"],
+   ["1e19", "refused"],
+   ["1e400", "refused"],
+   ["100000000000000000000", "refused"],
+   ["01", "refused"],
+   ["+1", "refused"],
+   [".5", "refused"],
+   ["1.", "refused"],
+   ["0x1", "refused"],
+   ["NaN", "refused"],
+   ["\"1\"", "refused"],
+   ["true", "refused"],
+   ["null", "refused"],
+   ["[1]", "refused"],
+   ["{}", "refused"]
+  ],
+  "milliseconds": [
+   ["1767323045000", "1767323045000000"],
+   ["1767323045123", "1767323045123000"],
+   ["1767323045123.5", "1767323045123500"],
+   ["1.767323045e12", "1767323045000000"],
+   ["0", "0"],
+   ["-1", "-1000"],
+   ["-62135596800000", "-62135596800000000"],
+   ["-62135596800001", "-62135596800001000", "none"],
+   ["253402300799999", "253402300799999008", "253402300799998976"],
+   ["253402300800000", "253402300800000000", "none"],
+   ["1e400", "refused", "none"],
+   ["\"1767323045000\"", "refused"],
+   ["true", "refused"],
+   ["null", "none"]
+  ],
+  "flag": [
+   ["true", "true"],
+   ["false", "false"],
+   ["1", "refused"],
+   ["0", "refused"],
+   ["\"true\"", "refused"],
+   ["null", "refused"]
+  ],
+  "text": [
+   ["\"a\"", "text 61"],
+   ["\"\"", "text "],
+   ["1", "refused"],
+   ["null", "refused"],
+   ["true", "refused"],
+   ["\"\\ud83d\\ude00\"", "text 1f600"],
+   ["\"\\ud800\"", "refused"],
+   ["\"a\\u0000b\"", "text 61 0 62"],
+   ["\"a\tb\"", "refused"],
+   ["\"a\\/b\"", "text 61 2f 62"],
+   ["\"\\x\"", "refused"]
+  ],
+  "list": [
+   ["[]", "[]"],
+   ["[{\"name\":\"a\"}]", "[a]"],
+   ["[null]", "refused", "[<null>]"],
+   ["[{\"name\":\"a\"},null]", "refused", "[a,<null>]"],
+   ["null", "refused"],
+   ["{}", "refused"],
+   ["[{\"name\":\"a\"},]", "[a]", "refused"],
+   ["[{\"name\":\"a\"}] x", "refused"],
+   ["\ufeff[{\"name\":\"a\"}]", "[a]", "refused"],
+   ["[{\"name\":\"a\"}] // c", "refused"],
+   ["[{\"name\":\"a\",\"name\":\"b\"}]", "[a]", "[b]"],
+   ["[{\"name\":\"a\",\"name\":null}]", "[a]", "refused"],
+   ["[{\"Name\":\"a\"}]", "refused"],
+   ["[{}]", "refused"],
+   ["", "refused"]
+  ]
+ },
+ "core": {
+  "github_date": {
+   "\"2026-01-02T03:04:05+02\"": "refused",
+   "\"2026-01-02T03:04:05.0000000001Z\"": "1767323045000000",
+   "\"2026-01-02T03:04:05z\"": "refused",
+   "\"2025-02-29T00:00:00Z\"": "refused",
+   "\"2026-02-30T00:00:00Z\"": "refused",
+   "\"2026-04-31T00:00:00Z\"": "refused",
+   "\"2026-01-02T24:00:00Z\"": "refused",
+   "\"2026-01-02T25:00:00Z\"": "refused",
+   "\"2026-01-02T23:60:00Z\"": "refused",
+   "\"2026-01-02T23:59:60Z\"": "refused",
+   "\"2026-01-02T23:59:61Z\"": "refused",
+   "\"2026-01-02T23:59:99Z\"": "refused",
+   "\"2026-01-02T03:04:05+14:30\"": "refused",
+   "\"2026-01-02T03:04:05+15:00\"": "refused",
+   "\"2026-01-02T03:04:05+02:60\"": "refused",
+   "\"2026-01-02T03:04:05GMT\"": "refused",
+   "\"2026-01-02T03:04:05UTC\"": "refused",
+   "\"2026-01-02T03:04:05+02:00:00\"": "refused",
+   "\"0000-01-01T00:00:00Z\"": "refused",
+   "\"0001-01-01T00:00:00Z\"": "-62135596800000000",
+   "\"0001-01-01T00:00:00+01:00\"": "refused",
+   "\"1500-03-01T00:00:00Z\"": "-14826672000000000",
+   "\"1582-10-10T00:00:00Z\"": "-12219724800000000",
+   "\"9999-12-31T23:59:59-01:00\"": "refused",
+   "\"0001-01-01T00:00:00-01:00\"": "-62135593200000000",
+   "\"12026-01-02T03:04:05Z\"": "refused",
+   "\"026-01-02T03:04:05Z\"": "refused",
+   "\"2026-01-02T03:04:05Z \"": "refused",
+   "\"2026-01-02T03:04:05Z\\n\"": "refused",
+   "\"2026-01-02T03:04:05Zx\"": "refused",
+   "\"2026-1-2T3:4:5Z\"": "refused"
+  },
+  "gitlab_date": {
+   "\"2026-01-02T03:04:05+02\"": "none",
+   "\"2026-01-02T03:04:05.0000000001Z\"": "1767323045000000",
+   "\"2026-01-02T03:04:05z\"": "none",
+   "\"2025-02-29T00:00:00Z\"": "none",
+   "\"2026-02-30T00:00:00Z\"": "none",
+   "\"2026-04-31T00:00:00Z\"": "none",
+   "\"2026-01-02T24:00:00Z\"": "none",
+   "\"2026-01-02T25:00:00Z\"": "none",
+   "\"2026-01-02T23:60:00Z\"": "none",
+   "\"2026-01-02T23:59:60Z\"": "none",
+   "\"2026-01-02T23:59:61Z\"": "none",
+   "\"2026-01-02T23:59:99Z\"": "none",
+   "\"2026-01-02T03:04:05+14:30\"": "none",
+   "\"2026-01-02T03:04:05+15:00\"": "none",
+   "\"2026-01-02T03:04:05+02:60\"": "none",
+   "\"2026-01-02T03:04:05GMT\"": "none",
+   "\"2026-01-02T03:04:05UTC\"": "none",
+   "\"2026-01-02T03:04:05+02:00:00\"": "none",
+   "\"0000-01-01T00:00:00Z\"": "none",
+   "\"0001-01-01T00:00:00Z\"": "-62135596800000000",
+   "\"0001-01-01T00:00:00+01:00\"": "none",
+   "\"1500-03-01T00:00:00Z\"": "-14826672000000000",
+   "\"1582-10-10T00:00:00Z\"": "-12219724800000000",
+   "\"9999-12-31T23:59:59-01:00\"": "none",
+   "\"0001-01-01T00:00:00-01:00\"": "-62135593200000000",
+   "\"12026-01-02T03:04:05Z\"": "none",
+   "\"026-01-02T03:04:05Z\"": "none",
+   "\"2026-01-02T03:04:05Z \"": "none",
+   "\"2026-01-02T03:04:05Z\\n\"": "none",
+   "\"2026-01-02T03:04:05Zx\"": "none",
+   "\"2026-1-2T3:4:5Z\"": "none"
+  },
+  "id": {
+   "1.0": "1",
+   "-1.0": "-1",
+   "1.50e1": "15",
+   "1e2": "100",
+   "1E2": "100",
+   "1e0": "1",
+   "100e-2": "1",
+   "2147483648.0": "2147483648",
+   "9007199254740993.0": "refused",
+   "1e18": "refused"
+  },
+  "count": {
+   "1.0": "1",
+   "-1.0": "-1",
+   "1.50e1": "15",
+   "1e2": "100",
+   "1E2": "100",
+   "1e0": "1",
+   "100e-2": "1",
+   "2147483648": "refused",
+   "2147483648.0": "refused",
+   "-2147483649": "refused",
+   "9007199254740993": "refused",
+   "9007199254740993.0": "refused",
+   "9223372036854775807": "refused",
+   "-9223372036854775808": "refused",
+   "1e18": "refused"
+  },
+  "milliseconds": {
+   "-62135596800001": "none",
+   "253402300799999": "253402300799999000",
+   "253402300800000": "none",
+   "1e400": "refused"
+  },
+  "list": {
+   "[null]": "refused",
+   "[{\"name\":\"a\"},null]": "refused",
+   "[{\"name\":\"a\"},]": "refused",
+   "\ufeff[{\"name\":\"a\"}]": "[a]",
+   "[{\"name\":\"a\",\"name\":\"b\"}]": "refused",
+   "[{\"name\":\"a\",\"name\":null}]": "refused"
+  }
+ },
+ "squash_options": ["never", "always", "default_on", "default_off"],
+ "models": {
+  "user": [
+   {
+    "id": 1,
+    "login": "user-1",
+    "avatar_url": "https://avatars.example.com/1",
+    "html_url": "https://git.example.com/user-1",
+    "name": "User 1",
+    "extra": {
+     "reviewer_id": "reviewer-1"
+    }
+   },
+   {
+    "id": 2,
+    "login": "user-2",
+    "avatar_url": null,
+    "html_url": null,
+    "name": null,
+    "extra": {
+     "reviewer_id": null
+    }
+   }
+  ],
+  "repository_info": [
+   {
+    "full_name": "team/app",
+    "default_branch": "main",
+    "extra": {
+     "merge_commit": false,
+     "squash_option": "default_on"
+    }
+   },
+   {
+    "full_name": null,
+    "default_branch": "",
+    "extra": {
+     "merge_commit": null,
+     "squash_option": null
+    }
+   }
+  ],
+  "clone_repository": [
+   {
+    "id": 101,
+    "name": "app",
+    "full_name": "team/app",
+    "owner": {
+     "id": 1,
+     "login": "user-1",
+     "avatar_url": "https://avatars.example.com/1",
+     "html_url": "https://git.example.com/user-1",
+     "name": "User 1",
+     "extra": {
+      "reviewer_id": "reviewer-1"
+     }
+    },
+    "clone_url": "https://git.example.com/team/app.git",
+    "private": true,
+    "fork": false
+   },
+   {
+    "id": 102,
+    "name": "app",
+    "full_name": "team/app",
+    "owner": {
+     "id": 2,
+     "login": "user-2",
+     "avatar_url": null,
+     "html_url": null,
+     "name": null,
+     "extra": {
+      "reviewer_id": null
+     }
+    },
+    "clone_url": "https://git.example.com/team/app.git",
+    "private": false,
+    "fork": null
+   }
+  ],
+  "label": [
+   {
+    "name": "label-1",
+    "color": "000001",
+    "description": "Label 1"
+   },
+   {
+    "name": "label-2",
+    "color": null,
+    "description": null
+   }
+  ],
+  "pull_request": [
+   {
+    "id": 1001,
+    "number": 7,
+    "title": "Title",
+    "state": "open",
+    "draft": true,
+    "user": {
+     "id": 1,
+     "login": "user-1",
+     "avatar_url": "https://avatars.example.com/1",
+     "html_url": "https://git.example.com/user-1",
+     "name": "User 1",
+     "extra": {
+      "reviewer_id": "reviewer-1"
+     }
+    },
+    "body": "Body",
+    "body_html": "<p>Body</p>",
+    "html_url": "https://git.example.com/pulls/7",
+    "head": {
+     "label": "user-1:topic",
+     "ref": "topic",
+     "sha": "aaaa1111"
+    },
+    "base": {
+     "label": null,
+     "ref": "main",
+     "sha": "bbbb2222"
+    },
+    "labels": [
+     {
+      "name": "label-1",
+      "color": "000001",
+      "description": "Label 1"
+     },
+     {
+      "name": "label-2",
+      "color": null,
+      "description": null
+     }
+    ],
+    "assignees": [
+     {
+      "id": 2,
+      "login": "user-2",
+      "avatar_url": "https://avatars.example.com/2",
+      "html_url": "https://git.example.com/user-2",
+      "name": "User 2",
+      "extra": {
+       "reviewer_id": "reviewer-2"
+      }
+     }
+    ],
+    "requested_reviewers": [
+     {
+      "id": 3,
+      "login": "user-3",
+      "avatar_url": "https://avatars.example.com/3",
+      "html_url": "https://git.example.com/user-3",
+      "name": "User 3",
+      "extra": {
+       "reviewer_id": "reviewer-3"
+      }
+     },
+     {
+      "id": 4,
+      "login": "user-4",
+      "avatar_url": null,
+      "html_url": null,
+      "name": null,
+      "extra": {
+       "reviewer_id": null
+      }
+     }
+    ],
+    "created_at": "2026-01-01T03:04:05Z",
+    "updated_at": "2026-01-02T03:04:05.123Z",
+    "merged_at": "2026-01-03T03:04:05Z",
+    "merged": true,
+    "mergeable": false,
+    "mergeable_state": "clean",
+    "commits": 21,
+    "additions": 22,
+    "deletions": 23,
+    "changed_files": 24,
+    "extra": {
+     "reactions": [
+      {
+       "kind": "kind-3",
+       "count": 3,
+       "viewer_reacted": true
+      }
+     ],
+     "merge_details": {
+      "status": "mergeable",
+      "commits_behind": 2,
+      "viewer_can_merge": true,
+      "deletes_source_branch": false,
+      "squash_on_merge": true,
+      "merge_error": "Error",
+      "rebase_in_progress": true
+     },
+     "milestone": {
+      "title": "Milestone 1",
+      "due_date": "2026-03-04"
+     },
+     "time_stats": {
+      "estimate": 3600,
+      "spent": 1800,
+      "human_estimate": "1h",
+      "human_spent": "30m"
+     },
+     "merged_by": {
+      "id": 5,
+      "login": "user-5",
+      "avatar_url": "https://avatars.example.com/5",
+      "html_url": "https://git.example.com/user-5",
+      "name": "User 5",
+      "extra": {
+       "reviewer_id": "reviewer-5"
+      }
+     },
+     "merge_commit_sha": "cccc3333",
+     "viewer_can_push": true,
+     "allowed_merge_methods": [
+      "merge",
+      "squash",
+      "rebase",
+      "fastForward",
+      "squashFastForward",
+      "rebaseFastForward",
+      "fastForwardIfPossible"
+     ],
+     "default_merge_method": "squashFastForward",
+     "closes_source_branch": false,
+     "open_task_count": 4,
+     "viewer_can_edit_description": true
+    }
+   },
+   {
+    "id": 1002,
+    "number": 8,
+    "title": "Title",
+    "state": "closed",
+    "draft": null,
+    "user": null,
+    "body": null,
+    "body_html": null,
+    "html_url": "https://git.example.com/pulls/8",
+    "head": {
+     "label": null,
+     "ref": "",
+     "sha": ""
+    },
+    "base": {
+     "label": null,
+     "ref": "main",
+     "sha": ""
+    },
+    "labels": null,
+    "assignees": null,
+    "requested_reviewers": null,
+    "created_at": null,
+    "updated_at": null,
+    "merged_at": null,
+    "merged": null,
+    "mergeable": null,
+    "mergeable_state": null,
+    "commits": null,
+    "additions": null,
+    "deletions": null,
+    "changed_files": null,
+    "extra": {
+     "reactions": [],
+     "merge_details": null,
+     "milestone": null,
+     "time_stats": null,
+     "merged_by": null,
+     "merge_commit_sha": null,
+     "viewer_can_push": null,
+     "allowed_merge_methods": null,
+     "default_merge_method": null,
+     "closes_source_branch": null,
+     "open_task_count": null,
+     "viewer_can_edit_description": null
+    }
+   }
+  ],
+  "issue": [
+   {
+    "id": 2001,
+    "number": 9,
+    "title": "Title",
+    "state": "closed",
+    "user": {
+     "id": 1,
+     "login": "user-1",
+     "avatar_url": "https://avatars.example.com/1",
+     "html_url": "https://git.example.com/user-1",
+     "name": "User 1",
+     "extra": {
+      "reviewer_id": "reviewer-1"
+     }
+    },
+    "body": "Body",
+    "body_html": "<p>Body</p>",
+    "html_url": "https://git.example.com/issues/9",
+    "labels": [
+     {
+      "name": "label-1",
+      "color": "000001",
+      "description": "Label 1"
+     }
+    ],
+    "assignees": [
+     {
+      "id": 2,
+      "login": "user-2",
+      "avatar_url": "https://avatars.example.com/2",
+      "html_url": "https://git.example.com/user-2",
+      "name": "User 2",
+      "extra": {
+       "reviewer_id": "reviewer-2"
+      }
+     }
+    ],
+    "comments": 31,
+    "created_at": "2026-01-01T03:04:05Z",
+    "updated_at": "2026-01-02T03:04:05Z",
+    "closed_at": "2026-01-03T03:04:05Z",
+    "pull_request": {
+     "url": "https://git.example.com/pulls/9"
+    },
+    "draft": false,
+    "extra": {
+     "reactions": [
+      {
+       "kind": "kind-1",
+       "count": 1,
+       "viewer_reacted": true
+      }
+     ],
+     "milestone": {
+      "title": "Milestone 2",
+      "due_date": null
+     },
+     "time_stats": {
+      "estimate": 0,
+      "spent": 60,
+      "human_estimate": null,
+      "human_spent": null
+     },
+     "viewer_can_edit_description": false
+    }
+   },
+   {
+    "id": 2002,
+    "number": 10,
+    "title": "",
+    "state": "open",
+    "user": null,
+    "body": null,
+    "body_html": null,
+    "html_url": "",
+    "labels": null,
+    "assignees": null,
+    "comments": null,
+    "created_at": null,
+    "updated_at": null,
+    "closed_at": null,
+    "pull_request": null,
+    "draft": null,
+    "extra": {
+     "reactions": [],
+     "milestone": null,
+     "time_stats": null,
+     "viewer_can_edit_description": null
+    }
+   }
+  ],
+  "comment": [
+   {
+    "id": 3001,
+    "user": {
+     "id": 1,
+     "login": "user-1",
+     "avatar_url": "https://avatars.example.com/1",
+     "html_url": "https://git.example.com/user-1",
+     "name": "User 1",
+     "extra": {
+      "reviewer_id": "reviewer-1"
+     }
+    },
+    "body": "Body",
+    "body_html": "<p>Body</p>",
+    "html_url": "https://git.example.com/comments/3001",
+    "created_at": "2026-01-01T03:04:05Z",
+    "updated_at": "2026-01-02T03:04:05Z",
+    "node_id": "node-3001",
+    "author_association": "OWNER",
+    "extra": {
+     "parent_id": 3000,
+     "resolvable": true,
+     "resolved": false,
+     "viewer_can_edit": false,
+     "viewer_can_delete": true,
+     "reactions": [
+      {
+       "kind": "kind-2",
+       "count": 2,
+       "viewer_reacted": false
+      }
+     ],
+     "resolved_by": {
+      "id": 2,
+      "login": "user-2",
+      "avatar_url": "https://avatars.example.com/2",
+      "html_url": "https://git.example.com/user-2",
+      "name": "User 2",
+      "extra": {
+       "reviewer_id": "reviewer-2"
+      }
+     },
+     "resolved_at": "2026-01-03T03:04:05Z",
+     "thread_status": "active",
+     "is_minimized": true,
+     "minimized_reason": "SPAM",
+     "viewer_can_minimize": true,
+     "viewer_can_unminimize": false
+    }
+   },
+   {
+    "id": 3002,
+    "user": null,
+    "body": null,
+    "body_html": null,
+    "html_url": null,
+    "created_at": null,
+    "updated_at": null,
+    "node_id": null,
+    "author_association": null,
+    "extra": {
+     "parent_id": null,
+     "resolvable": null,
+     "resolved": null,
+     "viewer_can_edit": false,
+     "viewer_can_delete": false,
+     "reactions": [],
+     "resolved_by": null,
+     "resolved_at": null,
+     "thread_status": null,
+     "is_minimized": false,
+     "minimized_reason": null,
+     "viewer_can_minimize": false,
+     "viewer_can_unminimize": false
+    }
+   }
+  ],
+  "review": [
+   {
+    "id": 5001,
+    "user": {
+     "id": 1,
+     "login": "user-1",
+     "avatar_url": "https://avatars.example.com/1",
+     "html_url": "https://git.example.com/user-1",
+     "name": "User 1",
+     "extra": {
+      "reviewer_id": "reviewer-1"
+     }
+    },
+    "state": "APPROVED",
+    "body": "Body",
+    "body_html": "<p>Body</p>",
+    "html_url": "https://git.example.com/reviews/5001",
+    "submitted_at": "2026-01-01T03:04:05Z",
+    "author_association": "MEMBER",
+    "extra": {
+     "vote": -5,
+     "is_required": true
+    }
+   },
+   {
+    "id": 5002,
+    "user": null,
+    "state": "COMMENTED",
+    "body": null,
+    "body_html": null,
+    "html_url": null,
+    "submitted_at": null,
+    "author_association": null,
+    "extra": {
+     "vote": null,
+     "is_required": null
+    }
+   }
+  ],
+  "review_comment": [
+   {
+    "id": 4001,
+    "pull_request_review_id": 4002,
+    "in_reply_to_id": 4003,
+    "path": "src/a.txt",
+    "line": 11,
+    "original_line": 12,
+    "start_line": 9,
+    "original_start_line": 10,
+    "side": "RIGHT",
+    "diff_hunk": "@@ -1 +1 @@",
+    "body": "Body",
+    "body_html": "<p>Body</p>",
+    "user": {
+     "id": 1,
+     "login": "user-1",
+     "avatar_url": "https://avatars.example.com/1",
+     "html_url": "https://git.example.com/user-1",
+     "name": "User 1",
+     "extra": {
+      "reviewer_id": "reviewer-1"
+     }
+    },
+    "created_at": "2026-01-01T03:04:05Z",
+    "html_url": "https://git.example.com/comments/4001",
+    "node_id": "node-4001",
+    "author_association": "MEMBER",
+    "extra": {
+     "viewer_can_edit": true,
+     "viewer_can_delete": false,
+     "reactions": [
+      {
+       "kind": "kind-1",
+       "count": 1,
+       "viewer_reacted": true
+      },
+      {
+       "kind": "kind-2",
+       "count": 2,
+       "viewer_reacted": false
+      }
+     ],
+     "resolved_by": {
+      "id": 2,
+      "login": "user-2",
+      "avatar_url": "https://avatars.example.com/2",
+      "html_url": "https://git.example.com/user-2",
+      "name": "User 2",
+      "extra": {
+       "reviewer_id": "reviewer-2"
+      }
+     },
+     "resolved_at": "2026-01-02T03:04:05Z",
+     "is_pending": true,
+     "viewer_can_react": false,
+     "suggestions": [
+      {
+       "id": 5,
+       "from_line": 9,
+       "to_line": 11,
+       "appliable": true,
+       "applied": false,
+       "from_content": "old",
+       "to_content": "new"
+      },
+      {
+       "id": 6,
+       "from_line": null,
+       "to_line": null,
+       "appliable": false,
+       "applied": true,
+       "from_content": null,
+       "to_content": null
+      }
+     ],
+     "is_minimized": true,
+     "minimized_reason": "OUTDATED",
+     "viewer_can_minimize": false,
+     "viewer_can_unminimize": true
+    }
+   },
+   {
+    "id": 4002,
+    "pull_request_review_id": null,
+    "in_reply_to_id": null,
+    "path": "",
+    "line": null,
+    "original_line": null,
+    "start_line": null,
+    "original_start_line": null,
+    "side": null,
+    "diff_hunk": null,
+    "body": null,
+    "body_html": null,
+    "user": null,
+    "created_at": null,
+    "html_url": null,
+    "node_id": null,
+    "author_association": null,
+    "extra": {
+     "viewer_can_edit": false,
+     "viewer_can_delete": false,
+     "reactions": [],
+     "resolved_by": null,
+     "resolved_at": null,
+     "is_pending": false,
+     "viewer_can_react": null,
+     "suggestions": [],
+     "is_minimized": false,
+     "minimized_reason": null,
+     "viewer_can_minimize": false,
+     "viewer_can_unminimize": false
+    }
+   }
+  ],
+  "commit": [
+   {
+    "sha": "aaaa1111",
+    "html_url": "https://git.example.com/commits/aaaa1111",
+    "commit": {
+     "message": "Message",
+     "author": {
+      "name": "User One",
+      "email": "one@example.com",
+      "date": "2026-01-01T03:04:05Z"
+     }
+    },
+    "author": {
+     "id": 1,
+     "login": "user-1",
+     "avatar_url": "https://avatars.example.com/1",
+     "html_url": "https://git.example.com/user-1",
+     "name": "User 1",
+     "extra": {
+      "reviewer_id": "reviewer-1"
+     }
+    }
+   },
+   {
+    "sha": "bbbb2222",
+    "html_url": null,
+    "commit": {
+     "message": "",
+     "author": null
+    },
+    "author": null
+   }
+  ],
+  "pull_request_file": [
+   {
+    "filename": "new.txt",
+    "status": "renamed",
+    "additions": 1,
+    "deletions": 2,
+    "patch": "@@ -1 +1 @@\n-a\n+b",
+    "previous_filename": "old.txt"
+   },
+   {
+    "filename": "a.bin",
+    "status": "added",
+    "additions": 0,
+    "deletions": 0,
+    "patch": null,
+    "previous_filename": null
+   }
+  ],
+  "check_run": [
+   {
+    "id": 6001,
+    "name": "Build",
+    "status": "completed",
+    "conclusion": "success",
+    "html_url": "https://ci.example.com/6001",
+    "started_at": "2026-01-01T03:04:05Z",
+    "completed_at": "2026-01-02T03:04:05Z"
+   },
+   {
+    "id": 6002,
+    "name": "Test",
+    "status": "queued",
+    "conclusion": null,
+    "html_url": null,
+    "started_at": null,
+    "completed_at": null
+   }
+  ],
+  "approvals": [
+   {
+    "required": 2,
+    "left": 1,
+    "approved_by": [
+     {
+      "id": 1,
+      "login": "user-1",
+      "avatar_url": "https://avatars.example.com/1",
+      "html_url": "https://git.example.com/user-1",
+      "name": "User 1",
+      "extra": {
+       "reviewer_id": "reviewer-1"
+      }
+     }
+    ],
+    "viewer_can_approve": true,
+    "viewer_has_approved": false
+   },
+   {
+    "required": null,
+    "left": null,
+    "approved_by": [],
+    "viewer_can_approve": null,
+    "viewer_has_approved": null
+   }
+  ],
+  "timeline_event": [
+   {
+    "id": "event-1",
+    "actor": {
+     "id": 1,
+     "login": "user-1",
+     "avatar_url": "https://avatars.example.com/1",
+     "html_url": "https://git.example.com/user-1",
+     "name": "User 1",
+     "extra": {
+      "reviewer_id": "reviewer-1"
+     }
+    },
+    "created_at": "2026-01-01T03:04:05Z",
+    "text": "Text",
+    "text_html": "<p>Text</p>",
+    "action": "closed",
+    "icon": "icon",
+    "detail_html": "<p>Detail</p>"
+   },
+   {
+    "id": "event-2",
+    "actor": null,
+    "created_at": null,
+    "text": "",
+    "text_html": null,
+    "action": null,
+    "icon": null,
+    "detail_html": null
+   }
+  ],
+  "review_thread_state": [
+   {
+    "id": "thread-1",
+    "is_resolved": true,
+    "is_outdated": false,
+    "viewer_can_resolve": false,
+    "viewer_can_unresolve": true,
+    "root_comment_id": 4001,
+    "status": "fixed"
+   },
+   {
+    "id": "thread-2",
+    "is_resolved": false,
+    "is_outdated": true,
+    "viewer_can_resolve": true,
+    "viewer_can_unresolve": false,
+    "root_comment_id": null,
+    "status": null
+   }
+  ],
+  "pending_review": [
+   {
+    "host_key": "review-1",
+    "review_id": 8001,
+    "pull_request_key": "pull-1",
+    "comments": [
+     {
+      "id": 4001,
+      "pull_request_review_id": 4002,
+      "in_reply_to_id": 4003,
+      "path": "src/a.txt",
+      "line": 11,
+      "original_line": 12,
+      "start_line": 9,
+      "original_start_line": 10,
+      "side": "RIGHT",
+      "diff_hunk": "@@ -1 +1 @@",
+      "body": "Body",
+      "body_html": "<p>Body</p>",
+      "user": {
+       "id": 1,
+       "login": "user-1",
+       "avatar_url": "https://avatars.example.com/1",
+       "html_url": "https://git.example.com/user-1",
+       "name": "User 1",
+       "extra": {
+        "reviewer_id": "reviewer-1"
+       }
+      },
+      "created_at": "2026-01-01T03:04:05Z",
+      "html_url": "https://git.example.com/comments/4001",
+      "node_id": "node-4001",
+      "author_association": "MEMBER",
+      "extra": {
+       "viewer_can_edit": true,
+       "viewer_can_delete": false,
+       "reactions": [
+        {
+         "kind": "kind-1",
+         "count": 1,
+         "viewer_reacted": true
+        },
+        {
+         "kind": "kind-2",
+         "count": 2,
+         "viewer_reacted": false
+        }
+       ],
+       "resolved_by": {
+        "id": 2,
+        "login": "user-2",
+        "avatar_url": "https://avatars.example.com/2",
+        "html_url": "https://git.example.com/user-2",
+        "name": "User 2",
+        "extra": {
+         "reviewer_id": "reviewer-2"
+        }
+       },
+       "resolved_at": "2026-01-02T03:04:05Z",
+       "is_pending": true,
+       "viewer_can_react": false,
+       "suggestions": [
+        {
+         "id": 5,
+         "from_line": 9,
+         "to_line": 11,
+         "appliable": true,
+         "applied": false,
+         "from_content": "old",
+         "to_content": "new"
+        },
+        {
+         "id": 6,
+         "from_line": null,
+         "to_line": null,
+         "appliable": false,
+         "applied": true,
+         "from_content": null,
+         "to_content": null
+        }
+       ],
+       "is_minimized": true,
+       "minimized_reason": "OUTDATED",
+       "viewer_can_minimize": false,
+       "viewer_can_unminimize": true
+      }
+     }
+    ]
+   },
+   {
+    "host_key": null,
+    "review_id": null,
+    "pull_request_key": null,
+    "comments": []
+   }
+  ],
+  "issue_extras": [
+   {
+    "pin": {
+     "comment_id": 7001,
+     "pinned_by": {
+      "id": 1,
+      "login": "user-1",
+      "avatar_url": "https://avatars.example.com/1",
+      "html_url": "https://git.example.com/user-1",
+      "name": "User 1",
+      "extra": {
+       "reviewer_id": "reviewer-1"
+      }
+     },
+     "pinned_at": "2026-01-01T03:04:05Z"
+    },
+    "type": "Bug",
+    "fields": [
+     {
+      "name": "Field 1",
+      "value": "Value"
+     },
+     {
+      "name": "Field 2",
+      "value": null
+     }
+    ],
+    "projects": [
+     "Project 1"
+    ],
+    "project_count": 1,
+    "parent": {
+     "number": 3,
+     "title": "Parent"
+    },
+    "sub_issues": 4,
+    "sub_issues_completed": 2,
+    "blocked_by": 5,
+    "blocking": 6,
+    "viewer_can_update": true
+   },
+   {
+    "pin": null,
+    "type": null,
+    "fields": [],
+    "projects": null,
+    "project_count": null,
+    "parent": null,
+    "sub_issues": 0,
+    "sub_issues_completed": 0,
+    "blocked_by": 0,
+    "blocking": 0,
+    "viewer_can_update": null
+   }
+  ],
+  "pull_request_extras": [
+   {
+    "projects": [
+     "Project 1"
+    ],
+    "project_count": 1,
+    "closing_issues": [
+     {
+      "number": 3,
+      "title": "Issue",
+      "is_open": true,
+      "repository": "team/app",
+      "url": "https://git.example.com/issues/3"
+     },
+     {
+      "number": 4,
+      "title": "Other",
+      "is_open": false,
+      "repository": "team/app",
+      "url": null
+     }
+    ]
+   },
+   {
+    "projects": null,
+    "project_count": null,
+    "closing_issues": null
+   }
+  ],
+  "task": [
+   {
+    "id": 9001,
+    "body": "Task",
+    "is_resolved": true,
+    "creator": {
+     "id": 1,
+     "login": "user-1",
+     "avatar_url": "https://avatars.example.com/1",
+     "html_url": "https://git.example.com/user-1",
+     "name": "User 1",
+     "extra": {
+      "reviewer_id": "reviewer-1"
+     }
+    },
+    "created_at": "2026-01-01T03:04:05Z",
+    "comment_id": 3001,
+    "resolved_at": "2026-01-02T03:04:05Z",
+    "resolved_by": {
+     "id": 2,
+     "login": "user-2",
+     "avatar_url": "https://avatars.example.com/2",
+     "html_url": "https://git.example.com/user-2",
+     "name": "User 2",
+     "extra": {
+      "reviewer_id": "reviewer-2"
+     }
+    }
+   },
+   {
+    "id": 9002,
+    "body": "",
+    "is_resolved": false,
+    "creator": null,
+    "created_at": null,
+    "comment_id": null,
+    "resolved_at": null,
+    "resolved_by": null
+   }
+  ],
+  "report": [
+   {
+    "id": "report-1",
+    "title": "Coverage",
+    "result": "PASSED",
+    "report_type": "COVERAGE",
+    "reporter": "Reporter",
+    "link": "https://ci.example.com/report-1"
+   },
+   {
+    "id": "report-2",
+    "title": "",
+    "result": null,
+    "report_type": null,
+    "reporter": null,
+    "link": null
+   }
+  ],
+  "merge_check": [
+   {
+    "name": "Builds",
+    "status": "FAILED",
+    "required": true,
+    "blocking": false
+   },
+   {
+    "name": "",
+    "status": "PENDING",
+    "required": false,
+    "blocking": true
+   }
+  ]
+ }
+}

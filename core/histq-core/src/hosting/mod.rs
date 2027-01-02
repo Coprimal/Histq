@@ -2,10 +2,13 @@
 //! and for one request at a time (`HostingHost`), and keeps to itself which URL may get a token (`http`).
 
 pub mod cache;
+pub mod client;
 pub mod device;
 pub mod http;
+pub mod models;
 pub mod oauth;
 pub mod refresher;
+pub mod remote;
 mod words;
 
 use std::collections::HashMap;

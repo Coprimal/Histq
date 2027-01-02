@@ -6,10 +6,12 @@ use std::sync::Arc;
 
 use histq_core::base::hosts::HostingKind;
 use histq_core::hosting::cache::{AccountKey, Cache, RepositoryKey};
+use histq_core::hosting::client;
 use histq_core::hosting::device::{DeviceError, DeviceFlow, Tokens};
 use histq_core::hosting::http::{Answer, Hop, Loaded};
 use histq_core::hosting::oauth::{Client, CodeFlow, CodeFlowError};
 use histq_core::hosting::refresher::{Refresher, RefresherError, RefresherHost, TokenPair};
+use histq_core::hosting::remote::{RemoteUrl, WebTarget};
 use histq_core::hosting::{
     HostText, HostingError, HostingHost, Kind, NativeClass, NativeError, Secret,
 };
@@ -416,6 +418,13 @@ pub fn new_loads_handle(loads: Arc<dyn RunsLoads>) -> u64 {
     new_handle(Loads(loads))
 }
 
+/// Runs `run` with the object of `handle`, which must be an `L`.
+fn with_loads<L: RunsLoads, T>(handle: u64, run: impl FnOnce(&L) -> T) -> Result<T, Error> {
+    let loads = from_handle::<Loads>(handle).ok_or_else(no_handle)?;
+    let loads: &dyn Any = &*loads.0;
+    loads.downcast_ref().map(run).ok_or_else(no_handle)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RunLoad {
@@ -433,6 +442,108 @@ impl RunLoad {
     }
 }
 
+// MARK: - Clients
+
+impl RunsLoads for client::Client {
+    fn run_load(&self, _: &Op, _: u64) -> bool {
+        // None of its methods has shared loads yet.
+        false
+    }
+}
+
+fn kind_named(name: &str) -> Result<HostingKind, Error> {
+    HostingKind::from_raw_name(name).ok_or_else(|| Error::invalid_field("kind"))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OpenClient {
+    kind: String,
+    host: String,
+    base_path: Vec<String>,
+}
+
+impl OpenClient {
+    pub fn run(&self) -> Result<Message, Error> {
+        let base_path: Vec<_> = self.base_path.iter().map(String::as_str).collect();
+        let client = client::Client::new(kind_named(&self.kind)?, &self.host, &base_path)?;
+        let facts = client.facts();
+        let handle = new_loads_handle(Arc::new(client));
+        let reply = json!({"handle": handle, "facts": facts});
+        Ok(Message::new(&reply, Vec::new()))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CallClient {
+    client: u64,
+    options: client::Options,
+    method: client::Method,
+}
+
+impl CallClient {
+    pub fn run(self, op: &Op) -> Result<Message, Error> {
+        let value = with_loads(self.client, |client: &client::Client| {
+            hosting(op, |host, loaded| {
+                client.call(host, loaded, &self.options, &self.method)
+            })
+        })??;
+        Ok(Message::new(&json!({"value": value}), Vec::new()))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FindPage {
+    client: u64,
+    repository: Repository,
+    target: WebTarget,
+}
+
+impl FindPage {
+    pub fn run(self) -> Result<Message, Error> {
+        let repository = self.repository.into();
+        let url = with_loads(self.client, |client: &client::Client| {
+            client.web_url(&repository, &self.target)
+        })?;
+        Ok(Message::new(&json!({"url": url}), Vec::new()))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FindCheckout {
+    client: u64,
+    number: i64,
+    #[serde(deserialize_with = "stated")]
+    label: Option<String>,
+    branch: String,
+}
+
+impl FindCheckout {
+    pub fn run(&self) -> Result<Message, Error> {
+        let found = with_loads(self.client, |client: &client::Client| {
+            client.checkout_ref(self.number, self.label.as_deref(), &self.branch)
+        })?;
+        Ok(Message::new(&json!({"ref": found}), Vec::new()))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReadRemoteUrl {
+    url: String,
+    drives: bool,
+}
+
+impl ReadRemoteUrl {
+    pub fn run(&self) -> Message {
+        let remote = RemoteUrl::parse(&self.url, self.drives);
+        Message::new(&json!({"remote": remote}), Vec::new())
+    }
+}
+
 // MARK: - The device flow
 
 #[derive(Deserialize)]
@@ -446,11 +557,9 @@ struct Flow {
 
 impl Flow {
     fn open(&self) -> Result<DeviceFlow, Error> {
-        let kind = HostingKind::from_raw_name(&self.kind);
-        let kind = kind.ok_or_else(|| Error::invalid_field("kind"))?;
         let base_path: Vec<_> = self.base_path.iter().map(String::as_str).collect();
         Ok(DeviceFlow::new(
-            kind,
+            kind_named(&self.kind)?,
             &self.host,
             &base_path,
             &self.client_id,
@@ -701,13 +810,6 @@ pub(crate) fn new_refresher() -> Message {
     Message::new(&json!({"handle": handle}), Vec::new())
 }
 
-/// Runs `run` with the refresher of `handle`.
-fn with_refresher<T>(handle: u64, run: impl FnOnce(&Refresher) -> T) -> Result<T, Error> {
-    let loads = from_handle::<Loads>(handle).ok_or_else(no_handle)?;
-    let loads: &dyn Any = &*loads.0;
-    loads.downcast_ref().map(run).ok_or_else(no_handle)
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct GetToken {
@@ -722,7 +824,7 @@ impl GetToken {
         let rejected = self.rejected.map(|span| secret(&request.bytes, span));
         let rejected = rejected.transpose()?;
         let app = App(op.host().clone());
-        let token = with_refresher(self.handle, |refresher| {
+        let token = with_loads(self.handle, |refresher: &Refresher| {
             refresher.token(&app, &self.key, rejected.as_ref())
         })??;
         let token = token.expose().as_bytes();
@@ -740,7 +842,9 @@ pub(crate) struct ForgetTokens {
 
 impl ForgetTokens {
     pub fn run(&self) -> Result<Message, Error> {
-        with_refresher(self.handle, |refresher| refresher.forget(&self.key))?;
+        with_loads(self.handle, |refresher: &Refresher| {
+            refresher.forget(&self.key)
+        })?;
         Ok(Message::new(&json!({}), Vec::new()))
     }
 }
@@ -760,10 +864,9 @@ struct Account {
 
 impl Account {
     fn key(&self) -> Result<AccountKey, Error> {
-        let kind = HostingKind::from_raw_name(&self.kind);
         Ok(AccountKey::new(
             &self.profile,
-            kind.ok_or_else(|| Error::invalid_field("kind"))?,
+            kind_named(&self.kind)?,
             &self.host,
             self.base_path.as_deref(),
             &self.login,
@@ -778,6 +881,12 @@ struct Repository {
     path: Vec<String>,
 }
 
+impl From<Repository> for RepositoryKey {
+    fn from(Repository { host, path }: Repository) -> Self {
+        Self { host, path }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ForgetLists {
@@ -788,9 +897,7 @@ pub(crate) struct ForgetLists {
 
 impl ForgetLists {
     pub fn run(self) -> Result<Message, Error> {
-        let Repository { host, path } = self.repository;
-        let repository = RepositoryKey { host, path };
-        Cache::shared().forget(&self.account.key()?, &repository, &self.lists);
+        Cache::shared().forget(&self.account.key()?, &self.repository.into(), &self.lists);
         Ok(Message::new(&json!({}), Vec::new()))
     }
 }

@@ -335,10 +335,10 @@ fn text_is_encoded_as_both_apps_do() {
             "%21%24%27%28%29%2A%2C%3B%3A%40",
         ),
         (
-            "?[]\"<>\\^`{|}\n",
-            "%3F%5B%5D%22%3C%3E%5C%5E%60%7B%7C%7D%0A",
-            "?%5B%5D%22%3C%3E%5C%5E%60%7B%7C%7D%0A",
-            "%3F%5B%5D%22%3C%3E%5C%5E%60%7B%7C%7D%0A",
+            "?[]\"<>^`{|}\n",
+            "%3F%5B%5D%22%3C%3E%5E%60%7B%7C%7D%0A",
+            "?%5B%5D%22%3C%3E%5E%60%7B%7C%7D%0A",
+            "%3F%5B%5D%22%3C%3E%5E%60%7B%7C%7D%0A",
         ),
         // Decoded once by a server, this names no other folder.
         ("%2E%2E", "%252E%252E", "%252E%252E", "%252E%252E"),
@@ -353,6 +353,10 @@ fn text_is_encoded_as_both_apps_do() {
         assert_eq!(joined.as_str(), expected);
         assert_eq!(strictly_encoded(text), strict);
     }
+    // No segment has one (`is_clear`).
+    assert_eq!(strictly_encoded("a\\b"), "a%5Cb");
+    let query = base.clone().with_query(&[("q", "a\\b")], Plus::Encoded);
+    assert!(query.as_str().ends_with("?q=a%5Cb"));
     // GitHub gets the `+` as it is, and the query stays in the order it is given in.
     let search = url(GITHUB).join(
         &["search", "issues"],
@@ -441,6 +445,27 @@ fn a_url_that_two_parsers_could_read_in_two_ways_is_refused() {
         "https://api.github.com/a/x%2f..",
         "https://api.github.com/a/..%5Cb",
         "https://api.github.com/a/..#x",
+        // Some servers end a name at a `;` or a NUL, drop control characters, or take a backslash for a slash.
+        "https://api.github.com/a/..;/b",
+        "https://api.github.com/a/..;x=1/b",
+        "https://api.github.com/a/..%3Bx/b",
+        "https://api.github.com/a/.;/b",
+        "https://api.github.com/a/x;..",
+        "https://api.github.com/a/..%00",
+        "https://api.github.com/a/..%00.json",
+        "https://api.github.com/a/..%0D/b",
+        "https://api.github.com/a/%0A../b",
+        "https://api.github.com/a/..%09",
+        "https://api.github.com/a/..%7F",
+        "https://api.github.com/a/..%C2%85",
+        "https://api.github.com/a%5Cb",
+        "https://api.github.com/a%5c",
+        "https://api.github.com/a%00b",
+        // Not encoded.
+        "https://api.github.com/a\u{b}b",
+        "https://api.github.com/a\u{7f}b",
+        "https://api.github.com/?q=a b",
+        "https://api.github.com/?q=a\nb",
         // A character that joins the slash, and bytes that are no text.
         "https://api.github.com/a/..%2F%CC%81x",
         "https://api.github.com/a/..%2F%E2%80%8Dx",
@@ -471,11 +496,15 @@ fn a_url_that_two_parsers_could_read_in_two_ways_is_refused() {
             "https://git.example.com/%C3%A9%2Fb?q=%FF%",
             "https://git.example.com/%C3%A9%2Fb?q=%FF%",
         ),
+        (
+            "https://git.example.com/a;b/c%3B..d/a%0Db/%0D?q=..;%5C%00",
+            "https://git.example.com/a;b/c%3B..d/a%0Db/%0D?q=..;%5C%00",
+        ),
     ] {
         assert_eq!(url(text).as_str(), expected);
     }
     // A branch or a repository with such a name.
-    for bad in [".", "..", "a/../b"] {
+    for bad in [".", "..", "a/../b", "..;x", "a\\b", "a\0b"] {
         let refused = url(GITHUB).join(&["repos", bad], &[], Plus::Kept);
         let text = plain(&format!("not a path segment: {bad}"));
         assert_eq!(refused, Err(HostingError::ValidationFailed(text)));
@@ -635,6 +664,50 @@ fn a_redirect_is_followed_only_within_the_scope() {
             USER,
             "https://ghe.example.com/api/v3/%FF",
             false,
+        ),
+        (
+            ENTERPRISE,
+            USER,
+            "https://ghe.example.com/api/v3/..;/..;/login",
+            false,
+        ),
+        (
+            ENTERPRISE,
+            USER,
+            "https://ghe.example.com/api/v3/..%00/login",
+            false,
+        ),
+        (
+            ENTERPRISE,
+            USER,
+            "https://ghe.example.com/api/v3/..%0D/login",
+            false,
+        ),
+        (
+            ENTERPRISE,
+            USER,
+            "https://ghe.example.com/api/v3/a%5Cb",
+            false,
+        ),
+        (
+            ENTERPRISE,
+            USER,
+            "https://ghe.example.com/api/v3/a b",
+            false,
+        ),
+        (
+            ENTERPRISE,
+            USER,
+            "https://ghe.example.com/api/v3/a\rb",
+            false,
+        ),
+        // Bitbucket Cloud sends the diff of a pull request there, and must get the `%0D` back as it is. The form is reported
+        // by others, not captured by us.
+        (
+            "https://api.bitbucket.org/2.0",
+            "https://api.bitbucket.org/2.0/repositories/ws/repo/pullrequests/1/diff",
+            "https://api.bitbucket.org/2.0/repositories/ws/repo/diff/ws/repo:aaaa1111%0Dbbbb2222?from_pullrequest_id=1&topic=true",
+            true,
         ),
         (ENTERPRISE, USER, "https://ghe.example.com/api/v3/%2", false),
         (
@@ -1672,6 +1745,20 @@ fn a_next_link_is_followed_where_it_leads_but_never_out_of_the_scope() {
         ),
         (Style::GitLab, "https://git.example.com/api/v4/%FF?page=2"),
         (Style::GitLab, "https://git.example.com/api/v4/%2?page=2"),
+        (
+            Style::GitLab,
+            "https://git.example.com/api/v4/..%3B/x?page=2",
+        ),
+        (
+            Style::GitLab,
+            "https://git.example.com/api/v4/..%00/x?page=2",
+        ),
+        (Style::GitLab, "https://git.example.com/api/v4/a%5Cb?page=2"),
+        (Style::GitLab, "https://git.example.com/api/v4/a b?page=2"),
+        (
+            Style::GitLab,
+            "https://git.example.com/api/v4/a\u{1}b?page=2",
+        ),
     ] {
         let fake = Fake::new(move |_| {
             let header = format!("<{link}>; rel=\"next\"");

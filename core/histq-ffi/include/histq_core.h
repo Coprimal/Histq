@@ -35,8 +35,8 @@
  *   {"ssh_key.generate": KEYGEN}    final: {"exit_code":0,"stderr_tail":""}, see NEW SSH KEYS
  *   {"git.find": FIND}              final: {"path":"/usr/bin/git","version":[2,39,5]}, see FINDING GIT
  *   {"login_shell.path": {"env": {...}}}    final: {"path":"/usr/bin:/bin"}, see THE LOGIN SHELL
- *   {"hosting.device.start": ...} and two more sign in to a code host, and {"hosting.load": ...} runs what several ops
- *                                   wait for, see HOSTING
+ *   {"hosting.call": ...} asks a code host, {"hosting.device.start": ...} and two more sign in to one, and
+ *                                   {"hosting.load": ...} runs what several ops wait for, see HOSTING
  *
  *   GIT = {"program": "/usr/bin/git", "args": ["status"], "cwd": "/repo",
  *          "env": {"PATH": "/usr/bin"},        the complete environment, nothing is inherited
@@ -116,7 +116,7 @@
  *
  * MEMORY. What the host passes in is read only during the call. What a callback gets is valid only until it returns:
  * copy it. The host frees only what hc_call wrote (hc_free) and the handles it was given (hc_release): versions of a
- * log, graphs, first-parent lines, commit searches, driver caches, guards, lanes, tickets and refreshers.
+ * log, graphs, first-parent lines, commit searches, driver caches, guards, lanes, tickets, refreshers and clients.
  */
 #ifndef HISTQ_CORE_H
 #define HISTQ_CORE_H
@@ -2112,6 +2112,13 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  * the account's token (hc_host_callback), and decides itself where a token may go, which redirect is followed, and what an
  * error shows. A token, a password, a code and everything that holds one is a byte field in every message, and in no error.
  *
+ *   {"hosting.call": {"client": 7, "options": {}, "method": {"current_user": {}}}}
+ *       Asks the code host of a client ("hosting.open") for something. "client" is its handle. Keep it until the final
+ *       event. "method", so far only for GitHub:
+ *         {"current_user":{}}   The user of the token
+ *       final: {"value":USER}
+ *       USER = {"id":1,"login":"octo","avatar_url":null,"html_url":null,"name":null,"extra":{"reviewer_id":null}}, the
+ *       names of GitHub; "extra" has what other code hosts tell
  *   {"hosting.device.start": {"flow": FLOW, "scopes": ["repo"]}}
  *       Asks the code host for a code that the user types there.
  *       final: {"device_code":[0,40],"user_code":"ABCD-1234","verification_uri":"https://github.com/login/device",
@@ -2146,6 +2153,23 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *       sends none
  *
  * Calls, for hc_call:
+ *   {"hosting.open": {"kind": "github", "host": "github.com", "base_path": []}}
+ *       A client, without a request. "kind": "github", "gitlab", "bitbucketCloud", "bitbucketDataCenter" or
+ *       "azureDevOps". "base_path": the segments of GitLab's relative URL root, or of Bitbucket's context path, else [].
+ *       reply: {"handle":8,"facts":{"capabilities":1023,"merge_methods":["merge","squash","rebase"],
+ *               "merge_options":["deleteSourceBranch"],"reaction_kinds":["+1"],"hide_reasons":["SPAM"]}}.
+ *       "capabilities" has the bits of HostingCapabilities, which both apps number alike.
+ *   {"hosting.web_url": {"client": 8, "repository": {"host": "github.com", "path": ["octo", "hello"]},
+ *                        "target": "repository" | {"branch": "main"} | {"commit": "0123abcd"} | {"pull_request": 1} |
+ *                                  {"issue": 1}}}
+ *       reply: {"url":"https://github.com/octo/hello"}, the page for a browser, or {"url":null} when there is none
+ *   {"hosting.checkout": {"client": 8, "number": 1, "label": "octo:fix", "branch": "fix"}}
+ *       reply: {"ref":"pull/1/head"}, the ref below "refs/" that has the head of a pull request, or {"ref":null} when it
+ *       cannot be fetched. "label" and "branch" are those of its head; "label" is null for a fork.
+ *   {"hosting.remote_url": {"url": "git@github.com:octo/hello.git", "drives": false}}
+ *       reply: {"remote":{"host":"github.com","segments":["octo","hello"],"has_username":true,"has_password":false}}, or
+ *       {"remote":null} for a local path, another scheme, and a URL whose host or names are not plain. With "drives", "C:"
+ *       starts a path.
  *   {"hosting.oauth.check": {"client": OAUTH}}
  *       reply: {"callback_path":"/callback"}, the path of "redirect_uri", or the error that every other request with this
  *       client ends with
@@ -2168,9 +2192,10 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *       After a write to these lists of a repository, which the core keeps in memory for five minutes.
  *       reply: {}
  *
- * The device and OAuth ops have the item {"loaded":{"load":5,"method":"GET","url":"https://...","status":200}}, once for
- * each request with its redirects, as it ends. "load" is that of its "http"; "url" the first one; "status" 0 without an
- * answer. The refresher sends no requests of its own, so it has no items.
+ * "hosting.call" and the device and OAuth ops have the item
+ * {"loaded":{"load":5,"method":"GET","url":"https://...","status":200}}, once for each request with its redirects, as it
+ * ends or, for "hosting.call", before the final event. "load" is that of its "http"; "url" the first one; "status" 0
+ * without an answer. The refresher sends no requests of its own, so it has no items.
  *
  * Their errors: "cancelled",
  *   "hosting_failed" {kind, text, status, resets_at, retry_after_seconds}: "kind" is "invalid_host", "invalid_token",

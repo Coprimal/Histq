@@ -304,7 +304,13 @@ impl Date {
         Self(now.clamp(Self::FIRST, Self::LAST))
     }
 
-    fn parse(text: &str) -> Option<Self> {
+    pub(crate) fn from_seconds(seconds: i64) -> Option<Self> {
+        (Self::FIRST..=Self::LAST)
+            .contains(&seconds)
+            .then_some(Self(seconds))
+    }
+
+    pub(crate) fn parse(text: &str) -> Option<Self> {
         let (local, zone) = text.split_at_checked("2026-12-29T10:11:12".len())?;
         let number = |start, end| local.get(start..end)?.parse::<i64>().ok();
         let days = days_since_1970(number(0, 4)?, number(5, 7)?, number(8, 10)?);
@@ -314,8 +320,7 @@ impl Date {
         if Self(seconds).to_string().strip_suffix('Z') != Some(local) {
             return None;
         }
-        let date = Self(seconds - offset(zone)? * 60);
-        (Self::FIRST..=Self::LAST).contains(&date.0).then_some(date)
+        Self::from_seconds(seconds - offset(zone)? * 60)
     }
 }
 

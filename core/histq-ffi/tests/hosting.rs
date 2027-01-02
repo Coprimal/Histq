@@ -97,19 +97,24 @@ unsafe extern "C" fn on_ask(
 /// The panics that go to stderr.
 static PRINTED: Mutex<String> = Mutex::new(String::new());
 
+/// Before the first call of any test.
+fn set_host() {
+    static HOST: Once = Once::new();
+    HOST.call_once(|| {
+        // Before the core sets its own, which calls this one for a panic that it does not keep quiet.
+        let default = panic::take_hook();
+        panic::set_hook(Box::new(move |info| {
+            PRINTED.lock().unwrap().push_str(&info.to_string());
+            default(info);
+        }));
+        // SAFETY: a function, and no context.
+        assert_eq!(unsafe { hc_set_host(Some(on_ask), ptr::null_mut()) }, 0);
+    });
+}
+
 impl Running {
     fn new() -> &'static Self {
-        static HOST: Once = Once::new();
-        HOST.call_once(|| {
-            // Before the core sets its own, which calls this one for a panic that it does not keep quiet.
-            let default = panic::take_hook();
-            panic::set_hook(Box::new(move |info| {
-                PRINTED.lock().unwrap().push_str(&info.to_string());
-                default(info);
-            }));
-            // SAFETY: a function, and no context.
-            assert_eq!(unsafe { hc_set_host(Some(on_ask), ptr::null_mut()) }, 0);
-        });
+        set_host();
         let running: &'static Self = Box::leak(Box::new(Self {
             probe: Probe::default(),
             asked: Mutex::default(),
@@ -869,6 +874,7 @@ fn part<'a>(bytes: &'a [u8], span: &Value) -> &'a str {
 
 /// What `hc_call` gives: an answer, or an error.
 fn ask(request: &Value, bytes: &[u8]) -> (i32, Value, Vec<u8>) {
+    set_host();
     let (status, json, bytes) = call_core(request, bytes);
     (status, serde_json::from_str(&json).unwrap(), bytes)
 }
@@ -1183,7 +1189,7 @@ fn after_forget_a_renewal_saves_nothing() {
 
 #[test]
 fn a_handle_that_is_no_refresher_is_refused() {
-    let client = new_loads_handle(Arc::new(Client::default()));
+    let client = open_client("github", "github.com");
     let gone = new_refresher();
     hc_release(gone);
     for handle in [0, client, gone] {
@@ -1192,6 +1198,183 @@ fn a_handle_that_is_no_refresher_is_refused() {
         let request = json!({"hosting.refresher.forget": {"handle": handle, "key": ACCOUNT}});
         assert_eq!(ask(&request, b"").1, error);
     }
+}
+
+#[test]
+fn a_handle_that_is_no_client_is_refused() {
+    let (gone, refresher) = (open_client("github", "github.com"), new_refresher());
+    hc_release(gone);
+    let repository = json!({"host": "github.com", "path": ["a", "b"]});
+    for handle in [0, gone, refresher] {
+        let error = json!({"kind": "no_handle", "fields": {}});
+        assert_eq!(start_core_op(&current_user(handle), "").0.error(), error);
+        for request in [
+            json!({"hosting.web_url": {"client": handle, "repository": repository, "target": "repository"}}),
+            json!({"hosting.checkout": {"client": handle, "number": 1, "label": null, "branch": "a"}}),
+        ] {
+            assert_eq!(ask(&request, b"").1, error);
+        }
+    }
+    hc_release(refresher);
+}
+
+// MARK: - Clients
+
+fn open(kind: &str, host: &str, base_path: &[&str]) -> (i32, Value, Vec<u8>) {
+    ask(
+        &json!({"hosting.open": {"kind": kind, "host": host, "base_path": base_path}}),
+        b"",
+    )
+}
+
+fn open_client(kind: &str, host: &str) -> u64 {
+    let (status, reply, _) = open(kind, host, &[]);
+    assert_eq!(status, 0, "{reply}");
+    reply["handle"].as_u64().unwrap()
+}
+
+fn current_user(client: u64) -> Value {
+    json!({"hosting.call": {"client": client, "options": {}, "method": {"current_user": {}}}})
+}
+
+#[test]
+fn a_client_opens_with_its_facts_and_without_a_request() {
+    let (status, reply, bytes) = open("gitlab", "git.example.com", &["gitlab"]);
+    assert_eq!((status, &*bytes), (0, &b""[..]));
+    hc_release(reply["handle"].as_u64().unwrap());
+    let facts = reply["facts"].as_object().unwrap();
+    assert!(facts["capabilities"].as_u64().unwrap() > 1 << 32);
+    assert_eq!(facts["merge_methods"], json!(["merge", "squash"]));
+    assert_eq!(facts["merge_options"], json!(["deleteSourceBranch"]));
+    assert_eq!(facts["reaction_kinds"][0], "thumbsup");
+    assert_eq!(facts["hide_reasons"], json!([]));
+    assert_eq!(facts.len(), 5);
+
+    for (kind, host, base_path) in [
+        ("github", "github.com/x", &[][..]),
+        ("github", "ghe.example.com", &["x"]),
+        ("gitlab", "gitlab.com", &[".."]),
+    ] {
+        let fields = json!({"kind": "invalid_host", "text": host});
+        let error = json!({"kind": "hosting_failed", "fields": fields});
+        assert_eq!(open(kind, host, base_path).1, error);
+    }
+    assert_eq!(
+        open("other", "github.com", &[]).1["kind"],
+        "invalid_message"
+    );
+}
+
+#[test]
+fn a_call_gets_its_token_from_the_host_app_and_ends_with_its_value() {
+    let client = open_client("github", "code.example");
+    let (app, _) = start_core_op(&current_user(client), "");
+    let asked = app.next("token");
+    assert_eq!(asked.json, json!({"token": {"rejected": null}}));
+    asked.answer(&json!({"token": [0, TOKEN.len()]}), TOKEN);
+    let asked = app.next("http");
+    let hop = &asked.json["http"];
+    assert_eq!(hop["url"], "https://code.example/api/v3/user");
+    assert_eq!(asked.part(&hop["authorization"]), format!("Bearer {TOKEN}"));
+    assert!(!asked.json.to_string().contains(TOKEN));
+    // The op holds the client, also when the host app gives it back.
+    hc_release(client);
+    asked.answer(&ok(), r#"{"id": 1, "login": "octo", "other": 2}"#);
+    let user = json!({"id": 1, "login": "octo", "avatar_url": null, "html_url": null, "name": null,
+        "extra": {"reviewer_id": null}});
+    assert_eq!(app.end(), (1, json!({"value": user}), String::new()));
+    assert_eq!(app.items().len(), 1);
+    assert_eq!(app.items()[0]["loaded"]["url"], hop["url"]);
+}
+
+#[test]
+fn a_failed_call_tells_why_and_which_request_it_was() {
+    let client = open_client("github", "code.example");
+    let (app, _) = start_core_op(&current_user(client), "");
+    app.next("token")
+        .answer(&json!({"token": [0, TOKEN.len()]}), TOKEN);
+    let message = json!({"message": format!("bad {TOKEN}")}).to_string();
+    app.next("http")
+        .answer(&json!({"status": 404, "headers": []}), &message);
+    assert_eq!(app.error()["fields"]["kind"], "not_found");
+    assert_eq!(app.items()[0]["loaded"]["status"], 404);
+    assert!(!app.told().contains(TOKEN));
+
+    let (app, op) = start_core_op(&current_user(client), "");
+    app.next("token");
+    hc_cancel(op);
+    assert_eq!(app.error()["kind"], "cancelled");
+
+    for call in [
+        json!({"client": client, "options": {}, "method": {"other": {}}}),
+        json!({"client": client, "options": {"other": 1}, "method": {"current_user": {}}}),
+        json!({"client": client, "method": {"current_user": {}}}),
+    ] {
+        let (app, _) = start_core_op(&json!({"hosting.call": call}), "");
+        assert_eq!(app.error()["kind"], "invalid_message");
+    }
+    // It has no shared loads.
+    let load = json!({"hosting.load": {"handle": client, "load": 1}});
+    assert_eq!(
+        start_core_op(&load, "").0.error()["kind"],
+        "invalid_message"
+    );
+    hc_release(client);
+}
+
+#[test]
+fn pages_checkouts_and_remote_urls_are_told_without_a_request() {
+    let client = open_client("bitbucketCloud", "bitbucket.org");
+    let url = |target: Value| {
+        let repository = json!({"host": "bitbucket.org", "path": ["ws", "repo"]});
+        ask(
+            &json!({"hosting.web_url": {"client": client, "repository": repository, "target": target}}),
+            b"",
+        )
+        .1
+    };
+    let base = "https://bitbucket.org/ws/repo";
+    for (target, expected) in [
+        (json!("repository"), base.into()),
+        (json!({"branch": "a b"}), format!("{base}/src/a%20b")),
+        (json!({"commit": "0a"}), format!("{base}/commits/0a")),
+        (
+            json!({"pull_request": 3}),
+            format!("{base}/pull-requests/3"),
+        ),
+    ] {
+        assert_eq!(url(target), json!({"url": expected}));
+    }
+    assert_eq!(url(json!({"issue": 3})), json!({"url": null}));
+    assert_eq!(url(json!({"other": 3}))["kind"], "invalid_message");
+
+    let checkout = |head: Value| {
+        let mut request = json!({"client": client, "number": 3, "branch": "fix"});
+        request
+            .as_object_mut()
+            .unwrap()
+            .append(&mut head.as_object().unwrap().clone());
+        ask(&json!({"hosting.checkout": request}), b"").1
+    };
+    assert_eq!(
+        checkout(json!({"label": "ws:fix"})),
+        json!({"ref": "heads/fix"})
+    );
+    assert_eq!(checkout(json!({"label": null})), json!({"ref": null}));
+    assert_eq!(checkout(json!({}))["kind"], "invalid_message");
+    hc_release(client);
+
+    let remote = |url: &str, drives: bool| {
+        ask(
+            &json!({"hosting.remote_url": {"url": url, "drives": drives}}),
+            b"",
+        )
+        .1
+    };
+    let drive =
+        json!({"host": "c", "segments": ["a"], "has_username": false, "has_password": false});
+    assert_eq!(remote("C:a", false), json!({"remote": drive}));
+    assert_eq!(remote("C:a", true), json!({"remote": null}));
 }
 
 // MARK: - The cache

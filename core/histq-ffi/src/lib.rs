@@ -766,6 +766,8 @@ enum StartRequest<'a> {
     LoginShellPath(process::AskShell),
     #[serde(rename = "hosting.load")]
     HostingLoad(hosting::RunLoad),
+    #[serde(rename = "hosting.call")]
+    HostingCall(hosting::CallClient),
     #[serde(rename = "hosting.device.start")]
     HostingDeviceStart(hosting::StartFlow),
     #[serde(rename = "hosting.device.wait")]
@@ -791,6 +793,7 @@ pub fn run_op(op: &Op, request: Message) -> Result<Message, Error> {
         #[cfg(unix)]
         StartRequest::LoginShellPath(ask) => ask.run(op),
         StartRequest::HostingLoad(load) => load.run(op),
+        StartRequest::HostingCall(call) => call.run(op),
         StartRequest::HostingDeviceStart(start) => start.run(op),
         StartRequest::HostingDeviceWait(wait) => wait.run(op, &request),
         StartRequest::HostingDeviceRefresh(refresh) => refresh.run(op, &request),
@@ -1143,6 +1146,14 @@ enum CallRequest<'a> {
     GitEnvIsTokenUrl(git_env::IsTokenUrl<'a>),
     #[serde(rename = "git_env.is_lfs_stub")]
     GitEnvIsLfsStub {},
+    #[serde(rename = "hosting.open")]
+    HostingOpen(hosting::OpenClient),
+    #[serde(rename = "hosting.web_url")]
+    HostingWebUrl(hosting::FindPage),
+    #[serde(rename = "hosting.checkout")]
+    HostingCheckout(hosting::FindCheckout),
+    #[serde(rename = "hosting.remote_url")]
+    HostingRemoteUrl(hosting::ReadRemoteUrl),
     #[serde(rename = "hosting.oauth.check")]
     HostingOAuthCheck(hosting::CheckClient),
     #[serde(rename = "hosting.oauth.start")]
@@ -1278,6 +1289,10 @@ fn run_call_on(json: &[u8], bytes: &[u8]) -> Result<Message, Error> {
         CallRequest::GitEnvUsableToken(request) => Ok(request.run()),
         CallRequest::GitEnvIsTokenUrl(request) => Ok(request.run()),
         CallRequest::GitEnvIsLfsStub {} => Ok(git_env::is_lfs_stub(bytes)),
+        CallRequest::HostingOpen(request) => request.run(),
+        CallRequest::HostingWebUrl(request) => request.run(),
+        CallRequest::HostingCheckout(request) => request.run(),
+        CallRequest::HostingRemoteUrl(request) => Ok(request.run()),
         CallRequest::HostingOAuthCheck(request) => request.run(bytes),
         CallRequest::HostingOAuthStart(request) => request.run(bytes),
         CallRequest::HostingOAuthCode(request) => request.run(bytes),

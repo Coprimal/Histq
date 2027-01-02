@@ -333,6 +333,7 @@ fn only_the_callback_of_this_sign_in_brings_a_code() {
         "/callback?code=é&state={state}",
         "/callback?code=abc&code=def&state={state}",
         "/callback?error=access_denied&state={other}",
+        "/callback?error=%FF&state={other}",
         "/callback?error=access_denied",
     ] {
         let result = code(&flow, target);
@@ -379,6 +380,12 @@ fn a_callback_with_an_error_tells_it() {
         error("error=server_error&error_description=Try%20again"),
         failed("server_error", Some("Try again"))
     );
+    // One that says nothing readable is an error too, and never brings the code.
+    for query in ["error=%FF", "error", "e%72ror=%C3"] {
+        let expected = failed("an unreadable error", None);
+        assert_eq!(error(&format!("{query}&code=abc")), expected, "{query}");
+    }
+    assert_eq!(error("error=&code=abc"), failed("", None));
     // Any page may have written it.
     let token = format!("ghp_{}", "a1".repeat(18));
     assert_eq!(
@@ -688,6 +695,8 @@ fn endpoints_are_https_the_redirect_leads_to_this_computer_and_the_client_is_com
         "http://127.0.0.1:47823/a/../callback",
         "http://127.0.0.1:47823/./callback",
         "http://127.0.0.1:47823/callback/%2E%2e",
+        "http://127.0.0.1:47823/..;x/callback",
+        "http://127.0.0.1:47823/callback/..%00",
         "http://127.0.0.1:47823//callback",
         "http://127.0.0.1:47823/call%2",
         "http://127.0.0.1:47823/call%zzback",
@@ -707,6 +716,7 @@ fn endpoints_are_https_the_redirect_leads_to_this_computer_and_the_client_is_com
     for url in [
         "http://127.0.0.1:65535/a/b%20c",
         "http://127.0.0.1:65535/a.b/..c",
+        "http://127.0.0.1:65535/a;b",
     ] {
         assert!(CodeFlow::new(redirected(url)).is_ok(), "{url}");
     }
