@@ -1,6 +1,6 @@
 // The app as the host of the ops on code hosts (HOSTING in core/histq-ffi/include/histq_core.h): it sends one request at a
-// time, gives a token, waits, and starts a load that several callers share. Which URL may get a token, redirects, pages
-// and the texts of errors are the core's.
+// time, gives a token, waits, reads and saves the tokens of a sign-in, and starts a load that several callers share. Which
+// URL may get a token, redirects, pages and the texts of errors are the core's.
 import Foundation
 import Synchronization
 
@@ -32,11 +32,34 @@ struct CoreRequest: Decodable {
         let load: UInt64
     }
 
+    struct StoreWrite: Decodable {
+        let key: String
+        let pair: Pair
+    }
+
+    /// The `PAIR` of histq_core.h.
+    struct Pair: Decodable {
+        let access_token: Span
+        let refresh_token: Span?
+        /// In milliseconds since 1970.
+        let expires_at: Int64?
+    }
+
+    struct Renew: Decodable {
+        let key: String
+        let refresh_token: Span
+    }
+
     let log_layout: [String: String]?
     let http: HTTP?
     let token: Token?
     let wait: Wait?
     let start_load: Load?
+    let now: [String: String]?
+    /// Its only field is "key".
+    let store_read: [String: String]?
+    let store_write: StoreWrite?
+    let renew: Renew?
 }
 
 /// What a client or a sign-in gives its ops. Copies of it share one, and each load they share keeps it alive.
@@ -46,6 +69,13 @@ final class CoreHosting: Sendable {
     /// As `HostingHTTP.requestObserver`.
     typealias Observer = @Sendable (
         _ method: String, _ url: URL, _ start: UInt64, _ end: UInt64, _ status: Int) -> Void
+
+    /// What an `OAuthRefresher` was made with.
+    struct Accounts: Sendable {
+        let store: any OAuthRefresher.Store
+        let refresh: OAuthRefresher.Refresh
+        let now: @Sendable () -> Date
+    }
 
     private struct State {
         var lastError: UInt64 = 0
@@ -62,17 +92,19 @@ final class CoreHosting: Sendable {
     private let session: URLSession
     private let sleep: @Sendable (Duration) async throws -> Void
     private let token: Token?
+    private let accounts: Accounts?
     private let ownObserver: Observer?
     /// What the shared loads belong to.
     private let handle: CoreHandle?
 
     init(
         session: URLSession, sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
-        token: Token? = nil, observer: Observer? = nil, handle: CoreHandle? = nil
+        token: Token? = nil, accounts: Accounts? = nil, observer: Observer? = nil, handle: CoreHandle? = nil
     ) {
         self.session = session
         self.sleep = sleep
         self.token = token
+        self.accounts = accounts
         ownObserver = observer
         self.handle = handle
     }
@@ -104,7 +136,8 @@ final class CoreHosting: Sendable {
         }
     }
 
-    private func error(of failure: CoreFailure) -> any Error {
+    /// The error of an op that is none of its own kinds.
+    func error(of failure: CoreFailure) -> any Error {
         struct Native: Decodable {
             let id: UInt64
             let text: String
@@ -160,10 +193,44 @@ final class CoreHosting: Sendable {
                 // A dictionary writes its nil, which says that the account has no token.
                 return try CoreMessage(answer: ["token": data.map { [0, $0.count] }], bytes: data ?? Data())
             }
+            if let accounts, let answer = try await answer(request, bytes, accounts) { return answer }
         } catch {
             throw keep(error)
         }
         throw CoreFailure(answer: "no_host")
+    }
+
+    /// What only a refresher asks; nil for anything else.
+    private func answer(_ request: CoreRequest, _ bytes: Data, _ accounts: Accounts) async throws -> CoreMessage? {
+        if request.now != nil { return try CoreMessage(answer: ["now": accounts.now().milliseconds]) }
+        if let key = request.store_read?["key"] {
+            struct Pair: Encodable {
+                let access_token: CoreRequest.Span
+                let refresh_token: GitInvocation.OrNull<CoreRequest.Span>
+                let expires_at: GitInvocation.OrNull<Int64>
+            }
+            var bytes = Data()
+            let pair = try await accounts.store.read(key).map { pair in
+                Pair(
+                    access_token: bytes.add(pair.accessToken),
+                    refresh_token: .init(value: pair.refreshToken.map { bytes.add($0) }),
+                    expires_at: .init(value: pair.expiresAt?.milliseconds))
+            }
+            // As above: the nil of an account without tokens is written.
+            return try CoreMessage(answer: ["pair": pair], bytes: bytes)
+        }
+        if let asked = request.store_write {
+            try await accounts.store.write(OAuthRefresher.TokenPair(
+                accessToken: bytes.text(asked.pair.access_token),
+                refreshToken: asked.pair.refresh_token.map { bytes.text($0) },
+                expiresAt: asked.pair.expires_at.map { Date(timeIntervalSince1970: Double($0) / 1000) }),
+                for: asked.key)
+            return try CoreMessage(answer: [String: String]())
+        }
+        if let asked = request.renew {
+            return try await accounts.refresh(asked.key, bytes.text(asked.refresh_token)).message
+        }
+        return nil
     }
 
     /// Starts the shared load as an op of its own, which nobody cancels and which keeps this object until it has ended.
@@ -270,6 +337,21 @@ extension Data {
     /// The text of `span`.
     func text(_ span: CoreRequest.Span) -> String {
         String(decoding: part(span), as: UTF8.self)
+    }
+
+    /// Adds `text` and gives its span.
+    mutating func add(_ text: String) -> CoreRequest.Span {
+        let start = count
+        append(contentsOf: text.utf8)
+        return [start, count - start]
+    }
+}
+
+extension Date {
+    /// Since 1970; the nearest number when it has none.
+    fileprivate var milliseconds: Int64 {
+        let milliseconds = (timeIntervalSince1970 * 1000).rounded(.down)
+        return Int64(exactly: milliseconds) ?? (milliseconds > 0 ? .max : .min)
     }
 }
 

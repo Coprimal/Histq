@@ -9,22 +9,16 @@
 // `Authorization: Basic` header, and never shown by ToString or an error, even when a server repeats it. A public
 // client (Entra) has no secret: PKCE instead, and `client_id` in the form.
 //
-// Ported from OAuthCodeFlow.swift at 76522de. Differences from the Swift struct:
-// - Every request goes through HostingHttp.LoadAsync with the injected HttpClient (default HostingHttp.Client), as the
-//   Mac passes HostingHTTP.session, so the request observer and the stub handlers see each one.
-// - System.Uri adds a `/` to `http://localhost:<port>` and cannot tell a missing port from a default one, so the
-//   redirect URI is checked and sent as written (Uri.OriginalString): `http://127.0.0.1:<port>/<path>` or
-//   `http://localhost:<port>`, the port given in digits.
-// - The callback target is parsed by hand (never resolved against a base URL): it must be RFC 3986 characters only,
-//   start with one `/`, and its path (before `?` and `#`) must be CallbackPath exactly.
+// The flow itself is the Rust core's (histq-core/src/hosting/oauth.rs): here are its types and the random bytes.
+// Differences from the Mac's OAuthCodeFlow.swift:
+// - Every request goes through the injected HttpClient (default HostingHttp.Client), as the Mac passes
+//   HostingHTTP.session, so the request observer and the stub handlers see each one.
+// - System.Uri adds a `/` to `http://localhost:<port>` and cannot tell a missing port from a default one, so the URIs go to
+//   the core as written (Uri.OriginalString).
 // - CodeFlowError's host texts (code, description) go through DisplayText.RedactSecrets, as HostingError's do.
-using System.Buffers.Text;
 using System.Diagnostics;
 using System.Globalization;
 using System.Security.Cryptography;
-using System.Text;
-using System.Text.Json.Serialization;
-using System.Text.RegularExpressions;
 
 namespace Histq.Core;
 
@@ -34,8 +28,8 @@ public enum CodeFlowErrorKind
     /// <summary>No OAuth client ID, or an empty client secret.</summary>
     MissingClient,
 
-    /// <summary>A request on the redirect path that is not this sign-in's answer: a missing, repeated or wrong
-    /// <c>state</c>, or no usable <c>code</c>.</summary>
+    /// <summary>A request on the redirect path that is not this sign-in's answer: a missing or wrong <c>state</c>, a
+    /// repeated <c>state</c>, <c>error</c> or <c>code</c>, or no usable <c>code</c>.</summary>
     InvalidCallback,
 
     /// <summary>The user declined on the host.</summary>
@@ -107,7 +101,7 @@ public sealed class CodeFlowError : Exception, IEquatable<CodeFlowError>
 /// <summary>The OAuth authorization code grant with a loopback redirect, for one OAuth client. Its ToString shows only
 /// the token endpoint's host.</summary>
 [DebuggerDisplay("{ToString(),nq}")]
-public sealed partial class OAuthCodeFlow
+public sealed class OAuthCodeFlow
 {
     /// <summary>The callback URL registered on Histq's Bitbucket OAuth client.</summary>
     public static readonly Uri BitbucketRedirectUri = new("http://127.0.0.1:47823/callback", UriKind.Absolute);
@@ -120,10 +114,7 @@ public sealed partial class OAuthCodeFlow
     [DebuggerBrowsable(DebuggerBrowsableState.Never)]
     private readonly string? _clientSecret;
 
-    private readonly HttpClient _client;
-
-    /// <summary>The redirect URI as written, as it is registered and sent.</summary>
-    private readonly string _redirectText;
+    private readonly CoreHosting _hosting;
 
     /// <summary>
     /// Throws <see cref="CodeFlowError"/> <see cref="CodeFlowErrorKind.MissingClient"/> for an empty client ID or
@@ -140,39 +131,17 @@ public sealed partial class OAuthCodeFlow
         ArgumentNullException.ThrowIfNull(tokenEndpoint);
         ArgumentNullException.ThrowIfNull(clientId);
         ArgumentNullException.ThrowIfNull(redirectUri);
-        foreach (var endpoint in new[] { authorizeEndpoint, tokenEndpoint })
-        {
-            if (!IsHttpsEndpoint(endpoint))
-                throw HostingError.InvalidHost(endpoint.OriginalString);
-        }
-
-        var loopback = LoopbackRedirect().Match(redirectUri.OriginalString);
-        var path = loopback.Groups["path"];
-        var loopbackPath = loopback.Groups["host"].Value switch
-        {
-            "127.0.0.1" => path.Success,
-            "localhost" => !path.Success,
-            _ => false,
-        };
-        if (!redirectUri.IsAbsoluteUri || !loopback.Success || !loopbackPath
-            || !int.TryParse(loopback.Groups["port"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var port)
-            || port > 65535)
-        {
-            throw HostingError.InvalidHost(redirectUri.OriginalString);
-        }
-
-        if (string.IsNullOrWhiteSpace(clientId) || (clientSecret is not null && string.IsNullOrWhiteSpace(clientSecret)))
-            throw CodeFlowError.MissingClient();
         AuthorizeEndpoint = authorizeEndpoint;
         TokenEndpoint = tokenEndpoint;
         ClientId = clientId;
         _clientSecret = clientSecret;
         RedirectUri = redirectUri;
-        _redirectText = redirectUri.OriginalString;
-        CallbackPath = path.Success ? path.Value : "/";
         Scopes = scopes ?? [];
         UsesPkce = usesPkce;
-        _client = client ?? HostingHttp.Client;
+        _hosting = new CoreHosting(client ?? HostingHttp.Client);
+        var section = new ByteSection();
+        CallbackPath = Call("check", new { client = Client(section) }, section)
+            .Decode<CheckReply>().CallbackPath;
     }
 
     public Uri AuthorizeEndpoint { get; }
@@ -256,69 +225,33 @@ public sealed partial class OAuthCodeFlow
     /// <c>redirect_uri</c>, a fresh <c>state</c> (and <c>scope</c>, and the PKCE challenge, when set).</summary>
     public Attempt Start()
     {
-        var state = RandomToken();
-        var verifier = UsesPkce ? RandomToken() : null;
-        var query = new Dictionary<string, string>
-        {
-            ["client_id"] = ClientId, ["response_type"] = "code", ["redirect_uri"] = _redirectText, ["state"] = state,
-        };
-        if (Scopes.Count > 0)
-            query["scope"] = string.Join(" ", Scopes);
-        if (verifier is not null)
-        {
-            query["code_challenge"] = Challenge(verifier);
-            query["code_challenge_method"] = "S256";
-        }
-
-        var url = new Uri(AuthorizeEndpoint.AbsoluteUri + "?" + DeviceFlow.FormEncoded(query), UriKind.Absolute);
-        return new Attempt(url, state, verifier);
+        var section = new ByteSection();
+        var client = Client(section);
+        // The system's cryptographically secure generator.
+        var random = section.Add(RandomNumberGenerator.GetBytes(64));
+        var message = Call("start", new { client, random }, section);
+        var reply = message.Decode<StartReply>();
+        return new Attempt(
+            new Uri(message.Text(reply.Url), UriKind.Absolute), message.Text(reply.State),
+            reply.Verifier is { } verifier ? message.Text(verifier) : null);
     }
 
     /// <summary>
     /// The code of the callback <paramref name="target"/> (the request target of the loopback request,
     /// <c>/callback?code=…&amp;state=…</c>). Throws <see cref="CodeFlowError"/>
-    /// <see cref="CodeFlowErrorKind.InvalidCallback"/> for another path, a missing, repeated or wrong <c>state</c>, or
-    /// no usable code; <see cref="CodeFlowErrorKind.AccessDenied"/> or <see cref="CodeFlowErrorKind.Failed"/> for an
-    /// OAuth error that carries the right <c>state</c>.
+    /// <see cref="CodeFlowErrorKind.InvalidCallback"/> for another path, a missing or wrong <c>state</c>, a
+    /// repeated <c>state</c>, <c>error</c> or <c>code</c>, or no usable code;
+    /// <see cref="CodeFlowErrorKind.AccessDenied"/> or <see cref="CodeFlowErrorKind.Failed"/> for an OAuth error that
+    /// carries the right <c>state</c>.
     /// </summary>
     public string CodeFromCallback(string target, Attempt attempt)
     {
         ArgumentNullException.ThrowIfNull(target);
         ArgumentNullException.ThrowIfNull(attempt);
-        // Only an origin-form target: no scheme, no `//authority`.
-        if (!IsUriReference(target) || !target.StartsWith('/') || target.StartsWith("//", StringComparison.Ordinal))
-            throw CodeFlowError.InvalidCallback();
-        var hash = target.IndexOf('#', StringComparison.Ordinal);
-        var beforeFragment = hash < 0 ? target : target[..hash];
-        var question = beforeFragment.IndexOf('?', StringComparison.Ordinal);
-        var path = question < 0 ? beforeFragment : beforeFragment[..question];
-        if (!string.Equals(path, CallbackPath, StringComparison.Ordinal))
-            throw CodeFlowError.InvalidCallback();
-        var items = question < 0
-            ? []
-            : beforeFragment[(question + 1)..].Split('&').Select(item =>
-            {
-                var pair = item.Split('=', 2);
-                return (Name: PercentDecoded(pair[0]), Value: pair.Length == 2 ? PercentDecoded(pair[1]) : null);
-            }).ToArray();
-
-        // The value of the one item `name`; null when it is missing or repeated.
-        string? Value(string name)
-        {
-            var values = items.Where(item => string.Equals(item.Name, name, StringComparison.Ordinal)).ToArray();
-            return values.Length == 1 ? values[0].Value : null;
-        }
-
-        if (Value("state") is not { } state || !string.Equals(state, attempt.State, StringComparison.Ordinal))
-            throw CodeFlowError.InvalidCallback();
-        if (Value("error") is { } error)
-        {
-            throw error == "access_denied"
-                ? CodeFlowError.AccessDenied()
-                : CodeFlowError.Failed(error, Value("error_description"));
-        }
-
-        return Value("code") is { } code && HostingHttp.IsUsableToken(code) ? code : throw CodeFlowError.InvalidCallback();
+        var section = new ByteSection();
+        var request = new { client = Client(section), target = section.Add(target), state = section.Add(attempt.State) };
+        var message = Call("code", request, section);
+        return message.Text(message.Decode<CodeReply>().Code);
     }
 
     /// <summary>Trades the callback's <paramref name="code"/> for tokens (<c>grant_type=authorization_code</c>, the
@@ -328,15 +261,14 @@ public sealed partial class OAuthCodeFlow
     {
         ArgumentNullException.ThrowIfNull(code);
         ArgumentNullException.ThrowIfNull(attempt);
-        var form = new Dictionary<string, string>
+        var section = new ByteSection();
+        // A dictionary writes its null.
+        var request = new Dictionary<string, object?>
         {
-            ["grant_type"] = "authorization_code", ["code"] = code, ["redirect_uri"] = _redirectText,
+            ["client"] = Client(section), ["code"] = section.Add(code),
+            ["verifier"] = attempt.CodeVerifier is { } verifier ? section.Add(verifier) : null,
         };
-        if (attempt.CodeVerifier is { } verifier)
-            form["code_verifier"] = verifier;
-        if (Scopes.Count > 0)
-            form["scope"] = string.Join(" ", Scopes);
-        return TokenRequestAsync(form, isRefresh: false, cancellationToken);
+        return TokenAsync("exchange", request, section, cancellationToken);
     }
 
     /// <summary>
@@ -348,176 +280,61 @@ public sealed partial class OAuthCodeFlow
     public Task<DeviceFlow.Token> RefreshAsync(string refreshToken, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(refreshToken);
-        var form = new Dictionary<string, string> { ["grant_type"] = "refresh_token", ["refresh_token"] = refreshToken };
-        if (Scopes.Count > 0)
-            form["scope"] = string.Join(" ", Scopes);
-        return TokenRequestAsync(form, isRefresh: true, cancellationToken);
+        var section = new ByteSection();
+        var request = new { client = Client(section), refresh_token = section.Add(refreshToken) };
+        return TokenAsync("refresh", request, section, cancellationToken);
     }
 
-    /// <summary>The token endpoint's answer.</summary>
-    private sealed record Answer(
-        [property: JsonPropertyName("access_token")] string? AccessToken = null,
-        [property: JsonPropertyName("refresh_token")] string? RefreshToken = null,
-        [property: JsonPropertyName("expires_in")] int? ExpiresIn = null,
-        [property: JsonPropertyName("error")] string? Error = null,
-        [property: JsonPropertyName("error_description")] string? ErrorDescription = null)
+    /// <summary>The <c>OAUTH</c> of histq_core.h. Adds the secret to <paramref name="section"/>. A dictionary writes its
+    /// null.</summary>
+    private Dictionary<string, object?> Client(ByteSection section) => new()
     {
-        // Never print the tokens.
-        public override string ToString() => "OAuthCodeFlow.Answer";
-    }
+        ["authorize_url"] = AuthorizeEndpoint.OriginalString, ["token_url"] = TokenEndpoint.OriginalString,
+        ["id"] = ClientId, ["secret"] = _clientSecret is null ? null : section.Add(_clientSecret),
+        ["redirect_uri"] = RedirectUri.OriginalString, ["scope"] = string.Join(" ", Scopes), ["pkce"] = UsesPkce,
+    };
 
-    /// <summary>A form POST to the token endpoint, the client authenticated with HTTP Basic when it has a secret, else
-    /// by <c>client_id</c> in the form.</summary>
-    private async Task<DeviceFlow.Token> TokenRequestAsync(
-        Dictionary<string, string> form, bool isRefresh, CancellationToken cancellationToken)
-    {
-        using var request = new HttpRequestMessage(HttpMethod.Post, TokenEndpoint);
-        request.Headers.TryAddWithoutValidation("Accept", "application/json");
-        request.Headers.TryAddWithoutValidation("User-Agent", "Histq");
-        if (BasicCredentials() is { } basic)
-            request.Headers.TryAddWithoutValidation("Authorization", $"Basic {basic}");
-        else
-            form["client_id"] = ClientId;
-        request.Content = DeviceFlow.FormContent(form);
-        var response = await HostingHttp.LoadAsync(
-            request, _client, TokenEndpoint.AbsolutePath, cancellationToken: cancellationToken).ConfigureAwait(false);
-        var answer = TryDecode(response.Body);
-        if (response.StatusCode is < 200 or >= 300)
-        {
-            if (!isRefresh && answer?.Error is { } failure)
-                throw Scrubbed(CodeFlowError.Failed(failure, answer.ErrorDescription), 400);
-            throw Scrubbed(HostingHttp.Error(response), response.StatusCode);
-        }
-
-        if (answer is null)
-            throw HostingError.InvalidResponse("unexpected JSON for the token");
-        if (answer.AccessToken is not { } token)
-        {
-            if (answer.Error is not { } code)
-                throw HostingError.InvalidResponse("neither a token nor an error");
-            throw Scrubbed(
-                isRefresh ? HostingError.Http(400, code) : CodeFlowError.Failed(code, answer.ErrorDescription), 400);
-        }
-
-        if (!HostingHttp.IsUsableToken(token)
-            || (answer.RefreshToken is { } refresh && !HostingHttp.IsUsableToken(refresh)))
-        {
-            throw HostingError.InvalidResponse("an unusable token");
-        }
-
-        return new DeviceFlow.Token(token, answer.RefreshToken, answer.ExpiresIn);
-    }
-
-    /// <summary>Swift's <c>try? decode(Answer.self)</c>.</summary>
-    private static Answer? TryDecode(byte[] data)
+    private CoreMessage Call<T>(string name, T request, ByteSection section)
     {
         try
         {
-            return HostingHttp.Decode<Answer>(data);
+            return NativeCore.Call(
+                CoreMessage.Request($"hosting.oauth.{name}", request, section.ToArray()),
+                view => new CoreMessage(view.Json.ToArray(), view.Bytes.ToArray()));
         }
-        catch (HostingError)
+        catch (CoreException error)
         {
-            return null;
+            throw OwnError(error) ?? _hosting.ErrorOf(error);
         }
     }
 
-    /// <summary><c>client_id:secret</c> in base64, null without a secret.</summary>
-    private string? BasicCredentials() =>
-        _clientSecret is null ? null : Convert.ToBase64String(Encoding.UTF8.GetBytes($"{ClientId}:{_clientSecret}"));
+    /// <summary>The tokens that a request brings. As a write: the code works once, and the host has replaced the refresh
+    /// token once it answers, so a cancel that comes then must not lose them.</summary>
+    private async Task<DeviceFlow.Token> TokenAsync<T>(
+        string name, T request, ByteSection section, CancellationToken cancellationToken) =>
+        DeviceFlow.Token.From(await _hosting.WriteAsync(
+            CoreMessage.Request($"hosting.oauth.{name}", request, section.ToArray()), cancellationToken, OwnError)
+            .ConfigureAwait(false));
 
-    /// <summary><paramref name="error"/>, or the bare <paramref name="status"/> without the server's text when that
-    /// text holds the secret or the Basic credentials (a server could echo them back).</summary>
-    private Exception Scrubbed(Exception error, int status)
+    private static CodeFlowError? OwnError(CoreException error)
     {
-        if (_clientSecret is null || BasicCredentials() is not { } basic)
-            return error;
-        var text = error switch
+        if (error.Kind != "code_flow_failed")
+            return null;
+        var fields = error.Fields<FailedFields>();
+        return fields.Reason switch
         {
-            HostingError hosting => $"{hosting.Message}\n{hosting.Text}",
-            CodeFlowError flow => $"{flow.Message}\n{flow.Code}\n{flow.ErrorDescription}",
-            _ => error.Message,
+            "missing_client" => CodeFlowError.MissingClient(),
+            "invalid_callback" => CodeFlowError.InvalidCallback(),
+            "access_denied" => CodeFlowError.AccessDenied(),
+            _ => CodeFlowError.Failed(fields.Code ?? "", fields.Description),
         };
-        if (!text.Contains(_clientSecret, StringComparison.Ordinal) && !text.Contains(basic, StringComparison.Ordinal))
-            return error;
-        return status == 401 ? HostingError.Unauthorized() : HostingError.Http(status, "");
     }
 
-    /// <summary>Whether <paramref name="endpoint"/> is an absolute https URL on a valid host (with an optional port),
-    /// without userinfo, a query or a fragment.</summary>
-    private static bool IsHttpsEndpoint(Uri endpoint) =>
-        endpoint.IsAbsoluteUri && endpoint.Scheme == Uri.UriSchemeHttps
-        && HostingHttp.ValidatedHost(endpoint.IsDefaultPort
-            ? endpoint.Host
-            : string.Create(CultureInfo.InvariantCulture, $"{endpoint.Host}:{endpoint.Port}")) is not null
-        && endpoint.UserInfo.Length == 0 && endpoint.Query.Length == 0 && endpoint.Fragment.Length == 0;
+    private sealed record CheckReply(string CallbackPath);
 
-    /// <summary>
-    /// Whether <paramref name="text"/> has only characters a URI reference may have (RFC 3986: unreserved,
-    /// <c>:/?#@</c>, sub-delims, and <c>%</c> followed by two hex digits), as Foundation's <c>URLComponents(string:)</c>
-    /// refuses anything else.
-    /// </summary>
-    private static bool IsUriReference(string text)
-    {
-        for (var index = 0; index < text.Length; index++)
-        {
-            var c = text[index];
-            if (c == '%')
-            {
-                if (index + 2 >= text.Length || !char.IsAsciiHexDigit(text[index + 1]) || !char.IsAsciiHexDigit(text[index + 2]))
-                    return false;
-                index += 2;
-            }
-            else if (!char.IsAsciiLetterOrDigit(c) && !"-._~:/?#@!$&'()*+,;=".Contains(c, StringComparison.Ordinal))
-            {
-                return false;
-            }
-        }
+    private sealed record StartReply(int[] Url, int[] State, int[]? Verifier = null);
 
-        return true;
-    }
+    private sealed record CodeReply(int[] Code);
 
-    /// <summary><paramref name="text"/> percent-decoded as UTF-8 (a <c>+</c> stays a <c>+</c>); null when the bytes are
-    /// not UTF-8, as Foundation's <c>removingPercentEncoding</c>. Escapes are already checked
-    /// (<see cref="IsUriReference"/>).</summary>
-    private static string? PercentDecoded(string text)
-    {
-        if (!text.Contains('%', StringComparison.Ordinal))
-            return text;
-        var bytes = new List<byte>(text.Length);
-        for (var index = 0; index < text.Length; index++)
-        {
-            if (text[index] == '%')
-            {
-                bytes.Add(byte.Parse(text.AsSpan(index + 1, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture));
-                index += 2;
-            }
-            else
-            {
-                bytes.Add((byte)text[index]);
-            }
-        }
-
-        try
-        {
-            return new UTF8Encoding(false, true).GetString(bytes.ToArray());
-        }
-        catch (DecoderFallbackException)
-        {
-            return null;
-        }
-    }
-
-    /// <summary>32 bytes from the system's cryptographically secure generator, base64url without padding: 43 URL-safe
-    /// characters, also a valid PKCE verifier.</summary>
-    private static string RandomToken() => Base64Url.EncodeToString(RandomNumberGenerator.GetBytes(32));
-
-    /// <summary>The PKCE S256 challenge of <paramref name="verifier"/>: base64url(SHA-256(verifier)) without
-    /// padding.</summary>
-    private static string Challenge(string verifier) =>
-        Base64Url.EncodeToString(SHA256.HashData(Encoding.UTF8.GetBytes(verifier)));
-
-    /// <summary>A loopback redirect URI as written: <c>http://</c>, <c>127.0.0.1</c> or <c>localhost</c>, a port in
-    /// digits, and an optional path of RFC 3986 path characters (no query, no fragment, no userinfo).</summary>
-    [GeneratedRegex(@"^http://(?<host>127\.0\.0\.1|localhost):(?<port>[0-9]{1,5})(?<path>/[A-Za-z0-9\-._~!$&'()*+,;=:@%/]*)?\z", RegexOptions.CultureInvariant)]
-    private static partial Regex LoopbackRedirect();
+    private sealed record FailedFields(string Reason, string? Code = null, string? Description = null);
 }

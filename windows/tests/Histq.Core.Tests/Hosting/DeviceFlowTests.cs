@@ -321,4 +321,36 @@ public sealed class SignInObserverTests
         Assert.Empty(stub.Unmatched);
         Assert.Equal(stub.Requests.Select(request => request.Url), seen);
     }
+
+    // The code is used up and the refresh token replaced once the host has answered: a cancel after that loses no tokens.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task TokensThatCameBeforeACancelAreNotLost(bool isExchange)
+    {
+        using var stub = new StubHandler(_ => StubReply.Json(
+            """{"access_token": "fake-access", "refresh_token": "fake-refresh-2"}"""));
+        using var cancel = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        var flow = new OAuthCodeFlow(
+            new Uri($"https://{Host}/authorize"), new Uri($"https://{Host}/token"), "client",
+            new Uri("http://127.0.0.1:50000/callback"), clientSecret: "fake-secret", client: stub.Client);
+        // Comes after the answer and before the op ends.
+        HostingHttp.RequestObserver = (_, url, _, _, _) =>
+        {
+            if (string.Equals(url.Host, Host, StringComparison.Ordinal))
+                cancel.Cancel();
+        };
+        try
+        {
+            var token = await (isExchange
+                ? flow.ExchangeAsync("fake-code", flow.Start(), cancel.Token)
+                : flow.RefreshAsync("fake-refresh", cancel.Token));
+            var hasAll = token == new DeviceFlow.Token("fake-access", "fake-refresh-2");
+            Assert.True(hasAll && cancel.IsCancellationRequested);
+        }
+        finally
+        {
+            HostingHttp.RequestObserver = null;
+        }
+    }
 }

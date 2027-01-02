@@ -196,16 +196,7 @@ public struct DeviceFlow: Sendable {
     /// The tokens that `request` brings. As a write: the host has replaced the refresh token once it answers, so a cancel
     /// that comes then must not lose the new one.
     private func token(_ request: CoreMessage) async throws -> Token {
-        struct Reply: Decodable {
-            let access_token: CoreRequest.Span
-            let refresh_token: CoreRequest.Span?
-            let expires_in: Int?
-        }
-        let message = try await hosting.write(request, ownError: Self.error)
-        let reply: Reply = try message.decode()
-        return Token(
-            accessToken: message.bytes.text(reply.access_token),
-            refreshToken: reply.refresh_token.map { message.bytes.text($0) }, expiresIn: reply.expires_in)
+        try await Token(hosting.write(request, ownError: Self.error))
     }
 
     private static func error(_ failure: CoreFailure) -> DeviceFlowError? {
@@ -221,11 +212,34 @@ public struct DeviceFlow: Sendable {
         default: return .failed(code: fields.code ?? "", description: fields.description)
         }
     }
+}
 
-    /// `application/x-www-form-urlencoded` with only unreserved characters left as they are.
-    static func formEncoded(_ form: [String: String]) -> String {
-        let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
-        func encode(_ text: String) -> String { text.addingPercentEncoding(withAllowedCharacters: allowed) ?? "" }
-        return form.sorted { $0.key < $1.key }.map { "\(encode($0.key))=\(encode($0.value))" }.joined(separator: "&")
+/// The `TOKENS` of histq_core.h, in both directions.
+extension DeviceFlow.Token {
+    init(_ message: CoreMessage) throws {
+        struct Reply: Decodable {
+            let access_token: CoreRequest.Span
+            let refresh_token: CoreRequest.Span?
+            let expires_in: Int?
+        }
+        let reply: Reply = try message.decode()
+        self.init(
+            accessToken: message.bytes.text(reply.access_token),
+            refreshToken: reply.refresh_token.map { message.bytes.text($0) }, expiresIn: reply.expires_in)
+    }
+
+    var message: CoreMessage {
+        get throws {
+            struct Answer: Encodable {
+                let access_token: CoreRequest.Span
+                let refresh_token: GitInvocation.OrNull<CoreRequest.Span>
+                let expires_in: GitInvocation.OrNull<Int>
+            }
+            var bytes = Data()
+            let answer = Answer(
+                access_token: bytes.add(accessToken), refresh_token: .init(value: refreshToken.map { bytes.add($0) }),
+                expires_in: .init(value: expiresIn))
+            return try CoreMessage(answer: answer, bytes: bytes)
+        }
     }
 }

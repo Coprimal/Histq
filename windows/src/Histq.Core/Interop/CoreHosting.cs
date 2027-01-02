@@ -1,6 +1,7 @@
 // The app as the host of the ops on code hosts (HOSTING in core/histq-ffi/include/histq_core.h): it sends one request at a
-// time, gives a token, waits, and starts a load that several callers share. Which URL may get a token, redirects, pages
-// and the texts of errors are the core's. The Swift side is HistqCore's Interop/CoreHosting.swift.
+// time, gives a token, waits, reads and saves the tokens of a sign-in, and starts a load that several callers share. Which
+// URL may get a token, redirects, pages and the texts of errors are the core's. The Swift side is HistqCore's
+// Interop/CoreHosting.swift.
 using System.Net.Http.Headers;
 using System.Runtime.ExceptionServices;
 using System.Text;
@@ -11,7 +12,8 @@ namespace Histq.Core;
 internal sealed record CoreRequest(
     Dictionary<string, string>? LogLayout = null, CoreRequest.Process? ProcessStarted = null,
     CoreRequest.HttpHop? Http = null, CoreRequest.AskedToken? Token = null, CoreRequest.Pause? Wait = null,
-    CoreRequest.SharedLoad? StartLoad = null)
+    CoreRequest.SharedLoad? StartLoad = null, Dictionary<string, string>? Now = null, CoreRequest.Stored? StoreRead = null,
+    CoreRequest.Save? StoreWrite = null, CoreRequest.Renewal? Renew = null)
 {
     public sealed record Process(int Pid);
 
@@ -25,6 +27,35 @@ internal sealed record CoreRequest(
     public sealed record Pause(long Milliseconds);
 
     public sealed record SharedLoad(ulong Load);
+
+    public sealed record Stored(string Key);
+
+    public sealed record Save(string Key, Pair Pair);
+
+    /// <summary>The <c>PAIR</c> of histq_core.h.</summary>
+    /// <param name="ExpiresAt">In milliseconds since 1970.</param>
+    public sealed record Pair(int[] AccessToken, int[]? RefreshToken = null, long? ExpiresAt = null);
+
+    public sealed record Renewal(string Key, int[] RefreshToken);
+}
+
+/// <summary>Makes the byte section of a message.</summary>
+internal sealed class ByteSection
+{
+    private readonly MemoryStream _bytes = new();
+
+    /// <summary>Adds <paramref name="text"/> and gives its offset and length.</summary>
+    public int[] Add(string text) => Add(Encoding.UTF8.GetBytes(text));
+
+    /// <inheritdoc cref="Add(string)"/>
+    public int[] Add(byte[] part)
+    {
+        var start = (int)_bytes.Length;
+        _bytes.Write(part);
+        return [start, part.Length];
+    }
+
+    public byte[] ToArray() => _bytes.ToArray();
 }
 
 /// <summary>What a client or a sign-in gives its ops. Each load that they share keeps it alive.</summary>
@@ -32,10 +63,15 @@ internal sealed record CoreRequest(
 /// null.</param>
 /// <param name="token">The account's token, null for none. It gets the one that the code host has just refused.</param>
 /// <param name="handle">What the shared loads belong to.</param>
+/// <param name="accounts">What an <see cref="OAuthRefresher"/> was made with.</param>
 internal sealed class CoreHosting(
     HttpClient client, Func<TimeSpan, CancellationToken, Task>? sleep = null,
-    Func<string?, CancellationToken, Task<string?>>? token = null, CoreHandle? handle = null)
+    Func<string?, CancellationToken, Task<string?>>? token = null, CoreHandle? handle = null,
+    CoreHosting.Accounts? accounts = null)
 {
+    internal sealed record Accounts(
+        IOAuthStore Store, Func<string, string, Task<DeviceFlow.Token>> Refresh, Func<DateTimeOffset> Now);
+
     /// <summary>A caller that waits for a shared load gets its error from another op, maybe much later.</summary>
     private const int KeptErrors = 64;
 
@@ -86,7 +122,8 @@ internal sealed class CoreHosting(
         }
     }
 
-    private Exception ErrorOf(CoreException error)
+    /// <summary>The error of an op that is none of its own kinds.</summary>
+    public Exception ErrorOf(CoreException error)
     {
         switch (error.Kind)
         {
@@ -132,7 +169,9 @@ internal sealed class CoreHosting(
 
     /// <summary>Whether <see cref="AnswerAsync"/> has an answer to <paramref name="request"/>.</summary>
     public bool CanAnswer(CoreRequest request) =>
-        request.Http is not null || request.Wait is not null || (request.Token is not null && token is not null);
+        request.Http is not null || request.Wait is not null || (request.Token is not null && token is not null)
+        || (accounts is not null
+            && (request.Now ?? request.StoreRead ?? request.StoreWrite ?? (object?)request.Renew) is not null);
 
     /// <summary>The answer to <paramref name="request"/>, whose byte section is <paramref name="bytes"/>, or why there is
     /// none. It throws nothing.</summary>
@@ -149,7 +188,9 @@ internal sealed class CoreHosting(
                 return (true, CoreMessage.Of(new { }));
             }
 
-            var rejected = request.Token!.Rejected is { } span ? Encoding.UTF8.GetString(Part(bytes, span)) : null;
+            if (request.Token is null)
+                return (true, await AnswerAsync(request, bytes, accounts!).ConfigureAwait(false));
+            var rejected = request.Token.Rejected is { } span ? Encoding.UTF8.GetString(Part(bytes, span)) : null;
             var value = await token!(rejected, ct).ConfigureAwait(false);
             var data = value is null ? null : Encoding.UTF8.GetBytes(value);
             // A dictionary writes its null, which says that the account has no token.
@@ -160,6 +201,40 @@ internal sealed class CoreHosting(
         {
             return (false, Keep(error));
         }
+    }
+
+    /// <summary>What only a refresher asks.</summary>
+    private static async Task<CoreMessage> AnswerAsync(CoreRequest request, byte[] bytes, Accounts accounts)
+    {
+        string Text(int[] span) => Encoding.UTF8.GetString(Part(bytes, span));
+        if (request.StoreRead is { } read)
+        {
+            var section = new ByteSection();
+            // Dictionaries write their nulls, which say what the account does not have.
+            var pair = await accounts.Store.ReadAsync(read.Key).ConfigureAwait(false) is { } stored
+                ? new Dictionary<string, object?>
+                {
+                    ["access_token"] = section.Add(stored.AccessToken),
+                    ["refresh_token"] = stored.RefreshToken is { } refresh ? section.Add(refresh) : null,
+                    ["expires_at"] = stored.ExpiresAt?.ToUnixTimeMilliseconds(),
+                }
+                : null;
+            return CoreMessage.Of(new Dictionary<string, object?> { ["pair"] = pair }, section.ToArray());
+        }
+
+        if (request.StoreWrite is { Pair: var tokens } write)
+        {
+            await accounts.Store.WriteAsync(
+                new OAuthRefresher.TokenPair(
+                    Text(tokens.AccessToken), tokens.RefreshToken is { } refresh ? Text(refresh) : null,
+                    tokens.ExpiresAt is { } time ? DateTimeOffset.FromUnixTimeMilliseconds(time) : null),
+                write.Key).ConfigureAwait(false);
+            return CoreMessage.Of(new { });
+        }
+
+        return request.Renew is { } renew
+            ? (await accounts.Refresh(renew.Key, Text(renew.RefreshToken)).ConfigureAwait(false)).ToMessage()
+            : CoreMessage.Of(new { now = accounts.Now().ToUnixTimeMilliseconds() });
     }
 
     /// <summary>Starts the shared load as an op of its own, which nobody cancels and which keeps this object until it has

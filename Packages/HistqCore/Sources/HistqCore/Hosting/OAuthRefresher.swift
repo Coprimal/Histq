@@ -12,6 +12,9 @@
 // - `forget` (Disconnect, a new sign-in) stops a renewal in flight: it sends no request, saves nothing and hands out
 //   nothing after that, so the old grant never brings back or overwrites the account.
 // No error or description holds a token.
+//
+// The rules are the Rust core's (histq-core/src/hosting/refresher.rs), which asks for the store, the token request and the
+// time through `CoreHosting`.
 import Foundation
 
 public actor OAuthRefresher {
@@ -63,7 +66,8 @@ public actor OAuthRefresher {
         public var description: String {
             switch self {
             case .reconnectNeeded: "The account's sign-in expired. Connect the account again."
-            case .refreshFailed(let error): "The sign-in could not be renewed: \(error)"
+            case .refreshFailed(let error):
+                "The sign-in could not be renewed: \(AIPrompts.redactingSecrets("\(error)"))"
             case .storeFailed: "The account's sign-in could not be read or saved in the Keychain."
             }
         }
@@ -74,22 +78,19 @@ public actor OAuthRefresher {
     /// An access token expiring sooner than this is refreshed first.
     public static let expiryMargin: TimeInterval = 60
 
-    private let store: any Store
-    private let refresh: Refresh
-    private let now: @Sendable () -> Date
-    /// The pair each account last handed out.
-    private var last: [String: TokenPair] = [:]
-    /// The refresh running for each account.
-    private var inFlight: [String: Task<String, any Error>] = [:]
-    /// The stored pair of each account that needs a reconnect.
-    private var marked: [String: TokenPair] = [:]
-    /// Bumped by `forget`: a renewal that began before it stops at its next step.
-    private var generations: [String: Int] = [:]
+    /// The core's side: what each account handed out last, its renewal in flight and its mark.
+    private let handle: CoreHandle
+    /// One for all accounts: a caller finds the error of a renewal here that another caller started.
+    private let hosting: CoreHosting
 
     public init(store: any Store, refresh: @escaping Refresh, now: @escaping @Sendable () -> Date = Date.init) {
-        self.store = store
-        self.refresh = refresh
-        self.now = now
+        struct Reply: Decodable { let handle: UInt64 }
+        handle = RustCore.must {
+            let request = try CoreMessage("hosting.refresher.new", [String: String]())
+            return try RustCore.call(request) { CoreHandle(try $0.decode(Reply.self).handle) }
+        }
+        hosting = CoreHosting(
+            session: HostingHTTP.session, accounts: .init(store: store, refresh: refresh, now: now), handle: handle)
     }
 
     /// The access token of the account `key`. `rejecting` is the caller's one retry after a 401: the access token the
@@ -97,132 +98,36 @@ public actor OAuthRefresher {
     /// when another caller or process already replaced it, the current token comes back without a request. Throws
     /// `RefresherError`, or `CancellationError` when `forget(_:)` ran during the renewal.
     public func token(for key: String, rejecting: String? = nil) async throws -> String {
-        // A refresh that hands back the refused token itself (it read that token as fresh) is not this caller's: it
-        // starts its own, once, which later callers with the same refused token join.
-        var joined: Task<String, any Error>?
-        while let task = inFlight[key], task != joined {
-            joined = task
-            let token = try await task.value
-            if token != rejecting { return token }
+        struct Request: Encodable {
+            let handle: UInt64
+            let key: String
+            let rejected: GitInvocation.OrNull<CoreRequest.Span>
         }
-        if marked[key] == nil, let pair = last[key], isFresh(pair), pair.accessToken != rejecting {
-            return pair.accessToken
+        struct Reply: Decodable { let access_token: CoreRequest.Span }
+        var bytes = Data()
+        let rejected = rejecting.map { bytes.add($0) }
+        let request = try CoreMessage(
+            "hosting.refresher.token", Request(handle: handle.id, key: key, rejected: .init(value: rejected)), bytes: bytes)
+        let message = try await hosting.run(request) { @Sendable [hosting] failure in
+            struct Fields: Decodable { let reason: String }
+            // Any other is the error of the renewal.
+            guard failure.kind == "renewal_failed", let fields = failure.fields(Fields.self) else {
+                return RefresherError.refreshFailed(hosting.error(of: failure))
+            }
+            return fields.reason == "store_failed" ? RefresherError.storeFailed : .reconnectNeeded
         }
-        // Unstructured, so a cancelled caller never stops a refresh between the token request and the save.
-        let task = Task { try await self.renew(key, rejecting: rejecting) }
-        inFlight[key] = task
-        defer { if inFlight[key] == task { inFlight[key] = nil } }
-        return try await task.value
+        return message.bytes.text(try message.decode(Reply.self).access_token)
     }
 
     /// Drops what the refresher keeps of the account `key` (its last pair and a reconnect mark) and stops its renewal
     /// in flight: on Disconnect, and around saving a new sign-in.
     public func forget(_ key: String) {
-        last[key] = nil
-        marked[key] = nil
-        inFlight[key] = nil
-        generations[key, default: 0] += 1
-    }
-
-    private func renew(_ key: String, rejecting: String?) async throws -> String {
-        let generation = generations[key, default: 0]
-        let stored = try await read(key, generation)
-        if let mark = marked[key] {
-            guard stored != mark else { throw RefresherError.reconnectNeeded }
-            marked[key] = nil
+        struct Request: Encodable {
+            let handle: UInt64
+            let key: String
         }
-        if isFresh(stored), stored.accessToken != rejecting {
-            last[key] = stored
-            return stored.accessToken
-        }
-        guard let refreshToken = stored.refreshToken else { throw RefresherError.reconnectNeeded }
-        do {
-            return try await refreshAndSave(key, generation, from: stored, with: refreshToken)
-        } catch let error where Self.isRejection(error) {
-            let again = try await read(key, generation)
-            // Another process rotated the pair: its access token is used, not spent on one more rotation.
-            if isFresh(again), again.accessToken != rejecting {
-                last[key] = again
-                return again.accessToken
-            }
-            if let newer = again.refreshToken, newer != refreshToken {
-                do {
-                    return try await refreshAndSave(key, generation, from: again, with: newer)
-                } catch let error where Self.isRejection(error) {
-                    try reject(key, try await read(key, generation), sent: newer)
-                }
-            }
-            try reject(key, again, sent: refreshToken)
-        }
-    }
-
-    /// Requests a new pair with `refreshToken` (the one of the stored pair `stored`) and saves it before returning its
-    /// access token. Nothing is sent, saved or handed out once `forget` ran since `generation`.
-    private func refreshAndSave(
-        _ key: String, _ generation: Int, from stored: TokenPair, with refreshToken: String
-    ) async throws -> String {
-        try check(key, generation)
-        let token: DeviceFlow.Token
-        do {
-            token = try await refresh(key, refreshToken)
-        } catch let error where Self.isRejection(error) {
-            throw error
-        } catch {
-            throw RefresherError.refreshFailed(error)
-        }
-        // A Disconnect or a new sign-in while the request ran: the old grant's pair is dropped.
-        try check(key, generation)
-        // RFC 6749 section 6: without a new refresh token the old one stays valid.
-        let pair = TokenPair(
-            accessToken: token.accessToken, refreshToken: token.refreshToken ?? refreshToken,
-            expiresAt: token.expiresIn.map { now().addingTimeInterval(TimeInterval($0)) })
-        do {
-            try await store.write(pair, for: key)
-        } catch {
-            try check(key, generation)
-            last[key] = nil
-            // A rotated refresh token is used up and its successor is lost: never send the stored one again.
-            if token.refreshToken.map({ $0 != refreshToken }) == true { marked[key] = stored }
-            throw RefresherError.storeFailed
-        }
-        try check(key, generation)
-        last[key] = pair
-        return pair.accessToken
-    }
-
-    /// Marks `stored` when it still holds the refused `refreshToken` (a pair saved since, by a reconnect, is not).
-    private func reject(_ key: String, _ stored: TokenPair, sent refreshToken: String) throws -> Never {
-        if stored.refreshToken == refreshToken { marked[key] = stored }
-        last[key] = nil
-        throw RefresherError.reconnectNeeded
-    }
-
-    /// The stored pair, read while no `forget` ran since `generation`.
-    private func read(_ key: String, _ generation: Int) async throws -> TokenPair {
-        let pair: TokenPair?
-        do {
-            pair = try await store.read(key)
-        } catch {
-            throw RefresherError.storeFailed
-        }
-        try check(key, generation)
-        guard let pair else { throw RefresherError.reconnectNeeded }
-        return pair
-    }
-
-    /// Throws `CancellationError` when `forget` ran since `generation` was taken.
-    private func check(_ key: String, _ generation: Int) throws {
-        guard generations[key, default: 0] == generation else { throw CancellationError() }
-    }
-
-    private func isFresh(_ pair: TokenPair) -> Bool {
-        pair.expiresAt.map { $0.timeIntervalSince(now()) > Self.expiryMargin } ?? true
-    }
-
-    private static func isRejection(_ error: any Error) -> Bool {
-        switch error as? HostingError {
-        case .unauthorized, .http(status: 400, _): true
-        default: false
+        RustCore.must {
+            try RustCore.call(CoreMessage("hosting.refresher.forget", Request(handle: handle.id, key: key))) { _ in }
         }
     }
 }

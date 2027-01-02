@@ -47,8 +47,8 @@ All notable changes to Histq are listed here. `scripts/publish-release.sh` uses 
 - Discarding all changes with the untracked files keeps files that only your changed `.gitignore` ignores. Before, they were deleted, and undo did not bring them back.
 - Security: a discard is refused when the repository lists a file whose name leads out of its folder.
 - Security: Apply Suggestion on a GitLab merge request is only offered when the change on screen is exactly what GitLab commits. A crafted comment could show one change and commit another. For such a suggestion Histq offers to open it on GitLab instead.
-- Security: an error of a sign-in with a code on GitHub or GitLab no longer shows a code or token that the server sent back. It is masked.
-- A sign-in with a code on GitHub or GitLab stops with an error when the server redirects it more than 10 times.
+- Security: an error of a sign-in on GitHub, GitLab, Bitbucket or Azure DevOps, or of its renewal, no longer shows a code or token that the server sent back. It is masked.
+- A sign-in on GitHub, GitLab, Bitbucket or Azure DevOps stops with an error when the server redirects it more than 10 times.
 
 ## [0.9.1] - 2026-12-29
 

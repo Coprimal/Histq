@@ -46,8 +46,8 @@ All notable changes to Histq for Windows are listed here. Windows ships in the s
 - A discard that fails halfway can be undone.
 - Discarding all changes with the untracked files keeps files that only your changed `.gitignore` ignores. Before, they were deleted, and undo did not bring them back.
 - Security: deleting untracked files no longer deletes files outside of the repository through a junction that took the place of a tracked folder. This is now refused.
-- Security: an error of a sign-in with a code on GitHub or GitLab now also masks a token that stands right behind a letter of another script.
-- A sign-in with a code on GitHub or GitLab also works when the server writes a number of seconds like `900.0`. Before, it failed.
+- Security: an error of a sign-in on GitHub, GitLab, Bitbucket or Azure DevOps now also masks a token that stands right behind a letter of another script, and the code of a sign-in in the browser.
+- A sign-in on GitHub, GitLab, Bitbucket or Azure DevOps also works when the server writes a number of seconds like `900.0`. Before, it failed.
 
 ## [0.9.1] - 2026-12-29
 

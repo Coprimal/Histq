@@ -117,6 +117,116 @@ public sealed class CoreHostingTests
         Assert.False(new CoreHosting(client).CanAnswer(Asked(json)));
     }
 
+    /// <summary>Keeps what it is given.</summary>
+    private sealed class Store(OAuthRefresher.TokenPair? pair) : IOAuthStore
+    {
+        public OAuthRefresher.TokenPair? Pair { get; private set; } = pair;
+
+        public Task<OAuthRefresher.TokenPair?> ReadAsync(string key) => Task.FromResult(key == "a" ? Pair : null);
+
+        public Task WriteAsync(OAuthRefresher.TokenPair pair, string key)
+        {
+            Pair = pair;
+            return Task.CompletedTask;
+        }
+    }
+
+    // A refresher gets the tokens of an account only as bytes, and says what there is not.
+    [Fact]
+    public async Task ARefresherGetsTheTokensOfAnAccountOnlyAsBytes()
+    {
+        var pair = new OAuthRefresher.TokenPair("acc", "ref", DateTimeOffset.FromUnixTimeMilliseconds(2250));
+        using var client = new HttpClient();
+        async Task<string[]> Answer(Store store, string json, string bytes = "")
+        {
+            var hosting = new CoreHosting(client, accounts: new CoreHosting.Accounts(
+                store, (_, token) => Task.FromResult(new DeviceFlow.Token($"new-{token}")),
+                () => DateTimeOffset.FromUnixTimeMilliseconds(1500)));
+            Assert.True(hosting.CanAnswer(Asked(json)));
+            var (isAnswer, answer) = await hosting.AnswerAsync(Asked(json), Encoding.UTF8.GetBytes(bytes), Ct);
+            Assert.True(isAnswer);
+            return [Text(answer), Encoding.UTF8.GetString(answer.Bytes)];
+        }
+
+        const string Read = """{"store_read":{"key":"a"}}""";
+        Assert.Equal(["""{"now":1500}""", ""], await Answer(new Store(pair), """{"now":{}}"""));
+        Assert.Equal(
+            ["""{"pair":{"access_token":[0,3],"refresh_token":[3,3],"expires_at":2250}}""", "accref"],
+            await Answer(new Store(pair), Read));
+        Assert.Equal(["""{"pair":null}""", ""], await Answer(new Store(null), Read));
+        Assert.Equal(
+            ["""{"pair":{"access_token":[0,3],"refresh_token":null,"expires_at":null}}""", "acc"],
+            await Answer(new Store(new OAuthRefresher.TokenPair("acc")), Read));
+        Assert.Equal(
+            ["""{"access_token":[0,7],"refresh_token":null,"expires_in":null}""", "new-old"],
+            await Answer(new Store(pair), """{"renew":{"key":"a","refresh_token":[1,3]}}""", "-old"));
+
+        var empty = new Store(null);
+        const string Write =
+            """{"store_write":{"key":"a","pair":{"access_token":[0,3],"refresh_token":[3,3],"expires_at":2250}}}""";
+        Assert.Equal(["{}", ""], await Answer(empty, Write, "accref"));
+        var isSame = empty.Pair == pair;
+        Assert.True(isSame);
+    }
+
+    // Every caller of a failed renewal gets the app's own error, also one that says cancelled.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task EveryCallerOfAFailedRenewalGetsTheAppsOwnError(bool isCancel)
+    {
+        Exception own = isCancel ? new OperationCanceledException() : new FormatException($"quotes {Token}");
+        var store = new Store(new OAuthRefresher.TokenPair("acc", "ref", DateTimeOffset.UnixEpoch));
+        var asked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var gate = new TaskCompletionSource<DeviceFlow.Token>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var refresher = new OAuthRefresher(store, (_, _) =>
+        {
+            asked.TrySetResult();
+            return gate.Task;
+        });
+        var callers = new[] { refresher.TokenAsync("a"), refresher.TokenAsync("a") };
+        await asked.Task.WaitAsync(StubHandler.Patience, Ct);
+        gate.SetException(own);
+        foreach (var caller in callers)
+        {
+            var error = await Assert.ThrowsAsync<RefresherError>(() => caller.WaitAsync(StubHandler.Patience, Ct));
+            Assert.Equal(RefresherErrorKind.RefreshFailed, error.Kind);
+            Assert.Same(own, error.InnerException);
+        }
+    }
+
+    // A renewal by the real sign-in saves its tokens, and no error of it shows one.
+    [Theory]
+    [InlineData(200)]
+    [InlineData(400)]
+    [InlineData(503)]
+    public async Task ARenewalByTheRealSignInSavesItsTokensAndShowsNone(int status)
+    {
+        using var stub = new StubHandler(_ => StubReply.Json(
+            status == 200
+                ? """{"access_token": "fake-access-new", "refresh_token": "fake-refresh-new"}"""
+                : """{"error": {"message": "no fake-refresh-old"}}""",
+            status));
+        var flow = OAuthCodeFlow.BitbucketCloud("app-id", "fake-secret", stub.Client);
+        var old = new OAuthRefresher.TokenPair("fake-access-old", "fake-refresh-old", DateTimeOffset.UnixEpoch);
+        var store = new Store(old);
+        var refresher = new OAuthRefresher(store, (_, token) => flow.RefreshAsync(token));
+        if (status == 200)
+        {
+            var isNew = await refresher.TokenAsync("a") == "fake-access-new";
+            var isSaved = store.Pair == new OAuthRefresher.TokenPair("fake-access-new", "fake-refresh-new");
+            Assert.True(isNew && isSaved);
+            return;
+        }
+
+        var error = await Assert.ThrowsAsync<RefresherError>(() => refresher.TokenAsync("a"));
+        Assert.Equal(status == 400 ? RefresherErrorKind.ReconnectNeeded : RefresherErrorKind.RefreshFailed, error.Kind);
+        var shows = error.ToString().Contains("fake-refresh", StringComparison.Ordinal);
+        Assert.False(shows);
+        var isKept = store.Pair == old;
+        Assert.True(isKept);
+    }
+
     // Without a handle there are no shared loads, and the core is told so.
     [Fact]
     public void AHostWithoutAHandleStartsNoSharedLoad()

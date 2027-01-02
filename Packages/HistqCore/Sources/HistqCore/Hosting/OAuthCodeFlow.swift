@@ -8,7 +8,8 @@
 // requires one) is passed in by the app, kept in memory, sent only in the token requests' `Authorization: Basic`
 // header, and never shown by a description or an error, even when a server repeats it. A public client (Entra) has no
 // secret: PKCE instead, and `client_id` in the form.
-import CryptoKit
+//
+// The flow itself is the Rust core's (histq-core/src/hosting/oauth.rs): here are its types and the random bytes.
 import Foundation
 
 public struct OAuthCodeFlow: Sendable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
@@ -29,8 +30,8 @@ public struct OAuthCodeFlow: Sendable, CustomStringConvertible, CustomDebugStrin
     public enum CodeFlowError: Error, Equatable, Sendable, CustomStringConvertible {
         /// No OAuth client ID, or an empty client secret.
         case missingClient
-        /// A request on the redirect path that is not this sign-in's answer: a missing, repeated or wrong `state`, or
-        /// no usable `code`.
+        /// A request on the redirect path that is not this sign-in's answer: a missing or wrong `state`, a
+        /// repeated `state`, `error` or `code`, or no usable `code`.
         case invalidCallback
         /// The user declined on the host.
         case accessDenied
@@ -67,7 +68,8 @@ public struct OAuthCodeFlow: Sendable, CustomStringConvertible, CustomDebugStrin
     public let scopes: [String]
     public let usesPKCE: Bool
     private let clientSecret: String?
-    private let session: URLSession
+    /// Tests replace it.
+    var hosting: CoreHosting
 
     /// Throws `CodeFlowError.missingClient` for an empty client ID or secret, `HostingError.invalidHost` for an
     /// endpoint that is not https on a valid host (or has userinfo, a query or a fragment), or a redirect URI that is
@@ -76,23 +78,6 @@ public struct OAuthCodeFlow: Sendable, CustomStringConvertible, CustomDebugStrin
         authorizeEndpoint: URL, tokenEndpoint: URL, clientID: String, clientSecret: String? = nil, redirectURI: URL,
         scopes: [String] = [], usesPKCE: Bool = false, session: URLSession = HostingHTTP.session
     ) throws {
-        for endpoint in [authorizeEndpoint, tokenEndpoint] {
-            guard endpoint.scheme == "https", let host = endpoint.host(),
-                  HostingHTTP.validatedHost(host + (endpoint.port.map { ":\($0)" } ?? "")) != nil,
-                  endpoint.user() == nil, endpoint.password() == nil, endpoint.query() == nil, endpoint.fragment() == nil
-            else { throw HostingError.invalidHost(endpoint.absoluteString) }
-        }
-        let loopbackPath = switch redirectURI.host() {
-        case "127.0.0.1": redirectURI.path().hasPrefix("/")
-        case "localhost": redirectURI.path().isEmpty
-        default: false
-        }
-        guard redirectURI.scheme == "http", loopbackPath, redirectURI.port != nil, redirectURI.user() == nil,
-              redirectURI.query() == nil, redirectURI.fragment() == nil
-        else { throw HostingError.invalidHost(redirectURI.absoluteString) }
-        guard !clientID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              clientSecret.map({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) ?? true
-        else { throw CodeFlowError.missingClient }
         self.authorizeEndpoint = authorizeEndpoint
         self.tokenEndpoint = tokenEndpoint
         self.clientID = clientID
@@ -100,7 +85,12 @@ public struct OAuthCodeFlow: Sendable, CustomStringConvertible, CustomDebugStrin
         self.redirectURI = redirectURI
         self.scopes = scopes
         self.usesPKCE = usesPKCE
-        self.session = session
+        hosting = CoreHosting(session: session)
+        struct Request: Encodable { let client: Client }
+        struct Reply: Decodable { let callback_path: String }
+        var bytes = Data()
+        let request = Request(client: client(&bytes))
+        callbackPath = try call("check", request, bytes) { try $0.decode(Reply.self).callback_path }
     }
 
     /// Histq's Bitbucket Cloud OAuth client (Workspace settings › OAuth clients): authorize
@@ -132,10 +122,7 @@ public struct OAuthCodeFlow: Sendable, CustomStringConvertible, CustomDebugStrin
     }
 
     /// The path the loopback callback comes on: the redirect URI's, `/` for one without a path.
-    public var callbackPath: String {
-        let path = redirectURI.path(percentEncoded: true)
-        return path.isEmpty ? "/" : path
-    }
+    public private(set) var callbackPath = ""
 
     public var description: String { "OAuthCodeFlow(\(tokenEndpoint.host() ?? ""))" }
     public var debugDescription: String { description }
@@ -144,141 +131,126 @@ public struct OAuthCodeFlow: Sendable, CustomStringConvertible, CustomDebugStrin
     /// A new sign-in: the authorize URL with `client_id`, `response_type=code`, `redirect_uri`, a fresh `state` (and
     /// `scope`, and the PKCE challenge, when set).
     public func start() -> Attempt {
-        let state = Self.randomToken()
-        let verifier = usesPKCE ? Self.randomToken() : nil
-        var query = [
-            "client_id": clientID, "response_type": "code", "redirect_uri": redirectURI.absoluteString, "state": state,
-        ]
-        if !scopes.isEmpty { query["scope"] = scopes.joined(separator: " ") }
-        if let verifier {
-            query["code_challenge"] = Self.challenge(verifier)
-            query["code_challenge_method"] = "S256"
+        struct Request: Encodable {
+            let client: Client
+            let random: CoreRequest.Span
         }
-        var components = URLComponents(url: authorizeEndpoint, resolvingAgainstBaseURL: false)!
-        components.percentEncodedQuery = DeviceFlow.formEncoded(query)
-        return Attempt(url: components.url!, state: state, codeVerifier: verifier)
+        struct Reply: Decodable {
+            let url: CoreRequest.Span
+            let state: CoreRequest.Span
+            let verifier: CoreRequest.Span?
+        }
+        var bytes = Data()
+        let client = client(&bytes)
+        // The system's cryptographically secure generator (`arc4random_buf` on Apple platforms).
+        var generator = SystemRandomNumberGenerator()
+        let random = [bytes.count, 64]
+        for _ in 0..<8 { withUnsafeBytes(of: generator.next() as UInt64) { bytes.append(contentsOf: $0) } }
+        // `init` has checked the client.
+        return RustCore.must {
+            try call("start", Request(client: client, random: random), bytes) { message in
+                let reply = try message.decode(Reply.self)
+                let text = { (span: CoreRequest.Span) in message.text(at: span[0], count: span[1]) }
+                return Attempt(
+                    url: URL(string: text(reply.url))!, state: text(reply.state), codeVerifier: reply.verifier.map(text))
+            }
+        }
     }
 
     /// The code of the callback `target` (the request target of the loopback request, `/callback?code=…&state=…`).
-    /// Throws `CodeFlowError.invalidCallback` for another path, a missing, repeated or wrong `state`, or no usable
-    /// code; `.accessDenied` or `.failed` for an OAuth error that carries the right `state`.
+    /// Throws `CodeFlowError.invalidCallback` for another path, a missing or wrong `state`, a repeated `state`,
+    /// `error` or `code`, or no usable code; `.accessDenied` or `.failed` for an OAuth error that carries the right
+    /// `state`.
     public func code(fromCallback target: String, for attempt: Attempt) throws -> String {
-        guard let components = URLComponents(string: target), components.scheme == nil, components.host == nil,
-              components.percentEncodedPath == callbackPath
-        else { throw CodeFlowError.invalidCallback }
-        let items = components.queryItems ?? []
-        /// The value of the one item `name`; nil when it is missing or repeated.
-        func value(_ name: String) -> String? {
-            let values = items.filter { $0.name == name }
-            return values.count == 1 ? values[0].value : nil
+        struct Request: Encodable {
+            let client: Client
+            let target: CoreRequest.Span
+            let state: CoreRequest.Span
         }
-        guard let state = value("state"), state == attempt.state else { throw CodeFlowError.invalidCallback }
-        if let error = value("error") {
-            throw error == "access_denied"
-                ? CodeFlowError.accessDenied : CodeFlowError.failed(code: error, description: value("error_description"))
+        struct Reply: Decodable { let code: CoreRequest.Span }
+        var bytes = Data()
+        let request = Request(client: client(&bytes), target: bytes.add(target), state: bytes.add(attempt.state))
+        return try call("code", request, bytes) { message in
+            let code = try message.decode(Reply.self).code
+            return message.text(at: code[0], count: code[1])
         }
-        guard let code = value("code"), HostingHTTP.isUsableToken(code) else { throw CodeFlowError.invalidCallback }
-        return code
     }
 
     /// Trades the callback's `code` for tokens (`grant_type=authorization_code`, the same `redirect_uri`, the PKCE
     /// verifier and `scope` when set). Throws `CodeFlowError.failed` for an OAuth error, else a `HostingError`.
     public func exchange(_ code: String, for attempt: Attempt) async throws -> DeviceFlow.Token {
-        var form = ["grant_type": "authorization_code", "code": code, "redirect_uri": redirectURI.absoluteString]
-        if let verifier = attempt.codeVerifier { form["code_verifier"] = verifier }
-        if !scopes.isEmpty { form["scope"] = scopes.joined(separator: " ") }
-        return try await tokenRequest(form, isRefresh: false)
+        struct Request: Encodable {
+            let client: Client
+            let code: CoreRequest.Span
+            let verifier: GitInvocation.OrNull<CoreRequest.Span>
+        }
+        var bytes = Data()
+        let request = Request(
+            client: client(&bytes), code: bytes.add(code),
+            verifier: .init(value: attempt.codeVerifier.map { bytes.add($0) }))
+        return try await token(CoreMessage("hosting.oauth.exchange", request, bytes: bytes))
     }
 
     /// New tokens for `refreshToken` (`grant_type=refresh_token`, and `scope` when set). A rejected grant throws as `OAuthRefresher.Refresh`
     /// says: `HostingError.unauthorized` for a 401, `HostingError.http(status: 400, _)` for a 400 or an OAuth error in
     /// a 200 answer; any other failure is another `HostingError`.
     public func refresh(_ refreshToken: String) async throws -> DeviceFlow.Token {
-        var form = ["grant_type": "refresh_token", "refresh_token": refreshToken]
-        if !scopes.isEmpty { form["scope"] = scopes.joined(separator: " ") }
-        return try await tokenRequest(form, isRefresh: true)
+        struct Request: Encodable {
+            let client: Client
+            let refresh_token: CoreRequest.Span
+        }
+        var bytes = Data()
+        let request = Request(client: client(&bytes), refresh_token: bytes.add(refreshToken))
+        return try await token(CoreMessage("hosting.oauth.refresh", request, bytes: bytes))
     }
 
-    /// The token endpoint's answer.
-    private struct Answer: Decodable {
-        var accessToken: String?
-        var refreshToken: String?
-        var expiresIn: Int?
-        var error: String?
-        var errorDescription: String?
+    /// The `OAUTH` of histq_core.h.
+    private struct Client: Encodable {
+        let authorize_url: String
+        let token_url: String
+        let id: String
+        let secret: GitInvocation.OrNull<CoreRequest.Span>
+        let redirect_uri: String
+        let scope: String
+        let pkce: Bool
+    }
 
-        enum CodingKeys: String, CodingKey {
-            case accessToken = "access_token"
-            case refreshToken = "refresh_token"
-            case expiresIn = "expires_in"
-            case error
-            case errorDescription = "error_description"
+    /// Adds the secret to `bytes`.
+    private func client(_ bytes: inout Data) -> Client {
+        Client(
+            authorize_url: authorizeEndpoint.absoluteString, token_url: tokenEndpoint.absoluteString, id: clientID,
+            secret: .init(value: clientSecret.map { bytes.add($0) }), redirect_uri: redirectURI.absoluteString,
+            scope: scopes.joined(separator: " "), pkce: usesPKCE)
+    }
+
+    private func call<R>(
+        _ name: String, _ request: some Encodable, _ bytes: Data, _ read: (CoreView) throws -> R
+    ) throws -> R {
+        do {
+            return try RustCore.call(CoreMessage("hosting.oauth.\(name)", request, bytes: bytes), read)
+        } catch let failure as CoreFailure {
+            throw Self.error(failure) ?? hosting.error(of: failure)
         }
     }
 
-    /// A form POST to the token endpoint, the client authenticated with HTTP Basic when it has a secret, else by
-    /// `client_id` in the form.
-    private func tokenRequest(_ form: [String: String], isRefresh: Bool) async throws -> DeviceFlow.Token {
-        var form = form
-        var request = URLRequest(url: tokenEndpoint)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-        request.setValue("Histq", forHTTPHeaderField: "User-Agent")
-        if let basicCredentials {
-            request.setValue("Basic \(basicCredentials)", forHTTPHeaderField: "Authorization")
-        } else {
-            form["client_id"] = clientID
+    /// The tokens that `request` brings. As a write: the code works once, and the host has replaced the refresh token
+    /// once it answers, so a cancel that comes then must not lose them.
+    private func token(_ request: CoreMessage) async throws -> DeviceFlow.Token {
+        try await DeviceFlow.Token(hosting.write(request, ownError: Self.error))
+    }
+
+    private static func error(_ failure: CoreFailure) -> CodeFlowError? {
+        struct Fields: Decodable {
+            let reason: String
+            let code: String?
+            let description: String?
         }
-        request.httpBody = Data(DeviceFlow.formEncoded(form).utf8)
-        let (data, response) = try await HostingHTTP.load(
-            request, session: session, allowedPathPrefix: tokenEndpoint.path(percentEncoded: true))
-        let answer = try? HostingHTTP.decode(data) as Answer
-        guard (200..<300).contains(response.statusCode) else {
-            if !isRefresh, let code = answer?.error {
-                throw scrubbed(CodeFlowError.failed(code: code, description: answer?.errorDescription), status: 400)
-            }
-            throw scrubbed(HostingHTTP.error(for: response, data: data), status: response.statusCode)
+        guard failure.kind == "code_flow_failed", let fields = failure.fields(Fields.self) else { return nil }
+        switch fields.reason {
+        case "missing_client": return .missingClient
+        case "invalid_callback": return .invalidCallback
+        case "access_denied": return .accessDenied
+        default: return .failed(code: fields.code ?? "", description: fields.description)
         }
-        guard let answer else { throw HostingError.invalidResponse("unexpected JSON for the token") }
-        guard let token = answer.accessToken else {
-            guard let code = answer.error else { throw HostingError.invalidResponse("neither a token nor an error") }
-            throw scrubbed(isRefresh ? HostingError.http(status: 400, message: code)
-                : CodeFlowError.failed(code: code, description: answer.errorDescription), status: 400)
-        }
-        guard HostingHTTP.isUsableToken(token), answer.refreshToken.map(HostingHTTP.isUsableToken) ?? true
-        else { throw HostingError.invalidResponse("an unusable token") }
-        return DeviceFlow.Token(accessToken: token, refreshToken: answer.refreshToken, expiresIn: answer.expiresIn)
-    }
-
-    /// `client_id:secret` in base64, nil without a secret.
-    private var basicCredentials: String? {
-        clientSecret.map { Data("\(clientID):\($0)".utf8).base64EncodedString() }
-    }
-
-    /// `error`, or the bare `status` without the server's text when that text holds the secret or the Basic
-    /// credentials (a server could echo them back).
-    private func scrubbed(_ error: any Error, status: Int) -> any Error {
-        guard let clientSecret, let basicCredentials else { return error }
-        let text = String(describing: error)
-        guard text.contains(clientSecret) || text.contains(basicCredentials) else { return error }
-        return status == 401 ? HostingError.unauthorized : HostingError.http(status: status, message: "")
-    }
-
-    /// 32 bytes from the system's cryptographically secure generator (`arc4random_buf` on Apple platforms), base64url
-    /// without padding: 43 URL-safe characters, also a valid PKCE verifier.
-    private static func randomToken() -> String {
-        var generator = SystemRandomNumberGenerator()
-        let bytes = (0..<4).flatMap { _ in withUnsafeBytes(of: generator.next() as UInt64) { Array($0) } }
-        return base64URL(Data(bytes))
-    }
-
-    /// The PKCE S256 challenge of `verifier`: base64url(SHA-256(verifier)) without padding.
-    private static func challenge(_ verifier: String) -> String {
-        base64URL(Data(SHA256.hash(data: Data(verifier.utf8))))
-    }
-
-    private static func base64URL(_ data: Data) -> String {
-        data.base64EncodedString().replacing("+", with: "-").replacing("/", with: "_").replacing("=", with: "")
     }
 }

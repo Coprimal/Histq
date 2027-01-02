@@ -17,7 +17,6 @@
 // - GitLabClient.basePathSegments is BasePathSegments here (GitLabClient.BasePathSegments calls it).
 using System.Diagnostics;
 using System.Globalization;
-using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json.Serialization;
 
@@ -196,6 +195,28 @@ public sealed class DeviceFlow
     {
         public override string ToString() =>
             $"DeviceFlow.Token(refresh: {(RefreshToken is null ? "none" : "set")}, expiresIn: {ExpiresIn?.ToString(CultureInfo.InvariantCulture) ?? "none"})";
+
+        /// <summary>From the <c>TOKENS</c> of histq_core.h.</summary>
+        internal static Token From(CoreMessage message)
+        {
+            var reply = message.Decode<TokenReply>();
+            return new Token(
+                message.Text(reply.AccessToken), reply.RefreshToken is { } refresh ? message.Text(refresh) : null,
+                reply.ExpiresIn);
+        }
+
+        /// <summary>The opposite of <see cref="From"/>.</summary>
+        internal CoreMessage ToMessage()
+        {
+            var section = new ByteSection();
+            // A dictionary writes its nulls.
+            var tokens = new Dictionary<string, object?>
+            {
+                ["access_token"] = section.Add(AccessToken),
+                ["refresh_token"] = RefreshToken is null ? null : section.Add(RefreshToken), ["expires_in"] = ExpiresIn,
+            };
+            return CoreMessage.Of(tokens, section.ToArray());
+        }
     }
 
     /// <summary>Asks for a device code and a user code. Throws <see cref="DeviceFlowError"/>
@@ -207,7 +228,7 @@ public sealed class DeviceFlow
             .ConfigureAwait(false);
         var reply = message.Decode<CodeReply>();
         return new DeviceCode(
-            Text(message, reply.DeviceCode), reply.UserCode, reply.VerificationUri, reply.ExpiresIn, reply.Interval,
+            message.Text(reply.DeviceCode), reply.UserCode, reply.VerificationUri, reply.ExpiresIn, reply.Interval,
             reply.VerificationUriComplete);
     }
 
@@ -260,14 +281,8 @@ public sealed class DeviceFlow
 
     /// <summary>The tokens that <paramref name="request"/> brings. As a write: the host has replaced the refresh token once
     /// it answers, so a cancel that comes then must not lose the new one.</summary>
-    private async Task<Token> TokenAsync(CoreMessage request, CancellationToken cancellationToken)
-    {
-        var message = await _hosting.WriteAsync(request, cancellationToken, OwnError).ConfigureAwait(false);
-        var reply = message.Decode<TokenReply>();
-        return new Token(
-            Text(message, reply.AccessToken), reply.RefreshToken is { } refresh ? Text(message, refresh) : null,
-            reply.ExpiresIn);
-    }
+    private async Task<Token> TokenAsync(CoreMessage request, CancellationToken cancellationToken) =>
+        Token.From(await _hosting.WriteAsync(request, cancellationToken, OwnError).ConfigureAwait(false));
 
     private static DeviceFlowError? OwnError(CoreException error)
     {
@@ -282,8 +297,6 @@ public sealed class DeviceFlow
         };
     }
 
-    private static string Text(CoreMessage message, int[] span) => message.View.Text(span[0], span[1]);
-
     private sealed record CodeReply(
         int[] DeviceCode, string UserCode, string VerificationUri, int ExpiresIn, int Interval,
         string? VerificationUriComplete = null);
@@ -291,42 +304,6 @@ public sealed class DeviceFlow
     private sealed record TokenReply(int[] AccessToken, int[]? RefreshToken = null, int? ExpiresIn = null);
 
     private sealed record FailedFields(string Reason, string? Code = null, string? Description = null);
-
-    /// <summary><paramref name="form"/> as an <c>application/x-www-form-urlencoded</c> body
-    /// (<see cref="FormEncoded"/>), the content type without a charset.</summary>
-    internal static ByteArrayContent FormContent(IReadOnlyDictionary<string, string> form)
-    {
-        var content = new ByteArrayContent(Encoding.UTF8.GetBytes(FormEncoded(form)));
-        content.Headers.ContentType = new MediaTypeHeaderValue("application/x-www-form-urlencoded");
-        return content;
-    }
-
-    /// <summary><c>application/x-www-form-urlencoded</c>, names sorted, with only unreserved characters (ASCII letters
-    /// and digits, <c>-._~</c>) left as they are: every other UTF-8 byte is <c>%XX</c> (a space is <c>%20</c>, never
-    /// <c>+</c>).</summary>
-    internal static string FormEncoded(IReadOnlyDictionary<string, string> form)
-    {
-        ArgumentNullException.ThrowIfNull(form);
-        return string.Join(
-            "&",
-            form.OrderBy(item => item.Key, StringComparer.Ordinal)
-                .Select(item => $"{PercentEncoded(item.Key)}={PercentEncoded(item.Value)}"));
-    }
-
-    private static string PercentEncoded(string text)
-    {
-        var result = new StringBuilder(text.Length);
-        foreach (var value in Encoding.UTF8.GetBytes(text))
-        {
-            var c = (char)value;
-            if (value < 0x80 && (char.IsAsciiLetterOrDigit(c) || c is '-' or '.' or '_' or '~'))
-                result.Append(c);
-            else
-                result.Append('%').Append(value.ToString("X2", CultureInfo.InvariantCulture));
-        }
-
-        return result.ToString();
-    }
 
     /// <summary>
     /// GitLab's relative URL root (<c>/gitlab/</c>, <c>gitlab</c>) as path segments: empty for none, null when a

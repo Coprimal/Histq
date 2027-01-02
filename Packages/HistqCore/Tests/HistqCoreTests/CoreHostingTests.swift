@@ -112,6 +112,162 @@ struct CoreHostingTests {
         #expect(hosting.start(load)?.kind == "no_host")
     }
 
+    /// Keeps what it is given.
+    private final class Store: OAuthRefresher.Store {
+        let pair: Mutex<OAuthRefresher.TokenPair?>
+        init(_ pair: OAuthRefresher.TokenPair?) { self.pair = Mutex(pair) }
+        func read(_ key: String) async throws -> OAuthRefresher.TokenPair? { pair.withLock { key == "a" ? $0 : nil } }
+        func write(_ pair: OAuthRefresher.TokenPair, for key: String) async throws { self.pair.withLock { $0 = pair } }
+    }
+
+    private static func accounts(
+        _ store: Store, now: Date = Date(timeIntervalSince1970: 1.5),
+        refresh: @escaping OAuthRefresher.Refresh = { _, token in DeviceFlow.Token(accessToken: "new-\(token)") }
+    ) -> CoreHosting {
+        CoreHosting(session: .shared, accounts: .init(store: store, refresh: refresh, now: { now }))
+    }
+
+    @Test("a refresher gets the tokens of an account only as bytes, and says what there is not")
+    func refresherAnswers() async throws {
+        let pair = OAuthRefresher.TokenPair(
+            accessToken: "acc", refreshToken: "ref", expiresAt: Date(timeIntervalSince1970: 2.25))
+        let hosting = Self.accounts(Store(pair))
+        func answer(_ hosting: CoreHosting, _ json: String, _ bytes: String = "") async throws -> [String] {
+            let message = try await hosting.answer(Self.asked(json), Data(bytes.utf8))
+            let object = try JSONSerialization.jsonObject(with: message.json)
+            let sorted = try JSONSerialization.data(withJSONObject: object, options: .sortedKeys)
+            return [String(decoding: sorted, as: UTF8.self), String(decoding: message.bytes, as: UTF8.self)]
+        }
+        #expect(try await answer(hosting, #"{"now":{}}"#) == [#"{"now":1500}"#, ""])
+        let read = try await answer(hosting, #"{"store_read":{"key":"a"}}"#)
+        #expect(read == [#"{"pair":{"access_token":[0,3],"expires_at":2250,"refresh_token":[3,3]}}"#, "accref"])
+        #expect(try await answer(hosting, #"{"store_read":{"key":"b"}}"#) == [#"{"pair":null}"#, ""])
+        let bare = try await answer(
+            Self.accounts(Store(.init(accessToken: "acc"))), #"{"store_read":{"key":"a"}}"#)
+        #expect(bare == [#"{"pair":{"access_token":[0,3],"expires_at":null,"refresh_token":null}}"#, "acc"])
+        let renewed = try await answer(hosting, #"{"renew":{"key":"a","refresh_token":[1,3]}}"#, "-old")
+        #expect(renewed == [#"{"access_token":[0,7],"expires_in":null,"refresh_token":null}"#, "new-old"])
+
+        let store = Store(nil)
+        let saved = try await answer(
+            Self.accounts(store),
+            #"{"store_write":{"key":"a","pair":{"access_token":[0,3],"refresh_token":[3,3],"expires_at":2250}}}"#, "accref")
+        #expect(saved == ["{}", ""])
+        let isSame = store.pair.withLock { $0 } == pair
+        #expect(isSame)
+    }
+
+    @Test("a time that is no number of milliseconds does not end the app", arguments: [
+        (Date.distantPast, Int64(-62_135_769_600_000)), (Date(timeIntervalSince1970: 1e300), .max),
+        (Date(timeIntervalSince1970: -1e300), .min), (Date(timeIntervalSince1970: .nan), .min),
+    ])
+    func extremeTimes(now: Date, expected: Int64) async throws {
+        let answer = try await Self.accounts(Store(nil), now: now).answer(Self.asked(#"{"now":{}}"#), Data())
+        #expect(Self.text(answer) == #"{"now":\#(expected)}"#)
+    }
+
+    @Test("every caller of a failed renewal gets the app's own error", .timeLimit(.minutes(1)))
+    func sharedRenewalError() async throws {
+        final class Own: Error {}
+        let own = Own()
+        for thrown in [own, CancellationError()] as [any Error] {
+            let store = Store(.init(accessToken: "acc", refreshToken: "ref", expiresAt: .distantPast))
+            let calls = Mutex(0)
+            let (open, gate) = AsyncStream.makeStream(of: Void.self)
+            let refresher = OAuthRefresher(store: store, refresh: { _, _ in
+                calls.withLock { $0 += 1 }
+                for await _ in open { break }
+                throw thrown
+            })
+            let callers = (0..<2).map { _ in Task { try await refresher.token(for: "a") } }
+            while calls.withLock({ $0 }) == 0 { await Task.yield() }
+            // A caller that leaves does not stop the renewal of the others.
+            let leaving = Task { try await refresher.token(for: "a") }
+            leaving.cancel()
+            await #expect(throws: CancellationError.self) { try await leaving.value }
+            gate.finish()
+            for caller in callers {
+                let error = await #expect(throws: OAuthRefresher.RefresherError.self) { try await caller.value }
+                guard case .refreshFailed(let inner) = error else {
+                    Issue.record("not a failed renewal")
+                    continue
+                }
+                #expect(thrown is Own ? (inner as? Own) === own : inner is CancellationError)
+            }
+        }
+    }
+
+    @Test("a renewal by the real sign-in saves its tokens, and no error of it shows one", .timeLimit(.minutes(1)))
+    func renewalOverTheWire() async throws {
+        let old = OAuthRefresher.TokenPair(
+            accessToken: "fake-access-old", refreshToken: "fake-refresh-old", expiresAt: .distantPast)
+        func renew(_ status: Int, _ body: String) async throws -> (Store, Result<String, any Error>) {
+            let stub = StubServer { _ in .init(status: status, body: body) }
+            let flow = try OAuthCodeFlow.bitbucketCloud(
+                clientID: "app-id", clientSecret: "fake-secret", session: stub.session)
+            let store = Store(old)
+            let refresher = OAuthRefresher(store: store, refresh: { try await flow.refresh($1) })
+            do {
+                return (store, .success(try await refresher.token(for: "a")))
+            } catch {
+                return (store, .failure(error))
+            }
+        }
+        let (renewed, token) = try await renew(
+            200, #"{"access_token": "fake-access-new", "refresh_token": "fake-refresh-new"}"#)
+        let isSaved = try token.get() == "fake-access-new"
+            && renewed.pair.withLock { $0 } == .init(accessToken: "fake-access-new", refreshToken: "fake-refresh-new")
+        #expect(isSaved)
+
+        for (status, isRefused) in [(400, true), (503, false)] {
+            let (store, result) = try await renew(status, #"{"error": {"message": "no fake-refresh-old"}}"#)
+            let error = try #require(throws: OAuthRefresher.RefresherError.self) { _ = try result.get() }
+            switch error {
+            case .reconnectNeeded: #expect(isRefused)
+            case .refreshFailed: #expect(!isRefused)
+            case .storeFailed: Issue.record("the store did not fail")
+            }
+            let shows = ["\(error)", error.localizedDescription].contains { $0.contains("fake-refresh") }
+            #expect(!shows)
+            let isKept = store.pair.withLock { $0 } == old
+            #expect(isKept)
+        }
+    }
+
+    @Test("tokens that came before a cancel are not lost", .timeLimit(.minutes(1)), arguments: [true, false])
+    func cancelAfterTheAnswer(isExchange: Bool) async throws {
+        let stub = StubServer { _ in
+            .init(body: #"{"access_token": "fake-access", "refresh_token": "fake-refresh-2"}"#)
+        }
+        var flow = try OAuthCodeFlow.bitbucketCloud(
+            clientID: "app-id", clientSecret: "fake-secret", session: stub.session)
+        let cancel = Mutex<(@Sendable () -> Void)?>(nil)
+        // Comes after the answer and before the op ends.
+        flow.hosting = CoreHosting(session: stub.session, observer: { _, _, _, _, _ in cancel.withLock { $0 }?() })
+        let (starts, start) = AsyncStream.makeStream(of: Void.self)
+        let task = Task { [flow] in
+            for await _ in starts { break }
+            let token = isExchange
+                ? try await flow.exchange("fake-code", for: flow.start()) : try await flow.refresh("fake-refresh")
+            return (token, Task.isCancelled)
+        }
+        cancel.withLock { $0 = { task.cancel() } }
+        start.yield()
+        let (token, isCancelled) = try await task.value
+        let hasAll = token == .init(accessToken: "fake-access", refreshToken: "fake-refresh-2")
+        #expect(hasAll && isCancelled)
+    }
+
+    @Test("the text of a failed renewal masks a token that an error of the app quotes")
+    func renewalText() {
+        let error = OAuthRefresher.RefresherError.refreshFailed(
+            HostingError.transport("no glpat-aaaaaaaaaaaaaaaaaaaa"))
+        for text in ["\(error)", error.localizedDescription] {
+            let shows = text.contains("aaaaaaaa")
+            #expect(!shows && text.hasPrefix("The sign-in could not be renewed: "))
+        }
+    }
+
     private struct Flow: Encodable {
         let kind = "github"
         let host = "code.example"

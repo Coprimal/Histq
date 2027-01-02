@@ -733,6 +733,9 @@ internal sealed class CoreMessage(byte[] json, byte[] bytes)
     /// <summary>For its byte section, which a view reads.</summary>
     public CoreView View => new(Json, Bytes);
 
+    /// <summary>The text of a byte field: offset and length.</summary>
+    public string Text(int[] span) => View.Text(span[0], span[1]);
+
     internal static T Decode<T>(ReadOnlySpan<byte> json) =>
         JsonSerializer.Deserialize<T>(json, Options) ?? throw new JsonException("null instead of a message");
 }
