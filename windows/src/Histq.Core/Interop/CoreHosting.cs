@@ -5,6 +5,9 @@
 using System.Net.Http.Headers;
 using System.Runtime.ExceptionServices;
 using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Text.Json.Serialization.Metadata;
 
 namespace Histq.Core;
 
@@ -243,10 +246,34 @@ internal sealed class CoreHosting(
     {
         if (handle is null)
             return NativeCore.NoHost;
-        var open = handle.Open();
+        CoreHandle.Use open;
+        try
+        {
+            open = Open(handle);
+        }
+        catch (HostingError error)
+        {
+            // All who wait for the load get it.
+            return Keep(error);
+        }
+
         return NativeCore.StartAlone(
             CoreMessage.Request("hosting.load", new { handle = open.Id, load = load.Load }), Observe, this,
             onEnd: open.Dispose);
+    }
+
+    /// <summary><see cref="CoreHandle.Open"/> for an op of a client. One that was disposed gives an error that every caller
+    /// of a client expects.</summary>
+    public static CoreHandle.Use Open(CoreHandle handle)
+    {
+        try
+        {
+            return handle.Open();
+        }
+        catch (ObjectDisposedException)
+        {
+            throw HostingError.Transport("the client is closed");
+        }
     }
 
     /// <summary>The answer that stands for <paramref name="error"/>, which <see cref="ErrorOf"/> finds again.</summary>
@@ -348,6 +375,44 @@ internal sealed class CoreHosting(
         headers.NonValidated.Select(header => new[] { header.Key, string.Join(", ", header.Value) });
 
     private static ReadOnlySpan<byte> Part(byte[] bytes, int[] span) => bytes.AsSpan(span[0], span[1]);
+
+    // Models
+
+    /// <summary>For a model as the core sends it: under GitHub's names, and in "extra" what <see cref="HostingHttp.Decode"/>
+    /// does not read from a code host, which are the members with <see cref="JsonIgnoreAttribute"/>.</summary>
+    public static JsonSerializerOptions ModelOptions { get; } = new(HostingHttp.JsonOptions)
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
+        TypeInfoResolver = new DefaultJsonTypeInfoResolver { Modifiers = { ReadExtra } },
+        Converters =
+        {
+            new JsonStringEnumConverter<HostedMergeMethod>(JsonNamingPolicy.CamelCase),
+            new JsonStringEnumConverter<HostedSquashOption>(JsonNamingPolicy.SnakeCaseLower),
+        },
+    };
+
+    private static void ReadExtra(JsonTypeInfo type)
+    {
+        var members = type.Type.GetProperties()
+            .Where(member => member.CanWrite && member.IsDefined(typeof(JsonIgnoreAttribute), inherit: false))
+            .Select(member => (Member: member, Name: JsonNamingPolicy.SnakeCaseLower.ConvertName(member.Name)))
+            .ToArray();
+        if (type.Kind != JsonTypeInfoKind.Object || members.Length == 0)
+            return;
+        var extra = type.CreateJsonPropertyInfo(typeof(JsonElement), "extra");
+        extra.IsRequired = true;
+        extra.Set = (model, value) =>
+        {
+            var fields = (JsonElement)value!;
+            foreach (var (member, name) in members)
+            {
+                if (fields.ValueKind != JsonValueKind.Object || !fields.TryGetProperty(name, out var field))
+                    throw new JsonException($"no {name} in extra");
+                member.SetValue(model, field.Deserialize(member.PropertyType, ModelOptions));
+            }
+        };
+        type.Properties.Add(extra);
+    }
 
     // Errors
 

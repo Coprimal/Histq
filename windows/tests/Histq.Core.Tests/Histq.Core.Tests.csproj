@@ -15,10 +15,12 @@
     <Using Include="Xunit" />
   </ItemGroup>
 
-  <!-- Of the Rust core's test, which writes the .rust.json ones. -->
+  <!-- Of the Rust core's tests. The one on undo writes the .rust.json ones. -->
   <ItemGroup>
     <None Include="..\..\..\core\histq-core\tests\fixtures\undo\*.json" Link="UndoFixtures\%(Filename)%(Extension)"
           CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\..\..\core\histq-core\tests\fixtures\hosting\*.json"
+          Link="HostingFixtures\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>

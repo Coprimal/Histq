@@ -39,9 +39,13 @@ struct RemoteURLTests {
          Parsed(host: "ssh.dev.azure.com", segments: ["v3", "org", "project", "repo"], username: true)),
         ("https://dev.azure.com/org/My%20Project/_git/my%20repo",
          Parsed(host: "dev.azure.com", segments: ["org", "My Project", "_git", "my repo"])),
+        // No drive, as on Windows.
+        ("C:/x", Parsed(host: "c", segments: ["x"])),
     ] as [(String, Parsed?)] + [
         // Bent hosts: a wildcard, whitespace, an empty host (nothing after the `@`), a leading `-`.
         "https://*.example.com/o/r", "git@ho st:o/r", "git@:o/r", "https://u@/o/r", "git@-oops:o/r",
+        // A mark that would join the delimiter behind it.
+        "https://u\u{301}@github.com/o/r",
         // Empty, `.` and `..` segments, encoded or not, an encoded `/`, and a bad escape.
         "https://github.com//o/r", "https://github.com/o//r", "https://github.com/", "https://github.com/./r",
         "https://github.com/o/..", "https://github.com/o/%2E%2E", "https://github.com/o/r%2Fx",

@@ -405,3 +405,336 @@ private struct HostingFields: Decodable {
         }
     }
 }
+
+// MARK: - Models
+
+/// A model as the core sends it: under GitHub's names, and what its `Decodable` does not read from a code host in "extra".
+protocol CoreModel {
+    init(core fields: CoreFields) throws
+}
+
+/// For the decoder of a reply.
+struct CoreValue<Model: CoreModel>: Decodable {
+    let model: Model
+
+    init(from decoder: any Decoder) throws {
+        model = try Model(core: CoreFields(decoder: decoder))
+    }
+}
+
+/// The fields of a model. Each must be there, also one that is null.
+struct CoreFields {
+    private struct Name: CodingKey {
+        let stringValue: String
+        var intValue: Int? { nil }
+
+        init(stringValue: String) { self.stringValue = stringValue }
+        init?(intValue: Int) { nil }
+    }
+
+    private let decoder: any Decoder
+    private let fields: KeyedDecodingContainer<Name>
+
+    init(decoder: any Decoder) throws {
+        self.decoder = decoder
+        fields = try decoder.container(keyedBy: Name.self)
+    }
+
+    /// A field that is no model. One that is goes through `model` or `models`, else its "extra" is lost.
+    func callAsFunction<T: Decodable>(_ name: String) throws -> T {
+        try fields.decode(T.self, forKey: Name(stringValue: name))
+    }
+
+    /// Nil for a null, and for a name that this app does not know.
+    func named<T: RawRepresentable<String>>(_ name: String) throws -> T? {
+        try (self(name) as String?).flatMap(T.init)
+    }
+
+    func model<T: CoreModel>(_ name: String) throws -> T? {
+        try (self(name) as CoreValue<T>?)?.model
+    }
+
+    func models<T: CoreModel>(_ name: String) throws -> [T]? {
+        try (self(name) as [CoreValue<T>]?)?.map(\.model)
+    }
+
+    /// What the `Decodable` of a model reads.
+    func base<T: Decodable>() throws -> T { try T(from: decoder) }
+
+    func extra() throws -> CoreFields {
+        try CoreFields(decoder: fields.superDecoder(forKey: Name(stringValue: "extra")))
+    }
+}
+
+extension HostedUser: CoreModel {
+    init(core fields: CoreFields) throws {
+        self = try fields.base()
+        reviewerID = try fields.extra()("reviewer_id")
+    }
+}
+
+extension HostedRepositoryInfo: CoreModel {
+    init(core fields: CoreFields) throws {
+        self = try fields.base()
+        let extra = try fields.extra()
+        mergeCommit = try extra("merge_commit")
+        squashOption = try extra.named("squash_option")
+    }
+}
+
+extension HostedCloneRepository: CoreModel {
+    init(core fields: CoreFields) throws {
+        self = try fields.base()
+        owner = try fields.model("owner") ?? owner
+    }
+}
+
+extension HostedLabel: CoreModel {
+    init(core fields: CoreFields) throws { self = try fields.base() }
+}
+
+extension HostedPullRequest: CoreModel {
+    init(core fields: CoreFields) throws {
+        self = try fields.base()
+        user = try fields.model("user")
+        assignees = try fields.models("assignees")
+        requestedReviewers = try fields.models("requested_reviewers")
+        let extra = try fields.extra()
+        reactions = try extra.models("reactions") ?? []
+        mergeDetails = try extra.model("merge_details")
+        milestone = try extra.model("milestone")
+        timeStats = try extra.model("time_stats")
+        mergedBy = try extra.model("merged_by")
+        mergeCommitSHA = try extra("merge_commit_sha")
+        viewerCanPush = try extra("viewer_can_push")
+        allowedMergeMethods = try (extra("allowed_merge_methods") as [String]?)?
+            .compactMap(HostedMergeMethod.init)
+        defaultMergeMethod = try extra.named("default_merge_method")
+        closesSourceBranch = try extra("closes_source_branch")
+        openTaskCount = try extra("open_task_count")
+        viewerCanEditDescription = try extra("viewer_can_edit_description")
+    }
+}
+
+extension HostedMergeDetails: CoreModel {
+    init(core fields: CoreFields) throws {
+        try self.init(
+            status: fields("status"), commitsBehind: fields("commits_behind"),
+            viewerCanMerge: fields("viewer_can_merge"), deletesSourceBranch: fields("deletes_source_branch"),
+            squashOnMerge: fields("squash_on_merge"), mergeError: fields("merge_error"),
+            rebaseInProgress: fields("rebase_in_progress"))
+    }
+}
+
+extension HostedMilestone: CoreModel {
+    init(core fields: CoreFields) throws {
+        try self.init(title: fields("title"), dueDate: fields("due_date"))
+    }
+}
+
+extension HostedTimeStats: CoreModel {
+    init(core fields: CoreFields) throws {
+        try self.init(
+            estimate: fields("estimate"), spent: fields("spent"), humanEstimate: fields("human_estimate"),
+            humanSpent: fields("human_spent"))
+    }
+}
+
+extension HostedReaction: CoreModel {
+    init(core fields: CoreFields) throws {
+        try self.init(kind: fields("kind"), count: fields("count"), viewerReacted: fields("viewer_reacted"))
+    }
+}
+
+extension HostedIssue: CoreModel {
+    init(core fields: CoreFields) throws {
+        self = try fields.base()
+        user = try fields.model("user")
+        assignees = try fields.models("assignees")
+        let extra = try fields.extra()
+        reactions = try extra.models("reactions") ?? []
+        milestone = try extra.model("milestone")
+        timeStats = try extra.model("time_stats")
+        viewerCanEditDescription = try extra("viewer_can_edit_description")
+    }
+}
+
+extension HostedComment: CoreModel {
+    init(core fields: CoreFields) throws {
+        self = try fields.base()
+        user = try fields.model("user")
+        let extra = try fields.extra()
+        parentID = try extra("parent_id")
+        resolvable = try extra("resolvable")
+        resolved = try extra("resolved")
+        viewerCanEdit = try extra("viewer_can_edit")
+        viewerCanDelete = try extra("viewer_can_delete")
+        reactions = try extra.models("reactions") ?? []
+        resolvedBy = try extra.model("resolved_by")
+        resolvedAt = try extra("resolved_at")
+        threadStatus = try extra("thread_status")
+        isMinimized = try extra("is_minimized")
+        minimizedReason = try extra("minimized_reason")
+        viewerCanMinimize = try extra("viewer_can_minimize")
+        viewerCanUnminimize = try extra("viewer_can_unminimize")
+    }
+}
+
+extension HostedReview: CoreModel {
+    init(core fields: CoreFields) throws {
+        self = try fields.base()
+        user = try fields.model("user")
+        let extra = try fields.extra()
+        vote = try extra("vote")
+        isRequired = try extra("is_required")
+    }
+}
+
+extension HostedReviewComment: CoreModel {
+    init(core fields: CoreFields) throws {
+        self = try fields.base()
+        user = try fields.model("user")
+        let extra = try fields.extra()
+        viewerCanEdit = try extra("viewer_can_edit")
+        viewerCanDelete = try extra("viewer_can_delete")
+        reactions = try extra.models("reactions") ?? []
+        resolvedBy = try extra.model("resolved_by")
+        resolvedAt = try extra("resolved_at")
+        isPending = try extra("is_pending")
+        viewerCanReact = try extra("viewer_can_react")
+        suggestions = try extra.models("suggestions") ?? []
+        isMinimized = try extra("is_minimized")
+        minimizedReason = try extra("minimized_reason")
+        viewerCanMinimize = try extra("viewer_can_minimize")
+        viewerCanUnminimize = try extra("viewer_can_unminimize")
+    }
+}
+
+extension HostedSuggestion: CoreModel {
+    init(core fields: CoreFields) throws {
+        try self.init(
+            id: fields("id"), fromLine: fields("from_line"), toLine: fields("to_line"),
+            appliable: fields("appliable"), applied: fields("applied"), fromContent: fields("from_content"),
+            toContent: fields("to_content"))
+    }
+}
+
+extension HostedReviewThreadState: CoreModel {
+    init(core fields: CoreFields) throws {
+        try self.init(
+            id: fields("id"), isResolved: fields("is_resolved"), isOutdated: fields("is_outdated"),
+            viewerCanResolve: fields("viewer_can_resolve"), viewerCanUnresolve: fields("viewer_can_unresolve"),
+            rootCommentID: fields("root_comment_id"), status: fields("status"))
+    }
+}
+
+extension HostedPendingReview: CoreModel {
+    init(core fields: CoreFields) throws {
+        try self.init(
+            hostKey: fields("host_key"), reviewID: fields("review_id"), pullRequestKey: fields("pull_request_key"),
+            comments: fields.models("comments") ?? [])
+    }
+}
+
+extension HostedCommit: CoreModel {
+    init(core fields: CoreFields) throws {
+        self = try fields.base()
+        author = try fields.model("author")
+    }
+}
+
+extension HostedPullRequestFile: CoreModel {
+    init(core fields: CoreFields) throws { self = try fields.base() }
+}
+
+extension HostedCheckRun: CoreModel {
+    init(core fields: CoreFields) throws { self = try fields.base() }
+}
+
+extension HostedApprovals: CoreModel {
+    init(core fields: CoreFields) throws {
+        try self.init(
+            required: fields("required"), left: fields("left"), approvedBy: fields.models("approved_by") ?? [],
+            viewerCanApprove: fields("viewer_can_approve"), viewerHasApproved: fields("viewer_has_approved"))
+    }
+}
+
+extension HostedTimelineEvent: CoreModel {
+    init(core fields: CoreFields) throws {
+        try self.init(
+            id: fields("id"), actor: fields.model("actor"), createdAt: fields("created_at"), text: fields("text"),
+            textHTML: fields("text_html"), action: fields("action"), icon: fields("icon"),
+            detailHTML: fields("detail_html"))
+    }
+}
+
+extension HostedIssueExtras: CoreModel {
+    init(core fields: CoreFields) throws {
+        try self.init(
+            pin: fields.model("pin"), type: fields("type"), fields: fields.models("fields") ?? [],
+            projects: fields("projects"), projectCount: fields("project_count"), parent: fields.model("parent"),
+            subIssues: fields("sub_issues"), subIssuesCompleted: fields("sub_issues_completed"),
+            blockedBy: fields("blocked_by"), blocking: fields("blocking"))
+        viewerCanUpdate = try fields("viewer_can_update")
+    }
+}
+
+extension HostedIssueExtras.Pin: CoreModel {
+    init(core fields: CoreFields) throws {
+        try self.init(
+            commentID: fields("comment_id"), pinnedBy: fields.model("pinned_by"), pinnedAt: fields("pinned_at"))
+    }
+}
+
+extension HostedIssueExtras.Field: CoreModel {
+    init(core fields: CoreFields) throws {
+        try self.init(name: fields("name"), value: fields("value"))
+    }
+}
+
+extension HostedIssueExtras.Parent: CoreModel {
+    init(core fields: CoreFields) throws {
+        try self.init(number: fields("number"), title: fields("title"))
+    }
+}
+
+extension HostedPullRequestExtras: CoreModel {
+    init(core fields: CoreFields) throws {
+        try self.init(
+            projects: fields("projects"), projectCount: fields("project_count"),
+            closingIssues: fields.models("closing_issues"))
+    }
+}
+
+extension HostedPullRequestExtras.ClosingIssue: CoreModel {
+    init(core fields: CoreFields) throws {
+        try self.init(
+            number: fields("number"), title: fields("title"), isOpen: fields("is_open"),
+            repository: fields("repository"), url: fields("url"))
+    }
+}
+
+extension HostedTask: CoreModel {
+    init(core fields: CoreFields) throws {
+        try self.init(
+            id: fields("id"), body: fields("body"), isResolved: fields("is_resolved"),
+            creator: fields.model("creator"), createdAt: fields("created_at"), commentID: fields("comment_id"),
+            resolvedAt: fields("resolved_at"), resolvedBy: fields.model("resolved_by"))
+    }
+}
+
+extension HostedReport: CoreModel {
+    init(core fields: CoreFields) throws {
+        try self.init(
+            id: fields("id"), title: fields("title"), result: fields("result"), reportType: fields("report_type"),
+            reporter: fields("reporter"), link: (fields("link") as String?).flatMap { URL(string: $0) })
+    }
+}
+
+extension HostedMergeCheck: CoreModel {
+    init(core fields: CoreFields) throws {
+        try self.init(
+            name: fields("name"), status: fields("status"), required: fields("required"),
+            blocking: fields("blocking"))
+    }
+}

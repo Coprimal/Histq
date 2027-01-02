@@ -1,5 +1,6 @@
 // A git remote URL split into the host it reaches and the path that names the repository. The host decides where a
-// token goes, so it is the strict `HostingHTTP.validatedHost` form; the userinfo only identifies, it is never kept.
+// token goes, so it is the strict `HostingHTTP.validatedHost` form; the userinfo only identifies, it is never kept. The
+// rules are the Rust core's (histq-core/src/hosting/remote.rs).
 import Foundation
 
 /// The host and path of `https://[user@]host[:port]/path`, `ssh://[user@]host[:port]/path` (also `git+ssh://`,
@@ -19,44 +20,24 @@ public struct RemoteURL: Sendable, Equatable {
     /// nil for other schemes, local paths, a host `validatedHost` refuses, an empty path, and an empty, `.`, `..`
     /// or undecodable segment.
     public init?(_ url: String) {
-        let lower = url.lowercased()
-        var authority: Substring
-        var path: Substring
-        var keepsPort = false
-        if let scheme = ["https://", "ssh://", "git+ssh://", "ssh+git://"].first(where: { lower.hasPrefix($0) }) {
-            let rest = url.dropFirst(scheme.count)
-            guard let slash = rest.firstIndex(of: "/") else { return nil }
-            authority = rest[..<slash]
-            path = rest[rest.index(after: slash)...]
-            keepsPort = scheme == "https://"
-        } else {
-            guard !url.contains("://"), let colon = url.firstIndex(of: ":"), !url[..<colon].contains("/") else {
-                return nil
-            }
-            authority = url[..<colon]
-            path = url[url.index(after: colon)...]
-            if path.hasPrefix("/") { path = path.dropFirst() }
+        struct Request: Encodable {
+            let url: String
+            let drives = false
         }
-        var userinfo: Substring?
-        if let at = authority.lastIndex(of: "@") {
-            userinfo = authority[..<at]
-            authority = authority[authority.index(after: at)...]
+        struct Remote: Decodable {
+            let host: String
+            let segments: [String]
+            let has_username: Bool
+            let has_password: Bool
         }
-        if !keepsPort, let colon = authority.firstIndex(of: ":") { authority = authority[..<colon] }
-        guard let host = HostingHTTP.validatedHost(String(authority)) else { return nil }
-
-        while path.hasSuffix("/") { path = path.dropLast() }
-        if path.lowercased().hasSuffix(".git") { path = path.dropLast(4) }
-        var segments: [String] = []
-        for raw in path.split(separator: "/", omittingEmptySubsequences: false) {
-            guard let segment = raw.removingPercentEncoding, !segment.isEmpty, segment != ".", segment != "..",
-                !segment.contains("/")
-            else { return nil }
-            segments.append(segment)
+        struct Reply: Decodable { let remote: Remote? }
+        let reply = RustCore.must {
+            try RustCore.call(CoreMessage("hosting.remote_url", Request(url: url))) { try $0.decode(Reply.self) }
         }
-        self.host = host
-        self.segments = segments
-        hasPassword = userinfo?.contains(":") ?? false
-        hasUsername = userinfo.map { !$0.isEmpty && !$0.contains(":") } ?? false
+        guard let remote = reply.remote else { return nil }
+        host = remote.host
+        segments = remote.segments
+        hasUsername = remote.has_username
+        hasPassword = remote.has_password
     }
 }

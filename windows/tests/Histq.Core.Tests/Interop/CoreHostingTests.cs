@@ -238,6 +238,42 @@ public sealed class CoreHostingTests
         Assert.Equal("""{"kind":"no_host","fields":{}}""", Text(refusal));
     }
 
+    // A client that is closed while its ops run, or before: each ends with the same error, and none waits for ever.
+    [Fact]
+    public async Task AClosedClientGivesEveryCallerTheSameError()
+    {
+        var store = new Store(new OAuthRefresher.TokenPair("acc", "ref", DateTimeOffset.UnixEpoch));
+        using var client = new HttpClient();
+        var handle = NativeCore.Call(
+            CoreMessage.Request("hosting.refresher.new", new { }),
+            view => new CoreHandle(view.Decode<HandleReply>().Handle));
+        var hosting = new CoreHosting(client, handle: handle, accounts: new CoreHosting.Accounts(
+            store, (_, _) => throw new InvalidOperationException(), () => DateTimeOffset.UtcNow));
+        Task<CoreMessage> Ask(ulong id) => hosting.RunAsync(
+            CoreMessage.Request(
+                "hosting.refresher.token",
+                new Dictionary<string, object?> { ["handle"] = id, ["key"] = "a", ["rejected"] = null }),
+            Ct);
+
+        // As an op that runs: it has the handle open, so the core keeps the client.
+        using (var open = CoreHosting.Open(handle))
+        {
+            handle.Dispose();
+            foreach (var caller in new[] { Ask(open.Id), Ask(open.Id) })
+                AssertIsClosed(await Assert.ThrowsAsync<HostingError>(() => caller.WaitAsync(StubHandler.Patience, Ct)));
+        }
+
+        AssertIsClosed(Assert.Throws<HostingError>(() => CoreHosting.Open(handle)));
+    }
+
+    private sealed record HandleReply(ulong Handle);
+
+    private static void AssertIsClosed(HostingError error)
+    {
+        Assert.Equal(HostingErrorKind.Transport, error.Kind);
+        Assert.Equal("the client is closed", error.Text);
+    }
+
     // Others wait for a load that runs alone: an error while the app looks at one of its requests does not end it.
     [Fact]
     public async Task AnErrorWhileALoadIsReportedDoesNotEndIt()

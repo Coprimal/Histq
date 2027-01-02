@@ -7,6 +7,9 @@ All notable changes to Histq are listed here. `scripts/publish-release.sh` uses 
 ### Added
 - Copy Worktree Name in a worktree's right-click menu.
 
+### Changed
+- A remote URL with a character outside ASCII in its user name, such as `https://jürgen@github.com/o/r`, is no longer matched to a code host, as on Windows. Written percent-encoded in an `https://` or `ssh://` URL, `j%C3%BCrgen`, it works.
+
 ### Fixed
 - Checking out a branch, a commit or the files of one, creating a branch and checking it out, resetting, and taking back a Stash & Rebase that conflicts now work with git older than 2.44, such as the one in older Command Line Tools of Xcode. Before, they failed with git's error. Removing a remote now also works with git older than 2.39.
 - Security: applying a patch could write outside the repository through a linked folder in it. This is now refused, also for Continue and Skip of a stopped patch, and for a rebase or a pull with rebase when git's `rebase.backend` is set to `apply`.

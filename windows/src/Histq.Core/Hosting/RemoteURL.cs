@@ -1,18 +1,10 @@
 // A git remote URL split into the host it reaches and the path that names the repository. The host decides where a
 // token goes, so it is the strict `HostingHttp.ValidatedHost` form; the userinfo only identifies, it is never kept.
-// Ported from RemoteURL.swift at 888c259. Like the Mac it slices the string itself and never uses System.Uri (which
-// would fold `/./` and `/..` and decode escapes its own way). Differences from Foundation, handled to give the Mac's
-// answer:
-// - Percent decoding: Swift's `removingPercentEncoding` is nil for a `%` without two hex digits or for bytes that are
-//   not UTF-8, where Uri.UnescapeDataString keeps them as they are; `PercentDecoded` below is strict like Foundation.
-// - Case: Swift's `lowercased()` against the ASCII literals `https://` and `.git` only ever matches ASCII letters, so
-//   the checks here fold ASCII only (OrdinalIgnoreCase would also fold U+017F to `s`).
-// Not emulated: Swift searches for `/`, `:` and `@` by Character, so one followed by a combining mark is no delimiter
-// on the Mac, where this searches UTF-16 chars as git and curl do (`https://evil.example/́@github.com/o/r` is
-// github.com on the Mac, evil.example here: the host git connects to).
-// Windows-only refusals (roadmap M6 follow-up, not in RemoteURL.swift at 76522de): a one-letter drive (`C:\x`,
-// `C:/x`) is a local path, as git reads it on Windows, not scp host `c`; and an authority (userinfo, host and port)
-// holding any non-ASCII char gives nothing, so a combining mark can never bend it.
+// The rules are the Rust core's (histq-core/src/hosting/remote.rs), as on the Mac but for one: a one-letter drive
+// (`C:\x`, `C:/x`) is a local path, as git reads it on Windows, not scp host `c`.
+// PercentDecoded is for the checks of URLs in HostingHttp. Swift's `removingPercentEncoding`, which the Mac uses there,
+// is nil for a `%` without two hex digits or for bytes that are not UTF-8, where Uri.UnescapeDataString keeps them as they
+// are; PercentDecoded is as strict.
 using System.Buffers;
 using System.Text;
 
@@ -26,7 +18,6 @@ namespace Histq.Core;
 /// </summary>
 public sealed record RemoteUrl
 {
-    private static readonly string[] Schemes = ["https://", "ssh://", "git+ssh://", "ssh+git://"];
     private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
 
     /// <summary>Lowercase, from <see cref="HostingHttp.ValidatedHost"/>.</summary>
@@ -50,112 +41,26 @@ public sealed record RemoteUrl
     /// </summary>
     public static RemoteUrl? Parse(string url)
     {
-        var lower = AsciiLower(url);
-        string authority;
-        string path;
-        var keepsPort = false;
-        var scheme = Schemes.FirstOrDefault(s => lower.StartsWith(s, StringComparison.Ordinal));
-        if (scheme is not null)
+        var reply = NativeCore.Call(
+            CoreMessage.Request("hosting.remote_url", new { url, drives = true }), view => view.Decode<Reply>());
+        return reply.Remote is not { } remote ? null : new RemoteUrl
         {
-            var rest = url[scheme.Length..];
-            var slash = rest.IndexOf('/', StringComparison.Ordinal);
-            if (slash < 0)
-            {
-                return null;
-            }
-
-            authority = rest[..slash];
-            path = rest[(slash + 1)..];
-            keepsPort = scheme == "https://";
-        }
-        else
-        {
-            var colon = url.IndexOf(':', StringComparison.Ordinal);
-            if (url.Contains("://", StringComparison.Ordinal) || colon < 0 || url[..colon].Contains('/', StringComparison.Ordinal)
-                || IsDriveLetter(url, colon))
-            {
-                return null;
-            }
-
-            authority = url[..colon];
-            path = url[(colon + 1)..];
-            if (path.StartsWith('/'))
-            {
-                path = path[1..];
-            }
-        }
-
-        if (!authority.All(char.IsAscii))
-        {
-            return null;
-        }
-
-        string? userinfo = null;
-        var at = authority.LastIndexOf('@');
-        if (at >= 0)
-        {
-            userinfo = authority[..at];
-            authority = authority[(at + 1)..];
-        }
-
-        if (!keepsPort && authority.IndexOf(':', StringComparison.Ordinal) is var portColon and >= 0)
-        {
-            authority = authority[..portColon];
-        }
-
-        if (HostingHttp.ValidatedHost(authority) is not { } host)
-        {
-            return null;
-        }
-
-        path = path.TrimEnd('/');
-        if (AsciiLower(path).EndsWith(".git", StringComparison.Ordinal))
-        {
-            path = path[..^4];
-        }
-
-        var segments = new List<string>();
-        foreach (var raw in path.Split('/'))
-        {
-            if (PercentDecoded(raw) is not { } segment || segment.Length == 0 || segment is "." or ".."
-                || segment.Contains('/', StringComparison.Ordinal))
-            {
-                return null;
-            }
-
-            segments.Add(segment);
-        }
-
-        return new RemoteUrl
-        {
-            Host = host,
-            Segments = segments,
-            HasPassword = userinfo?.Contains(':', StringComparison.Ordinal) ?? false,
-            HasUsername = userinfo is { Length: > 0 } && !userinfo.Contains(':', StringComparison.Ordinal),
+            Host = remote.Host,
+            Segments = remote.Segments,
+            HasUsername = remote.HasUsername,
+            HasPassword = remote.HasPassword,
         };
     }
+
+    private sealed record Reply(Remote? Remote);
+
+    private sealed record Remote(string Host, string[] Segments, bool HasUsername, bool HasPassword);
 
     public bool Equals(RemoteUrl? other) =>
         other is not null && Host == other.Host && Segments.SequenceEqual(other.Segments)
         && HasUsername == other.HasUsername && HasPassword == other.HasPassword;
 
     public override int GetHashCode() => HashCode.Combine(Host, Segments.Count, HasUsername, HasPassword);
-
-    /// <summary>
-    /// True when the scp-like colon at <paramref name="colon"/> ends a one-letter drive (<c>C:\x</c>, <c>C:/x</c>,
-    /// <c>C:x</c>): git on Windows reads that as a local path, never as ssh host <c>c</c>.
-    /// </summary>
-    internal static bool IsDriveLetter(string url, int colon) => colon == 1 && char.IsAsciiLetter(url[0]);
-
-    /// <summary>ASCII letters lower-cased, every other char kept.</summary>
-    private static string AsciiLower(string text) =>
-        string.Create(text.Length, text, (chars, source) =>
-        {
-            for (var i = 0; i < source.Length; i++)
-            {
-                chars[i] = char.IsAsciiLetterUpper(source[i]) ? (char)(source[i] + 32) : source[i];
-            }
-        });
 
     /// <summary>
     /// Foundation's <c>removingPercentEncoding</c>: every <c>%XX</c> becomes its byte and the bytes must be UTF-8; null

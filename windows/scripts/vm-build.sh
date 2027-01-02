@@ -13,8 +13,8 @@
 #
 # Arguments go as they are to vm-build.ps1 (see its help). Builds the Rust core's DLLs here first (scripts/build-core.sh
 # --windows), then mirrors the tracked and untracked, not ignored sources (windows/ and scripts/make-fixtures.sh, which
-# the tests run), the undo journals of the core's tests and core/out/windows-<arch> (the DLL and its build-info.txt; no
-# Rust sources) to
+# the tests run), the undo journals and the hosting JSON of the core's tests, and core/out/windows-<arch> (the DLL and its
+# build-info.txt; no Rust sources) to
 # ~/Downloads/HistqBuild-src, the VM's Z:\Downloads\HistqBuild-src, keeping timestamps so MSBuild stays incremental,
 # then runs vm-build.ps1 there.
 # Install a build for QA with vm-install.ps1 -Folder C:\Build\Histq\out\<arch>.
@@ -42,6 +42,7 @@ rsync -a --delete --delete-excluded --exclude='.DS_Store' \
   --include='/core/out/windows-arm64/***' --include='/core/out/windows-x64/***' \
   --include='/core/histq-core/' --include='/core/histq-core/tests/' --include='/core/histq-core/tests/fixtures/' \
   --include='/core/histq-core/tests/fixtures/undo/***' \
+  --include='/core/histq-core/tests/fixtures/hosting/***' \
   --filter='dir-merge,- .gitignore' \
   --include='/windows/***' --include='/scripts/' --include='/scripts/make-fixtures.sh' --exclude='*' \
   "$repo/" "$mirror/"
