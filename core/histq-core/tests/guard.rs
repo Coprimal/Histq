@@ -2,6 +2,9 @@
 //! look at a server that a file of the repository names is an attack, so each of these names one that does not answer:
 //! a look would take seconds.
 
+#[cfg(windows)]
+mod repository;
+
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -2681,6 +2684,15 @@ fn a_nested_remote_may_only_be_a_path_of_the_user() {
     // Opened by another name of its folder.
     check("home/all/repo", "D:/t/x", &on_drive("repo/evil"), false);
     check("home/all/repo", "D:/t/x", &on_drive("team/sub"), true);
+    #[cfg(windows)]
+    if let Some(short) = repository::short_path(&folder.folder) {
+        let opened = short.join("repo");
+        let opened = opened.to_str().unwrap();
+        for name in ["repo/evil", "repo/.git/evil", "linked/evil"] {
+            check(opened, "D:/t/x", &on_drive(name), false);
+        }
+        check(opened, "D:/t/x", &on_drive("team/sub"), true);
+    }
     // The worktree of another submodule, which only its config names.
     check("repo", "D:/t/x", &on_drive("deep/x"), true);
     folder.git("repo", &["init", "-q", "other"]);

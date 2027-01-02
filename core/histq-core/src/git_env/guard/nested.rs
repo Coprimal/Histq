@@ -30,7 +30,9 @@ use super::{HOST, RULES, key, refused};
 use crate::base::paths::{
     self, PathRules, is_absolute, is_dot_git, is_separator, is_unc_or_device,
 };
-use crate::git_env::signature::{EntryKind, Kind, connected_shares, entry_kind, resolve};
+use crate::git_env::signature::{
+    EntryKind, Kind, connected_shares, disk_path, entry_kind, resolve,
+};
 use crate::process::{Cancel, CancelToken, GitError, lock};
 
 const THREADS: usize = 4;
@@ -450,12 +452,13 @@ impl Walk<'_> {
                 return None;
             }
             let folders = work.own_folders.iter().chain(&queue.work_trees);
-            let folders: Vec<_> = folders.map(|folder| with_real(folder)).collect();
+            let folders: Option<Vec<_>> = folders.map(|folder| names_of(folder)).collect();
             let shares = OnceCell::new();
             let paths = queue.paths.into_iter();
             let own = paths.filter(|(path, _)| {
                 let path = with_real(path);
-                folders.iter().any(|folder| is_in(folder, &path, &shares))
+                let is_own = |folder| is_in(folder, &path, &shares);
+                (folders.as_ref()).is_none_or(|folders| folders.iter().flatten().any(is_own))
             });
             // The threads find them in any order.
             let own = own.min_by_key(|(path, error)| (path.clone(), format!("{error:?}")));
@@ -683,6 +686,22 @@ impl Walk<'_> {
 fn with_real(path: &str) -> (String, Option<String>) {
     let real = resolve(path).map(|(real, _)| real);
     (path.to_owned(), real)
+}
+
+/// `with_real` of a folder of the repository, and the same by the name that the disk has for it: a remote can name it by
+/// that one when the user opened it by a short name of Windows (`RUNNER~1`). `None` when it can be one and Windows does
+/// not tell the other.
+fn names_of(folder: &str) -> Option<Vec<(String, Option<String>)>> {
+    // A share can have a `~user`.
+    let has_digit = |rest: &str| rest.starts_with(|c: char| c.is_ascii_digit());
+    let may_be_short = cfg!(windows) && folder.split('~').skip(1).any(has_digit);
+    let mut names = vec![with_real(folder)];
+    match disk_path(folder) {
+        Some(name) => names.push((name.clone(), Some(name))),
+        None if may_be_short => return None,
+        None => {}
+    }
+    Some(names)
 }
 
 /// Whether the second path leads to the first one or into it, as written or without links, or in doubt.
