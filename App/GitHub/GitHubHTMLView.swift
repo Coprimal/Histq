@@ -1,10 +1,11 @@
 // GitHub's sanitized HTML (`body_html`) in a WKWebView, locked down like a read-only page: no JavaScript from the page
-// (`allowsContentJavaScript` false), a non-persistent data store (no cookies, no cache on disk), no base URL (the page
-// is `about:blank`, so nothing resolves to a file:// URL), and a Content-Security-Policy that allows no remote load at
-// all: images, styles, fonts, frames and media stay blocked (a GitHub image shows as its alt text). WKWebView loads
-// through its own network stack, outside the stub `URLSession`, so allowing GitHub's image CDN would let a stub run
-// reach the network; showing images is a follow-up. A click on an http(s) link opens the default browser; every other
-// navigation (other schemes, forms, refreshes, frames, fragment jumps) is cancelled. Colors come from `Palette`.
+// (`allowsContentJavaScript` false), no network (`NetworkBlock`), a non-persistent data store (no cookies, no cache on
+// disk), no base URL (the page is `about:blank`, so nothing resolves to a file:// URL), and a Content-Security-Policy
+// that allows no remote load at all: images, styles, fonts, frames and media stay blocked (a GitHub image shows as its
+// alt text). WKWebView loads through its own network stack, outside the stub `URLSession`, so allowing GitHub's image
+// CDN would let a stub run reach the network; showing images is a follow-up. A click on an http(s) link opens the
+// default browser; every other navigation (other schemes, forms, refreshes, frames, fragment jumps) is cancelled.
+// Colors come from `Palette`.
 import AppKit
 import HistqCore
 import SwiftUI
@@ -122,6 +123,24 @@ private struct GitHubHTMLPage: NSViewRepresentable {
     /// delegate: the next new page takes it once its load finished, so its web content process runs already.
     private static var warm: (view: MeasuredWebView, coordinator: Coordinator)?
 
+    /// Blocks every network load of the pages: the policy in the page does not cover `<link rel="preconnect">` and
+    /// `dns-prefetch`, which connect to a server, or look its name up, as soon as the page shows. One content
+    /// controller for every page, so the list reaches a view made before it was compiled (a few milliseconds, once per
+    /// launch). A list that does not compile leaves the page's own policy.
+    @MainActor private enum NetworkBlock {
+        static let controller = WKUserContentController()
+        private(set) static var isReady = false
+        static let ready = Task { @MainActor in
+            let rules = ["^https?:", "^wss?:"].map {
+                #"{"trigger": {"url-filter": "\#($0)"}, "action": {"type": "block"}}"#
+            }
+            let list = try? await WKContentRuleListStore.default()?.compileContentRuleList(
+                forIdentifier: "no-network", encodedContentRuleList: "[" + rules.joined(separator: ", ") + "]")
+            if let list { controller.add(list) }
+            isReady = true
+        }
+    }
+
     func makeCoordinator() -> Coordinator { Coordinator() }
 
     /// Starts the warm view, unless one is there.
@@ -161,6 +180,8 @@ private struct GitHubHTMLPage: NSViewRepresentable {
     private static func newView() -> MeasuredWebView {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = Self.dataStore
+        configuration.userContentController = NetworkBlock.controller
+        _ = NetworkBlock.ready
         configuration.defaultWebpagePreferences.allowsContentJavaScript = false
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
         configuration.preferences.isElementFullscreenEnabled = false
@@ -198,8 +219,18 @@ private struct GitHubHTMLPage: NSViewRepresentable {
             context.coordinator.webView(view, didFinish: nil)
             return
         }
-        context.coordinator.expectedLoads += 1
         context.coordinator.isLoaded = false
+        guard !NetworkBlock.isReady else { return Self.load(html, in: view, context.coordinator) }
+        Task { [coordinator = context.coordinator] in
+            await NetworkBlock.ready.value
+            // Another page, or none, is wanted by now.
+            guard coordinator.loadedHTML == html, view.navigationDelegate === coordinator else { return }
+            Self.load(html, in: view, coordinator)
+        }
+    }
+
+    private static func load(_ html: String, in view: MeasuredWebView, _ coordinator: Coordinator) {
+        coordinator.expectedLoads += 1
         view.loadHTMLString(HostedHTML.document(body: html), baseURL: nil)
     }
 
