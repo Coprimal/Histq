@@ -419,6 +419,27 @@ struct GitLabClientTests {
         #expect(GitLabClient.repository(fromRemoteURL: "https://gitlab.com/proj.git") == nil)
     }
 
+    @Test("a redirect or next-page link whose path cannot be decoded is refused: a server that decodes bytes sees its dot segments", arguments: [
+        "https://git.example.invalid/gitlab/api/v4/..%2F..%2Fuser%FF", "https://git.example.invalid/gitlab/api/v4/%2E%2E%2Fx%C3",
+    ])
+    func undecodablePathIsRefused(target: String) async throws {
+        let stub = StubServer { request in
+            switch request.url?.path(percentEncoded: true) {
+            case "/gitlab/api/v4/user":
+                .init(status: 302, headers: ["Location": target], body: "", redirect: URL(string: target))
+            case "/gitlab/api/v4/projects/group%2Fproj/labels": .init(headers: ["Link": "<\(target)>; rel=\"next\""], body: "[]")
+            default: .init(body: Self.user(9, "moved"))
+            }
+        }
+        let client = try GitLabClient(host: "git.example.invalid", basePath: "/gitlab/", session: stub.session) { _ in Self.token }
+
+        await #expect(throws: HostingError.self) { try await client.currentUser() }
+        await #expect(throws: HostingError.invalidResponse("a next-page link to another host")) {
+            try await client.labels(in: HostedRepository(host: "git.example.invalid", path: ["group", "proj"]))
+        }
+        #expect(stub.requests.count == 2, "nothing reaches the target")
+    }
+
     /// The stub's redirect drops `Authorization`, as URLSession's does: the followed one (the positive control) has
     /// it back from the guard, and a refused one must reach nothing.
     @Test("a same-origin redirect outside the API's base path is not followed; one under it is", arguments: [

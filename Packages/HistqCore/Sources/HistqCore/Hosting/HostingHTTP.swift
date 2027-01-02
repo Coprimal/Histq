@@ -233,14 +233,15 @@ public enum HostingHTTP {
     }
 
     /// Whether `url`'s path is `prefix` (percent-encoded) plus whole segments, none of them, nor any `/`-separated
-    /// part of one percent-decoded, `.` or `..`, so `/api/v4evil`, `/api/v4/../x` or `/api/v4/..%2Fx` is not under
-    /// `/api/v4` (an encoded project path such as `group%2Fproj` is).
+    /// part of one percent-decoded, `.` or `..`, nor one that cannot be decoded, so `/api/v4evil`, `/api/v4/../x` or
+    /// `/api/v4/..%2Fx` is not under `/api/v4` (an encoded project path such as `group%2Fproj` is).
     static func isPath(of url: URL, under prefix: String) -> Bool {
         let base = prefix.split(separator: "/", omittingEmptySubsequences: false)
         let path = url.path(percentEncoded: true).split(separator: "/", omittingEmptySubsequences: false)
         guard path.starts(with: base) else { return false }
         return !path.dropFirst(base.count).contains { segment in
-            let decoded = segment.removingPercentEncoding ?? String(segment)
+            // Not UTF-8 once decoded: refused, since a server that decodes bytes may still see a `..` in it.
+            guard let decoded = segment.removingPercentEncoding else { return true }
             // By scalar: as a `Character`, a `/` with a combining mark behind it does not split.
             return decoded.unicodeScalars.split(separator: "/", omittingEmptySubsequences: false)
                 .contains { String($0) == "." || String($0) == ".." }

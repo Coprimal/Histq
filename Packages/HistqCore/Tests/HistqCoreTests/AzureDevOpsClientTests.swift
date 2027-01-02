@@ -5,7 +5,7 @@
 // never to a redirect elsewhere, and a continuation only moves the token query parameter), the merge's head check and
 // completion polling, the mapping of threads into combined comment ids, and the order of a review's writes.
 import Foundation
-import HistqCore
+@testable import HistqCore
 import Synchronization
 import Testing
 
@@ -215,6 +215,14 @@ struct AzureDevOpsClientTests {
             #expect(stub.requests.map { $0.url?.absoluteString } == [Self.api + Self.prPath + "?api-version=7.1"],
                     "nothing reaches the target")
         }
+    }
+
+    @Test("the token's organization prefix: none for an organization that hides a dot segment or cannot be decoded", arguments: [
+        ("fabrikam", "/fabrikam"), ("..%2Fx", nil), ("..%2Fx%FF", nil), ("..%2F%CC%81x", nil), ("fab%FF", nil),
+    ])
+    func organizationPrefix(organization: String, prefix: String?) throws {
+        let url = try #require(URL(string: "https://dev.azure.com/\(organization)/_apis/projects"))
+        #expect(AzureDevOpsClient.allowedPrefix(of: url) == prefix)
     }
 
     @Test("a profile request's redirect out of /_apis on its own origin is not followed")
