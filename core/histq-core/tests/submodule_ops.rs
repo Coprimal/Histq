@@ -21,6 +21,8 @@ use histq_core::ops::{OpsError, Repo};
 use histq_core::process::{CancelToken, GitCommand, GitError};
 use histq_core::read::submodules::Links;
 
+#[cfg(windows)]
+use repository::short_path;
 use repository::{Everything, Fixture, has_failed, link_folder, network, use_base};
 
 type Done = Result<(), OpsError>;
@@ -866,6 +868,68 @@ fn a_submodule_that_moved_back_is_the_same_one() {
     assert_eq!(own.work_tree(&own.modules("lib")), "../../../new");
 }
 
+/// Git writes the names that the disk has, whatever the caller opened the repository by.
+#[test]
+fn a_repository_opened_by_another_name_keeps_its_submodules_apart() {
+    fn in_capitals(folder: &Path) -> Option<PathBuf> {
+        let name = folder.file_name()?.to_str()?.to_uppercase();
+        let folder = folder.with_file_name(name);
+        if !folder.exists() {
+            eprintln!("SKIPPED: the disk of {folder:?} tells case apart");
+            return None;
+        }
+        Some(folder)
+    }
+    type Name = fn(&Path) -> Option<PathBuf>;
+    let names: &[Name] = &[
+        in_capitals,
+        #[cfg(windows)]
+        short_path,
+    ];
+    for (name, links) in names
+        .iter()
+        .flat_map(|name| BOTH.map(|links| (name, links)))
+    {
+        let new = || {
+            let mut own = Super::with_links("sub-named", links);
+            own.fixture.folder = name(&own.fixture.folder)?;
+            own.fixture.repo = own.fixture.folder.join("repo");
+            Some(own)
+        };
+        let Some(own) = new() else {
+            continue;
+        };
+        // Its own checkout is nobody else's.
+        own.add(&own.source("lib"), "lib");
+        assert_eq!(
+            own.run(|repo, _| submodules::remove(repo, "lib", false)),
+            Ok(())
+        );
+        assert!(!own.modules("lib").exists() && !own.folder("lib").exists());
+
+        // That of another one is, also when it is gone.
+        for is_there in [true, false] {
+            let own = new().unwrap();
+            let commit = own.add_two(&own.source("lib"));
+            own.submodule(&["deinit", "-q", "a"]);
+            own.swap_names(false);
+            if !is_there {
+                fs::remove_dir_all(own.folder("b")).unwrap();
+            }
+            assert_eq!(
+                own.run(|repo, _| submodules::remove(repo, "a", false)),
+                Ok(())
+            );
+            assert!(own.has(&own.modules("B"), &commit), "{is_there}");
+        }
+
+        let own = new().unwrap();
+        own.move_and_back(&own.source("lib"));
+        assert_eq!(own.run(|repo, _| submodules::sync(repo, &[])), Ok(()));
+        assert_eq!(own.work_tree(&own.modules("lib")), "../../../old");
+    }
+}
+
 /// Else the commit of `a` would be the `HEAD` of `b` too, and its files would lie in the folder of `a`.
 #[test]
 fn an_update_takes_no_git_folder_of_another_checkout() {
@@ -1616,7 +1680,7 @@ fn remove_deletes_a_git_folder_only_when_nobody_else_can_use_it() {
         assert!(sub.join(".git").is_dir());
         sub
     };
-    let states: [(&str, Setup); 26] = [
+    let states: [(&str, Setup); 31] = [
         ("one alone", &|own, lib| {
             let sub = own.add(lib, "lib");
             plain(own, own.commit_here(&sub), false)
@@ -1650,6 +1714,59 @@ fn remove_deletes_a_git_folder_only_when_nobody_else_can_use_it() {
             own.swap_names(false);
             fs::remove_dir_all(own.folder("b")).unwrap();
             second(own, commit)
+        }),
+        // The disk can have known it by this name too.
+        ("no folder of the other, in capitals", &|own, lib| {
+            let commit = own.add_two(lib);
+            own.submodule(&["deinit", "-q", "a"]);
+            own.swap_names(false);
+            fs::remove_dir_all(own.folder("b")).unwrap();
+            own.set_work_tree(&own.modules("B"), "../../../B");
+            second(own, commit)
+        }),
+        ("no folder of the other, by a short name", &|own, lib| {
+            let commit = own.add_two(lib);
+            own.submodule(&["deinit", "-q", "a"]);
+            own.swap_names(false);
+            fs::remove_dir_all(own.folder("b")).unwrap();
+            own.set_work_tree(&own.modules("B"), "../../../LONGNA~1");
+            State {
+                stays: cfg!(windows),
+                ..second(own, commit)
+            }
+        }),
+        ("no folder of the other, with another s", &|own, lib| {
+            own.add_as(lib, "A", "a");
+            let commit = own.commit_here(&own.add_as(lib, "B", "mass"));
+            own.submodule(&["deinit", "-q", "a"]);
+            own.swap_names(false);
+            fs::remove_dir_all(own.folder("mass")).unwrap();
+            own.set_work_tree(&own.modules("B"), "../../../ma\u{17F}s");
+            second(own, commit)
+        }),
+        // A commit from a disk that tells case apart can have both.
+        ("the folder of the other is its own one", &|own, lib| {
+            let commit = own.commit_here(&own.add_as(lib, "B", "LIB"));
+            own.submodule(&["deinit", "-q", "LIB"]);
+            own.set_work_tree(&own.modules("B"), "../../../LIB");
+            let to_lib = ["config", "-f", ".gitmodules", "submodule.B.path", "lib"];
+            own.fixture.run(&to_lib);
+            own.point("lib", &own.head(lib));
+            own.commit_entries();
+            State {
+                git_folder: own.modules("B"),
+                ..plain(own, commit, true)
+            }
+        }),
+        ("a link that leads nowhere now", &|own, lib| {
+            let commit = own.commit_here(&own.add(lib, "lib"));
+            own.submodule(&["deinit", "-q", "lib"]);
+            let target = own.fixture.folder.join("gone");
+            fs::create_dir(&target).unwrap();
+            link_folder(&target, &own.folder("old"));
+            fs::remove_dir(target).unwrap();
+            own.set_work_tree(&own.modules("lib"), "../../../old");
+            plain(own, commit, true)
         }),
         ("the other one is nowhere any more", &|own, lib| {
             let commit = own.add_two(lib);

@@ -42,7 +42,7 @@ use crate::git_env::cache::{include_target, named_folder};
 use crate::git_env::gate::{Decision, Target};
 use crate::git_env::guard::{OWN_WORK_TREE, has_near_repository, joined};
 use crate::git_env::listings::{Gits, ListingError, Submodules, entry, lines, records};
-use crate::git_env::signature::{EntryKind, is_same_file, real_path};
+use crate::git_env::signature::{EntryKind, disk_path, is_same_file, real_path};
 use crate::process::{CancelToken, FailureClass, GitCommand, GitError};
 use crate::read::submodules::{CEILING, Links, MAX_DEPTH, Reader, State, ceiling, is_checkout};
 use crate::repo_paths::{first_link_in, first_link_or, kind, remove_tree};
@@ -1249,6 +1249,30 @@ fn is_inside(path: &str, folder: &str) -> bool {
 
 /// `path` without the links on the way. What is missing counts by its name.
 fn resolved(path: &str) -> Option<PathBuf> {
+    resolved_by(real_path, path)
+}
+
+/// The same by the names that the disk has, to compare what git writes with what the caller does: on Windows a folder has
+/// more than one name.
+fn place_on_disk(path: &str) -> Option<PathBuf> {
+    resolved_by(disk_path, path)
+}
+
+/// Whether two places can be one folder. Of a missing one nobody knows whether its name is a short one of Windows, or
+/// whether the disk tells case apart.
+fn may_be_same(one: &Option<PathBuf>, other: &Option<PathBuf>) -> bool {
+    let (Some(one), Some(other)) = (one, other) else {
+        return true;
+    };
+    let [one, other] = [one, other].map(|place| place.to_string_lossy());
+    let may_be_short =
+        |place: &str| cfg!(windows) && place.contains('~') && kind(place) == EntryKind::Missing;
+    // In capitals first: some disks take "ß" for "ss".
+    let folded = |place: &str| folded_folder(&place.to_uppercase());
+    folded(&one) == folded(&other) || may_be_short(&one) || may_be_short(&other)
+}
+
+fn resolved_by(real: fn(&str) -> Option<String>, path: &str) -> Option<PathBuf> {
     let path = Path::new(path);
     let is_there = |path: &&Path| {
         let path = path.to_str();
@@ -1257,7 +1281,7 @@ fn resolved(path: &str) -> Option<PathBuf> {
     let there = path.ancestors().find(is_there)?;
     let rest = path.strip_prefix(there).ok()?;
     // None also for a link that leads nowhere.
-    Some(Path::new(&real_path(there.to_str()?)?).join(rest))
+    Some(Path::new(&real(there.to_str()?)?).join(rest))
 }
 
 /// Whether nothing would be written over in `folder`. The Finder leaves a file wherever it looks.
@@ -1487,7 +1511,9 @@ impl WorkTree {
         let is_right = self
             .folder(git_folder)
             .is_some_and(|folder| is_same_folder(&folder, checkout));
-        let places = real_path(git_folder).zip(real_path(checkout));
+        let both = |place: fn(&str) -> Option<String>| place(git_folder).zip(place(checkout));
+        // As git writes it. Some drives do not tell that.
+        let places = both(disk_path).or_else(|| both(real_path));
         let (Some(holder), Some((from, to)), false) = (self.holder, places, is_right) else {
             return Ok(false);
         };
@@ -1598,15 +1624,15 @@ impl Others {
             self.is_certain = false;
             return;
         };
-        let place = resolved(&folder);
-        if place == resolved(checkout) {
-            return;
-        }
-        let is_listed = |other: &String| place.is_some() && resolved(other) == place;
-        if self.checkouts.iter().any(is_listed) {
+        let place = place_on_disk(&folder);
+        // First, since two paths of the index can be one folder on the disk.
+        let may_be_listed = |other: &String| may_be_same(&place, &place_on_disk(other));
+        if place.is_none() || self.checkouts.iter().any(may_be_listed) {
             self.is_certain = false;
         }
-        self.checkouts.push(folder);
+        if place != place_on_disk(checkout) {
+            self.checkouts.push(folder);
+        }
     }
 
     /// Whether one can use the folder `name` in `modules`. Only what the disk says.

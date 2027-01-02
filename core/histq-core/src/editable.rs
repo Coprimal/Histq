@@ -401,14 +401,12 @@ mod windows {
     };
     use windows_sys::Win32::Storage::FileSystem::{
         DELETE, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_WRITE,
-        FILE_READ_ATTRIBUTES, FILE_TYPE_DISK, FileDispositionInfo, GetFileType,
-        GetFinalPathNameByHandleW, MoveFileExW, ReplaceFileW, SetFileInformationByHandle,
+        FILE_READ_ATTRIBUTES, FILE_TYPE_DISK, FileDispositionInfo, GetFileType, MoveFileExW,
+        ReplaceFileW, SetFileInformationByHandle,
     };
 
     use crate::base::paths::{self, PathRules};
-
-    /// No path of Windows is longer, with the zero at its end.
-    const MAX_PATH: usize = 32_768;
+    use crate::git_env::signature::final_path;
 
     /// Whether `file` is the one at `path` in the worktree `cwd`, and not one that a link on the way led to. `cwd`
     /// itself may be reached through one. `None` when Windows cannot tell where `cwd` is. When it can, but not where
@@ -431,21 +429,6 @@ mod windows {
         let expected = format!(r"{root}\{}", path.replace('/', r"\"));
         let key = |path: &str| paths::key(path, PathRules::Windows);
         Ok(Some(key(&found) == key(&expected)))
-    }
-
-    /// Without links and short names.
-    fn final_path(file: &File) -> Option<Vec<u16>> {
-        let mut path = vec![0; MAX_PATH];
-        let handle = file.as_raw_handle();
-        // SAFETY: the handle is open, and `path` has room for the length given.
-        let length = unsafe {
-            GetFinalPathNameByHandleW(handle, path.as_mut_ptr(), MAX_PATH as u32, 0) as usize
-        };
-        if length == 0 || length >= MAX_PATH {
-            return None;
-        }
-        path.truncate(length);
-        Some(path)
     }
 
     /// No pipe and no device.
