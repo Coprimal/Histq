@@ -6,6 +6,7 @@
 // reach the network; showing images is a follow-up. A click on an http(s) link opens the default browser; every other
 // navigation (other schemes, forms, refreshes, frames, fragment jumps) is cancelled. Colors come from `Palette`.
 import AppKit
+import HistqCore
 import SwiftUI
 import WebKit
 
@@ -417,21 +418,7 @@ enum GitHubLinks {
 /// The page around GitHub's HTML: the policy, the stylesheet from `Palette`, and the escaping of Histq's own values.
 enum HostedHTML {
     /// Escapes text for an HTML text node or a quoted attribute value.
-    nonisolated static func escape(_ text: String) -> String {
-        var result = ""
-        result.reserveCapacity(text.utf8.count)
-        for character in text {
-            switch character {
-            case "&": result += "&amp;"
-            case "<": result += "&lt;"
-            case ">": result += "&gt;"
-            case "\"": result += "&quot;"
-            case "'": result += "&#39;"
-            default: result.append(character)
-            }
-        }
-        return result
-    }
+    nonisolated static func escape(_ text: String) -> String { MarkdownHTML.escape(text) }
 
     /// The card's fill: the page is drawn on it.
     static var background: NSColor { Palette.sheetCardOpaque }

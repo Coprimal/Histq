@@ -50,6 +50,57 @@ struct MarkdownHTMLTests {
         #expect(!html.contains("<script"))
     }
 
+    // A markup character that shares a grapheme cluster with its neighbour (a prepending one such as U+0600 in front, a
+    // combining mark, variation selector or joiner behind) is escaped as any other.
+    @Test(arguments: [
+        ("`\u{600}<img src=x onerror=alert(1)>`", "<p><code>\u{600}&lt;img src=x onerror=alert(1)&gt;</code></p>\n"),
+        ("[a](https://x \"\u{600}\\\" onclick='x'\")",
+         "<p><a href=\"https://x\" title=\"\u{600}&quot; onclick=&#39;x&#39;\">a</a></p>\n"),
+        ("[a](https://x/\u{600}\"onclick=)", "<p><a href=\"https://x/\u{600}&quot;onclick=\">a</a></p>\n"),
+        ("```\n\u{600}<script>alert(1)</script>\n```",
+         "<pre><code>\u{600}&lt;script&gt;alert(1)&lt;/script&gt;\n</code></pre>\n"),
+        ("\u{600}\\<b>", "<p>\u{600}&lt;b&gt;</p>\n"),
+        ("\u{600}<b> \"\u{301}", "<p>\u{600}&lt;b&gt; &quot;\u{301}</p>\n"),
+    ])
+    func markupInsideAGraphemeIsEscaped(_ markdown: String, _ html: String) {
+        #expect(MarkdownHTML.html(markdown) == html)
+    }
+
+    @Test(arguments: [
+        ("\u{600}<img src=x>", "\u{600}&lt;img src=x&gt;"), ("\"\u{301}", "&quot;\u{301}"), ("<\u{301}", "&lt;\u{301}"),
+        ("<\u{338}>\u{338}", "&lt;\u{338}&gt;\u{338}"), ("'\u{FE0F}", "&#39;\u{FE0F}"),
+        ("\u{1F469}\u{200D}\u{1F4BB}&\u{200D}\u{1F469}", "\u{1F469}\u{200D}\u{1F4BB}&amp;\u{200D}\u{1F469}"),
+        ("a&b<c>d\"e'f", "a&amp;b&lt;c&gt;d&quot;e&#39;f"),
+    ])
+    func escapeWorksPerScalar(_ text: String, _ escaped: String) {
+        #expect(MarkdownHTML.escape(text) == escaped)
+    }
+
+    /// Every code point that joins the character behind it (Unicode 17), and some that join the one in front.
+    @Test func noNeighbourKeepsMarkupAlive() throws {
+        let joining: [UInt32] = [
+            0x600, 0x601, 0x602, 0x603, 0x604, 0x605, 0x6DD, 0x70F, 0x890, 0x891, 0x8E2, 0xD4E, 0x110BD, 0x110CD, 0x111C2,
+            0x111C3, 0x113D1, 0x1193F, 0x11941, 0x11A84, 0x11A85, 0x11A86, 0x11A87, 0x11A88, 0x11A89, 0x11D46, 0x11F02,
+            0x301, 0x338, 0x200C, 0x200D, 0x20E3, 0xFE0F, 0xE0101, 0x1F3FB, 0xE0020,
+        ]
+        for value in joining {
+            let scalar = String(try #require(Unicode.Scalar(value)))
+            #expect(MarkdownHTML.escape("<>&\"'".unicodeScalars.map { scalar + String($0) + scalar }.joined())
+                == ["&lt;", "&gt;", "&amp;", "&quot;", "&#39;"].map { scalar + $0 + scalar }.joined())
+        }
+    }
+
+    // A joined character in the scheme or the slashes refuses the link, or keeps it on the origin's host.
+    @Test func joinedCharactersInAURLNeverWidenIt() {
+        let origin = "https://git.example.com"
+        for url in ["javascript\u{301}:x", "\u{600}javascript:x", "javascript:\u{301}x", "\u{600}https://x", "https:\u{301}//x",
+                    "/\u{301}/evil.com", "\u{600}//evil.com"] {
+            #expect(MarkdownHTML.html("[x](\(url))", mentionsAt: nil, origin: origin) == "<p>x</p>\n")
+        }
+        #expect(MarkdownHTML.html("[x](//\u{301}evil.com)", mentionsAt: nil, origin: origin)
+            == "<p><a href=\"https://git.example.com//\u{301}evil.com\">x</a></p>\n")
+    }
+
     @Test func insecureImageShowsItsAltText() {
         let html = MarkdownHTML.html("![a <b>](http://insecure/x.png)")
         #expect(!html.contains("<img"))

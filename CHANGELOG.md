@@ -47,6 +47,7 @@ All notable changes to Histq are listed here. `scripts/publish-release.sh` uses 
 - Discarding all changes with the untracked files keeps files that only your changed `.gitignore` ignores. Before, they were deleted, and undo did not bring them back.
 - Security: a discard is refused when the repository lists a file whose name leads out of its folder.
 - Security: Apply Suggestion on a GitLab merge request is only offered when the change on screen is exactly what GitLab commits. A crafted comment could show one change and commit another. For such a suggestion Histq offers to open it on GitLab instead.
+- Security: a crafted comment, commit message or file could add its own markup to the page of a pull request, merge request or issue, and make Histq open a connection to a server of its author's choice when you opened that page. Such text now always shows as text.
 
 ## [0.9.1] - 2026-12-29
 
