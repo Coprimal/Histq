@@ -1,0 +1,425 @@
+//! Code hosts: the host app as what `histq_core::hosting` asks, the op of a shared load, and the device flow. The header
+//! has the messages, under HOSTING.
+
+use std::any::Any;
+use std::sync::Arc;
+
+use histq_core::base::hosts::HostingKind;
+use histq_core::hosting::device::{DeviceError, DeviceFlow, Tokens};
+use histq_core::hosting::http::{Answer, Hop, Loaded};
+use histq_core::hosting::{
+    HostText, HostingError, HostingHost, Kind, NativeClass, NativeError, Secret,
+};
+use histq_core::process::CancelToken;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Map, Value, json};
+
+use crate::process::no_handle;
+use crate::{Error, Host, Message, Op, Span, from_handle, lock, new_handle};
+
+// MARK: - The host app
+
+/// Asks the host app. A group of parallel reads has one of its own.
+struct App(Host);
+
+/// A field that may be null, but must be there.
+fn stated<'de, T: Deserialize<'de>, D: Deserializer<'de>>(field: D) -> Result<T, D::Error> {
+    T::deserialize(field)
+}
+
+/// Puts `part` into the byte section of a message.
+fn pack(bytes: &mut Vec<u8>, part: &[u8]) -> Span {
+    let span = Span(bytes.len() as u64, part.len() as u64);
+    bytes.extend_from_slice(part);
+    span
+}
+
+/// Why the host app gave no answer. `text` hides what the request held: the app's text may quote it.
+fn no_answer(error: Error, text: impl Fn(&str) -> HostText) -> HostingError {
+    #[derive(Deserialize)]
+    struct Fields {
+        id: u64,
+        class: String,
+        kind: Option<String>,
+        status: Option<u16>,
+        text: String,
+    }
+    match &*error.kind {
+        "cancelled" => return HostingError::Cancelled,
+        "host_error" => {
+            if let Ok(fields) = serde_json::from_value::<Fields>(Value::Object(error.fields)) {
+                return HostingError::Native(NativeError {
+                    id: fields.id,
+                    class: match &*fields.class {
+                        "hosting" => NativeClass::Hosting,
+                        "cancelled" => NativeClass::Cancelled,
+                        _ => NativeClass::Other,
+                    },
+                    kind: fields.kind.as_deref().and_then(Kind::from_name),
+                    status: fields.status,
+                    text: text(&fields.text),
+                });
+            }
+        }
+        _ => {}
+    }
+    // The app keeps nothing under 0, so it shows the text.
+    HostingError::Native(NativeError {
+        id: 0,
+        class: NativeClass::Other,
+        kind: None,
+        status: None,
+        text: text(&error.kind),
+    })
+}
+
+impl HostingHost for App {
+    fn token(&self, rejected: Option<&Secret>) -> Result<Option<Secret>, HostingError> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Reply {
+            #[serde(deserialize_with = "stated")]
+            token: Option<Span>,
+        }
+        let mut bytes = Vec::new();
+        let span = rejected.map(|token| pack(&mut bytes, token.expose().as_bytes()));
+        let reply = self
+            .0
+            .ask(&json!({"token": {"rejected": span}}), &bytes)
+            .and_then(|message| {
+                let Reply { token } = message.parse()?;
+                token.map(|token| secret(&message, token)).transpose()
+            });
+        reply.map_err(|error| {
+            no_answer(error, |text| {
+                HostText::new(text, rejected.map_or(&[], std::slice::from_ref))
+            })
+        })
+    }
+
+    fn http(&self, hop: &Hop) -> Result<Answer, HostingError> {
+        #[derive(Serialize)]
+        struct Ask<'a> {
+            load: u64,
+            method: &'static str,
+            url: &'a str,
+            origin: &'a str,
+            headers: &'a [(&'a str, &'a str)],
+            authorization: Option<Span>,
+            body: Option<Span>,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Reply {
+            status: u16,
+            headers: Vec<(String, String)>,
+            redirect: Option<String>,
+        }
+        let mut bytes = Vec::new();
+        let authorization = hop
+            .authorization
+            .map(|value| pack(&mut bytes, value.expose().as_bytes()));
+        let body = (!hop.body.is_empty()).then(|| pack(&mut bytes, hop.body));
+        let ask = Ask {
+            load: hop.load,
+            method: hop.method.name(),
+            url: hop.url.as_str(),
+            origin: hop.url.origin(),
+            headers: &hop.headers,
+            authorization,
+            body,
+        };
+        let reply = self
+            .0
+            .ask(&json!({"http": ask}), &bytes)
+            .and_then(|message| {
+                let reply: Reply = message.parse()?;
+                Ok(Answer {
+                    status: reply.status,
+                    headers: reply.headers,
+                    redirect: reply.redirect,
+                    body: message.bytes,
+                })
+            });
+        reply.map_err(|error| no_answer(error, |text| hop.text(text)))
+    }
+
+    fn wait(&self, milliseconds: u64) -> Result<(), HostingError> {
+        self.tell(&self.0, &json!({"wait": {"milliseconds": milliseconds}}))
+    }
+
+    fn start_load(&self, load: u64) -> Result<(), HostingError> {
+        self.tell(
+            &self.0.uncancelled(),
+            &json!({"start_load": {"load": load}}),
+        )
+    }
+
+    fn cancel_token(&self) -> &CancelToken {
+        &self.0.cancel
+    }
+
+    fn child(&self, token: CancelToken, group: u64) -> Arc<dyn HostingHost> {
+        Arc::new(Self(Host {
+            cancel: token,
+            group: Some(group),
+            ..self.0.clone()
+        }))
+    }
+
+    fn drop_requests(&self, group: u64) {
+        lock(&crate::REQUESTS).retain(|_, request| request.group != Some(group));
+    }
+}
+
+impl App {
+    /// A request whose answer says nothing.
+    fn tell(&self, host: &Host, json: &Value) -> Result<(), HostingError> {
+        let reply = host.ask(json, &[]).map(drop);
+        reply.map_err(|error| no_answer(error, |text| HostText::new(text, &[])))
+    }
+}
+
+/// A part of the byte section that no message shows.
+fn secret(message: &Message, span: Span) -> Result<Secret, Error> {
+    let text = str::from_utf8(message.span(span)?);
+    text.map(Secret::new)
+        .map_err(|_| Error::invalid_field("bytes"))
+}
+
+// MARK: - Errors
+
+impl From<HostingError> for Error {
+    fn from(error: HostingError) -> Self {
+        let mut fields = Map::new();
+        let mut set = |name: &str, value: Value| {
+            if !value.is_null() {
+                fields.insert(name.into(), value);
+            }
+        };
+        set("kind", json!(error.kind().map(Kind::name)));
+        set("text", json!(error.text()));
+        let kind = match &error {
+            HostingError::Cancelled => return Self::cancelled(),
+            HostingError::Native(native) => {
+                let class = match native.class {
+                    NativeClass::Hosting => "hosting",
+                    NativeClass::Cancelled => "cancelled",
+                    NativeClass::Other => "other",
+                };
+                set("id", json!(native.id));
+                set("class", json!(class));
+                set("status", json!(native.status));
+                "host_error"
+            }
+            HostingError::RateLimited { resets_at } => {
+                set("resets_at", json!(resets_at));
+                "hosting_failed"
+            }
+            HostingError::SecondaryRateLimited {
+                retry_after_seconds,
+            } => {
+                set("retry_after_seconds", json!(retry_after_seconds));
+                "hosting_failed"
+            }
+            HostingError::Http { status, .. } => {
+                set("status", json!(status));
+                "hosting_failed"
+            }
+            _ => "hosting_failed",
+        };
+        Self {
+            fields,
+            ..Self::new(kind)
+        }
+    }
+}
+
+impl From<DeviceError> for Error {
+    fn from(error: DeviceError) -> Self {
+        let failed = |reason| Self::new("device_flow_failed").with("reason", reason);
+        match error {
+            DeviceError::Hosting(error) => error.into(),
+            DeviceError::Expired => failed("expired"),
+            DeviceError::AccessDenied => failed("access_denied"),
+            DeviceError::Failed { code, description } => failed("failed")
+                .with("code", code.as_str())
+                .with("description", description.as_ref().map(HostText::as_str)),
+        }
+    }
+}
+
+// MARK: - Ops
+
+/// Tells the host app of a request that ended.
+fn send_loaded(op: &Op, loaded: &Loaded) {
+    let item = json!({"loaded": {
+        "load": loaded.load,
+        "method": loaded.method.name(),
+        "url": loaded.url.as_str(),
+        "status": loaded.status,
+    }});
+    op.item(&item, &[]);
+}
+
+/// Runs a part of an op with the host app, and tells it of the requests that `run` puts into its list: once `run` has
+/// ended, so that only the op's own thread sends items, and before anyone else sees the result.
+pub fn hosting<T>(
+    op: &Op,
+    run: impl FnOnce(&dyn HostingHost, &mut Vec<Loaded>) -> Result<T, HostingError>,
+) -> Result<T, HostingError> {
+    let mut loaded = Vec::new();
+    let result = run(&App(op.host().clone()), &mut loaded);
+    loaded.iter().for_each(|loaded| send_loaded(op, loaded));
+    result
+}
+
+/// What has shared loads: the client of an account, or what renews its tokens.
+pub trait RunsLoads: Any + Send + Sync {
+    /// Runs the shared load `load` in `op`, which is its own, with `SharedLoads::run` around `hosting`. False when there is
+    /// none with this id, or when it already ran.
+    fn run_load(&self, op: &Op, load: u64) -> bool;
+}
+
+/// What a handle of such an object holds.
+struct Loads(Arc<dyn RunsLoads>);
+
+/// A handle for "hosting.load".
+pub fn new_loads_handle(loads: Arc<dyn RunsLoads>) -> u64 {
+    new_handle(Loads(loads))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RunLoad {
+    handle: u64,
+    load: u64,
+}
+
+impl RunLoad {
+    pub fn run(self, op: &Op) -> Result<Message, Error> {
+        let loads = from_handle::<Loads>(self.handle).ok_or_else(no_handle)?;
+        if !loads.0.run_load(op, self.load) {
+            return Err(Error::invalid_field("load"));
+        }
+        Ok(Message::new(&json!({}), Vec::new()))
+    }
+}
+
+// MARK: - The device flow
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Flow {
+    kind: String,
+    host: String,
+    base_path: Vec<String>,
+    client_id: String,
+}
+
+impl Flow {
+    fn open(&self) -> Result<DeviceFlow, Error> {
+        let kind = HostingKind::from_raw_name(&self.kind);
+        let kind = kind.ok_or_else(|| Error::invalid_field("kind"))?;
+        let base_path: Vec<_> = self.base_path.iter().map(String::as_str).collect();
+        Ok(DeviceFlow::new(
+            kind,
+            &self.host,
+            &base_path,
+            &self.client_id,
+        )?)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StartFlow {
+    flow: Flow,
+    scopes: Vec<String>,
+}
+
+impl StartFlow {
+    pub fn run(self, op: &Op) -> Result<Message, Error> {
+        #[derive(Serialize)]
+        struct Code {
+            device_code: Span,
+            user_code: String,
+            verification_uri: String,
+            verification_uri_complete: Option<String>,
+            expires_in: i32,
+            interval: i32,
+        }
+        let scopes: Vec<_> = self.scopes.iter().map(String::as_str).collect();
+        let app = App(op.host().clone());
+        let code = self
+            .flow
+            .open()?
+            .start(&app, &scopes, &mut |loaded| send_loaded(op, &loaded))?;
+        let mut bytes = Vec::new();
+        let reply = Code {
+            device_code: pack(&mut bytes, code.code.expose().as_bytes()),
+            user_code: code.user_code,
+            verification_uri: code.verification_uri,
+            verification_uri_complete: code.verification_uri_complete,
+            expires_in: code.expires_in,
+            interval: code.interval,
+        };
+        Ok(Message::new(&reply, bytes))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WaitForToken {
+    flow: Flow,
+    device_code: Span,
+    expires_in: i64,
+    interval: i64,
+}
+
+impl WaitForToken {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        let code = secret(request, self.device_code)?;
+        // The flow limits both far below.
+        let seconds = |number: i64| number.clamp(0, i32::MAX.into()) as i32;
+        let (expires_in, interval) = (seconds(self.expires_in), seconds(self.interval));
+        let app = App(op.host().clone());
+        let tokens = self
+            .flow
+            .open()?
+            .wait(&app, &code, expires_in, interval, &mut |loaded| {
+                send_loaded(op, &loaded);
+            })?;
+        Ok(pack_tokens(&tokens))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RefreshToken {
+    flow: Flow,
+    refresh_token: Span,
+}
+
+impl RefreshToken {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        let token = secret(request, self.refresh_token)?;
+        let app = App(op.host().clone());
+        let flow = self.flow.open()?;
+        let tokens = flow.refresh(&app, &token, &mut |loaded| send_loaded(op, &loaded))?;
+        Ok(pack_tokens(&tokens))
+    }
+}
+
+fn pack_tokens(tokens: &Tokens) -> Message {
+    let mut bytes = Vec::new();
+    let mut pack = |token: &Secret| pack(&mut bytes, token.expose().as_bytes());
+    let access = pack(&tokens.access);
+    let refresh = tokens.refresh.as_ref().map(pack);
+    let reply = json!({
+        "access_token": access,
+        "refresh_token": refresh,
+        "expires_in": tokens.expires_in,
+    });
+    Message::new(&reply, bytes)
+}

@@ -8,6 +8,7 @@ pub mod editable;
 pub mod fuzzy;
 pub mod git_env;
 pub mod graph;
+pub mod hosting;
 pub mod hostkey;
 pub mod icons;
 pub mod log_queries;

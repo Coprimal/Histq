@@ -8,6 +8,7 @@
 
 mod diff;
 mod git_env;
+pub mod hosting;
 mod log;
 mod log_queries;
 mod merge;
@@ -255,12 +256,16 @@ fn guard<T>(body: impl FnOnce() -> T) -> Result<T, Error> {
                     .map(|at| *at = place.unwrap_or_default())
                     .is_some()
             });
-            // The threads of a log read, of several gits at once and of the check before a git, which a guarded call
-            // waits for.
+            // The threads of a log read, of several gits or requests at once and of the check before a git, which a
+            // guarded call waits for.
             let is_waited_for = matches!(
                 thread::current().name(),
                 Some(
-                    "histq-log-git" | "histq-log-input" | "histq-git-together" | "histq-git-guard"
+                    "histq-log-git"
+                        | "histq-log-input"
+                        | "histq-git-together"
+                        | "histq-git-guard"
+                        | histq_core::hosting::THREAD_NAME
                 )
             );
             if !is_guarded && !is_waited_for {
@@ -323,6 +328,7 @@ static REQUESTS: Mutex<BTreeMap<u64, Request>> = Mutex::new(BTreeMap::new());
 struct Request {
     op: u64,
     outlives_cancel: bool,
+    group: Option<u64>,
     answer: Sender<Result<Message, Error>>,
 }
 
@@ -334,6 +340,8 @@ pub struct Host {
     cancel: CancelToken,
     /// `hc_cancel` leaves its open requests alone.
     outlives_cancel: bool,
+    /// The requests of code hosts that end together when one of them fails.
+    group: Option<u64>,
 }
 
 impl Host {
@@ -342,6 +350,7 @@ impl Host {
         Self {
             cancel: CancelToken::new(),
             outlives_cancel: true,
+            group: None,
             ..self.clone()
         }
     }
@@ -358,6 +367,7 @@ impl Host {
         let open = Request {
             op,
             outlives_cancel: self.outlives_cancel,
+            group: self.group,
             answer,
         };
         lock(&REQUESTS).insert(request, open);
@@ -431,6 +441,7 @@ pub unsafe fn start(
             context: Context(context),
             cancel: CancelToken::new(),
             outlives_cancel: false,
+            group: None,
         };
         lock(&OPS).insert(id, host.cancel.clone());
         let op = Op { host, callback };
@@ -752,6 +763,14 @@ enum StartRequest<'a> {
     #[cfg(unix)]
     #[serde(rename = "login_shell.path")]
     LoginShellPath(process::AskShell),
+    #[serde(rename = "hosting.load")]
+    HostingLoad(hosting::RunLoad),
+    #[serde(rename = "hosting.device.start")]
+    HostingDeviceStart(hosting::StartFlow),
+    #[serde(rename = "hosting.device.wait")]
+    HostingDeviceWait(hosting::WaitForToken),
+    #[serde(rename = "hosting.device.refresh")]
+    HostingDeviceRefresh(hosting::RefreshToken),
 }
 
 /// The ops of `hc_start`.
@@ -764,6 +783,10 @@ pub fn run_op(op: &Op, request: Message) -> Result<Message, Error> {
         StartRequest::GitFind(find) => find.run(op),
         #[cfg(unix)]
         StartRequest::LoginShellPath(ask) => ask.run(op),
+        StartRequest::HostingLoad(load) => load.run(op),
+        StartRequest::HostingDeviceStart(start) => start.run(op),
+        StartRequest::HostingDeviceWait(wait) => wait.run(op, &request),
+        StartRequest::HostingDeviceRefresh(refresh) => refresh.run(op, &request),
         StartRequest::LogCommits(read) => read.run(op, &request),
         StartRequest::LogNewCommits(read) => read.run(op, &request),
         StartRequest::LogRead(read) => read.run(op, &request),

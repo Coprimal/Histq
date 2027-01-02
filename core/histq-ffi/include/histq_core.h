@@ -35,6 +35,8 @@
  *   {"ssh_key.generate": KEYGEN}    final: {"exit_code":0,"stderr_tail":""}, see NEW SSH KEYS
  *   {"git.find": FIND}              final: {"path":"/usr/bin/git","version":[2,39,5]}, see FINDING GIT
  *   {"login_shell.path": {"env": {...}}}    final: {"path":"/usr/bin:/bin"}, see THE LOGIN SHELL
+ *   {"hosting.device.start": ...} and two more sign in to a code host, and {"hosting.load": ...} runs what several ops
+ *                                   wait for, see HOSTING
  *
  *   GIT = {"program": "/usr/bin/git", "args": ["status"], "cwd": "/repo",
  *          "env": {"PATH": "/usr/bin"},        the complete environment, nothing is inherited
@@ -95,7 +97,7 @@
  * "git_failed" {class, exit_code, signal, stderr_tail}, "stdout_too_large" {limit, exit_code},
  * "invalid_message" {line, column} or {field}, "too_large", "no_handle", "no_host", "panic" {at}, those of
  * WORKSPACE FILES, THE GIT ENVIRONMENT, THE LOG, DIFFS AND PATCHES, MERGES, PATH GUARDS, EDITABLE FILES, OPERATIONS,
- * HOST KEYS, NEW SSH KEYS and FINDING GIT, and any kind the host itself answers with.
+ * HOST KEYS, NEW SSH KEYS, FINDING GIT and HOSTING, and any kind the host itself answers with.
  * The answer to "process_started" is different: "no_host" or the host's own kind is then the cause of a "host_failed".
  *
  *   CLASS = "host_key" | "index_lock" | "non_fast_forward" | "conflict" | "auth" | "other"
@@ -2082,6 +2084,46 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *       empty and relative ones
  */
 
+/*
+ * HOSTING: GitHub, GitLab and the like. The core opens no connection. It asks the host for one request at a time and for
+ * the account's token (hc_host_callback), and decides itself where a token may go, which redirect is followed, and what an
+ * error shows. A token, a password, a code and everything that holds one is a byte field in every message, and in no error.
+ *
+ *   {"hosting.device.start": {"flow": FLOW, "scopes": ["repo"]}}
+ *       Asks the code host for a code that the user types there.
+ *       final: {"device_code":[0,40],"user_code":"ABCD-1234","verification_uri":"https://github.com/login/device",
+ *               "verification_uri_complete":null,"expires_in":900,"interval":5}, the last two in seconds
+ *   {"hosting.device.wait": {"flow": FLOW, "device_code": [0,40], "expires_in": 900, "interval": 5}}
+ *       Waits and polls until the user has approved. 1 to 60 seconds between two polls, for at most 30 minutes.
+ *       final: TOKENS
+ *   {"hosting.device.refresh": {"flow": FLOW, "refresh_token": [0,40]}}
+ *       final: TOKENS. Once the code host has answered, the old refresh token may be worthless: take the result also
+ *       after a cancel.
+ *   {"hosting.load": {"handle": 7, "load": 5}}
+ *       Runs a load that several ops wait for, as the host request "start_load" asks. Never cancel it, and keep the
+ *       handle and what answers its requests until the final event: others wait for it.
+ *       final: {}. What the load brought, or its error, goes to those who wait.
+ *
+ *   FLOW = {"kind": "github" | "gitlab", "host": "github.com", "base_path": ["gitlab"], "client_id": "..."}
+ *       "base_path": the segments of GitLab's relative URL root, else [].
+ *   TOKENS = {"access_token":[0,40],"refresh_token":[40,40],"expires_in":7200}, the last two null when the code host
+ *       sends none
+ *
+ * All have the item {"loaded":{"load":5,"method":"GET","url":"https://...","status":200}}, once for each request with its
+ * redirects, as it ends. "load" is that of its "http"; "url" the first one; "status" 0 without an answer.
+ *
+ * Their errors: "cancelled",
+ *   "hosting_failed" {kind, text, status, resets_at, retry_after_seconds}: "kind" is "invalid_host", "invalid_token",
+ *       "wrong_host", "unauthorized", "forbidden", "not_found", "rate_limited", "secondary_rate_limited",
+ *       "validation_failed", "head_changed", "graphql", "http", "invalid_response" or "transport"; the rest is left out
+ *       when the kind has none. "resets_at" in milliseconds since 1970. "text" can be the code host's: masked and cut,
+ *       show it, never trust it,
+ *   "host_error" {id, class, kind, status, text}: the host's own error comes back, to be found by its id. 0 is none of
+ *       the host's: show the text,
+ *   "device_flow_failed" {reason, code, description}: "reason" is "expired", "access_denied" or "failed", which has the
+ *       OAuth error as "code", and "description" when the code host sent one, else null.
+ */
+
 /* Frees what hc_call wrote to `reply` and empties it, so a second call does nothing. Null does nothing. */
 void hc_free(hc_message *HC_NULLABLE reply);
 
@@ -2118,15 +2160,37 @@ void hc_cancel(uint64_t op);
  *   {"log_layout":{}}                  What the graph shows besides the commits. Answer with a LAYOUT. After a failure
  *                                      the op stops its git and fails with that error.
  *
+ * and for the ops of HOSTING:
+ *
+ *   {"http":{"load":5,"method":"POST","url":"https://host/x","origin":"https://host","headers":[["Accept","text/plain"]],
+ *            "authorization":[0,47],"body":[47,20]}}
+ *       Send this one request, fresh and not from a cache, and follow no redirect. "authorization" is the value of that
+ *       header and "body" the body, each null without one. Parse "url", and send nothing unless it is https and has the
+ *       scheme, host and port of "origin". "load" is the same for a request and its redirects.
+ *       Answer: {"status":302,"headers":[["Link","..."]],"redirect":"https://host/y"}, and the body as the byte section.
+ *       "redirect": where a redirect leads, joined to "url"; left out without one.
+ *   {"token":{"rejected":[0,40]}}      The account's token. "rejected" is the one that the code host has just refused, or
+ *                                      null. Answer: {"token":[0,40]}, or {"token":null} for an account without one.
+ *   {"wait":{"milliseconds":5000}}     Answer with {} once the time is over.
+ *   {"start_load":{"load":5}}          Start the op "hosting.load" with the handle of this op's client and answer at once
+ *                                      with {}. Start it in this callback: no cancel of this op may stop it.
+ *
+ * Fail those with {"kind":"host_error","fields":{"id":1,"class":"hosting","kind":"transport","status":null,"text":"..."}}.
+ * The host keeps its own error under "id", which is not 0. "class" is "hosting" for an error with a "kind" of
+ * "hosting_failed" and the status of the code host, if any, "cancelled", or "other". "text" must quote no secret, though
+ * the core masks those it knows.
+ * A request that the host does not know: fail it with the kind "no_host". An empty answer could be taken for one.
+ *
  * An op can ask several at the same time, each on a thread of its own: a log read both, and "refs.read" up to three
  * "process_started", one for each git.
  *
  * Answer every request with hc_host_reply, from this callback or later from any thread, also one that comes after
- * hc_cancel: it can be for a git that no cancel stops, and then the op waits for the answer. For any other request a
- * cancelled op no longer waits. Its final event then says that the host can drop what it still does for the op. Nothing
- * else ends the wait: "timeout_ms" cannot fire during "process_started", though the time counts, so a late answer can
- * end in "timeout"; and when a git fails during "log_layout" or the "process_started" of another one, the op's error
- * comes only after the answer. */
+ * hc_cancel: it can be for a git that no cancel stops, or for "start_load", and then the op waits for the answer. For
+ * any other request a cancelled op no longer waits, nor does one that reads several things at a time for the rest of
+ * them once one has failed. Its final event then says that the host can drop what it still does for the op. Nothing else
+ * ends the wait: "timeout_ms" cannot fire during "process_started", though the time counts, so a late answer can end in
+ * "timeout"; and when a git fails during "log_layout" or the "process_started" of another one, the op's error comes only
+ * after the answer. */
 typedef void (*hc_host_callback)(void *HC_NULLABLE context, uint64_t request, uint64_t op,
                                  void *HC_NULLABLE op_context, const hc_message *message);
 
