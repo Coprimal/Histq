@@ -15,6 +15,7 @@ pub mod log_queries;
 pub mod log_store;
 #[cfg(unix)]
 pub mod login_shell;
+pub mod markdown;
 pub mod merge;
 pub mod ops;
 pub mod process;

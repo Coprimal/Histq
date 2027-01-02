@@ -8,6 +8,9 @@ publish.workspace = true
 
 [dependencies]
 base64 = { version = "0.23.1", default-features = false, features = ["alloc"] }
+# This version alone: src/markdown.rs relies on how it parses hostile text. Without its features it has no colouring of
+# code, no command line and no network.
+comrak = { version = "=1.5.0", default-features = false }
 hmac = "0.13.0"
 memchr = "2.8.4"
 serde = { version = "1.0.229", features = ["derive"] }

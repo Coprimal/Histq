@@ -441,6 +441,15 @@ fn a_url_that_two_parsers_could_read_in_two_ways_is_refused() {
         "https://api.github.com/a/x%2f..",
         "https://api.github.com/a/..%5Cb",
         "https://api.github.com/a/..#x",
+        // A character that joins the slash, and bytes that are no text.
+        "https://api.github.com/a/..%2F%CC%81x",
+        "https://api.github.com/a/..%2F%E2%80%8Dx",
+        "https://api.github.com/a/%D8%80%2F..%2Fx",
+        "https://api.github.com/a/..%2F..%2Fuser%FF",
+        "https://api.github.com/a/%FF",
+        "https://api.github.com/a/%2",
+        "https://api.github.com/a/%",
+        "https://api.github.com/a/%zz/b",
     ] {
         assert!(ApiUrl::parse(refused).is_none(), "{refused:?}");
     }
@@ -457,6 +466,10 @@ fn a_url_that_two_parsers_could_read_in_two_ways_is_refused() {
         (
             "https://git.example.com/%252E%252E/a@b//",
             "https://git.example.com/%252E%252E/a@b//",
+        ),
+        (
+            "https://git.example.com/%C3%A9%2Fb?q=%FF%",
+            "https://git.example.com/%C3%A9%2Fb?q=%FF%",
         ),
     ] {
         assert_eq!(url(text).as_str(), expected);
@@ -605,6 +618,25 @@ fn a_redirect_is_followed_only_within_the_scope() {
             "https://ghe.example.com/api/v3/..%2F..%2Flogin",
             false,
         ),
+        (
+            ENTERPRISE,
+            USER,
+            "https://ghe.example.com/api/v3/..%2F%CC%81x",
+            false,
+        ),
+        (
+            ENTERPRISE,
+            USER,
+            "https://ghe.example.com/api/v3/..%2F..%2Fuser%FF",
+            false,
+        ),
+        (
+            ENTERPRISE,
+            USER,
+            "https://ghe.example.com/api/v3/%FF",
+            false,
+        ),
+        (ENTERPRISE, USER, "https://ghe.example.com/api/v3/%2", false),
         (
             ENTERPRISE,
             USER,
@@ -1622,6 +1654,24 @@ fn a_next_link_is_followed_where_it_leads_but_never_out_of_the_scope() {
             "https://evil.example/api/v4/projects/octo%2Fhello/labels?page=2",
         ),
         (Style::GitLab, "https://git.example.com/login?page=2"),
+        (
+            Style::GitLab,
+            "https://git.example.com/api/v4/..%2F%CC%81x?page=2",
+        ),
+        (
+            Style::GitLab,
+            "https://git.example.com/api/v4/..%2F%E2%80%8Dx?page=2",
+        ),
+        (
+            Style::GitLab,
+            "https://git.example.com/api/v4/%D8%80%2F..%2Fx?page=2",
+        ),
+        (
+            Style::GitLab,
+            "https://git.example.com/api/v4/..%2F..%2Fuser%FF?page=2",
+        ),
+        (Style::GitLab, "https://git.example.com/api/v4/%FF?page=2"),
+        (Style::GitLab, "https://git.example.com/api/v4/%2?page=2"),
     ] {
         let fake = Fake::new(move |_| {
             let header = format!("<{link}>; rel=\"next\"");

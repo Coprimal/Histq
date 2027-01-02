@@ -82,13 +82,13 @@
  *   {"git.classify": {"stderr_tail": "...", "stdout_tail": "..."}}            only for hc_call
  *                           reply: {"class":"auth"}, a CLASS, for a git that did not run here
  *
- *   The calls on text (syntax colours, fuzzy ranking, folding) stand further down, at TEXT CALLS, those on tabs,
- *   shortcuts, tab icons and co-authors at MODEL CALLS, those on workspace files at WORKSPACE FILES, those that build
- *   an "env" at THE GIT ENVIRONMENT, those on the log and its graph at THE LOG and THE GRAPH, those on other output of
- *   git at THE READERS, those on diffs at DIFFS AND PATCHES, the one on merges at MERGES, those that find commits at
- *   THE COMMIT SEARCH, those on the paths of a worktree at PATH GUARDS, those on a file in the editor at EDITABLE
- *   FILES, those on files in conflict, ignore patterns, and the paths and URLs of worktrees and submodules at
- *   OPERATIONS, and the one on the undo history at UNDO.
+ *   The calls on text (syntax colours, fuzzy ranking, folding) stand further down, at TEXT CALLS, those on the
+ *   comments of a code host at MARKDOWN, those on tabs, shortcuts, tab icons and co-authors at MODEL CALLS, those on
+ *   workspace files at WORKSPACE FILES, those that build an "env" at THE GIT ENVIRONMENT, those on the log and its graph
+ *   at THE LOG and THE GRAPH, those on other output of git at THE READERS, those on diffs at DIFFS AND PATCHES, the one
+ *   on merges at MERGES, those that find commits at THE COMMIT SEARCH, those on the paths of a worktree at PATH GUARDS,
+ *   those on a file in the editor at EDITABLE FILES, those on files in conflict, ignore patterns, and the paths and URLs
+ *   of worktrees and submodules at OPERATIONS, and the one on the undo history at UNDO.
  *
  * An unknown key is an error, so a misspelled option cannot go unnoticed.
  *
@@ -227,6 +227,29 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *   token   u32 start in its line | u32 length | u32 kind: 0 keyword, 1 string, 2 number, 3 comment, 4 type,
  *           5 punctuation; what lies between tokens is plain
  *   run     u32 start in the text | u32 length | u32 kind, as for a token or 6 plain; no gaps
+ */
+
+/*
+ * MARKDOWN: a comment or a description from a code host that sends no HTML of its own. All for hc_call. Texts are UTF-8.
+ *
+ *   {"markdown.html": {"text": [0,120], "mentions_at": "https://gitlab.com", "origin": "https://gitlab.com",
+ *                      "suggestions_from": [[120,9],null]}}
+ *       The HTML for the body of a page, as GFM has it, but a bare URL is no link. The text may be hostile: everything
+ *       from it is escaped, raw HTML shows as text, a link keeps its anchor only to http, https and mailto, an image only
+ *       from https, and there is no script, style or event handler. What nests deeper than 100 levels shows as its
+ *       escaped source, <p class="plain">.
+ *       All but "text" can be left out, and "mentions_at" and "origin" can be null. "mentions_at": a web root under which
+ *       each @name links to that user's page, as <a class="mention">. "origin": what a link to "/path" is joined to;
+ *       without it such a link is only text.
+ *       "suggestions_from": the text that each suggested change replaces, or null, in the order of the text. Such a
+ *       change, a fenced block "suggestion" or "suggestion:-N+M", is a <div class="suggestion"> with a
+ *       <div class="suggestion-head"> and for each line a <div class="del"> or <div class="add">.
+ *       reply: no JSON; the HTML as the byte section
+ *   {"markdown.suggestions": {}}              bytes: the text
+ *       reply: {"suggestions":[{"above":1,"below":0,"lines":["let a = 1"]}]}, the suggested changes, each with how many
+ *       lines it replaces above and below that of the comment
+ *   {"markdown.removing_suggestions": {}}     bytes: the text
+ *       reply: no JSON; the text without the lines of its suggested changes, every other line as it was
  */
 
 /*

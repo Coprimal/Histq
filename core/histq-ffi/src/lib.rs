@@ -11,6 +11,7 @@ mod git_env;
 pub mod hosting;
 mod log;
 mod log_queries;
+mod markdown;
 mod merge;
 mod model;
 mod ops;
@@ -1056,6 +1057,12 @@ enum CallRequest<'a> {
     FuzzyKeywords(text::Keywords<'a>),
     #[serde(rename = "text.fold", borrow)]
     TextFold(text::Fold<'a>),
+    #[serde(rename = "markdown.html", borrow)]
+    MarkdownHtml(markdown::Render<'a>),
+    #[serde(rename = "markdown.suggestions")]
+    MarkdownSuggestions {},
+    #[serde(rename = "markdown.removing_suggestions")]
+    MarkdownRemovingSuggestions {},
     #[serde(rename = "tabs.normalized")]
     TabsNormalized {},
     #[serde(rename = "tabs.segments")]
@@ -1228,6 +1235,9 @@ fn run_call_on(json: &[u8], bytes: &[u8]) -> Result<Message, Error> {
         CallRequest::FuzzyScore(request) => Ok(request.run()),
         CallRequest::FuzzyKeywords(request) => Ok(request.run()),
         CallRequest::TextFold(request) => Ok(request.run()),
+        CallRequest::MarkdownHtml(request) => request.run(bytes),
+        CallRequest::MarkdownSuggestions {} => markdown::suggestions(bytes),
+        CallRequest::MarkdownRemovingSuggestions {} => markdown::removing_suggestions(bytes),
         CallRequest::TabsNormalized {} => model::normalized(bytes),
         CallRequest::TabsSegments {} => model::segments(bytes),
         CallRequest::TabsDestinations {} => model::destinations(bytes),

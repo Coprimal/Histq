@@ -90,8 +90,8 @@ pub(super) fn form_encoded<'a>(pairs: impl Iterator<Item = (&'a str, &'a str)>) 
 
 /// A URL of a code host: `https`, a plain host name, and no path that means another one. The host app reads it a second
 /// time with its own parser, so whatever two parsers could read in two ways is refused: a backslash, a user part, a space,
-/// control and non-ASCII characters, and the segments `.` and `..`, also encoded. A fragment is dropped, as it is never
-/// sent.
+/// control and non-ASCII characters, a path that does not decode to UTF-8, and the segments `.` and `..`, also encoded. A
+/// fragment is dropped, as it is never sent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApiUrl {
     /// The host in lowercase, and a `/` behind it.
@@ -118,7 +118,8 @@ impl ApiUrl {
             path: origin.len(),
             text: format!("{origin}{slash}{rest}"),
         };
-        (!url.path().split('/').any(has_dot_part)).then_some(url)
+        let is_clear = |segment| !has_dot_part(segment) && is_decodable(segment);
+        url.path().split('/').all(is_clear).then_some(url)
     }
 
     pub fn as_str(&self) -> &str {
@@ -217,6 +218,19 @@ pub(super) fn has_dot_part(segment: &str) -> bool {
     decoded(segment)
         .split(|byte| matches!(byte, b'/' | b'\\'))
         .any(|part| part == b"." || part == b"..")
+}
+
+/// Whether the segment decodes to UTF-8. Parsers repair one that does not each in its own way.
+fn is_decodable(segment: &str) -> bool {
+    has_whole_escapes(segment) && str::from_utf8(&decoded(segment)).is_ok()
+}
+
+/// Whether each `%` has its two hex digits.
+pub(super) fn has_whole_escapes(text: &str) -> bool {
+    text.split('%').skip(1).all(|rest| {
+        let digits = rest.as_bytes().get(..2);
+        digits.is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit))
+    })
 }
 
 // MARK: - Requests

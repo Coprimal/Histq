@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use super::device::{Fields, Tokens, is_success};
 use super::http::{
     ApiUrl, Authorization, Body, Field, Loaded, Method, Request, decoded, form_encoded,
-    has_dot_part, load, message,
+    has_dot_part, has_whole_escapes, load, message,
 };
 use super::{HostText, HostingError, HostingHost, Secret};
 use crate::base::hosts;
@@ -349,12 +349,8 @@ fn callback_path(uri: &str) -> Option<&str> {
 fn is_uri_text(text: &str) -> bool {
     let is_kept =
         |byte: u8| byte.is_ascii_alphanumeric() || b"-._~:/?#@!$&'()*+,;=%".contains(&byte);
-    let is_escape = |rest: &str| {
-        let digits = rest.as_bytes().get(..2);
-        digits.is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit))
-    };
     text.starts_with('/')
         && !text.starts_with("//")
         && text.bytes().all(is_kept)
-        && text.split('%').skip(1).all(is_escape)
+        && has_whole_escapes(text)
 }

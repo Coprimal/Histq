@@ -7,6 +7,20 @@ ignore-dev-dependencies = true
 # The workspace's own crates (publish = false).
 private = { ignore = true }
 
+# Accepted for these crates alone, so that another crate with such a license still fails the script.
+[comrak]
+accepted = ["BSD-2-Clause"]
+# Its COPYING has the notices of the code that it derives from too, so it is not recognized: shown whole.
+[comrak.clarify]
+license = "BSD-2-Clause"
+[[comrak.clarify.files]]
+path = "COPYING"
+checksum = "27293e2353ce5d83e07331ffc423051908b062787d148193b8927d50d9873bd5"
+
+# The license of Unicode's data files before Unicode-3.0. comrak needs this crate.
+[finl_unicode]
+accepted = ["Unicode-DFS-2016"]
+
 # Their license-mit is not recognized, and the generic text has no copyright line.
 [windows-sys.clarify]
 license = "MIT"
