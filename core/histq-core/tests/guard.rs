@@ -2,6 +2,9 @@
 //! look at a server that a file of the repository names is an attack, so each of these names one that does not answer:
 //! a look would take seconds.
 
+#[cfg(windows)]
+mod repository;
+
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -40,8 +43,11 @@ struct Fixture {
 
 impl Fixture {
     fn new(name: &str) -> Self {
-        let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
-        let _ = fs::remove_dir_all(&folder);
+        Self::at_path(&Path::new(env!("CARGO_TARGET_TMPDIR")).join(name))
+    }
+
+    fn at_path(folder: &Path) -> Self {
+        let _ = fs::remove_dir_all(folder);
         // The Mac's path in a cross build has no drive.
         let folder = std::path::absolute(folder).unwrap();
         fs::create_dir_all(folder.join("home")).unwrap();
@@ -1270,7 +1276,10 @@ const NOT_OF_USER: [(&str, &str); 1] = [("GIT_PROTOCOL_FROM_USER", "0")];
 
 /// A repository with a remote and a submodule, both of a server in the network.
 fn with_submodule(name: &str) -> Fixture {
-    let folder = Fixture::new(name);
+    add_submodule(Fixture::new(name))
+}
+
+fn add_submodule(folder: Fixture) -> Fixture {
     folder.git(".", &["clone", "-q", "--bare", "repo", "bare"]);
     folder.git("repo", &["submodule", "add", "-q", "../bare", "sub"]);
     folder.git("repo", &["remote", "add", "origin", "https://a.invalid/x"]);
@@ -2617,7 +2626,12 @@ fn nested_remotes_may_be_where_the_user_goes() {
 /// repository can be a link to a server, or a repository that names one.
 #[test]
 fn a_nested_remote_may_only_be_a_path_of_the_user() {
-    let folder = with_submodule("histq-guard-own-paths");
+    // The volume of the build folder can have no short names. Without the one that the temporary folder of Windows can
+    // have itself: a URL with a `~` is refused.
+    let temporary = fs::canonicalize(env::temp_dir()).unwrap();
+    let temporary = temporary.to_str().unwrap().trim_start_matches(r"\\?\");
+    let name = format!("histq-guard-own-paths-{}", std::process::id());
+    let folder = add_submodule(Fixture::at_path(&Path::new(temporary).join(name)));
     let guard = Guard::new(PathRules::Windows, NEW);
     let (git, sub) = ("repo/.git/config", "repo/.git/modules/sub/config");
     let read = |file: &str| fs::read_to_string(folder.at(file)).unwrap();
@@ -2681,6 +2695,23 @@ fn a_nested_remote_may_only_be_a_path_of_the_user() {
     // Opened by another name of its folder.
     check("home/all/repo", "D:/t/x", &on_drive("repo/evil"), false);
     check("home/all/repo", "D:/t/x", &on_drive("team/sub"), true);
+    if Path::new(&folder.at("REPO")).exists() {
+        check("REPO", "D:/t/x", &on_drive("repo/evil"), false);
+        check("REPO", "D:/t/x", &on_drive("team/sub"), true);
+    } else {
+        eprintln!("SKIPPED: the disk of {:?} tells case apart", folder.folder);
+    }
+    #[cfg(windows)]
+    {
+        let short = repository::short_path(&folder.folder);
+        let short = short.expect("a temporary folder on a volume with short names");
+        let opened = short.join("repo");
+        let opened = opened.to_str().unwrap();
+        for name in ["repo/evil", "repo/.git/evil", "linked/evil"] {
+            check(opened, "D:/t/x", &on_drive(name), false);
+        }
+        check(opened, "D:/t/x", &on_drive("team/sub"), true);
+    }
     // The worktree of another submodule, which only its config names.
     check("repo", "D:/t/x", &on_drive("deep/x"), true);
     folder.git("repo", &["init", "-q", "other"]);
@@ -2736,6 +2767,7 @@ fn a_nested_remote_may_only_be_a_path_of_the_user() {
         panic!("{result:?}");
     };
     assert_eq!(place, Some(other));
+    let _ = fs::remove_dir_all(&folder.folder);
 }
 
 /// Git takes the name of a group for that, also when a remote has it too.
