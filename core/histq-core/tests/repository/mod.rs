@@ -369,6 +369,26 @@ pub fn link_folder(target: &Path, link: &Path) {
     assert!(made.unwrap().status.success(), "{link:?}");
 }
 
+/// The absolute `path` by its second, short names ("RUNNER~1"). `None`, and a line that says so, when its volume has none.
+#[cfg(windows)]
+pub fn short_path(path: &Path) -> Option<PathBuf> {
+    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+
+    let long = fs::canonicalize(path).unwrap();
+    let long = long.to_str().unwrap().trim_start_matches(r"\\?\");
+    let text: Vec<_> = long.encode_utf16().chain([0]).collect();
+    let mut short = [0; 1024];
+    // SAFETY: the path ends with a NUL, and `short` has room for the length given.
+    let length = unsafe { GetShortPathNameW(text.as_ptr(), short.as_mut_ptr(), 1024) };
+    assert!((1..1024).contains(&length), "{long}");
+    let short = String::from_utf16(&short[..length as usize]).unwrap();
+    if short == long {
+        eprintln!("SKIPPED: the volume of {long} has no short names");
+        return None;
+    }
+    Some(short.into())
+}
+
 /// What a host sends for `fixture`, without an account.
 pub fn network(fixture: &Fixture) -> Network {
     let variables = fixture.git().env.into_iter();
