@@ -8,6 +8,8 @@ use std::sync::{Arc, Condvar, Mutex, Once};
 use std::time::Duration;
 use std::{panic, ptr, thread};
 
+use histq_core::base::hosts::HostingKind;
+use histq_core::hosting::cache::{AccountKey, Cache, RepositoryKey};
 use histq_core::hosting::http::{
     ApiUrl, Authorization, Body, Field, Loaded, Method, Request, load,
 };
@@ -18,7 +20,7 @@ use histq_ffi::hosting::{RunsLoads, hosting, new_loads_handle};
 use histq_ffi::{
     Error, HcMessage, Message, Op, hc_cancel, hc_host_reply, hc_release, hc_set_host, start,
 };
-use host::{CANCELLED, ON_EVENT, Probe, copy, start_op, view};
+use host::{CANCELLED, ON_EVENT, Probe, call_core, copy, start_op, view};
 use serde_json::{Value, json};
 
 /// Made up. The tests look for it where it must never be.
@@ -845,4 +847,378 @@ fn a_failed_sign_in_tells_why_without_a_secret() {
         let (app, _) = start_core_op(&renew, "no");
         assert_eq!(app.error()["kind"], "invalid_message");
     }
+}
+
+// MARK: - The code flow
+
+const SECRET: &str = "a-made-up-client-secret";
+const CODE: &str = "a-made-up-code";
+const VERIFIER: &str = "a-made-up-verifier";
+
+/// Its secret is the first thing in the byte section.
+fn client(secret: Option<&str>) -> Value {
+    json!({"authorize_url": "https://code.example/authorize", "token_url": "https://code.example/token", "id": "client",
+        "secret": secret.map(|secret| [0, secret.len()]), "redirect_uri": "http://127.0.0.1:47823/callback",
+        "scope": "api", "pkce": true})
+}
+
+fn part<'a>(bytes: &'a [u8], span: &Value) -> &'a str {
+    let [start, length] = [0, 1].map(|at| span[at].as_u64().unwrap() as usize);
+    str::from_utf8(&bytes[start..start + length]).unwrap()
+}
+
+/// What `hc_call` gives: an answer, or an error.
+fn ask(request: &Value, bytes: &[u8]) -> (i32, Value, Vec<u8>) {
+    let (status, json, bytes) = call_core(request, bytes);
+    (status, serde_json::from_str(&json).unwrap(), bytes)
+}
+
+#[test]
+fn a_browser_sign_in_crosses_with_its_secrets_in_the_byte_sections() {
+    let (_, reply, _) = ask(
+        &json!({"hosting.oauth.check": {"client": client(Some(SECRET))}}),
+        SECRET.as_bytes(),
+    );
+    assert_eq!(reply, json!({"callback_path": "/callback"}));
+
+    let random: Vec<u8> = SECRET.bytes().chain(0..64).collect();
+    let start = |random_length: usize| {
+        let random_span = [SECRET.len(), random_length];
+        let request =
+            json!({"hosting.oauth.start": {"client": client(Some(SECRET)), "random": random_span}});
+        ask(&request, &random)
+    };
+    let (status, reply, bytes) = start(64);
+    assert_eq!(status, 0);
+    let [url, state, verifier] =
+        ["url", "state", "verifier"].map(|name| part(&bytes, &reply[name]).to_owned());
+    assert!(url.starts_with("https://code.example/authorize?client_id=client&code_challenge="));
+    assert!(url.contains(&format!("&state={state}")) && !url.contains(&verifier));
+    assert!(!reply.to_string().contains(&state));
+    let (status, error, _) = start(63);
+    assert_ne!(status, 0);
+    let too_few = json!({"kind": "invalid_response", "text": "too few random bytes"});
+    assert_eq!(error, json!({"kind": "hosting_failed", "fields": too_few}));
+
+    let callback = |query: &str| {
+        let target = format!("/callback?{query}");
+        let (target_span, state_span) = ([0, target.len()], [target.len(), state.len()]);
+        let request = json!({"hosting.oauth.code": {"client": client(None), "target": target_span, "state": state_span}});
+        ask(&request, format!("{target}{state}").as_bytes())
+    };
+    let (status, reply, bytes) = callback(&format!("code={CODE}&state={state}"));
+    assert_eq!((status, part(&bytes, &reply["code"])), (0, CODE));
+    assert!(!reply.to_string().contains(CODE));
+    let failed = |fields| json!({"kind": "code_flow_failed", "fields": fields});
+    let rows = [
+        (
+            format!("code={CODE}&state={state}x"),
+            json!({"reason": "invalid_callback"}),
+        ),
+        (
+            format!("error=access_denied&state={state}"),
+            json!({"reason": "access_denied"}),
+        ),
+        (
+            format!("error=x&error_description=why&state={state}"),
+            json!({"reason": "failed", "code": "x", "description": "why"}),
+        ),
+    ];
+    for (query, fields) in rows {
+        let (status, error, bytes) = callback(&query);
+        assert_ne!(status, 0);
+        assert_eq!((error, bytes), (failed(fields), Vec::new()));
+    }
+
+    let (_, error, _) = ask(
+        &json!({"hosting.oauth.check": {"client": client(Some(" "))}}),
+        b" ",
+    );
+    assert_eq!(error, failed(json!({"reason": "missing_client"})));
+}
+
+#[test]
+fn the_tokens_of_a_browser_sign_in_come_and_fail_without_a_secret_outside_the_bytes() {
+    let bytes = [SECRET, CODE, VERIFIER].concat();
+    let (code, verifier) = (SECRET.len(), SECRET.len() + CODE.len());
+    let exchange = json!({"hosting.oauth.exchange": {"client": client(Some(SECRET)), "code": [code, CODE.len()],
+        "verifier": [verifier, VERIFIER.len()]}});
+    let renew = json!({"hosting.oauth.refresh": {"client": client(Some(SECRET)), "refresh_token": [code, CODE.len()]}});
+    let forms = [
+        format!(
+            "code={CODE}&code_verifier={VERIFIER}&grant_type=authorization_code\
+             &redirect_uri=http%3A%2F%2F127.0.0.1%3A47823%2Fcallback&scope=api"
+        ),
+        format!("grant_type=refresh_token&refresh_token={CODE}&scope=api"),
+    ];
+    for (request, form) in [&exchange, &renew].into_iter().zip(forms) {
+        let (app, _) = start_core_op(request, &bytes);
+        let asked = app.next("http");
+        let hop = &asked.json["http"];
+        assert_eq!(hop["url"], "https://code.example/token");
+        assert_eq!(asked.part(&hop["body"]), form);
+        assert!(asked.part(&hop["authorization"]).starts_with("Basic "));
+        assert!(!asked.json.to_string().contains("a-made-up"));
+        let tokens = json!({"access_token": TOKEN, "refresh_token": REFRESH});
+        asked.answer(&ok(), &tokens.to_string());
+        let (kind, reply, bytes) = app.end();
+        let expected = json!({"access_token": [0, TOKEN.len()], "refresh_token": [TOKEN.len(), REFRESH.len()],
+            "expires_in": null});
+        assert_eq!((kind, reply), (1, expected));
+        assert_eq!(bytes, format!("{TOKEN}{REFRESH}"));
+        assert_eq!(app.items().len(), 1);
+        assert!(!app.told().contains("a-made-up"));
+    }
+
+    let empty = |status| json!({"kind": "hosting_failed", "fields": {"kind": "http", "status": status, "text": ""}});
+    let failed = json!({"kind": "code_flow_failed", "fields": {"reason": "failed", "code": "bad [redacted]",
+        "description": null}});
+    let rows = [
+        (&exchange, 400, format!("bad {CODE}"), failed),
+        (&exchange, 503, format!("bad {SECRET}"), empty(400)),
+        (&renew, 503, format!("bad {SECRET}"), empty(503)),
+    ];
+    for (request, status, echo, expected) in rows {
+        let (app, _) = start_core_op(request, &bytes);
+        let answer = json!({"status": status, "headers": []});
+        let body = json!({"error": echo}).to_string();
+        app.next("http").answer(&answer, &body);
+        assert_eq!(app.error(), expected);
+        assert!(!app.told().contains("a-made-up"));
+    }
+}
+
+#[test]
+fn a_sign_in_message_states_all_its_fields() {
+    let mut unstated = client(None);
+    unstated.as_object_mut().unwrap().remove("secret");
+    let (_, error, _) = ask(&json!({"hosting.oauth.check": {"client": unstated}}), b"");
+    assert_eq!(error["kind"], "invalid_message");
+    let no_verifier = json!({"hosting.oauth.exchange": {"client": client(None), "code": [0, 1]}});
+    let no_rejected =
+        json!({"hosting.refresher.token": {"handle": new_refresher(), "key": ACCOUNT}});
+    for request in [no_verifier, no_rejected] {
+        let (app, _) = start_core_op(&request, "x");
+        assert_eq!(app.error()["kind"], "invalid_message");
+        app.assert_asks_nothing();
+    }
+}
+
+// MARK: - The refresher
+
+const ACCOUNT: &str = "gitlab.1.code.example";
+const NEW_TOKEN: &str = "a-made-up-new-token";
+const NEW_REFRESH: &str = "a-made-up-new-refresh-token";
+
+fn new_refresher() -> u64 {
+    let (_, reply, _) = ask(&json!({"hosting.refresher.new": {}}), b"");
+    reply["handle"].as_u64().unwrap()
+}
+
+fn forget(handle: u64) {
+    let request = json!({"hosting.refresher.forget": {"handle": handle, "key": ACCOUNT}});
+    assert_eq!(ask(&request, b""), (0, json!({}), Vec::new()));
+}
+
+fn get_token(handle: u64) -> (&'static Running, u64) {
+    let request =
+        json!({"hosting.refresher.token": {"handle": handle, "key": ACCOUNT, "rejected": null}});
+    start_core_op(&request, "")
+}
+
+/// Answers until the renewal is asked for. The stored token expires now.
+fn until_renewal(load: &Running) -> Asked {
+    let read = load.next("store_read");
+    assert_eq!(read.json, json!({"store_read": {"key": ACCOUNT}}));
+    let pair = json!({"access_token": [0, TOKEN.len()], "refresh_token": [TOKEN.len(), REFRESH.len()],
+        "expires_at": 1_000_000});
+    read.answer(&json!({"pair": pair}), &format!("{TOKEN}{REFRESH}"));
+    for _ in 0..2 {
+        let now = load.next("now");
+        assert_eq!(now.json, json!({"now": {}}));
+        now.answer(&json!({"now": 1_000_000}), "");
+    }
+    let renew = load.next("renew");
+    assert_eq!(
+        renew.json,
+        json!({"renew": {"key": ACCOUNT, "refresh_token": [0, REFRESH.len()]}})
+    );
+    assert_eq!(renew.bytes, REFRESH.as_bytes());
+    renew
+}
+
+fn answer_renewal(renew: &Asked) {
+    let tokens = json!({"access_token": [0, NEW_TOKEN.len()],
+        "refresh_token": [NEW_TOKEN.len(), NEW_REFRESH.len()], "expires_in": 9_000_000_000_i64});
+    renew.answer(&tokens, &format!("{NEW_TOKEN}{NEW_REFRESH}"));
+}
+
+#[test]
+fn a_renewal_is_an_op_of_its_own_and_saves_before_anyone_gets_the_token() {
+    let handle = new_refresher();
+    let (first, first_id) = get_token(handle);
+    let asked = first.next("start_load");
+    let (second, _) = get_token(handle);
+    second.assert_asks_nothing();
+    let load = start_load(&asked, handle);
+    let renew = until_renewal(load);
+    hc_cancel(first_id);
+    assert_eq!(first.error()["kind"], "cancelled");
+    answer_renewal(&renew);
+    let write = load.next("store_write");
+    let pair = json!({"access_token": [0, NEW_TOKEN.len()], "refresh_token": [NEW_TOKEN.len(), NEW_REFRESH.len()],
+        "expires_at": 1_000_000 + i64::from(i32::MAX) * 1000});
+    assert_eq!(
+        write.json,
+        json!({"store_write": {"key": ACCOUNT, "pair": pair}})
+    );
+    assert_eq!(write.bytes, format!("{NEW_TOKEN}{NEW_REFRESH}").as_bytes());
+    second.assert_asks_nothing();
+    assert!(second.probe.events.lock().unwrap().is_empty());
+    write.answer(&json!({}), "");
+    let (kind, reply, bytes) = second.end();
+    let expected = json!({"access_token": [0, NEW_TOKEN.len()]});
+    assert_eq!((kind, reply, bytes.as_str()), (1, expected, NEW_TOKEN));
+    assert_eq!(load.end().1, json!({}));
+    for app in [first, second, load] {
+        assert!(!app.told().contains("a-made-up"));
+    }
+    hc_release(handle);
+}
+
+#[test]
+fn a_failed_renewal_tells_why_and_hides_what_the_host_app_quotes() {
+    let host_error = |fields: Value| json!({"kind": "host_error", "fields": fields});
+    let down =
+        json!({"id": 7, "class": "hosting", "kind": "transport", "text": format!("no {REFRESH}")});
+    let shown = json!({"id": 7, "class": "hosting", "kind": "transport", "text": "no [redacted]"});
+    let refused =
+        json!({"id": 8, "class": "hosting", "kind": "http", "status": 400, "text": REFRESH});
+    let failed = |fields| json!({"kind": "renewal_failed", "fields": fields});
+    let needed = || failed(json!({"reason": "reconnect_needed"}));
+    for (error, expected) in [
+        (host_error(down), host_error(shown)),
+        (host_error(refused), needed()),
+    ] {
+        let handle = new_refresher();
+        let (caller, _) = get_token(handle);
+        let load = start_load(&caller.next("start_load"), handle);
+        until_renewal(load).fail(&error);
+        if expected == needed() {
+            // For tokens that were saved meanwhile.
+            load.next("store_read").answer(&json!({"pair": null}), "");
+        }
+        assert_eq!(caller.error(), expected);
+        load.end();
+        assert!(!format!("{}{}", caller.told(), load.told()).contains("a-made-up"));
+        hc_release(handle);
+    }
+
+    // A save that fails, and a store that cannot be read or answers nonsense.
+    let secrets = host_error(
+        json!({"id": 9, "class": "other", "text": format!("{NEW_TOKEN} {NEW_REFRESH}")}),
+    );
+    let handle = new_refresher();
+    let (caller, _) = get_token(handle);
+    let load = start_load(&caller.next("start_load"), handle);
+    answer_renewal(&until_renewal(load));
+    load.next("store_write").fail(&secrets);
+    assert_eq!(caller.error(), failed(json!({"reason": "store_failed"})));
+    load.end();
+    assert!(!format!("{}{}", caller.told(), load.told()).contains("a-made-up"));
+    for nonsense in [
+        None,
+        Some(json!({})),
+        Some(json!({"pair": {"access_token": [0, 9]}})),
+    ] {
+        let handle = new_refresher();
+        let (caller, _) = get_token(handle);
+        let load = start_load(&caller.next("start_load"), handle);
+        let read = load.next("store_read");
+        match nonsense {
+            Some(answer) => read.answer(&answer, ""),
+            None => read.fail(&secrets),
+        }
+        assert_eq!(caller.error(), failed(json!({"reason": "store_failed"})));
+        load.end();
+        assert!(!format!("{}{}", caller.told(), load.told()).contains("a-made-up"));
+    }
+
+    // Without the time nothing is sent.
+    let handle = new_refresher();
+    let (caller, _) = get_token(handle);
+    let load = start_load(&caller.next("start_load"), handle);
+    let pair = json!({"access_token": [0, TOKEN.len()], "refresh_token": null, "expires_at": 5});
+    load.next("store_read")
+        .answer(&json!({"pair": pair}), TOKEN);
+    let clock = json!({"id": 3, "class": "other", "text": "clock"});
+    load.next("now").fail(&host_error(clock.clone()));
+    assert_eq!(caller.error(), host_error(clock));
+    load.end();
+    load.assert_asks_nothing();
+    assert!(!format!("{}{}", caller.told(), load.told()).contains("a-made-up"));
+}
+
+#[test]
+fn after_forget_a_renewal_saves_nothing() {
+    for is_starting in [true, false] {
+        let handle = new_refresher();
+        let (caller, _) = get_token(handle);
+        let asked = caller.next("start_load");
+        if is_starting {
+            forget(handle);
+        }
+        let load = start_load(&asked, handle);
+        if !is_starting {
+            let renew = until_renewal(load);
+            forget(handle);
+            answer_renewal(&renew);
+        }
+        assert_eq!(caller.error(), json!({"kind": "cancelled", "fields": {}}));
+        load.end();
+        load.assert_asks_nothing();
+        hc_release(handle);
+    }
+}
+
+#[test]
+fn a_handle_that_is_no_refresher_is_refused() {
+    let client = new_loads_handle(Arc::new(Client::default()));
+    let gone = new_refresher();
+    hc_release(gone);
+    for handle in [0, client, gone] {
+        let error = json!({"kind": "no_handle", "fields": {}});
+        assert_eq!(get_token(handle).0.error(), error);
+        let request = json!({"hosting.refresher.forget": {"handle": handle, "key": ACCOUNT}});
+        assert_eq!(ask(&request, b"").1, error);
+    }
+}
+
+// MARK: - The cache
+
+#[test]
+fn a_write_to_a_list_ends_what_the_core_keeps_of_it() {
+    let account = AccountKey::new("1", HostingKind::GitHub, "github.com", None, "octo");
+    let repository = RepositoryKey {
+        host: "github.com".into(),
+        path: vec!["octo".into(), "hello".into()],
+    };
+    let read = |value: i32| {
+        let list = Cache::shared().list(Some(&account), &repository, "labels", || Ok(value));
+        list.unwrap()
+    };
+    assert_eq!((read(1), read(2)), (1, 1));
+    let forget = |kind: &str| {
+        let account = json!({"profile": "1", "kind": kind, "host": "GitHub.com", "base_path": null, "login": "octo"});
+        let repository = json!({"host": "github.com", "path": ["octo", "hello"]});
+        ask(
+            &json!({"hosting.cache.forget": {"account": account, "repository": repository, "lists": ["labels"]}}),
+            b"",
+        )
+    };
+    assert_eq!(forget("gitlab").1, json!({}));
+    assert_eq!(read(3), 1);
+    assert_eq!(forget("other").1["kind"], "invalid_message");
+    assert_eq!(forget("github").1, json!({}));
+    assert_eq!(read(4), 4);
 }

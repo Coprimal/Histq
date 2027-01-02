@@ -9,9 +9,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use histq_core::base::hosts::HostingKind;
+use histq_core::hosting::cache::{AccountKey, Cache, RepositoryKey};
 use histq_core::hosting::device::{DeviceError, DeviceFlow, Tokens};
 use histq_core::hosting::http::{
     Answer, ApiUrl, Authorization, Body, Field, Hop, Loaded, Method, Plus, Request, last_page,
@@ -1995,6 +1996,466 @@ fn a_cancel_and_a_failing_sibling_wake_a_child_that_waits_for_a_shared_load() {
         callers.run(id, "value");
         assert_eq!(end(&other), Ok("value".into()));
     }
+}
+
+/// The data of `InFlightLoadsTests`. A caller that is cancelled already leaves at once, so it tells whether there is a load
+/// to join.
+#[test]
+fn a_write_ends_the_joining_of_its_path_and_of_those_above_it() {
+    let github = "/repos/octo/hello";
+    let gitlab = "/api/v4/projects/octo%2Fhello/merge_requests/7";
+    let rows = [
+        (KEY, format!("{github}/pulls/7"), true),
+        (KEY, format!("{github}/pulls/7/reviews/1/comments"), true),
+        (KEY, format!("{github}/pulls/70"), false),
+        (KEY, format!("{github}/pulls"), false),
+        (KEY, format!("{github}/issues/7/comments"), false),
+        (gitlab, format!("{gitlab}/notes"), true),
+        (
+            gitlab,
+            "/api/v4/projects/octo%2Fother/merge_requests/7/notes".into(),
+            false,
+        ),
+    ];
+    let other = "/repos/octo/hello/pulls/8";
+    let register = |key: &str| {
+        let loads = SharedLoads::<String, ()>::new();
+        for key in [key, other] {
+            let cancel = CancelToken::new();
+            let start = |_| {
+                cancel.cancel();
+                Ok(())
+            };
+            let result = loads.join(key, &cancel, || (), start);
+            assert_eq!(result, Err(HostingError::Cancelled));
+        }
+        loads
+    };
+    let cancelled = CancelToken::new();
+    cancelled.cancel();
+    let runs = |loads: &SharedLoads<String, ()>, key: &str| {
+        let joined = loads.join_running(key, &cancelled);
+        assert!(joined.is_none() || joined == Some(Err(HostingError::Cancelled)));
+        joined.is_some()
+    };
+    for (key, written, drops) in rows {
+        let loads = register(key);
+        assert!(runs(&loads, key) && runs(&loads, other));
+        assert!(!runs(&loads, "/repos/octo/hello"));
+        loads.forget_after(&written);
+        assert_eq!(runs(&loads, key), !drops, "{written}");
+        assert!(runs(&loads, other), "{written}");
+    }
+    let loads = register(KEY);
+    loads.forget_all();
+    assert!(!runs(&loads, KEY) && !runs(&loads, other));
+    // Only the key itself.
+    let loads = register(KEY);
+    let mut is_changed = false;
+    loads.forget(KEY, || is_changed = true);
+    assert!(is_changed && !runs(&loads, KEY) && runs(&loads, other));
+}
+
+// MARK: - The cache
+
+const LABELS: &str = "https://api.github.com/repos/octo/hello/labels";
+const PULL: &str = "https://api.github.com/repos/octo/hello/pulls/7";
+
+fn account(login: &str) -> AccountKey {
+    AccountKey::new("profile", HostingKind::GitHub, "github.com", None, login)
+}
+
+fn repository(host: &str, path: &[&str]) -> RepositoryKey {
+    RepositoryKey {
+        host: host.into(),
+        path: path.iter().map(|part| (*part).into()).collect(),
+    }
+}
+
+fn hello() -> RepositoryKey {
+    repository("github.com", &["octo", "hello"])
+}
+
+fn cache() -> Cache {
+    Cache::new(SystemTime::now)
+}
+
+/// A code host that gives each answer to a GET a weak `ETag`, and a 304 without anything else to who has it.
+fn tagging(reply: impl Fn(&Sent) -> Answer + Send + Sync + 'static) -> Fake {
+    Fake::new(move |sent| {
+        let mut answer = reply(sent);
+        let etag = format!("W/\"{}\"", String::from_utf8_lossy(&answer.body));
+        if sent.header("If-None-Match") == Some(&etag) {
+            return Ok(self::answer(304, &[], ""));
+        }
+        answer.headers.push(("etag".into(), etag));
+        Ok(answer)
+    })
+}
+
+/// Answers with the token that asks.
+fn personal() -> Fake {
+    tagging(|sent| answer(200, &[], sent.authorization.as_deref().unwrap_or("nobody")))
+}
+
+fn as_token(address: &str, token: &str) -> Request {
+    let token = Authorization::bearer(&Secret::new(token));
+    get(address).authorized(Some(token.unwrap_or_else(|error| panic!("{error}"))))
+}
+
+/// The body that `account` gets, and the status that the code host answered.
+fn read(
+    cache: &Cache,
+    account: Option<&AccountKey>,
+    fake: &Fake,
+    request: &Request,
+) -> (String, u16) {
+    let mut loaded = Vec::new();
+    let answer = cache.load(account, fake, &mut loaded, request);
+    let answer = answer.unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!((answer.status, loaded.len()), (200, 1));
+    (String::from_utf8(answer.body).unwrap(), loaded[0].status)
+}
+
+/// Whether each request so far asked with an `ETag`.
+fn asked_with_etag(fake: &Fake) -> Vec<bool> {
+    let sent = fake.sent();
+    sent.iter()
+        .map(|sent| sent.header("If-None-Match").is_some())
+        .collect()
+}
+
+#[test]
+fn two_accounts_never_get_the_answers_of_each_other() {
+    let (cache, fake) = (cache(), personal());
+    let (a, b) = (account("a"), account("b"));
+    for status in [200, 304] {
+        for (account, token) in [(&a, "token-a"), (&b, "token-b")] {
+            let read = read(&cache, Some(account), &fake, &as_token(PULL, token));
+            assert_eq!(read, (format!("Bearer {token}"), status));
+        }
+    }
+    assert_eq!(asked_with_etag(&fake), [false, false, true, true]);
+    for (account, login) in [(&a, "a"), (&b, "b")] {
+        let list = cache.list(Some(account), &hello(), "labels", || Ok(login));
+        assert_eq!(list, Ok(login));
+    }
+}
+
+#[test]
+fn without_an_account_nothing_is_kept() {
+    let (cache, fake) = (cache(), personal());
+    for round in 0..2 {
+        read(&cache, None, &fake, &as_token(PULL, "token-a"));
+        let list = cache.list(None, &hello(), "labels", || Ok(round));
+        assert_eq!(list, Ok(round));
+    }
+    assert_eq!(asked_with_etag(&fake), [false, false]);
+}
+
+#[test]
+fn the_key_of_an_account_has_all_its_parts_and_no_token() {
+    let key = |profile, kind, host, base, login| AccountKey::new(profile, kind, host, base, login);
+    let github = HostingKind::GitHub;
+    let octo = key("1", github, "github.com", None, "octo");
+    assert_eq!(octo, key("1", github, "GitHub.COM", None, "octo"));
+    for other in [
+        key("2", github, "github.com", None, "octo"),
+        key("1", HostingKind::GitLab, "github.com", None, "octo"),
+        key("1", github, "ghe.example.com", None, "octo"),
+        key("1", github, "github.com", Some("/api"), "octo"),
+        key("1", github, "github.com", None, "other"),
+    ] {
+        assert_ne!(octo, other);
+    }
+    // So a renewed token finds the same answers.
+    let (cache, fake) = (cache(), tagging(|_| answer(200, &[], "pull")));
+    for (token, status) in [("token-a", 200), ("token-a2", 304)] {
+        let read = read(&cache, Some(&octo), &fake, &as_token(PULL, token));
+        assert_eq!(read, ("pull".into(), status));
+    }
+}
+
+#[test]
+fn a_304_gives_back_the_body_and_the_paging_headers() {
+    let paging = [
+        ("link", "<x>; rel=\"next\""),
+        ("X-Next-Page", "2"),
+        ("X-Total-Pages", "3"),
+    ];
+    let other = [("Content-Type", "application/json"), ("Set-Cookie", "s=1")];
+    let headers = [&paging[..], &other[..]].concat();
+    let (cache, fake) = (cache(), tagging(move |_| answer(200, &headers, "[7]")));
+    let octo = account("octo");
+    read(&cache, Some(&octo), &fake, &get(PULL));
+    let rebuilt = cache.load(Some(&octo), &fake, &mut Vec::new(), &get(PULL));
+    let rebuilt = rebuilt.unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(asked_with_etag(&fake), [false, true]);
+    assert_eq!((rebuilt.status, &*rebuilt.body), (200, &b"[7]"[..]));
+    assert_eq!(rebuilt.headers.len(), 3);
+    for (name, value) in paging {
+        assert_eq!(rebuilt.header(name).as_deref(), Some(value));
+    }
+
+    // One that nobody asked for stays what it is.
+    let fake = Fake::new(|_| Ok(answer(304, &[], "")));
+    let passed = cache.load(Some(&account("new")), &fake, &mut Vec::new(), &get(PULL));
+    assert_eq!(passed.map(|answer| answer.status), Ok(304));
+}
+
+#[test]
+fn only_the_answer_to_a_get_with_an_etag_is_kept() {
+    let etag = [("ETag", "W/\"1\"")];
+    let rows = [
+        (Method::Get, answer(200, &etag, "body"), true),
+        (Method::Get, answer(200, &[], "body"), false),
+        (Method::Get, answer(404, &etag, "body"), false),
+        (Method::Get, answer(203, &etag, "body"), false),
+        (Method::Post, answer(200, &etag, "body"), false),
+        (Method::Put, answer(200, &etag, "body"), false),
+        (Method::Patch, answer(200, &etag, "body"), false),
+        (Method::Delete, answer(200, &etag, "body"), false),
+    ];
+    for (method, answer, is_kept) in rows {
+        let place = format!("{method:?} {}", answer.status);
+        let (cache, fake) = (cache(), Fake::new(move |_| Ok(answer.clone())));
+        let request = request(method, PULL, GITHUB);
+        for _ in 0..2 {
+            let answer = cache.load(Some(&account("a")), &fake, &mut Vec::new(), &request);
+            assert!(answer.is_ok());
+        }
+        assert_eq!(asked_with_etag(&fake), [false, is_kept], "{place}");
+    }
+}
+
+#[test]
+fn an_answer_is_kept_for_its_url_and_its_accept() {
+    let (cache, fake) = (cache(), tagging(|_| answer(200, &[], "body")));
+    let octo = account("octo");
+    let asking = |address: &str, accept: Option<&str>| {
+        let headers = accept.map(|accept| ("Accept", accept.to_owned()));
+        let request = Request::new(
+            Method::Get,
+            url(address),
+            url(GITHUB),
+            headers.into_iter().collect(),
+        );
+        read(&cache, Some(&octo), &fake, &request).1
+    };
+    let full = Some("application/vnd.github.full+json");
+    assert_eq!(asking(PULL, full), 200);
+    assert_eq!(asking(PULL, Some("application/vnd.github.diff")), 200);
+    assert_eq!(asking(PULL, None), 200);
+    assert_eq!(asking(&format!("{PULL}?page=1"), full), 200);
+    assert_eq!(asking(PULL, full), 304);
+}
+
+#[test]
+fn a_list_of_three_pages_has_all_its_items_when_every_page_is_a_304() {
+    let commits = "repos/octo/hello/pulls/7/commits";
+    let gitlab = "https://git.example.com/api/v4";
+    let hosts = [
+        (GITHUB, format!("{GITHUB}{commits}"), true),
+        (
+            gitlab,
+            format!("{gitlab}/projects/octo%2Fhello/merge_requests/7/commits"),
+            false,
+        ),
+    ];
+    for (scope, address, is_github) in hosts {
+        let first = url(&address);
+        let list = first.clone();
+        let fake = tagging(move |sent| {
+            let page = sent.page();
+            let body = format!("c{} c{} ", page * 2 - 1, page * 2);
+            if !is_github {
+                let next = if page < 3 {
+                    format!("{}", page + 1)
+                } else {
+                    String::new()
+                };
+                return answer(
+                    200,
+                    &[("X-Next-Page", &next), ("X-Total-Pages", "3")],
+                    &body,
+                );
+            }
+            let last = format!("<{}>; rel=\"last\"", list.with_page(3).as_str());
+            answer(200, &[("Link", &last)], &body)
+        });
+        let (cache, octo) = (cache(), account("octo"));
+        let request = |address: &str| request(Method::Get, address, scope);
+        let read = || {
+            let mut loaded = Vec::new();
+            let page = cache.load(Some(&octo), &fake, &mut loaded, &request(&address));
+            let page = page.unwrap_or_else(|error| panic!("{error}"));
+            let last = if is_github {
+                last_page(page.header("Link").as_deref(), &url(scope))
+            } else {
+                page.header("X-Total-Pages")
+                    .and_then(|last| last.parse().ok())
+            };
+            let later = later_pages(
+                &fake,
+                &mut loaded,
+                &first,
+                last.unwrap(),
+                |host, loaded, url| cache.load(Some(&octo), host, loaded, &request(url.as_str())),
+            );
+            let later = later.unwrap_or_else(|error| panic!("{error}"));
+            let items: Vec<_> = (iter::once(page).chain(later))
+                .map(|answer| String::from_utf8(answer.body).unwrap())
+                .collect();
+            let statuses: Vec<_> = loaded.iter().map(|loaded| loaded.status).collect();
+            (items.concat(), statuses)
+        };
+        let all = "c1 c2 c3 c4 c5 c6 ".to_owned();
+        assert_eq!(read(), (all.clone(), vec![200; 3]), "{address}");
+        assert_eq!(read(), (all, vec![304; 3]), "{address}");
+    }
+}
+
+#[test]
+fn the_cache_keeps_32_mb_of_bodies_of_at_most_4_mb() {
+    const LARGEST: usize = 4 << 20;
+    const FIT: usize = 8;
+    // Each address ends with the size of its body.
+    let fake = Fake::new(|sent| {
+        let size = sent.url.rsplit('/').next().unwrap().parse().unwrap();
+        let etag = format!("\"{}\"", sent.url);
+        if sent.header("If-None-Match").is_some() {
+            return Ok(answer(304, &[], ""));
+        }
+        Ok(Answer {
+            body: vec![b'x'; size],
+            ..answer(200, &[("ETag", &etag)], "")
+        })
+    });
+    let (cache, octo) = (cache(), account("octo"));
+    let status = |at: usize, size: usize| {
+        let address = format!("{GITHUB}{at}/{size}");
+        read(&cache, Some(&octo), &fake, &get(&address)).1
+    };
+    for _ in 0..2 {
+        assert_eq!(status(0, LARGEST + 1), 200);
+    }
+    for at in 0..FIT {
+        assert_eq!(status(at, LARGEST), 200);
+    }
+    // All fit, and the first is now the one used last.
+    for at in (0..FIT).rev() {
+        assert_eq!(status(at, LARGEST), 304);
+    }
+    assert_eq!(status(FIT, LARGEST), 200);
+    for at in (0..FIT - 1).chain([FIT]) {
+        assert_eq!(status(at, LARGEST), 304, "{at}");
+    }
+    assert_eq!(status(FIT - 1, LARGEST), 200);
+}
+
+/// One address whose body changes: the new one takes the place of the old one, and its bytes.
+#[test]
+fn a_changed_answer_replaces_the_one_before() {
+    let round = AtomicUsize::new(0);
+    let fake = Fake::new(move |_| {
+        let etag = format!("\"{}\"", round.fetch_add(1, Ordering::Relaxed));
+        Ok(Answer {
+            body: vec![b'x'; 4 << 20],
+            ..answer(200, &[("ETag", &etag)], "")
+        })
+    });
+    let (cache, octo) = (cache(), account("octo"));
+    let other = tagging(|_| answer(200, &[], "other"));
+    assert_eq!(read(&cache, Some(&octo), &other, &get(LABELS)).1, 200);
+    for _ in 0..12 {
+        read(&cache, Some(&octo), &fake, &get(PULL));
+    }
+    let sent = fake.sent();
+    let etags: Vec<_> = sent
+        .iter()
+        .map(|sent| sent.header("If-None-Match"))
+        .collect();
+    assert_eq!(etags[..3], [None, Some("\"0\""), Some("\"1\"")]);
+    assert_eq!(read(&cache, Some(&octo), &other, &get(LABELS)).1, 304);
+}
+
+#[test]
+fn a_list_is_read_once_until_a_write_to_it() {
+    let (cache, octo) = (cache(), account("octo"));
+    let reads = AtomicUsize::new(0);
+    let read = |repository: &RepositoryKey| {
+        let read = || Ok(reads.fetch_add(1, Ordering::Relaxed) + 1);
+        cache.list(Some(&octo), repository, "labels", read).unwrap()
+    };
+    assert_eq!((read(&hello()), read(&hello())), (1, 1));
+    // Other lists, another account, another repository.
+    cache.forget(&octo, &hello(), &["users".into(), "repository".into()]);
+    cache.forget(&account("other"), &hello(), &["labels".into()]);
+    let other = repository("github.com", &["octo", "other"]);
+    cache.forget(&octo, &other, &["labels".into()]);
+    assert_eq!(read(&hello()), 1);
+    // The repository is compared exactly.
+    assert_eq!(read(&repository("GitHub.com", &["octo", "hello"])), 2);
+    assert_eq!(read(&repository("github.com", &["octo/hello"])), 3);
+    cache.forget(&octo, &hello(), &["users".into(), "labels".into()]);
+    assert_eq!(read(&hello()), 4);
+}
+
+#[test]
+fn a_list_that_failed_or_was_read_across_a_write_is_not_kept() {
+    let (cache, octo) = (cache(), account("octo"));
+    let list = |value: Result<&'static str, HostingError>, writes: bool| {
+        cache.list(Some(&octo), &hello(), "labels", || {
+            if writes {
+                cache.forget(&octo, &hello(), &["labels".into()]);
+            }
+            value
+        })
+    };
+    assert_eq!(
+        list(Err(HostingError::NotFound), false),
+        Err(HostingError::NotFound)
+    );
+    assert_eq!(list(Ok("old"), true), Ok("old"));
+    assert_eq!(list(Ok("new"), false), Ok("new"));
+    assert_eq!(list(Ok("newer"), false), Ok("new"));
+}
+
+#[test]
+fn a_list_lives_for_five_minutes_and_256_are_kept() {
+    /// In seconds. Only this test uses it.
+    static CLOCK: AtomicUsize = AtomicUsize::new(1_000_000);
+    let cache = Cache::new(|| {
+        let seconds = CLOCK.load(Ordering::Relaxed) as u64;
+        SystemTime::UNIX_EPOCH + Duration::from_secs(seconds)
+    });
+    let octo = account("octo");
+    let is_kept = |name: &str| {
+        let mut is_kept = true;
+        let list = cache.list(Some(&octo), &hello(), name, || {
+            is_kept = false;
+            Ok(())
+        });
+        assert_eq!(list, Ok(()));
+        is_kept
+    };
+    assert!(!is_kept("labels"));
+    CLOCK.fetch_add(299, Ordering::Relaxed);
+    assert!(is_kept("labels"));
+    CLOCK.fetch_add(1, Ordering::Relaxed);
+    assert!(!is_kept("labels"));
+    // A clock that was set back does not make a list live longer.
+    CLOCK.fetch_sub(10, Ordering::Relaxed);
+    assert!(!is_kept("labels"));
+
+    for at in 1..256 {
+        CLOCK.fetch_add(1, Ordering::Relaxed);
+        assert!(!is_kept(&format!("{at}")));
+    }
+    assert!(is_kept("labels"));
+    assert!(!is_kept("one more"));
+    assert!(!is_kept("labels"), "the oldest goes first");
+    assert!(is_kept("255"));
 }
 
 // MARK: - The device flow

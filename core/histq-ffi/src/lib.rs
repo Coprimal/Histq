@@ -771,6 +771,12 @@ enum StartRequest<'a> {
     HostingDeviceWait(hosting::WaitForToken),
     #[serde(rename = "hosting.device.refresh")]
     HostingDeviceRefresh(hosting::RefreshToken),
+    #[serde(rename = "hosting.oauth.exchange")]
+    HostingOAuthExchange(hosting::ExchangeCode),
+    #[serde(rename = "hosting.oauth.refresh")]
+    HostingOAuthRefresh(hosting::RenewWithClient),
+    #[serde(rename = "hosting.refresher.token")]
+    HostingRefresherToken(hosting::GetToken),
 }
 
 /// The ops of `hc_start`.
@@ -787,6 +793,9 @@ pub fn run_op(op: &Op, request: Message) -> Result<Message, Error> {
         StartRequest::HostingDeviceStart(start) => start.run(op),
         StartRequest::HostingDeviceWait(wait) => wait.run(op, &request),
         StartRequest::HostingDeviceRefresh(refresh) => refresh.run(op, &request),
+        StartRequest::HostingOAuthExchange(exchange) => exchange.run(op, &request),
+        StartRequest::HostingOAuthRefresh(refresh) => refresh.run(op, &request),
+        StartRequest::HostingRefresherToken(get) => get.run(op, &request),
         StartRequest::LogCommits(read) => read.run(op, &request),
         StartRequest::LogNewCommits(read) => read.run(op, &request),
         StartRequest::LogRead(read) => read.run(op, &request),
@@ -1127,6 +1136,18 @@ enum CallRequest<'a> {
     GitEnvIsTokenUrl(git_env::IsTokenUrl<'a>),
     #[serde(rename = "git_env.is_lfs_stub")]
     GitEnvIsLfsStub {},
+    #[serde(rename = "hosting.oauth.check")]
+    HostingOAuthCheck(hosting::CheckClient),
+    #[serde(rename = "hosting.oauth.start")]
+    HostingOAuthStart(hosting::StartSignIn),
+    #[serde(rename = "hosting.oauth.code")]
+    HostingOAuthCode(hosting::ReadCallback),
+    #[serde(rename = "hosting.refresher.new")]
+    HostingRefresherNew {},
+    #[serde(rename = "hosting.refresher.forget")]
+    HostingRefresherForget(hosting::ForgetTokens),
+    #[serde(rename = "hosting.cache.forget")]
+    HostingCacheForget(hosting::ForgetLists),
 }
 
 /// The calls of `hc_call`.
@@ -1247,6 +1268,12 @@ fn run_call_on(json: &[u8], bytes: &[u8]) -> Result<Message, Error> {
         CallRequest::GitEnvUsableToken(request) => Ok(request.run()),
         CallRequest::GitEnvIsTokenUrl(request) => Ok(request.run()),
         CallRequest::GitEnvIsLfsStub {} => Ok(git_env::is_lfs_stub(bytes)),
+        CallRequest::HostingOAuthCheck(request) => request.run(bytes),
+        CallRequest::HostingOAuthStart(request) => request.run(bytes),
+        CallRequest::HostingOAuthCode(request) => request.run(bytes),
+        CallRequest::HostingRefresherNew {} => Ok(hosting::new_refresher()),
+        CallRequest::HostingRefresherForget(request) => request.run(),
+        CallRequest::HostingCacheForget(request) => request.run(),
     }
 }
 

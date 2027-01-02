@@ -59,7 +59,7 @@ fn encoded(text: &str, kept: &[u8]) -> String {
 }
 
 /// Decoded once. A `%` without two hex digits stays.
-fn decoded(text: &str) -> Vec<u8> {
+pub(super) fn decoded(text: &str) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(text.len());
     let mut rest = text.as_bytes();
     while let Some((&first, after)) = rest.split_first() {
@@ -76,7 +76,7 @@ fn decoded(text: &str) -> Vec<u8> {
 }
 
 /// `application/x-www-form-urlencoded`, sorted by name.
-fn form_encoded<'a>(pairs: impl Iterator<Item = (&'a str, &'a str)>) -> String {
+pub(super) fn form_encoded<'a>(pairs: impl Iterator<Item = (&'a str, &'a str)>) -> String {
     let mut pairs: Vec<_> = pairs.collect();
     pairs.sort_unstable();
     let pairs: Vec<_> = pairs
@@ -213,7 +213,7 @@ impl ApiUrl {
 }
 
 /// Whether a part of the segment is `.` or `..` once it is decoded: a server may split it at an encoded `/`.
-fn has_dot_part(segment: &str) -> bool {
+pub(super) fn has_dot_part(segment: &str) -> bool {
     decoded(segment)
         .split(|byte| matches!(byte, b'/' | b'\\'))
         .any(|part| part == b"." || part == b"..")
@@ -275,6 +275,11 @@ impl Authorization {
             value: Secret::new(format!("Basic {pair}")),
             secrets: vec![Secret::new(pair), password.clone()],
         }
+    }
+
+    /// Whether `text` holds the secret, in a form in which the header has it.
+    pub(super) fn is_in(&self, text: &str) -> bool {
+        (self.secrets.iter()).any(|secret| text.contains(secret.expose()))
     }
 }
 
@@ -357,6 +362,20 @@ impl Request {
     pub fn with_body(mut self, body: Body) -> Self {
         self.body = Some(body);
         self
+    }
+
+    /// A GET, which a cache may answer: its URL and its `Accept`.
+    pub(super) fn read(&self) -> Option<(&ApiUrl, Option<&str>)> {
+        let accept = self.headers.iter().find(|(name, _)| *name == "Accept");
+        let accept = accept.map(|(_, value)| value.as_str());
+        (self.method == Method::Get).then_some((&self.url, accept))
+    }
+
+    /// The same request, for an answer with another `ETag` than `etag`.
+    pub(super) fn unless(&self, etag: &str) -> Self {
+        let mut request = self.clone();
+        request.headers.push(("If-None-Match", etag.into()));
+        request
     }
 
     /// Everything in it that no error may show, in each form in which it is sent.
@@ -468,8 +487,8 @@ pub struct Loaded {
 /// Sends `request` and follows its redirects, but only within its scope. Any other redirect is the answer, with its 3xx:
 /// nothing is sent to where it leads.
 ///
-/// `loaded` gets the request also when it fails. An ETag cache belongs around this function: its `If-None-Match` is one of
-/// the request's headers, and `loaded` has the status before the cache turns a 304 into a 200.
+/// `loaded` gets the request also when it fails. `Cache::load` is around this one, so there it has the status before the
+/// cache turns a 304 into a 200.
 pub fn load(
     host: &dyn HostingHost,
     loaded: &mut Vec<Loaded>,
@@ -582,7 +601,7 @@ pub fn later_pages(
 // MARK: - Error bodies
 
 /// What an error body says, in the shapes of all code hosts; empty when it says nothing that we know.
-fn message(body: &[u8]) -> String {
+pub(super) fn message(body: &[u8]) -> String {
     let Ok(Value::Object(body)) = serde_json::from_slice(body) else {
         return String::new();
     };

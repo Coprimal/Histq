@@ -116,7 +116,7 @@
  *
  * MEMORY. What the host passes in is read only during the call. What a callback gets is valid only until it returns:
  * copy it. The host frees only what hc_call wrote (hc_free) and the handles it was given (hc_release): versions of a
- * log, graphs, first-parent lines, commit searches, driver caches, guards, lanes and tickets.
+ * log, graphs, first-parent lines, commit searches, driver caches, guards, lanes, tickets and refreshers.
  */
 #ifndef HISTQ_CORE_H
 #define HISTQ_CORE_H
@@ -2099,6 +2099,16 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *   {"hosting.device.refresh": {"flow": FLOW, "refresh_token": [0,40]}}
  *       final: TOKENS. Once the code host has answered, the old refresh token may be worthless: take the result also
  *       after a cancel.
+ *   {"hosting.oauth.exchange": {"client": OAUTH, "code": [0,40], "verifier": [40,43]}}
+ *       Tokens for the code of a callback. "verifier" is that of "hosting.oauth.start", or null.
+ *       final: TOKENS. The code works once: take the result also after a cancel.
+ *   {"hosting.oauth.refresh": {"client": OAUTH, "refresh_token": [0,40]}}
+ *       final: TOKENS, as for "hosting.device.refresh"
+ *   {"hosting.refresher.token": {"handle": 7, "key": "gitlab.1.gitlab.com", "rejected": [0,40]}}
+ *       The access token of an account, renewed when it is about to expire. "key" names the account in the store of the
+ *       host. "rejected" is the token that the code host has just refused, or null. All ops for a key wait for the same
+ *       renewal, which is a load ("start_load"): a cancel ends only the op, and the renewal goes on and saves its tokens.
+ *       final: {"access_token":[0,40]}
  *   {"hosting.load": {"handle": 7, "load": 5}}
  *       Runs a load that several ops wait for, as the host request "start_load" asks. Never cancel it, and keep the
  *       handle and what answers its requests until the final event: others wait for it.
@@ -2106,11 +2116,38 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *
  *   FLOW = {"kind": "github" | "gitlab", "host": "github.com", "base_path": ["gitlab"], "client_id": "..."}
  *       "base_path": the segments of GitLab's relative URL root, else [].
+ *   OAUTH = {"authorize_url": "https://host/authorize", "token_url": "https://host/token", "id": "...",
+ *            "secret": [0,40], "redirect_uri": "http://127.0.0.1:47823/callback", "scope": "a b", "pkce": false}
+ *       "secret" is null for a client without one. "redirect_uri": that form, or "http://localhost:<port>".
  *   TOKENS = {"access_token":[0,40],"refresh_token":[40,40],"expires_in":7200}, the last two null when the code host
  *       sends none
  *
- * All have the item {"loaded":{"load":5,"method":"GET","url":"https://...","status":200}}, once for each request with its
- * redirects, as it ends. "load" is that of its "http"; "url" the first one; "status" 0 without an answer.
+ * Calls, for hc_call:
+ *   {"hosting.oauth.check": {"client": OAUTH}}
+ *       reply: {"callback_path":"/callback"}, the path of "redirect_uri", or the error that every other request with this
+ *       client ends with
+ *   {"hosting.oauth.start": {"client": OAUTH, "random": [0,64]}}
+ *       A new sign-in. "random" are 64 new bytes of the secure generator of the system; 32 do without "pkce".
+ *       reply: {"url":[0,300],"state":[300,43],"verifier":[343,43]}. Open "url" in the browser, and keep the other two for
+ *       this sign-in. "verifier" is null without "pkce".
+ *   {"hosting.oauth.code": {"client": OAUTH, "target": [0,90], "state": [90,43]}}
+ *       reply: {"code":[0,40]}, from what the browser asked for ("/callback?code=...&state=..."). Anyone can send such a
+ *       request: one that is not the answer to this sign-in is an error, and the real one can still come.
+ *   {"hosting.refresher.new": {}}
+ *       reply: {"handle":7}. One for all accounts of a store.
+ *   {"hosting.refresher.forget": {"handle": 7, "key": "gitlab.1.gitlab.com"}}
+ *       After a disconnect, and before and after the save of a new sign-in. A renewal that runs saves no tokens any more,
+ *       and the ops that wait for it end with "cancelled". One whose "store_write" has been asked for is not taken back.
+ *       reply: {}
+ *   {"hosting.cache.forget": {"account": {"profile": "1", "kind": "github", "host": "github.com", "base_path": null,
+ *                             "login": "octo"}, "repository": {"host": "github.com", "path": ["octo", "hello"]},
+ *                             "lists": ["labels"]}}
+ *       After a write to these lists of a repository, which the core keeps in memory for five minutes.
+ *       reply: {}
+ *
+ * The device and OAuth ops have the item {"loaded":{"load":5,"method":"GET","url":"https://...","status":200}}, once for
+ * each request with its redirects, as it ends. "load" is that of its "http"; "url" the first one; "status" 0 without an
+ * answer. The refresher sends no requests of its own, so it has no items.
  *
  * Their errors: "cancelled",
  *   "hosting_failed" {kind, text, status, resets_at, retry_after_seconds}: "kind" is "invalid_host", "invalid_token",
@@ -2121,7 +2158,12 @@ int32_t hc_call(const hc_message *request, hc_message *reply);
  *   "host_error" {id, class, kind, status, text}: the host's own error comes back, to be found by its id. 0 is none of
  *       the host's: show the text,
  *   "device_flow_failed" {reason, code, description}: "reason" is "expired", "access_denied" or "failed", which has the
- *       OAuth error as "code", and "description" when the code host sent one, else null.
+ *       OAuth error as "code", and "description" when the code host sent one, else null,
+ *   "code_flow_failed" {reason, code, description}: the same for the "hosting.oauth" messages. "reason" is
+ *       "missing_client" (an empty id or secret), "invalid_callback", "access_denied" or "failed",
+ *   "renewal_failed" {reason}, of "hosting.refresher.token": "reason" is "reconnect_needed", when only a new sign-in
+ *       helps, or "store_failed", when the store could not be read, or not take the new tokens. An answer to "renew" that
+ *       says neither comes back as what it is, mostly "host_error".
  */
 
 /* Frees what hc_call wrote to `reply` and empties it, so a second call does nothing. Null does nothing. */
@@ -2172,8 +2214,18 @@ void hc_cancel(uint64_t op);
  *   {"token":{"rejected":[0,40]}}      The account's token. "rejected" is the one that the code host has just refused, or
  *                                      null. Answer: {"token":[0,40]}, or {"token":null} for an account without one.
  *   {"wait":{"milliseconds":5000}}     Answer with {} once the time is over.
- *   {"start_load":{"load":5}}          Start the op "hosting.load" with the handle of this op's client and answer at once
+ *   {"start_load":{"load":5}}          Start the op "hosting.load" with the "handle" of this op and answer at once
  *                                      with {}. Start it in this callback: no cancel of this op may stop it.
+ *   {"now":{}}                         Answer: {"now":2000000000000}, in milliseconds since 1970.
+ *   {"store_read":{"key":"..."}}       The tokens of the account, not from a cache: another process may have renewed them.
+ *                                      Answer: {"pair":PAIR}, or {"pair":null} for an account without them.
+ *   {"store_write":{"key":"...","pair":PAIR}}
+ *       Save them, and answer with {} once that is done.
+ *       PAIR = {"access_token":[0,40],"refresh_token":[40,40],"expires_at":2000000000000}, the last two can be null
+ *   {"renew":{"key":"...","refresh_token":[0,40]}}
+ *       Ask the code host of the account for new tokens, with "hosting.device.refresh" or "hosting.oauth.refresh".
+ *       Answer: TOKENS. Fail it with the "kind" and "status" of that error: "unauthorized", and "http" with 400, mean that
+ *       the code host refused the refresh token.
  *
  * Fail those with {"kind":"host_error","fields":{"id":1,"class":"hosting","kind":"transport","status":null,"text":"..."}}.
  * The host keeps its own error under "id", which is not 0. "class" is "hosting" for an error with a "kind" of

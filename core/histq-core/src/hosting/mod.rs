@@ -1,8 +1,11 @@
 //! Code hosts (GitHub, GitLab, ...): what their clients share. The core opens no socket: it asks its host for the token
 //! and for one request at a time (`HostingHost`), and keeps to itself which URL may get a token (`http`).
 
+pub mod cache;
 pub mod device;
 pub mod http;
+pub mod oauth;
+pub mod refresher;
 mod words;
 
 use std::collections::HashMap;
@@ -440,12 +443,17 @@ impl<T: Clone + Send + 'static, J> SharedLoads<T, J> {
         load.wait(cancel)
     }
 
+    /// The value of the load that runs for `key`, if there is one.
+    pub fn join_running(&self, key: &str, cancel: &CancelToken) -> Option<Result<T, HostingError>> {
+        let load = lock(&self.0).joined(key)?;
+        Some(load.wait(cancel))
+    }
+
     /// The load of `key`, and its id when it is new.
     fn find_or_add(&self, key: &str, job: impl FnOnce() -> J) -> (Arc<Load<T>>, Option<u64>) {
         let table = &mut *lock(&self.0);
-        let joined = (table.joinable.get(key)).and_then(|id| table.running.get(id));
-        if let Some(running) = joined {
-            return (running.load.clone(), None);
+        if let Some(load) = table.joined(key) {
+            return (load, None);
         }
         let id = next_id();
         let load = Arc::new(Load {
@@ -488,6 +496,13 @@ impl<T: Clone + Send + 'static, J> SharedLoads<T, J> {
         lock(&self.0).joinable.retain(|key, _| !is_above(key));
     }
 
+    /// Nobody joins the load of `key` any more. `change` runs before the next one can begin.
+    pub fn forget(&self, key: &str, change: impl FnOnce()) {
+        let table = &mut *lock(&self.0);
+        table.joinable.remove(key);
+        change();
+    }
+
     /// After a write whose path does not tell what it changed.
     pub fn forget_all(&self) {
         lock(&self.0).joinable.clear();
@@ -510,6 +525,14 @@ impl<T: Clone + Send + 'static, J> SharedLoads<T, J> {
             *lock(&running.load.result) = Some(result);
             running.load.signal.notify_all();
         }
+    }
+}
+
+impl<T, J> Table<T, J> {
+    /// The load that a caller of `key` joins.
+    fn joined(&self, key: &str) -> Option<Arc<Load<T>>> {
+        let running = self.running.get(self.joinable.get(key)?)?;
+        Some(running.load.clone())
     }
 }
 

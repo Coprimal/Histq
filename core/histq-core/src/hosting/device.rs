@@ -150,7 +150,7 @@ impl DeviceFlow {
             }
             let fields = Fields::expected(&answer.body)?;
             if fields.access_token.is_some() {
-                return fields.tokens();
+                return Ok(fields.tokens()?);
             }
             match fields.error.as_deref() {
                 Some("authorization_pending") => {}
@@ -160,7 +160,10 @@ impl DeviceFlow {
                 }
                 Some("expired_token") => return Err(DeviceError::Expired),
                 Some("access_denied") => return Err(DeviceError::AccessDenied),
-                _ => return Err(fields.failure(&request).unwrap_or_else(no_tokens)),
+                _ => {
+                    let failure = fields.failure(&request);
+                    return Err(failure.unwrap_or_else(|| no_tokens().into()));
+                }
             }
         }
         Err(DeviceError::Expired)
@@ -189,7 +192,7 @@ impl DeviceFlow {
                 message: request.text(code),
             }
             .into()),
-            _ => fields.tokens(),
+            _ => Ok(fields.tokens()?),
         }
     }
 
@@ -224,23 +227,23 @@ impl DeviceFlow {
     }
 }
 
-fn is_success(answer: &Answer) -> bool {
+pub(super) fn is_success(answer: &Answer) -> bool {
     (200..300).contains(&answer.status)
 }
 
-fn no_tokens() -> DeviceError {
-    HostingError::refused("neither a token nor an error").into()
+fn no_tokens() -> HostingError {
+    HostingError::refused("neither a token nor an error")
 }
 
 // MARK: - JSON
 
 /// What the token endpoint answers: tokens or an OAuth error. It holds tokens, so it has no `Debug`.
-struct Fields {
-    access_token: Option<String>,
+pub(super) struct Fields {
+    pub access_token: Option<String>,
     refresh_token: Option<String>,
     expires_in: Option<i32>,
-    error: Option<String>,
-    error_description: Option<String>,
+    pub error: Option<String>,
+    pub error_description: Option<String>,
     interval: Option<i32>,
 }
 
@@ -249,12 +252,20 @@ impl Fields {
     fn read(body: &[u8]) -> Option<Self> {
         let fields: Map<String, Value> = serde_json::from_slice(body).ok()?;
         Some(Self {
-            access_token: text(&fields, "access_token")?,
-            refresh_token: text(&fields, "refresh_token")?,
-            expires_in: number(&fields, "expires_in")?,
-            error: text(&fields, "error")?,
-            error_description: text(&fields, "error_description")?,
             interval: number(&fields, "interval")?,
+            ..Self::of_tokens(&fields)?
+        })
+    }
+
+    /// Without the `interval`, which only a device flow has.
+    pub fn of_tokens(fields: &Map<String, Value>) -> Option<Self> {
+        Some(Self {
+            access_token: text(fields, "access_token")?,
+            refresh_token: text(fields, "refresh_token")?,
+            expires_in: number(fields, "expires_in")?,
+            error: text(fields, "error")?,
+            error_description: text(fields, "error_description")?,
+            interval: None,
         })
     }
 
@@ -270,12 +281,12 @@ impl Fields {
         })
     }
 
-    fn tokens(self) -> Result<Tokens, DeviceError> {
+    pub fn tokens(self) -> Result<Tokens, HostingError> {
         let access = self.access_token.ok_or_else(no_tokens)?;
         let refresh = self.refresh_token.as_deref();
         let is_usable = |token: &str| token.len() <= MAX_SECRET && hosts::is_usable_token(token);
         if !is_usable(&access) || !refresh.is_none_or(is_usable) {
-            return Err(HostingError::refused("an unusable token").into());
+            return Err(HostingError::refused("an unusable token"));
         }
         Ok(Tokens {
             access: Secret::new(access),

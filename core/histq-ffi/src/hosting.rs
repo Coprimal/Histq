@@ -1,12 +1,15 @@
-//! Code hosts: the host app as what `histq_core::hosting` asks, the op of a shared load, and the device flow. The header
-//! has the messages, under HOSTING.
+//! Code hosts: the host app as what `histq_core::hosting` asks, the op of a shared load, the sign-ins and the refresher.
+//! The header has the messages, under HOSTING.
 
 use std::any::Any;
 use std::sync::Arc;
 
 use histq_core::base::hosts::HostingKind;
+use histq_core::hosting::cache::{AccountKey, Cache, RepositoryKey};
 use histq_core::hosting::device::{DeviceError, DeviceFlow, Tokens};
 use histq_core::hosting::http::{Answer, Hop, Loaded};
+use histq_core::hosting::oauth::{Client, CodeFlow, CodeFlowError};
+use histq_core::hosting::refresher::{Refresher, RefresherError, RefresherHost, TokenPair};
 use histq_core::hosting::{
     HostText, HostingError, HostingHost, Kind, NativeClass, NativeError, Secret,
 };
@@ -88,7 +91,7 @@ impl HostingHost for App {
             .ask(&json!({"token": {"rejected": span}}), &bytes)
             .and_then(|message| {
                 let Reply { token } = message.parse()?;
-                token.map(|token| secret(&message, token)).transpose()
+                (token.map(|token| secret(&message.bytes, token))).transpose()
             });
         reply.map_err(|error| {
             no_answer(error, |text| {
@@ -181,10 +184,107 @@ impl App {
 }
 
 /// A part of the byte section that no message shows.
-fn secret(message: &Message, span: Span) -> Result<Secret, Error> {
-    let text = str::from_utf8(message.span(span)?);
+fn secret(bytes: &[u8], span: Span) -> Result<Secret, Error> {
+    let text = str::from_utf8(span.of(bytes)?);
     text.map(Secret::new)
         .map_err(|_| Error::invalid_field("bytes"))
+}
+
+/// The tokens of an account, in the store of the host app and on the way to it.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Pair {
+    access_token: Span,
+    #[serde(deserialize_with = "stated")]
+    refresh_token: Option<Span>,
+    #[serde(deserialize_with = "stated")]
+    expires_at: Option<i64>,
+}
+
+impl RefresherHost for App {
+    fn now(&self) -> Result<i64, HostingError> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Reply {
+            now: i64,
+        }
+        let reply = self.0.ask(&json!({"now": {}}), &[]);
+        let reply = reply.and_then(|message| message.parse());
+        reply
+            .map(|Reply { now }| now)
+            .map_err(|error| no_answer(error, |text| HostText::new(text, &[])))
+    }
+
+    fn store_read(&self, key: &str) -> Result<Option<TokenPair>, HostingError> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Reply {
+            #[serde(deserialize_with = "stated")]
+            pair: Option<Pair>,
+        }
+        let read = |message: Message| {
+            let Reply { pair } = message.parse()?;
+            let Some(pair) = pair else { return Ok(None) };
+            let secret = |span| secret(&message.bytes, span);
+            Ok(Some(TokenPair {
+                access: secret(pair.access_token)?,
+                refresh: pair.refresh_token.map(secret).transpose()?,
+                expires_at: pair.expires_at,
+            }))
+        };
+        let reply = self.0.ask(&json!({"store_read": {"key": key}}), &[]);
+        reply
+            .and_then(read)
+            .map_err(|error| no_answer(error, |text| HostText::new(text, &[])))
+    }
+
+    fn store_write(&self, key: &str, pair: &TokenPair) -> Result<(), HostingError> {
+        let mut bytes = Vec::new();
+        let mut pack = |token: &Secret| pack(&mut bytes, token.expose().as_bytes());
+        let spans = Pair {
+            access_token: pack(&pair.access),
+            refresh_token: pair.refresh.as_ref().map(pack),
+            expires_at: pair.expires_at,
+        };
+        let ask = json!({"store_write": {"key": key, "pair": spans}});
+        let secrets: Vec<_> = [Some(&pair.access), pair.refresh.as_ref()]
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect();
+        let reply = self.0.ask(&ask, &bytes).map(drop);
+        reply.map_err(|error| no_answer(error, |text| HostText::new(text, &secrets)))
+    }
+
+    fn renew(&self, key: &str, refresh_token: &Secret) -> Result<Tokens, HostingError> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Reply {
+            access_token: Span,
+            #[serde(deserialize_with = "stated")]
+            refresh_token: Option<Span>,
+            #[serde(deserialize_with = "stated")]
+            expires_in: Option<i64>,
+        }
+        let read = |message: Message| {
+            let reply: Reply = message.parse()?;
+            let secret = |span| secret(&message.bytes, span);
+            Ok(Tokens {
+                access: secret(reply.access_token)?,
+                refresh: reply.refresh_token.map(secret).transpose()?,
+                expires_in: (reply.expires_in)
+                    .map(|seconds| seconds.clamp(i32::MIN.into(), i32::MAX.into()) as i32),
+            })
+        };
+        let token = refresh_token.expose().as_bytes();
+        let ask = json!({"renew": {"key": key, "refresh_token": [0, token.len()]}});
+        let reply = self.0.ask(&ask, token).and_then(read);
+        reply.map_err(|error| {
+            no_answer(error, |text| {
+                HostText::new(text, std::slice::from_ref(refresh_token))
+            })
+        })
+    }
 }
 
 // MARK: - Errors
@@ -245,6 +345,33 @@ impl From<DeviceError> for Error {
             DeviceError::Failed { code, description } => failed("failed")
                 .with("code", code.as_str())
                 .with("description", description.as_ref().map(HostText::as_str)),
+        }
+    }
+}
+
+impl From<CodeFlowError> for Error {
+    fn from(error: CodeFlowError) -> Self {
+        let failed = |reason| Self::new("code_flow_failed").with("reason", reason);
+        match error {
+            CodeFlowError::Hosting(error) => error.into(),
+            CodeFlowError::MissingClient => failed("missing_client"),
+            CodeFlowError::InvalidCallback => failed("invalid_callback"),
+            CodeFlowError::AccessDenied => failed("access_denied"),
+            CodeFlowError::Failed { code, description } => failed("failed")
+                .with("code", code.as_str())
+                .with("description", description.as_ref().map(HostText::as_str)),
+        }
+    }
+}
+
+impl From<RefresherError> for Error {
+    fn from(error: RefresherError) -> Self {
+        let failed = |reason| Self::new("renewal_failed").with("reason", reason);
+        match error {
+            RefresherError::Cancelled => Self::cancelled(),
+            RefresherError::ReconnectNeeded => failed("reconnect_needed"),
+            RefresherError::StoreFailed => failed("store_failed"),
+            RefresherError::RenewalFailed(error) => error.into(),
         }
     }
 }
@@ -379,7 +506,7 @@ pub(crate) struct WaitForToken {
 
 impl WaitForToken {
     pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
-        let code = secret(request, self.device_code)?;
+        let code = secret(&request.bytes, self.device_code)?;
         // The flow limits both far below.
         let seconds = |number: i64| number.clamp(0, i32::MAX.into()) as i32;
         let (expires_in, interval) = (seconds(self.expires_in), seconds(self.interval));
@@ -403,7 +530,7 @@ pub(crate) struct RefreshToken {
 
 impl RefreshToken {
     pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
-        let token = secret(request, self.refresh_token)?;
+        let token = secret(&request.bytes, self.refresh_token)?;
         let app = App(op.host().clone());
         let flow = self.flow.open()?;
         let tokens = flow.refresh(&app, &token, &mut |loaded| send_loaded(op, &loaded))?;
@@ -422,4 +549,248 @@ fn pack_tokens(tokens: &Tokens) -> Message {
         "expires_in": tokens.expires_in,
     });
     Message::new(&reply, bytes)
+}
+
+// MARK: - The code flow
+
+/// An OAuth app on a code host. Each message has it whole: the core keeps nothing of a sign-in.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OAuthClient {
+    authorize_url: String,
+    token_url: String,
+    id: String,
+    #[serde(deserialize_with = "stated")]
+    secret: Option<Span>,
+    redirect_uri: String,
+    scope: String,
+    pkce: bool,
+}
+
+impl OAuthClient {
+    /// Runs `run` with the flow, whose secret is in `bytes`.
+    fn with<T>(
+        &self,
+        bytes: &[u8],
+        run: impl FnOnce(&CodeFlow) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let secret = self.secret.map(|span| secret(bytes, span)).transpose()?;
+        run(&CodeFlow::new(Client {
+            authorize_url: &self.authorize_url,
+            token_url: &self.token_url,
+            id: &self.id,
+            secret: secret.as_ref(),
+            redirect_uri: &self.redirect_uri,
+            scope: &self.scope,
+            uses_pkce: self.pkce,
+        })?)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CheckClient {
+    client: OAuthClient,
+}
+
+impl CheckClient {
+    pub fn run(&self, bytes: &[u8]) -> Result<Message, Error> {
+        self.client.with(bytes, |flow| {
+            let reply = json!({"callback_path": flow.callback_path()});
+            Ok(Message::new(&reply, Vec::new()))
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StartSignIn {
+    client: OAuthClient,
+    random: Span,
+}
+
+impl StartSignIn {
+    pub fn run(&self, bytes: &[u8]) -> Result<Message, Error> {
+        let attempt = self
+            .client
+            .with(bytes, |flow| Ok(flow.start(self.random.of(bytes)?)?))?;
+        let mut bytes = Vec::new();
+        let mut pack = |text: &str| pack(&mut bytes, text.as_bytes());
+        let reply = json!({
+            "url": pack(&attempt.url),
+            "state": pack(attempt.state.expose()),
+            "verifier": attempt.verifier.as_ref().map(|verifier| pack(verifier.expose())),
+        });
+        Ok(Message::new(&reply, bytes))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReadCallback {
+    client: OAuthClient,
+    target: Span,
+    state: Span,
+}
+
+impl ReadCallback {
+    pub fn run(&self, bytes: &[u8]) -> Result<Message, Error> {
+        let (target, state) = (secret(bytes, self.target)?, secret(bytes, self.state)?);
+        let code = self
+            .client
+            .with(bytes, |flow| Ok(flow.code(target.expose(), &state)?))?;
+        let code = code.expose().as_bytes();
+        Ok(Message::new(
+            &json!({"code": [0, code.len()]}),
+            code.to_vec(),
+        ))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ExchangeCode {
+    client: OAuthClient,
+    code: Span,
+    #[serde(deserialize_with = "stated")]
+    verifier: Option<Span>,
+}
+
+impl ExchangeCode {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        let code = secret(&request.bytes, self.code)?;
+        let verifier = self.verifier.map(|span| secret(&request.bytes, span));
+        let verifier = verifier.transpose()?;
+        let app = App(op.host().clone());
+        let loaded = &mut |loaded| send_loaded(op, &loaded);
+        self.client.with(&request.bytes, |flow| {
+            let tokens = flow.exchange(&app, &code, verifier.as_ref(), loaded)?;
+            Ok(pack_tokens(&tokens))
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RenewWithClient {
+    client: OAuthClient,
+    refresh_token: Span,
+}
+
+impl RenewWithClient {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        let token = secret(&request.bytes, self.refresh_token)?;
+        let app = App(op.host().clone());
+        let loaded = &mut |loaded| send_loaded(op, &loaded);
+        self.client.with(&request.bytes, |flow| {
+            Ok(pack_tokens(&flow.refresh(&app, &token, loaded)?))
+        })
+    }
+}
+
+// MARK: - The refresher
+
+impl RunsLoads for Refresher {
+    fn run_load(&self, op: &Op, load: u64) -> bool {
+        self.run(load, &App(op.host().clone()))
+    }
+}
+
+pub(crate) fn new_refresher() -> Message {
+    let handle = new_loads_handle(Arc::new(Refresher::default()));
+    Message::new(&json!({"handle": handle}), Vec::new())
+}
+
+/// Runs `run` with the refresher of `handle`.
+fn with_refresher<T>(handle: u64, run: impl FnOnce(&Refresher) -> T) -> Result<T, Error> {
+    let loads = from_handle::<Loads>(handle).ok_or_else(no_handle)?;
+    let loads: &dyn Any = &*loads.0;
+    loads.downcast_ref().map(run).ok_or_else(no_handle)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct GetToken {
+    handle: u64,
+    key: String,
+    #[serde(deserialize_with = "stated")]
+    rejected: Option<Span>,
+}
+
+impl GetToken {
+    pub fn run(self, op: &Op, request: &Message) -> Result<Message, Error> {
+        let rejected = self.rejected.map(|span| secret(&request.bytes, span));
+        let rejected = rejected.transpose()?;
+        let app = App(op.host().clone());
+        let token = with_refresher(self.handle, |refresher| {
+            refresher.token(&app, &self.key, rejected.as_ref())
+        })??;
+        let token = token.expose().as_bytes();
+        let reply = json!({"access_token": [0, token.len()]});
+        Ok(Message::new(&reply, token.to_vec()))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ForgetTokens {
+    handle: u64,
+    key: String,
+}
+
+impl ForgetTokens {
+    pub fn run(&self) -> Result<Message, Error> {
+        with_refresher(self.handle, |refresher| refresher.forget(&self.key))?;
+        Ok(Message::new(&json!({}), Vec::new()))
+    }
+}
+
+// MARK: - The cache
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Account {
+    profile: String,
+    kind: String,
+    host: String,
+    #[serde(deserialize_with = "stated")]
+    base_path: Option<String>,
+    login: String,
+}
+
+impl Account {
+    fn key(&self) -> Result<AccountKey, Error> {
+        let kind = HostingKind::from_raw_name(&self.kind);
+        Ok(AccountKey::new(
+            &self.profile,
+            kind.ok_or_else(|| Error::invalid_field("kind"))?,
+            &self.host,
+            self.base_path.as_deref(),
+            &self.login,
+        ))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Repository {
+    host: String,
+    path: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ForgetLists {
+    account: Account,
+    repository: Repository,
+    lists: Vec<String>,
+}
+
+impl ForgetLists {
+    pub fn run(self) -> Result<Message, Error> {
+        let Repository { host, path } = self.repository;
+        let repository = RepositoryKey { host, path };
+        Cache::shared().forget(&self.account.key()?, &repository, &self.lists);
+        Ok(Message::new(&json!({}), Vec::new()))
+    }
 }
