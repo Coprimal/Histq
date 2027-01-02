@@ -48,6 +48,8 @@ All notable changes to Histq for Windows are listed here. Windows ships in the s
 - Security: deleting untracked files no longer deletes files outside of the repository through a junction that took the place of a tracked folder. This is now refused.
 - Security: an error of a sign-in on GitHub, GitLab, Bitbucket or Azure DevOps now also masks a token that stands right behind a letter of another script, and the code of a sign-in in the browser.
 - A sign-in on GitHub, GitLab, Bitbucket or Azure DevOps also works when the server writes a number of seconds like `900.0`. Before, it failed.
+- Comments and descriptions on GitLab, Bitbucket and Azure DevOps show tables as these sites do: `|` splits a cell also inside code, `\|` shows as `|`, and lines are a table only when the row of dashes has as many columns as the header. A line of text right after a table no longer undoes the table.
+- In the same texts `~~~a~~~` and `~~a~` are no longer struck through, a blank line in a code block or suggested change of a list item keeps its extra spaces, and a numbered item that is indented by four spaces, but too little for a list of its own, continues the text above it. Other rare cases now follow GitHub Flavored Markdown too.
 
 ## [0.9.1] - 2026-12-29
 

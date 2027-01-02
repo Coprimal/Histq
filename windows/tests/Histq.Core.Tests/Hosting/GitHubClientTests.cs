@@ -830,7 +830,7 @@ public sealed partial class GitHubClientTests
     };
 
     // A markup char sharing a grapheme with its neighbour is still escaped, every other char kept: the escape works per
-    // UTF-16 char, unlike the Swift per-Character one.
+    // UTF-16 char, as the Swift one does per scalar.
     [Theory]
     [MemberData(nameof(MarkupInsideAGrapheme))]
     public async Task AMarkupCharInsideAGraphemeIsEscaped(string name, string escaped)

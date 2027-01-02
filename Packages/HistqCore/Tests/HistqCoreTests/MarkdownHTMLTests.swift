@@ -2,7 +2,8 @@
 // its anchor only for http, https or mailto (whatever the case, entities or control characters in the scheme), an image
 // only for https, every attribute value is escaped, a code block's class only takes a plain language name, and a
 // document nested deeper than the limit shows as its escaped source.
-import HistqCore
+import Foundation
+@testable import HistqCore
 import Testing
 
 struct MarkdownHTMLTests {
@@ -246,5 +247,39 @@ struct MarkdownHTMLTests {
         #expect(MarkdownHTML.removingSuggestions(body) == "Two:\n\n\n\n```swift\nc\n```")
         #expect(MarkdownHTML.suggestions(in: "`suggestion` inline only").isEmpty)
         #expect(MarkdownHTML.suggestions(in: String(repeating: ">", count: 300) + " ```suggestion\nx\n```").isEmpty)
+    }
+
+    // What the Mac's parser before the Rust core's read in its own way. histq-core's tests/markdown.rs has the rest.
+    @Test func gfmRulesAsOnWindows() {
+        #expect(MarkdownHTML.html("| a | b |\n|---|---|\n| ^ || \n")
+            == "<table><thead><tr><th>a</th><th>b</th></tr></thead>\n"
+            + "<tbody><tr><td>^</td><td></td></tr></tbody></table>\n")
+        #expect(MarkdownHTML.html("> - [x] a") == "<blockquote><ul><li><input type=\"checkbox\" disabled checked> a</li>\n"
+            + "</ul>\n</blockquote>\n")
+        #expect(MarkdownHTML.html("- [x] ") == "<ul><li>[x]</li>\n</ul>\n")
+    }
+
+    @Test func removingSuggestionsKeepsTheOtherLines() {
+        #expect(MarkdownHTML.removingSuggestions("x\r\n```suggestion\r\ncr\r\n```\r\ny") == "x\r\ny")
+        #expect(MarkdownHTML.removingSuggestions("> ```suggestion\n> x\n\nafter") == "\nafter")
+        #expect(MarkdownHTML.removingSuggestions("- ```suggestion\n  y\n- z") == "- z")
+        #expect(MarkdownHTML.suggestions(in: "x\r\n```suggestion\r\ncr\r\n```\r\ny").map(\.lines) == [["cr"]])
+    }
+
+    // The parser decodes an entity in the info string, so the box, the list and the kept text must all do.
+    @Test func suggestionWithAnEntityIsFoundEverywhere() {
+        let body = "a\n```sugges&#116;ion\nx\n```"
+        #expect(MarkdownHTML.html(body).contains("<div class=\"suggestion\">"))
+        #expect(MarkdownHTML.suggestions(in: body).map(\.lines) == [["x"]])
+        #expect(MarkdownHTML.removingSuggestions(body) == "a")
+    }
+
+    // An error of the core (here for a call that it does not have) never stops the app.
+    @Test func errorOfTheCoreShowsTheEscapedSource() throws {
+        let html = MarkdownHTML.orSource("**a** \0<script>") {
+            try RustCore.call(CoreMessage("markdown.none", [String: String]())) { _ in "" }
+        }
+        #expect(html == "<p class=\"plain\">**a** \u{FFFD}&lt;script&gt;</p>\n")
+        #expect(MarkdownHTML.call("markdown.none", "```suggestion\nx\n```") { _ in "" } == nil)
     }
 }

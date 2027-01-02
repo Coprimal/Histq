@@ -50,6 +50,8 @@ All notable changes to Histq are listed here. `scripts/publish-release.sh` uses 
 - Security: an error of a sign-in on GitHub, GitLab, Bitbucket or Azure DevOps, or of its renewal, no longer shows a code or token that the server sent back. It is masked.
 - A sign-in on GitHub, GitLab, Bitbucket or Azure DevOps stops with an error when the server redirects it more than 10 times.
 - Security: a crafted comment, commit message or file could add its own markup to the page of a pull request, merge request or issue, and make Histq open a connection to a server of its author's choice when you opened that page. Such text now always shows as text.
+- Comments and descriptions on GitLab, Bitbucket and Azure DevOps: a task in a quote or in another list item shows its checkbox, `[x]` with no text behind it is no checkbox, text such as `[a]: b(` or the `[1]` of `^[note][1]` no longer disappears, a table cell with only `^` or an empty cell no longer merges with its neighbor, and the description of an image no longer shows the `~` of struck-through text. Other rare cases now follow GitHub Flavored Markdown too.
+- The Files tab of a pull request shows all lines of a comment around its suggested change. Before, it could leave out the lines after an unclosed one, or show the suggested change twice when the comment had Windows line ends.
 
 ## [0.9.1] - 2026-12-29
 

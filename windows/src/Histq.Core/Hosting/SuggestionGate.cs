@@ -48,7 +48,7 @@ public static class SuggestionGate
 
     /// <summary>A host's <c>from_content</c> or <c>to_content</c> as lines: one final line ending ("\r\n", "\r" or
     /// "\n", as GitLab adds the replaced line's) dropped, split at "\n", each line without one final "\r" (a CRLF
-    /// file's); so "" is no lines, "\n" one empty line (as MarkdownHtml.Lines) and "a\r\n" one. A "\r" elsewhere in
+    /// file's); so "" is no lines, "\n" one empty line (as in a code block) and "a\r\n" one. A "\r" elsewhere in
     /// a line stays, and fails <see cref="MayApply"/>.</summary>
     public static List<string> HostLines(string content)
     {

@@ -2,10 +2,9 @@
 // only for http, https or mailto (whatever the case, entities or control characters in the scheme), an image only for
 // https, every attribute value is escaped, a code block's class only takes a plain language name, and a document nested
 // deeper than the limit shows as its escaped source; then mentions, root-relative links and suggested changes.
-// Ported from MarkdownHTMLTests.swift at 76522de: its 23 rows first, each asserting what the Mac asserts (Markdig gives
-// the Mac's cmark-gfm output on every one of them). Then Windows rows: more unsafe links and raw tags, the per-char
-// escape (phase 4's carry-in), nesting far past Markdig's own limit, and one row per Markdig vs cmark-gfm difference
-// (each named in the comment over it; MarkdownHtml.cs lists them too).
+// Ported from MarkdownHTMLTests.swift at 76522de: its 23 rows first, each asserting what the Mac asserts. Then Windows
+// rows: more unsafe links and raw tags, the per-char escape (phase 4's carry-in), very deep nesting, and GFM's rules that
+// Markdig, the parser before the Rust core's, did not follow. histq-core's tests/markdown.rs has all of them too.
 namespace Histq.Core.Tests;
 
 public sealed class MarkdownHtmlTests
@@ -346,8 +345,7 @@ public sealed class MarkdownHtmlTests
             MarkdownHtml.Html("![x](https://a/b.png 'it\\'s')"));
     }
 
-    // Phase 4's carry-in: a markup char sharing a grapheme with its neighbour is still escaped, every other char kept
-    // (the Mac's per-Character escape leaves the quote of `"` + U+0301 as it is: a difference, on purpose).
+    // Phase 4's carry-in: a markup char sharing a grapheme with its neighbour is still escaped, every other char kept.
     [Theory]
     [InlineData("؀<img src=x>", "؀&lt;img src=x&gt;")]
     [InlineData("\"́", "&quot;́")]
@@ -365,7 +363,7 @@ public sealed class MarkdownHtmlTests
         Assert.Equal("<p>؀&lt;b&gt; &quot;́</p>\n", MarkdownHtml.Html("؀<b> \"́"));
     }
 
-    // Far past Markdig's own nesting limit (128, which throws): the escaped source, no crash.
+    // Ten thousand levels: the escaped source, no crash. Open brackets nest nothing, so they are a paragraph of text.
     [Theory]
     [InlineData("quote")]
     [InlineData("img")]
@@ -373,42 +371,45 @@ public sealed class MarkdownHtmlTests
     public void VeryDeepNestingFallsBackToEscapedSource(string shape)
     {
         var markdown = shape == "brackets" ? new string('[', 100_000) + "x" : Nested(shape, 10_000);
+        if (shape == "brackets")
+        {
+            Assert.Equal($"<p>{MarkdownHtml.Escape(markdown)}</p>\n", MarkdownHtml.Html(markdown));
+            Assert.Single(MarkdownHtml.Suggestions(markdown + "\n```suggestion\nx\n```"));
+            return;
+        }
+
         Assert.StartsWith("<p class=\"plain\">", MarkdownHtml.Html(markdown), StringComparison.Ordinal);
         Assert.Empty(MarkdownHtml.Suggestions(markdown + "\n```suggestion\nx\n```"));
     }
 
-    // Windows rows: Markdig vs cmark-gfm differences (harmless; the Mac's output in each comment)
+    // Windows rows: GFM where Markdig had its own rules
 
-    // A triple tilde run: Markdig nests two `del`; cmark-gfm leaves `~~~three~~~` as text. Single and double tildes
-    // strike through as there.
+    // Single and double tildes strike through, a triple tilde run is text.
     [Fact]
     public void TildeRunsStrikeThrough()
     {
         Assert.Equal(
-            "<p><del>one</del> <del>two</del> <del><del>three</del></del></p>\n",
+            "<p><del>one</del> <del>two</del> ~~~three~~~</p>\n",
             MarkdownHtml.Html("~one~ ~~two~~ ~~~three~~~"));
     }
 
-    // A `|` inside a code span stays in its cell; cmark-gfm splits the cell there (Mac: `<td>`x</td>`).
+    // A `|` inside a code span splits the cell there, and what is behind the last column is dropped.
     [Fact]
-    public void PipeInACodeSpanStaysInItsCell()
+    public void PipeInACodeSpanSplitsItsCell()
     {
         Assert.Equal(
-            "<table><thead><tr><th>a</th></tr></thead>\n<tbody><tr><td><code>x|y</code></td></tr></tbody></table>\n",
+            "<table><thead><tr><th>a</th></tr></thead>\n<tbody><tr><td>`x</td></tr></tbody></table>\n",
             MarkdownHtml.Html("| a |\n|---|\n| `x|y` |"));
     }
 
-    // A delimiter row wider than the header row still makes a table; cmark-gfm keeps the three lines as a paragraph
-    // (Mac: `<p>| a |\n|---|---|\n| 1 | 2 |</p>`).
+    // A delimiter row wider than the header row makes no table: the three lines are a paragraph.
     [Fact]
-    public void WiderDelimiterRowStillMakesATable()
+    public void WiderDelimiterRowMakesNoTable()
     {
-        Assert.Equal(
-            "<table><thead><tr><th>a</th><th></th></tr></thead>\n<tbody><tr><td>1</td><td>2</td></tr></tbody></table>\n",
-            MarkdownHtml.Html("| a |\n|---|---|\n| 1 | 2 |"));
+        Assert.Equal("<p>| a |\n|---|---|\n| 1 | 2 |</p>\n", MarkdownHtml.Html("| a |\n|---|---|\n| 1 | 2 |"));
     }
 
-    // A row is as wide as the delimiter row: a short one padded, a long one cut (as cmark-gfm).
+    // A row is as wide as the delimiter row: a short one padded, a long one cut.
     [Fact]
     public void TableRowsTakeTheDelimiterRowsWidth()
     {
@@ -418,18 +419,16 @@ public sealed class MarkdownHtmlTests
             MarkdownHtml.Html("| a | b |\n|---|:--|\n| x |\n| 1 | 2 | 3 |\n"));
     }
 
-    // An ordered item indented short of its sibling's content is a sibling item; cmark continues the paragraph
-    // (Mac: `<li>b\n1. c</li>`).
+    // An ordered item indented four spaces, short of its sibling's content, continues that one's paragraph.
     [Fact]
-    public void ShallowIndentedOrderedItemsAreSiblings()
+    public void ShallowIndentedOrderedItemsContinueTheParagraph()
     {
         Assert.Equal(
-            "<ol><li>a</li>\n<li>b</li>\n<li>c</li>\n</ol>\n", MarkdownHtml.Html("1. a\n  1. b\n    1. c"));
+            "<ol><li>a</li>\n<li>b\n1. c</li>\n</ol>\n", MarkdownHtml.Html("1. a\n  1. b\n    1. c"));
     }
 
-    // A task marker needs a space or tab after it (Markdig alone would take `[x]text`), only an item's first one is a
-    // checkbox (any other shows as its text), and a loose item's checkbox comes before its first paragraph: the Mac's
-    // output on each.
+    // A task marker needs a space or tab and a text after it, only an item's first one is a checkbox (any other shows as
+    // its text), and a loose item's checkbox comes before its first paragraph.
     [Fact]
     public void TaskMarkersAreGfms()
     {
@@ -443,8 +442,7 @@ public sealed class MarkdownHtmlTests
             MarkdownHtml.Html("- [x] loose\n\n  more\n- b"));
     }
 
-    // A CRLF body (GitHub keeps the browser's line ends) loses its suggestion blocks, and their lines carry no `\r`;
-    // the Mac removes nothing there (Swift's `split` sees `\r\n` as one Character).
+    // A CRLF body (GitHub keeps the browser's line ends) loses its suggestion blocks, and their lines carry no `\r`.
     [Fact]
     public void CrlfBodyLosesItsSuggestions()
     {
@@ -454,13 +452,39 @@ public sealed class MarkdownHtmlTests
         Assert.Equal(["cr"], suggestion.Lines);
     }
 
-    // An unclosed block is removed up to its last line, never past it; cmark may stretch it (Mac: `after` alone, and an
-    // empty body for the list).
+    // An unclosed block is removed up to its last line, never past it.
     [Fact]
     public void UnclosedSuggestionIsRemovedToItsLastLine()
     {
         Assert.Equal("", MarkdownHtml.RemovingSuggestions("```suggestion\nunclosed\nlines"));
         Assert.Equal("\nafter", MarkdownHtml.RemovingSuggestions("> ```suggestion\n> x\n\nafter"));
         Assert.Equal("- z", MarkdownHtml.RemovingSuggestions("- ```suggestion\n  y\n- z"));
+    }
+
+    // The core gets UTF-8, where half a surrogate pair cannot stand.
+    [Fact]
+    public void LoneSurrogateBecomesTheReplacementCharacter()
+    {
+        Assert.Equal("<p>a\uFFFD&lt;b&gt;</p>\n", MarkdownHtml.Html("a\uD83D<b>"));
+        Assert.Equal("a\uFFFD", MarkdownHtml.RemovingSuggestions("a\uD83D\n```suggestion\nx\n```"));
+    }
+
+    // The parser decodes an entity in the info string, so the box, the list and the kept text must all do.
+    [Fact]
+    public void SuggestionWithAnEntityIsFoundEverywhere()
+    {
+        const string Body = "a\n```sugges&#116;ion\nx\n```";
+        Assert.Contains("<div class=\"suggestion\">", MarkdownHtml.Html(Body), StringComparison.Ordinal);
+        Assert.Equal(["x"], Assert.Single(MarkdownHtml.Suggestions(Body)).Lines);
+        Assert.Equal("a", MarkdownHtml.RemovingSuggestions(Body));
+    }
+
+    // An error of the core (here for a call that it does not have) never stops the app. Any other error does.
+    [Fact]
+    public void ErrorOfTheCoreGivesTheFallback()
+    {
+        Assert.Equal("fallback", MarkdownHtml.CallOr(
+            () => NativeCore.Call("""{"markdown.none":{}}"""u8, [], static _ => "answer"), () => "fallback"));
+        Assert.Throws<ArgumentException>(() => MarkdownHtml.CallOr<string>(() => throw new ArgumentException("x"), () => ""));
     }
 }

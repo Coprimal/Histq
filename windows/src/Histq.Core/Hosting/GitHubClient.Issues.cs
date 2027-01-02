@@ -2,7 +2,7 @@
 // conversation comments, labels and assignees, closing and reopening, the description, the history entries (timeline),
 // the issue and pull request extras (GraphQL), and the reactions on the item itself (GraphQL).
 // Ported from GitHubClient.swift at 76522de. Differences from the Swift struct:
-// - The history entries escape through `MarkdownHtml.Escape`, which works per UTF-16 char rather than per Character.
+// - The history entries escape through `MarkdownHtml.Escape`, which works per UTF-16 char, the Swift one per scalar.
 // - The Swift `async let` side reads (the projects beside the extras, the project count beside the titles) start at
 //   once as tasks; one still running when its method ends is cancelled and awaited first, as Swift does at scope exit.
 // - A `try?` GraphQL read skips only a HostingError, but for the projects' reads, which never fail (they also skip a
