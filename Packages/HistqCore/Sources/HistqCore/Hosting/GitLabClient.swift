@@ -1916,10 +1916,13 @@ public struct GitLabClient: HostingProvider, CustomStringConvertible, CustomDebu
                 index = end
                 continue
             }
-            if character.isASCII, character.isPunctuation || character.isSymbol {
-                result += "\\"
+            // By scalar, as cmark reads it: a mark joined to its neighbour is not ASCII as a `Character`.
+            for scalar in character.unicodeScalars {
+                if scalar.isASCII, Character(scalar).isPunctuation || Character(scalar).isSymbol {
+                    result += "\\"
+                }
+                result.unicodeScalars.append(scalar)
             }
-            result.append(character)
             index = text.index(after: index)
         }
         return result
@@ -1928,8 +1931,8 @@ public struct GitLabClient: HostingProvider, CustomStringConvertible, CustomDebu
     /// `text` as one code span, fenced with one more backtick than its longest run.
     private static func codeSpan(_ text: String) -> String {
         var longest = 0, run = 0
-        for character in text {
-            run = character == "`" ? run + 1 : 0
+        for scalar in text.unicodeScalars {
+            run = scalar == "`" ? run + 1 : 0
             longest = max(longest, run)
         }
         let fence = String(repeating: "`", count: longest + 1)

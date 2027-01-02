@@ -1057,7 +1057,7 @@ struct GitHubClientTests {
         let a = String(repeating: "a", count: 40), b = String(repeating: "b", count: 40)
         let body = "[" + [
             #"{"event": "committed", "sha": "\#(a)", "message": "First <b>\n\nmore", "author": {"name": "Octo", "date": "2026-11-01T10:00:00Z"}}"#,
-            #"{"event": "committed", "sha": "\#(b)", "message": "Second", "author": {"name": "Octo", "date": "2026-11-01T11:00:00Z"}}"#,
+            #"{"event": "committed", "sha": "\#(b)", "message": "Second \u0600<b>", "author": {"name": "Octo", "date": "2026-11-01T11:00:00Z"}}"#,
             #"{"id": 1, "event": "commented", "actor": \#(actor), "created_at": "2026-11-02T10:00:00Z"}"#,
             #"{"id": 2, "event": "reviewed", "user": \#(other), "submitted_at": "2026-11-02T11:00:00Z"}"#,
             #"{"id": 3, "event": "labeled", "actor": \#(actor), "created_at": "2026-11-03T10:00:00Z", "label": {"name": "<img src=x>"}}"#,
@@ -1083,7 +1083,7 @@ struct GitHubClientTests {
         #expect(events[0].actor?.login == "Octo" && events[1].actor?.login == "octo")
         #expect(events[0].textHTML == "<p>added 2 commits</p><ul>"
             + "<li><a href=\"https://github.com/octo/hello/commit/\(a)\"><code>aaaaaaa</code></a> First &lt;b&gt;</li>"
-            + "<li><a href=\"https://github.com/octo/hello/commit/\(b)\"><code>bbbbbbb</code></a> Second</li></ul>")
+            + "<li><a href=\"https://github.com/octo/hello/commit/\(b)\"><code>bbbbbbb</code></a> Second \u{600}&lt;b&gt;</li></ul>")
         #expect(events[1].textHTML == "<p>added the &lt;img src=x&gt; label</p>", "a label name is plain text")
         #expect(Set(events.map(\.id)).count == events.count)
     }

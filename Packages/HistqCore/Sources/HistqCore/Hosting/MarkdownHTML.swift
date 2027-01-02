@@ -130,18 +130,19 @@ public enum MarkdownHTML {
         }
     }
 
-    /// Escapes text for an HTML text node or a quoted attribute value.
-    static func escape(_ text: String) -> String {
+    /// Escapes text for an HTML text node or a quoted attribute value. By scalar, as an HTML parser reads it: as a
+    /// `Character`, a `<` joined to a neighbour (U+0600 in front, a combining mark behind) is not equal to `"<"`.
+    public static func escape(_ text: String) -> String {
         var result = ""
         result.reserveCapacity(text.utf8.count)
-        for character in text {
-            switch character {
+        for scalar in text.unicodeScalars {
+            switch scalar {
             case "&": result += "&amp;"
             case "<": result += "&lt;"
             case ">": result += "&gt;"
             case "\"": result += "&quot;"
             case "'": result += "&#39;"
-            default: result.append(character)
+            default: result.unicodeScalars.append(scalar)
             }
         }
         return result

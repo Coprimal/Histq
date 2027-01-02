@@ -241,7 +241,9 @@ public enum HostingHTTP {
         guard path.starts(with: base) else { return false }
         return !path.dropFirst(base.count).contains { segment in
             let decoded = segment.removingPercentEncoding ?? String(segment)
-            return decoded.split(separator: "/", omittingEmptySubsequences: false).contains { $0 == "." || $0 == ".." }
+            // By scalar: as a `Character`, a `/` with a combining mark behind it does not split.
+            return decoded.unicodeScalars.split(separator: "/", omittingEmptySubsequences: false)
+                .contains { String($0) == "." || String($0) == ".." }
         }
     }
 }

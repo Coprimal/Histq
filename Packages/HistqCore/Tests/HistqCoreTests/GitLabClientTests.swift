@@ -428,6 +428,7 @@ struct GitLabClientTests {
         ("https://git.example.com/gitlab/api/v4evil/user", false),
         ("https://git.example.com/gitlab/api/v4/%2E%2E/%2E%2E/user", false),
         ("https://git.example.com/gitlab/api/v4/..%2F..%2Fuser", false),
+        ("https://git.example.com/gitlab/api/v4/..%2F%CC%81x", false),
         ("https://git.example.com/gitlab/api/graphql", false),
     ])
     func redirectOutsideBasePathIsNotFollowed(target: String, isFollowed: Bool) async throws {
@@ -948,7 +949,8 @@ struct GitLabClientTests {
     @Test("a commit-list system note: its HTML list becomes a Markdown list, each sha an 8-character commit link, <code> a code span, titles plain; the compare link resolves on the host")
     func commitListSystemNote() async throws {
         let body = "added 3 commits\n\n<ul><li>b4e5f17a1934f0d791b8af65d1f9c6e4159d066e...16ae9ad775e427262903c27c0499e5af353bee10 - 2 commits from branch <code>main</code></li>"
-            + "<li>b11661e081418cbdc5366e80e72ab2498fbc35f1 - Fix &lt;b&gt; *bold* [x](javascript:alert(1)) &amp; more</li></ul>\n\n"
+            + "<li>b11661e081418cbdc5366e80e72ab2498fbc35f1 - Fix &lt;b&gt; *bold* [x](javascript:alert(1)) &amp; more</li>"
+            + "<li>\u{600}[x](https://evil.example) \u{600}*b* <code>\u{600}`[y](https://evil.example)</code></li></ul>\n\n"
             + "[Compare with previous version](/group/proj/-/merge_requests/5/diffs?diff_id=1&start_sha=b11661e081418cbdc5366e80e72ab2498fbc35f1)"
         let note = #"{"id": 900, "type": null, "body": \#(String(data: try JSONEncoder().encode(body), encoding: .utf8)!), "author": \#(Self.user(8, "u8")), "created_at": "2026-11-02T10:00:00Z", "system": true}"#
         let discussions = "[" + Self.restDiscussion(Self.systemID, individual: true, [note]) + "]"
@@ -966,6 +968,8 @@ struct GitLabClientTests {
         #expect(html.contains("<li><a href=\"\(commit)b4e5f17a1934f0d791b8af65d1f9c6e4159d066e\"><code>b4e5f17a</code></a>...<a href=\"\(commit)16ae9ad775e427262903c27c0499e5af353bee10\"><code>16ae9ad7</code></a> - 2 commits from branch <code>main</code></li>"))
         #expect(html.contains("<li><a href=\"\(commit)b11661e081418cbdc5366e80e72ab2498fbc35f1\"><code>b11661e0</code></a> - Fix &lt;b&gt; *bold* [x](javascript:alert(1)) &amp; more</li>"),
                 "a title is plain text: no HTML, emphasis or link")
+        #expect(html.contains("<li>\u{600}[x](https://evil.example) \u{600}*b* <code>\u{600}`[y](https://evil.example)</code></li>"),
+                "nor behind a character that joins the next one")
         #expect(html.contains("<a href=\"https://git.example.com/group/proj/-/merge_requests/5/diffs?diff_id=1&amp;start_sha=b11661e081418cbdc5366e80e72ab2498fbc35f1\">Compare with previous version</a>"))
         #expect(!html.contains("javascript:alert(1)\""))
 
