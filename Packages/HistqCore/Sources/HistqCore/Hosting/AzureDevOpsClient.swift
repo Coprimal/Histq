@@ -1675,8 +1675,9 @@ public struct AzureDevOpsClient: HostingProvider, CustomStringConvertible, Custo
             guard let first = url.path(percentEncoded: true).split(separator: "/").first.map(String.init) else {
                 return nil
             }
-            let decoded = first.removingPercentEncoding ?? first
-            guard !decoded.isEmpty, decoded != ".", decoded != "..", !decoded.contains("/") else { return nil }
+            guard let decoded = first.removingPercentEncoding, !decoded.isEmpty, decoded != ".", decoded != "..",
+                !decoded.unicodeScalars.contains("/")
+            else { return nil }
             let prefix = "/" + first
             return HostingHTTP.isPath(of: url, under: prefix) ? prefix : nil
         }
