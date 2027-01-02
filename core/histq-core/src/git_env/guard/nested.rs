@@ -769,7 +769,20 @@ impl Drop for OverOnPanic<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::is_in_shares;
+    use super::{is_in_shares, names_of};
+
+    /// Nothing looks at the server.
+    #[test]
+    fn a_folder_that_can_have_another_name_is_in_doubt() {
+        for (folder, is_known) in [
+            (r"C:\no-such\X~1", cfg!(unix)),
+            (r"C:\no-such\~user", true),
+            (r"\\histq.invalid\~user", true),
+        ] {
+            let names = names_of(folder).map(|names| names.len());
+            assert_eq!(names, is_known.then_some(1), "{folder}");
+        }
+    }
 
     #[test]
     fn a_drive_is_the_share_behind_it() {
